@@ -1,0 +1,376 @@
+export interface NormRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface PageDimensionInfo {
+  index: number;
+  width_pt: number;
+  height_pt: number;
+  rotation: number;
+}
+
+export interface DocInfo {
+  doc_id: string;
+  file_path: string | null;
+  file_name: string;
+  page_count: number;
+  pages: PageDimensionInfo[];
+  dirty: boolean;
+  can_undo: boolean;
+  can_redo: boolean;
+  revision: number;
+}
+
+export interface BookmarkNode {
+  title: string;
+  page_index: number | null;
+  children: BookmarkNode[];
+}
+
+export interface SearchMatch {
+  page_index: number;
+  snippet: string;
+  rects: NormRect[];
+}
+
+export type TextHAlign = "left" | "center" | "right";
+export type TextVAlign = "top" | "middle" | "bottom";
+
+export interface ShapeTextSpec {
+  text: string;
+  font_family: string;
+  font_size: number;
+  bold: boolean;
+  italic: boolean;
+  color_rgba: [number, number, number, number];
+  h_align: TextHAlign;
+  v_align: TextVAlign;
+}
+
+export interface PageObjectInfo {
+  index: number;
+  obj_type: "text" | "path" | "image" | "shading" | "form" | string;
+  norm_rect: NormRect;
+  pdf_bounds: [number, number, number, number];
+  fill_rgba: [number, number, number, number];
+  stroke_rgba: [number, number, number, number];
+  stroke_width: number;
+  text: string | null;
+  font_name: string | null;
+  font_size: number | null;
+  matrix: [number, number, number, number, number, number];
+  shape_text?: ShapeTextSpec | null;
+}
+
+export interface FontFamilyInfo {
+  family: string;
+  has_bold: boolean;
+  has_italic: boolean;
+}
+
+export type OrganizeStep =
+  | { kind: "existing_page"; page_index: number; rotate_delta: number }
+  | { kind: "blank_page"; width_pt: number; height_pt: number }
+  | { kind: "external_pdf_page"; path: string; page_index: number; rotate_delta: number }
+  | { kind: "external_image_page"; path: string; width_pt: number; height_pt: number };
+
+export type MergeInput =
+  | { kind: "pdf"; path: string }
+  | { kind: "image"; path: string; width_pt: number; height_pt: number };
+
+export type FitMode = "fit" | "fill" | "stretch";
+
+export interface PageNumberConfig {
+  pages: number[];
+  position: string;
+  start_number: number;
+  format: string;
+  font_family: string;
+  font_size: number;
+  color_rgba: [number, number, number, number];
+  margin_pt: number;
+}
+
+export interface WatermarkConfig {
+  pages: number[];
+  text: string;
+  font_family: string;
+  font_size: number;
+  color_rgba: [number, number, number, number];
+  angle_deg: number;
+}
+
+export type InteractionMode =
+  | "hand"
+  | "view"
+  | "edit_object"
+  | "edit_text"
+  | "edit_paragraph"
+  | "add_text"
+  | "crop"
+  | "annotate"
+  | "measure"
+  | "redact";
+
+export type AnnotTool = "highlight" | "underline" | "note" | "arrow" | "ink" | "stamp";
+export type MeasureTool = "distance" | "perimeter" | "area";
+export type MeasureUnit = "mm" | "cm" | "m";
+
+export interface MeasurementItem {
+  id: string;
+  pageIndex: number;
+  kind: MeasureTool;
+  points: [number, number][];
+  label: string;
+  value: number;
+  unit: string;
+}
+
+export type ScrollMode = "continuous" | "single";
+export interface ViewportSlice {
+  startPage: number;
+  startFrac: number;
+  endPage: number;
+  endFrac: number;
+}
+export interface ViewportTracker {
+  getCurrent: () => ViewportSlice;
+  emit: (slice: ViewportSlice) => void;
+  subscribe: (fn: (slice: ViewportSlice) => void) => () => void;
+}
+export type RibbonTab = "home" | "edit" | "review" | "page" | "impose" | "protect";
+export type ModalKind =
+  | null
+  | "organize"
+  | "split_file"
+  | "merge"
+  | "split_page"
+  | "resize_page"
+  | "nup"
+  | "booklet"
+  | "page_numbers"
+  | "watermark"
+  | "print"
+  | "export"
+  | "doc_info"
+  | "compress"
+  | "signature_pad"
+  | "digital_sign"
+  | "verify_sig"
+  | "ocr";
+
+export interface RecentFileEntry {
+  path: string;
+  name: string;
+  opened_at_ms: number;
+  size_bytes: number;
+}
+
+export interface PageTextMap {
+  text: string;
+  rects: [number, number, number, number][];
+}
+
+export interface PrinterInfo {
+  name: string;
+  is_default: boolean;
+}
+
+export interface PrintConfig {
+  printer_name: string;
+  pages: number[];
+  copies: number;
+  fit_to_page: boolean;
+  output_file: string | null;
+  scale_mode?: "fit" | "actual" | "custom";
+  custom_scale_pct?: number;
+  auto_center?: boolean;
+  orientation?: "auto" | "portrait" | "landscape";
+  grayscale?: boolean;
+  include_annotations?: boolean;
+  nup_per_sheet?: number;
+  duplex?: "simplex" | "long_edge" | "short_edge";
+}
+
+export interface PdfMetadataInfo {
+  title: string;
+  author: string;
+  subject: string;
+  keywords: string;
+  creator: string;
+  producer: string;
+  pdf_version: string;
+  file_size_bytes: number;
+  page_count: number;
+  is_encrypted: boolean;
+}
+
+export interface PdfMetadataUpdate {
+  title: string;
+  author: string;
+  subject: string;
+  keywords: string;
+}
+
+export interface AnnotationInfo {
+  index: number;
+  subtype: "text" | "square" | "highlight" | "underline" | "stamp" | "ink" | string;
+  norm_rect: NormRect;
+  color_rgba: [number, number, number, number];
+  contents: string | null;
+}
+
+export type CreateAnnotationReq =
+  | { kind: "highlight"; rects: NormRect[]; color_rgba: [number, number, number, number] }
+  | { kind: "underline"; rects: NormRect[]; color_rgba: [number, number, number, number] }
+  | {
+      kind: "note";
+      x: number;
+      y: number;
+      contents: string;
+      color_rgba: [number, number, number, number];
+    }
+  | {
+      kind: "arrow";
+      start: [number, number];
+      end: [number, number];
+      color_rgba: [number, number, number, number];
+      stroke_width: number;
+      label: string | null;
+    }
+  | {
+      kind: "ink";
+      strokes: [number, number][][];
+      color_rgba: [number, number, number, number];
+      stroke_width: number;
+    }
+  | {
+      kind: "stamp";
+      image_path: string | null;
+      png_bytes: number[] | null;
+      rect: NormRect;
+      remove_white_bg: boolean;
+      white_threshold: number;
+    };
+
+export type CompressPreset = "high" | "balanced" | "strong";
+
+export interface CompressResult {
+  doc_info: DocInfo;
+  original_bytes: number;
+  compressed_bytes: number;
+}
+
+export interface SigningCertInfo {
+  thumbprint: string;
+  subject_cn: string;
+  issuer_cn: string;
+  valid_until: string;
+}
+
+export type SignCertSource =
+  | { kind: "windows_store"; thumbprint: string }
+  | { kind: "pfx_file"; pfx_path: string; password: string }
+  | { kind: "self_signed"; common_name: string };
+
+export interface SignPdfReq {
+  source: SignCertSource;
+  page_index: number;
+  rect: NormRect;
+  signer_label: string;
+  reason: string;
+  location: string;
+  stamp_png_bytes: number[] | null;
+}
+
+export interface PdfSignatureStatus {
+  field_name: string;
+  signer_cn: string;
+  reason: string;
+  location: string;
+  signing_time: string;
+  byte_range_valid: boolean;
+  crypto_valid: boolean;
+  sub_filter: string;
+  issuer_cn?: string;
+  cert_valid_from?: string;
+  cert_valid_to?: string;
+  covers_whole_document?: boolean;
+  trust_status?: "trusted" | "untrusted" | "invalid" | string;
+  status_detail?: string;
+  doc_mdp_permission?: number;
+  is_timestamp?: boolean;
+  page_index?: number | null;
+  norm_rect?: NormRect | null;
+  signed_revision_end?: number | null;
+}
+
+export interface OcrLangInfo {
+  tag: string;
+  display_name: string;
+  is_vietnamese: boolean;
+}
+
+export interface OcrPagesReq {
+  pages: number[];
+  lang_tag: string | null;
+  embed_searchable_layer: boolean;
+}
+
+export interface OcrPagesResult {
+  doc_info: DocInfo;
+  recognized_text: string;
+  pages_processed: number;
+  words_recognized: number;
+  used_lang: string;
+}
+
+export interface ParagraphInfo {
+  id: number;
+  obj_indices: number[];
+  norm_rect: NormRect;
+  pdf_bounds: [number, number, number, number];
+  column_width_pt: number;
+  text: string;
+  font_name: string;
+  font_size: number;
+  bold: boolean;
+  italic: boolean;
+  fill_rgba: [number, number, number, number];
+  line_count: number;
+}
+
+export interface ReplaceParagraphReq {
+  page_index: number;
+  obj_indices: number[];
+  column_width_pt: number;
+  orig_norm_rect: NormRect;
+  new_text: string;
+  font_family: string;
+  bold: boolean;
+  italic: boolean;
+  font_size: number;
+  fill_rgba: [number, number, number, number];
+  push_below: boolean;
+}
+
+export interface ShellPreviewStatus {
+  registered: boolean;
+  dll_path: string;
+  dll_exists: boolean;
+}
+
+export interface DefaultPdfAppStatus {
+  is_default: boolean;
+  registered: boolean;
+  current_prog_id: string;
+  opened_system_settings: boolean;
+}
+
+export interface UserPreferences {
+  theme: "light" | "dark";
+  lang: "en" | "vi";
+}

@@ -1,0 +1,2854 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  FileOutput,
+  FilePlus2,
+  FileText,
+  Files,
+  FolderOpen,
+  GalleryVertical,
+  Highlighter,
+  LayoutGrid,
+  Minus,
+  Moon,
+  PanelLeft,
+  PanelRight,
+  Plus,
+  Printer,
+  Redo2,
+  Save,
+  SaveAll,
+  Search,
+  ShieldAlert,
+  Sun,
+  Type,
+  Undo2,
+  X,
+  XCircle,
+} from "lucide-react";
+import { pdfApi } from "./api/pdfApi";
+import { FileBackstage } from "./components/FileBackstage";
+import { LeftSidebar } from "./components/LeftSidebar";
+import { OrganizeStudio } from "./components/OrganizeStudio";
+import { PageCanvas } from "./components/PageCanvas";
+import { PrintModal } from "./components/PrintModal";
+import { Ribbon } from "./components/Ribbon";
+import { RightInspector } from "./components/RightInspector";
+import { SignSecurityModal } from "./components/SignSecurityModal";
+import { ToolModals } from "./components/ToolModals";
+import { strings, type Lang } from "./i18n/vi";
+import type {
+  AnnotationInfo,
+  AnnotTool,
+  BookmarkNode,
+  CreateAnnotationReq,
+  DefaultPdfAppStatus,
+  DocInfo,
+  FontFamilyInfo,
+  InteractionMode,
+  MeasurementItem,
+  MeasureTool,
+  MeasureUnit,
+  ModalKind,
+  NormRect,
+  PageObjectInfo,
+  ParagraphInfo,
+  PdfSignatureStatus,
+  RecentFileEntry,
+  ReplaceParagraphReq,
+  RibbonTab,
+  ScrollMode,
+  SearchMatch,
+  ShapeTextSpec,
+  ViewportSlice,
+  ViewportTracker,
+} from "./types";
+
+interface TabState {
+  doc: DocInfo;
+  currentPage: number;
+  zoom: number;
+  bookmarks: BookmarkNode[];
+  signatures: PdfSignatureStatus[];
+  sigBannerDismissed?: boolean;
+  pageRevisions: Record<number, number>;
+  globalRenderRev: number;
+}
+
+export const App: React.FC = () => {
+  const [lang, setLang] = useState<Lang>(() => {
+    try {
+      return localStorage.getItem("rustpdf_lang") === "vi" ? "vi" : "en";
+    } catch {
+      return "en";
+    }
+  });
+  const [theme, setTheme] = useState<"light" | "dark">(() => {
+    try {
+      return localStorage.getItem("rustpdf_theme") === "dark" ? "dark" : "light";
+    } catch {
+      return "light";
+    }
+  });
+  const userTouchedPrefsRef = useRef({ theme: false, lang: false });
+  const [tabs, setTabs] = useState<TabState[]>([]);
+  const [activeDocId, setActiveDocId] = useState<string | null>(null);
+  const [ribbonTab, setRibbonTab] = useState<RibbonTab>("home");
+  const [fileMenuOpen, setFileMenuOpen] = useState(false);
+  const [mode, setMode] = useState<InteractionMode>("view");
+  const [modal, setModal] = useState<ModalKind>(null);
+  const [fonts, setFonts] = useState<FontFamilyInfo[]>([]);
+
+  const [objects, setObjects] = useState<PageObjectInfo[]>([]);
+  const [paragraphs, setParagraphs] = useState<ParagraphInfo[]>([]);
+  const [reflowView, setReflowView] = useState(false);
+  const [selectedObjIndex, setSelectedObjIndex] = useState<number | null>(null);
+  const selectedObjIndexRef = useRef<number | null>(null);
+  selectedObjIndexRef.current = selectedObjIndex;
+  const pendingObjSelectRef = useRef<"last_path" | "front" | "back" | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchMatches, setSearchMatches] = useState<SearchMatch[]>([]);
+  const [cropRect, setCropRect] = useState<NormRect>({ x: 0.06, y: 0.06, w: 0.88, h: 0.88 });
+  const [toast, setToast] = useState<string | null>(null);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+
+  // Recent files
+  const [recentFiles, setRecentFiles] = useState<RecentFileEntry[]>(() => {
+    try {
+      const raw = localStorage.getItem("rustpdf_recent_files");
+      return raw ? (JSON.parse(raw) as RecentFileEntry[]) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  // Annotations & CAD Measurement
+  const [annotTool, setAnnotTool] = useState<AnnotTool>("highlight");
+  const [annotColor, setAnnotColor] = useState<string>("#ffea00");
+  const [annotStrokeWidth, setAnnotStrokeWidth] = useState<number>(2);
+  const [stampRemoveWhiteBg, setStampRemoveWhiteBg] = useState<boolean>(true);
+  const [stampWhiteThreshold, setStampWhiteThreshold] = useState<number>(230);
+  const [pageAnnotations, setPageAnnotations] = useState<AnnotationInfo[]>([]);
+  const [selectedAnnotIndex, setSelectedAnnotIndex] = useState<number | null>(null);
+  const [pendingRedactions, setPendingRedactions] = useState<
+    { pageIndex: number; rect: NormRect }[]
+  >([]);
+  const [redactFill, setRedactFill] = useState<"black" | "white">("black");
+  const [activeStampSource, setActiveStampSource] = useState<{
+    imagePath: string | null;
+    pngBytes: number[] | null;
+  } | null>(null);
+
+  const [measureTool, setMeasureTool] = useState<MeasureTool>("distance");
+  const [measureScaleRatio, setMeasureScaleRatio] = useState<number>(100);
+  const [measureUnit, setMeasureUnit] = useState<MeasureUnit>("m");
+  const [calibratingScale, setCalibratingScale] = useState<boolean>(false);
+  const [calibratedMmPerPt, setCalibratedMmPerPt] = useState<number | null>(null);
+  const [measurements, setMeasurements] = useState<MeasurementItem[]>([]);
+
+  const scrollSeqRef = useRef(0);
+  const [scrollRequest, setScrollRequest] = useState<{ page: number; seq: number } | null>(null);
+  const fitSeqRef = useRef(0);
+  const [fitRequest, setFitRequest] = useState<{ kind: "page" | "width"; seq: number } | null>(null);
+
+  const [scrollMode, setScrollMode] = useState<ScrollMode>("continuous");
+  const [leftOpen, setLeftOpen] = useState(true);
+  const [leftWidth, setLeftWidth] = useState(268);
+  const leftTabSeqRef = useRef(0);
+  const [leftRequestedTab, setLeftRequestedTab] = useState<{
+    tab: "thumbs" | "bookmarks" | "signatures";
+    seq: number;
+  } | null>(null);
+  const [focusedSigIndex, setFocusedSigIndex] = useState<number | null>(null);
+  const [rightOpen, setRightOpen] = useState(false);
+  const [rightWidth, setRightWidth] = useState(312);
+  const [pageInput, setPageInput] = useState("1");
+  const workspaceRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = workspaceRef.current;
+    if (!el) return;
+    el.style.setProperty("--left-sidebar-w", `${leftWidth}px`);
+    el.style.setProperty("--right-sidebar-w", `${rightWidth}px`);
+  }, [leftWidth, rightWidth, activeDocId]);
+
+  const viewportStateRef = useRef<ViewportSlice>({
+    startPage: 0,
+    startFrac: 0,
+    endPage: 0,
+    endFrac: 1,
+  });
+  const viewportListenersRef = useRef<Set<(s: ViewportSlice) => void>>(new Set());
+  const viewportTrackerRef = useRef<ViewportTracker>({
+    getCurrent: () => viewportStateRef.current,
+    emit: (slice) => {
+      viewportStateRef.current = slice;
+      viewportListenersRef.current.forEach((fn) => fn(slice));
+    },
+    subscribe: (fn) => {
+      viewportListenersRef.current.add(fn);
+      return () => {
+        viewportListenersRef.current.delete(fn);
+      };
+    },
+  });
+
+  const [passwordPrompt, setPasswordPrompt] = useState<{
+    path: string;
+    value: string;
+    error?: string;
+  } | null>(null);
+  const [alwaysCloseAll, setAlwaysCloseAll] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("rustpdf_always_close_all") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [defaultPdfStatus, setDefaultPdfStatus] = useState<DefaultPdfAppStatus | null>(null);
+  const [hideDefaultBanner, setHideDefaultBanner] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("rustpdf_hide_default_banner") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [closePrompt, setClosePrompt] = useState<{
+    kind: "unsaved" | "multi_clean";
+    targetDocIds: string[];
+    dirtyNames: string[];
+    isAppExit: boolean;
+  } | null>(null);
+  const [dupOpenPrompt, setDupOpenPrompt] = useState<{
+    existingDocId: string;
+    fileName: string;
+    path: string;
+  } | null>(null);
+  const [tabContextMenu, setTabContextMenu] = useState<{
+    docId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  const t = strings[lang];
+  const tRef = useRef(t);
+  tRef.current = t;
+
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const activeTab = tabs.find((x) => x.doc.doc_id === activeDocId) ?? null;
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+  const alwaysCloseAllRef = useRef(alwaysCloseAll);
+  alwaysCloseAllRef.current = alwaysCloseAll;
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("rustpdf_always_close_all", alwaysCloseAll ? "1" : "0");
+    } catch {}
+  }, [alwaysCloseAll]);
+
+  useEffect(() => {
+    if (!tabContextMenu) return;
+    const closeMenu = () => setTabContextMenu(null);
+    window.addEventListener("click", closeMenu);
+    window.addEventListener("blur", closeMenu);
+    return () => {
+      window.removeEventListener("click", closeMenu);
+      window.removeEventListener("blur", closeMenu);
+    };
+  }, [tabContextMenu]);
+
+  useEffect(() => {
+    if (activeTab) {
+      setPageInput(String(activeTab.currentPage + 1));
+    }
+  }, [activeTab?.currentPage, activeTab?.doc.doc_id]);
+
+  const setVisiblePage = useCallback(
+    (idx: number) => {
+      if (!activeDocId) return;
+      setTabs((prev) =>
+        prev.map((tb) => {
+          if (tb.doc.doc_id !== activeDocId) return tb;
+          const clamped = Math.max(0, Math.min(tb.doc.page_count - 1, idx));
+          return tb.currentPage === clamped ? tb : { ...tb, currentPage: clamped };
+        })
+      );
+    },
+    [activeDocId]
+  );
+
+  const jumpToPage = useCallback(
+    (idx: number) => {
+      if (!activeDocId) return;
+      let clampedTarget = idx;
+      setTabs((prev) =>
+        prev.map((tb) => {
+          if (tb.doc.doc_id !== activeDocId) return tb;
+          clampedTarget = Math.max(0, Math.min(tb.doc.page_count - 1, idx));
+          return tb.currentPage === clampedTarget ? tb : { ...tb, currentPage: clampedTarget };
+        })
+      );
+      setScrollRequest({ page: Math.max(0, clampedTarget), seq: ++scrollSeqRef.current });
+    },
+    [activeDocId]
+  );
+
+  const triggerFit = useCallback((kind: "page" | "width") => {
+    setFitRequest({ kind, seq: ++fitSeqRef.current });
+  }, []);
+
+  const refreshTabSignatures = useCallback((docId: string) => {
+    pdfApi
+      .verifyPdfSignatures(docId)
+      .then((sigs) => {
+        setTabs((prev) =>
+          prev.map((tb) =>
+            tb.doc.doc_id === docId ? { ...tb, signatures: sigs } : tb
+          )
+        );
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleInspectSignature = useCallback((_sig: PdfSignatureStatus, idx: number) => {
+    setFocusedSigIndex(idx);
+    setModal("verify_sig");
+  }, []);
+
+  const notify = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.lang = lang;
+    try {
+      localStorage.setItem("rustpdf_lang", lang);
+    } catch {}
+  }, [lang]);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    document.documentElement.style.colorScheme = theme;
+    try {
+      localStorage.setItem("rustpdf_theme", theme);
+    } catch {}
+    void pdfApi.setWindowTheme(theme).catch(() => {});
+  }, [theme]);
+
+  useEffect(() => {
+    let alive = true;
+    pdfApi
+      .getUserPreferences()
+      .then((prefs) => {
+        if (!alive) return;
+        if (prefs) {
+          if (
+            !userTouchedPrefsRef.current.theme &&
+            (prefs.theme === "dark" || prefs.theme === "light")
+          ) {
+            setTheme(prefs.theme);
+            try {
+              localStorage.setItem("rustpdf_theme", prefs.theme);
+            } catch {}
+          }
+          if (
+            !userTouchedPrefsRef.current.lang &&
+            (prefs.lang === "vi" || prefs.lang === "en")
+          ) {
+            setLang(prefs.lang);
+            try {
+              localStorage.setItem("rustpdf_lang", prefs.lang);
+            } catch {}
+          }
+        } else {
+          try {
+            const lsTheme = localStorage.getItem("rustpdf_theme");
+            const lsLang = localStorage.getItem("rustpdf_lang");
+            if (lsTheme === "dark" || lsLang === "vi") {
+              void pdfApi
+                .setUserPreferences({
+                  theme: lsTheme === "dark" ? "dark" : "light",
+                  lang: lsLang === "vi" ? "vi" : "en",
+                })
+                .catch(() => {});
+            }
+          } catch {}
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const handleToggleLang = useCallback(() => {
+    userTouchedPrefsRef.current.lang = true;
+    const next: Lang = lang === "vi" ? "en" : "vi";
+    setLang(next);
+    try {
+      localStorage.setItem("rustpdf_lang", next);
+    } catch {}
+    void pdfApi.setUserPreferences({ lang: next }).catch(() => {});
+  }, [lang]);
+
+  const handleToggleTheme = useCallback(() => {
+    userTouchedPrefsRef.current.theme = true;
+    const next: "light" | "dark" = theme === "light" ? "dark" : "light";
+    setTheme(next);
+    try {
+      localStorage.setItem("rustpdf_theme", next);
+    } catch {}
+    void pdfApi.setUserPreferences({ theme: next }).catch(() => {});
+  }, [theme]);
+
+  const executeCloseTabs = useCallback((targetDocIds: string[], isAppExit = false) => {
+    const idSet = new Set(targetDocIds);
+    for (const id of idSet) {
+      void pdfApi.closeDoc(id).catch(() => {});
+    }
+    setTabs((prev) => {
+      const next = prev.filter((x) => !idSet.has(x.doc.doc_id));
+      setActiveDocId((cur) => (cur && idSet.has(cur) ? next[0]?.doc.doc_id ?? null : cur));
+      return next;
+    });
+    setClosePrompt(null);
+    setTabContextMenu(null);
+    if (isAppExit) {
+      void pdfApi.forceExitApp().catch(() => {});
+    }
+  }, []);
+
+  const requestCloseTabs = useCallback(
+    (targetDocIds: string[], opts?: { isAppExit?: boolean; askMultiClean?: boolean }) => {
+      const isAppExit = !!opts?.isAppExit;
+      const targets = tabsRef.current.filter((tb) => targetDocIds.includes(tb.doc.doc_id));
+      if (targets.length === 0) {
+        if (isAppExit) void pdfApi.forceExitApp().catch(() => {});
+        return;
+      }
+      const dirtyTargets = targets.filter((tb) => tb.doc.dirty);
+      if (dirtyTargets.length > 0) {
+        setClosePrompt({
+          kind: "unsaved",
+          targetDocIds: targets.map((tb) => tb.doc.doc_id),
+          dirtyNames: dirtyTargets.map((tb) => tb.doc.file_name),
+          isAppExit,
+        });
+        return;
+      }
+      if ((isAppExit || opts?.askMultiClean) && targets.length >= 2 && !alwaysCloseAllRef.current) {
+        setClosePrompt({
+          kind: "multi_clean",
+          targetDocIds: targets.map((tb) => tb.doc.doc_id),
+          dirtyNames: [],
+          isAppExit,
+        });
+        return;
+      }
+      executeCloseTabs(
+        targets.map((tb) => tb.doc.doc_id),
+        isAppExit
+      );
+    },
+    [executeCloseTabs]
+  );
+
+  const handleSaveAndClosePrompt = useCallback(async () => {
+    if (!closePrompt) return;
+    const targets = tabsRef.current.filter((tb) =>
+      closePrompt.targetDocIds.includes(tb.doc.doc_id)
+    );
+    const dirtyTargets = targets.filter((tb) => tb.doc.dirty);
+    try {
+      for (const tb of dirtyTargets) {
+        let outPath = tb.doc.file_path;
+        if (!outPath) {
+          outPath = await pdfApi.pickSavePdf(tb.doc.file_name);
+          if (!outPath) return; // user cancelled save dialog -> keep tabs open
+        }
+        const saved = await pdfApi.saveDoc(tb.doc.doc_id, outPath);
+        setTabs((prev) =>
+          prev.map((x) => (x.doc.doc_id === saved.doc_id ? { ...x, doc: saved } : x))
+        );
+      }
+      executeCloseTabs(closePrompt.targetDocIds, closePrompt.isAppExit);
+    } catch (err) {
+      notify(tRef.current.errSave(String(err)));
+    }
+  }, [closePrompt, executeCloseTabs, notify]);
+
+  // Intercept native Tauri window close + browser E2E custom event
+  useEffect(() => {
+    const onCloseReq = () => {
+      requestCloseTabs(
+        tabsRef.current.map((x) => x.doc.doc_id),
+        { isAppExit: true }
+      );
+    };
+    window.addEventListener("rustpdf:close-requested", onCloseReq);
+    let unlisten: (() => void) | undefined;
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      void listen("app-close-requested", () => {
+        onCloseReq();
+      })
+        .then((fn) => {
+          unlisten = fn;
+        })
+        .catch(() => {});
+    }
+    return () => {
+      window.removeEventListener("rustpdf:close-requested", onCloseReq);
+      if (unlisten) unlisten();
+    };
+  }, [requestCloseTabs]);
+
+  const openPath = useCallback(
+    async (path: string, password?: string, forceReload = false) => {
+      const normPath = (p: string) => p.replace(/\\/g, "/").toLowerCase();
+      if (!forceReload) {
+        const existing = tabsRef.current.find(
+          (tb) => tb.doc.file_path && normPath(tb.doc.file_path) === normPath(path)
+        );
+        if (existing) {
+          if (!existing.doc.dirty) {
+            setActiveDocId(existing.doc.doc_id);
+            notify(tRef.current.toastSwitchedExistingTab(existing.doc.file_name));
+            return;
+          }
+          setDupOpenPrompt({
+            existingDocId: existing.doc.doc_id,
+            fileName: existing.doc.file_name,
+            path,
+          });
+          return;
+        }
+      }
+      try {
+        const info = await pdfApi.openPdf(path, password);
+        const bookmarks = await pdfApi.getBookmarks(info.doc_id).catch(() => []);
+        setTabs((prev) => [
+          ...prev,
+          {
+            doc: info,
+            currentPage: 0,
+            zoom: 1.0,
+            bookmarks,
+            signatures: [],
+            pageRevisions: {},
+            globalRenderRev: 1,
+          },
+        ]);
+        setActiveDocId(info.doc_id);
+        setPasswordPrompt(null);
+        refreshTabSignatures(info.doc_id);
+        // Update recent files list
+        const entry: RecentFileEntry = {
+          path: info.file_path || path,
+          name: info.file_name,
+          opened_at_ms: Date.now(),
+          size_bytes: 0,
+        };
+        setRecentFiles((prev) => {
+          const next = [entry, ...prev.filter((r) => r.path !== entry.path)].slice(0, 10);
+          try {
+            localStorage.setItem("rustpdf_recent_files", JSON.stringify(next));
+          } catch {}
+          return next;
+        });
+        pdfApi
+          .getRecentFiles()
+          .then((list) => {
+            if (list.length > 0) setRecentFiles(list);
+          })
+          .catch(() => {});
+      } catch (err) {
+        const msg = String(err);
+        if (msg.includes("(code 4)")) {
+          setPasswordPrompt({
+            path,
+            value: "",
+            error: password ? tRef.current.passwordIncorrect : undefined,
+          });
+        } else {
+          notify(tRef.current.errOpen(msg));
+        }
+      }
+    },
+    [notify]
+  );
+
+  useEffect(() => {
+    pdfApi.listSystemFonts().then(setFonts).catch(() => {});
+    pdfApi
+      .getRecentFiles()
+      .then((list) => {
+        if (list.length > 0) {
+          setRecentFiles(list);
+          try {
+            localStorage.setItem("rustpdf_recent_files", JSON.stringify(list));
+          } catch {}
+        }
+      })
+      .catch(() => {});
+    pdfApi
+      .getStartupFiles()
+      .then((files) => {
+        files.forEach((f) => void openPath(f));
+      })
+      .catch(() => {});
+    pdfApi
+      .getDefaultPdfStatus()
+      .then((st) => setDefaultPdfStatus(st))
+      .catch(() => {});
+  }, [openPath]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+      return;
+    }
+    let unlisten: (() => void) | undefined;
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        const payload = event.payload;
+        if (payload.type === "enter" || payload.type === "over") {
+          setIsDraggingFile(true);
+        } else if (payload.type === "leave") {
+          setIsDraggingFile(false);
+        } else if (payload.type === "drop") {
+          setIsDraggingFile(false);
+          const pdfs = payload.paths.filter((p) => p.toLowerCase().endsWith(".pdf"));
+          if (pdfs.length === 0) {
+            notify(tRef.current.toastOnlyPdfDrop);
+            return;
+          }
+          for (const p of pdfs) {
+            void openPath(p);
+          }
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [openPath, notify]);
+
+  useEffect(() => {
+    setSelectedObjIndex(null);
+    setSelectedAnnotIndex(null);
+  }, [activeDocId, activeTab?.currentPage, mode]);
+
+  useEffect(() => {
+    setPendingRedactions([]);
+    if (!activeDocId) setReflowView(false);
+  }, [activeDocId]);
+
+  // Persistent RightInspector: auto-open on relevant context, NEVER auto-close
+  useEffect(() => {
+    const shouldOpen =
+      selectedObjIndex !== null ||
+      selectedAnnotIndex !== null ||
+      mode === "edit_object" ||
+      mode === "crop" ||
+      mode === "annotate" ||
+      mode === "measure" ||
+      mode === "redact" ||
+      searchMatches.length > 0;
+    if (shouldOpen) {
+      setRightOpen(true);
+    }
+  }, [selectedObjIndex, selectedAnnotIndex, mode, searchMatches.length]);
+
+  const startResize = useCallback(
+    (side: "left" | "right", startX: number, resizerEl: HTMLDivElement | null) => {
+      const initWidth = side === "left" ? leftWidth : rightWidth;
+      let latestWidth = initWidth;
+      let lastAppliedWidth = initWidth;
+      const varName = side === "left" ? "--left-sidebar-w" : "--right-sidebar-w";
+
+      document.body.style.cursor = "col-resize";
+      workspaceRef.current?.classList.add("is-resizing");
+      resizerEl?.classList.add("dragging");
+
+      const onMove = (ev: MouseEvent) => {
+        const dx = ev.clientX - startX;
+        latestWidth =
+          side === "left"
+            ? Math.max(160, Math.min(480, Math.round(initWidth + dx)))
+            : Math.max(280, Math.min(480, Math.round(initWidth - dx)));
+        if (latestWidth !== lastAppliedWidth) {
+          lastAppliedWidth = latestWidth;
+          workspaceRef.current?.style.setProperty(varName, `${latestWidth}px`);
+        }
+      };
+
+      const onUp = () => {
+        workspaceRef.current?.style.setProperty(varName, `${latestWidth}px`);
+        workspaceRef.current?.classList.remove("is-resizing");
+        resizerEl?.classList.remove("dragging");
+        document.body.style.cursor = "";
+        if (side === "left") {
+          setLeftWidth(latestWidth);
+        } else {
+          setRightWidth(latestWidth);
+        }
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    [leftWidth, rightWidth]
+  );
+
+  const toggleScrollMode = useCallback(() => {
+    setScrollMode((prev) => {
+      const next = prev === "continuous" ? "single" : "continuous";
+      if (next === "single") {
+        setTimeout(() => setFitRequest({ kind: "page", seq: ++fitSeqRef.current }), 0);
+      }
+      return next;
+    });
+  }, []);
+
+  const updateActiveDoc = useCallback(
+    (updated: DocInfo, msg?: string, editedPageIndex?: number) => {
+      setTabs((prev) =>
+        prev.map((tb) => {
+          if (tb.doc.doc_id !== updated.doc_id) return tb;
+          const nextPageRevs =
+            editedPageIndex !== undefined
+              ? {
+                  ...tb.pageRevisions,
+                  [editedPageIndex]: (tb.pageRevisions[editedPageIndex] ?? 0) + 1,
+                }
+              : tb.pageRevisions;
+          const nextGlobalRev =
+            editedPageIndex !== undefined ? tb.globalRenderRev : tb.globalRenderRev + 1;
+          return {
+            ...tb,
+            doc: updated,
+            currentPage: Math.min(tb.currentPage, Math.max(0, updated.page_count - 1)),
+            pageRevisions: nextPageRevs,
+            globalRenderRev: nextGlobalRev,
+          };
+        })
+      );
+      refreshTabSignatures(updated.doc_id);
+      if (msg) notify(msg);
+    },
+    [notify, refreshTabSignatures]
+  );
+
+  const activeDocRevision = activeTab?.doc.revision;
+  const activeCurrentPage = activeTab?.currentPage;
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!activeDocId || activeCurrentPage === undefined) {
+      setObjects([]);
+      return;
+    }
+    if (mode === "edit_object" || mode === "edit_text") {
+      pdfApi
+        .listPageObjects(activeDocId, activeCurrentPage)
+        .then((list) => {
+          if (cancelled) return;
+          setObjects(list);
+          const want = pendingObjSelectRef.current;
+          if (want) {
+            pendingObjSelectRef.current = null;
+            if (want === "last_path") {
+              const lastPath = [...list].reverse().find((o) => o.obj_type === "path");
+              if (lastPath) setSelectedObjIndex(lastPath.index);
+            } else if (want === "front") {
+              const last = list[list.length - 1];
+              if (last) setSelectedObjIndex(last.index);
+            } else if (want === "back") {
+              const first = list[0];
+              if (first) setSelectedObjIndex(first.index);
+            }
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setObjects([]);
+        });
+    } else {
+      setObjects([]);
+      setSelectedObjIndex(null);
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [activeDocId, activeDocRevision, activeCurrentPage, mode]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!activeDocId || activeCurrentPage === undefined) {
+      setParagraphs([]);
+      return;
+    }
+    if (mode === "edit_paragraph" || reflowView) {
+      pdfApi
+        .listPageParagraphs(activeDocId, activeCurrentPage)
+        .then((list) => {
+          if (!cancelled) setParagraphs(list);
+        })
+        .catch(() => {
+          if (!cancelled) setParagraphs([]);
+        });
+    } else {
+      setParagraphs([]);
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [activeDocId, activeDocRevision, activeCurrentPage, mode, reflowView]);
+
+  const handleSave = useCallback(async () => {
+    if (!activeTab) return;
+    try {
+      let target = activeTab.doc.file_path ?? undefined;
+      if (!target) {
+        const picked = await pdfApi.pickSavePdf(activeTab.doc.file_name);
+        if (!picked) return;
+        target = picked;
+      }
+      const updated = await pdfApi.saveDoc(activeTab.doc.doc_id, target);
+      updateActiveDoc(updated, tRef.current.toastSaved);
+    } catch (err) {
+      notify(tRef.current.errSave(String(err)));
+    }
+  }, [activeTab, updateActiveDoc, notify]);
+
+  const handleSaveAs = useCallback(async () => {
+    if (!activeTab) return;
+    const picked = await pdfApi.pickSavePdf(activeTab.doc.file_name);
+    if (!picked) return;
+    try {
+      const updated = await pdfApi.saveDoc(activeTab.doc.doc_id, picked);
+      updateActiveDoc(updated, tRef.current.toastSavedAt(picked));
+    } catch (err) {
+      notify(tRef.current.errSave(String(err)));
+    }
+  }, [activeTab, updateActiveDoc, notify]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        !!target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        void handleSave();
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "w" && activeTab) {
+        e.preventDefault();
+        requestCloseTabs([activeTab.doc.doc_id]);
+        return;
+      }
+
+      if (e.key === "Escape") {
+        if (tabContextMenu) {
+          setTabContextMenu(null);
+        } else if (dupOpenPrompt) {
+          setDupOpenPrompt(null);
+        } else if (closePrompt) {
+          setClosePrompt(null);
+        } else if (fileMenuOpen) {
+          setFileMenuOpen(false);
+        } else if (passwordPrompt) {
+          setPasswordPrompt(null);
+        } else if (modal) {
+          setModal(null);
+        } else if (selectedObjIndex !== null) {
+          setSelectedObjIndex(null);
+        } else if (selectedAnnotIndex !== null) {
+          setSelectedAnnotIndex(null);
+        } else if (!isEditable && mode !== "view") {
+          setCalibratingScale(false);
+          setMode("view");
+        }
+        return;
+      }
+
+      if (
+        isEditable ||
+        modal ||
+        passwordPrompt ||
+        fileMenuOpen ||
+        closePrompt ||
+        dupOpenPrompt
+      ) {
+        return;
+      }
+
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && activeTab) {
+        const lower = e.key.toLowerCase();
+        if (lower === "h") {
+          setMode("hand");
+          return;
+        }
+        if (lower === "v") {
+          setMode("view");
+          return;
+        }
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "p" && activeTab) {
+        e.preventDefault();
+        setModal("print");
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && activeTab) {
+        e.preventDefault();
+        void pdfApi
+          .undo(activeTab.doc.doc_id)
+          .then((d) => updateActiveDoc(d))
+          .catch((err) => notify(tRef.current.errUndo(String(err))));
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y" && activeTab) {
+        e.preventDefault();
+        void pdfApi
+          .redo(activeTab.doc.doc_id)
+          .then((d) => updateActiveDoc(d))
+          .catch((err) => notify(tRef.current.errRedo(String(err))));
+      } else if (
+        e.key === "Delete" &&
+        selectedAnnotIndex !== null &&
+        activeTab
+      ) {
+        e.preventDefault();
+        const pg = activeTab.currentPage;
+        const idxToDel = selectedAnnotIndex;
+        void pdfApi
+          .deletePageAnnotation(activeTab.doc.doc_id, pg, idxToDel)
+          .then((d) => {
+            setSelectedAnnotIndex(null);
+            updateActiveDoc(d, tRef.current.toastAnnotDeleted, pg);
+          })
+          .catch((err) => notify(tRef.current.errAnnot(String(err))));
+      } else if (
+        e.key === "Delete" &&
+        mode === "edit_object" &&
+        selectedObjIndex !== null &&
+        activeTab
+      ) {
+        const pg = activeTab.currentPage;
+        void pdfApi
+          .deleteObject(activeTab.doc.doc_id, pg, selectedObjIndex)
+          .then((d) => {
+            setSelectedObjIndex(null);
+            updateActiveDoc(d, tRef.current.toastObjectDeleted, pg);
+          })
+          .catch((err) => notify(tRef.current.errDeleteObj(String(err))));
+      } else if (
+        mode === "edit_object" &&
+        selectedObjIndex !== null &&
+        activeTab &&
+        (e.key === "ArrowLeft" ||
+          e.key === "ArrowRight" ||
+          e.key === "ArrowUp" ||
+          e.key === "ArrowDown")
+      ) {
+        e.preventDefault();
+        const step = e.shiftKey ? 0.002 : 0.01;
+        const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+        const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+        const pg = activeTab.currentPage;
+        void pdfApi
+          .transformObject(activeTab.doc.doc_id, pg, selectedObjIndex, dx, dy, 1.0, 1.0, 0)
+          .then((d) => updateActiveDoc(d, undefined, pg))
+          .catch((err) => notify(tRef.current.errTransformObj(String(err))));
+      } else if (e.key === "PageDown" && activeTab) {
+        e.preventDefault();
+        jumpToPage(activeTab.currentPage + 1);
+      } else if (e.key === "PageUp" && activeTab) {
+        e.preventDefault();
+        jumpToPage(activeTab.currentPage - 1);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [
+    activeTab,
+    mode,
+    selectedObjIndex,
+    selectedAnnotIndex,
+    modal,
+    passwordPrompt,
+    fileMenuOpen,
+    closePrompt,
+    dupOpenPrompt,
+    tabContextMenu,
+    requestCloseTabs,
+    handleSave,
+    updateActiveDoc,
+    notify,
+    jumpToPage,
+  ]);
+
+  // Load page annotations when active page or revision changes
+  useEffect(() => {
+    if (!activeTab) {
+      setPageAnnotations([]);
+      return;
+    }
+    let alive = true;
+    pdfApi
+      .listPageAnnotations(activeTab.doc.doc_id, activeTab.currentPage)
+      .then((list) => {
+        if (alive) setPageAnnotations(list);
+      })
+      .catch(() => {
+        if (alive) setPageAnnotations([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [
+    activeTab?.doc.doc_id,
+    activeTab?.currentPage,
+    activeTab?.globalRenderRev,
+    activeTab?.pageRevisions,
+  ]);
+
+  const handleCopyText = useCallback(
+    (txt: string) => {
+      navigator.clipboard?.writeText(txt).catch(() => {});
+      notify(tRef.current.toastCopiedText(txt.length));
+    },
+    [notify]
+  );
+
+  const handlePickStampImage = useCallback(async () => {
+    const picked = await pdfApi.pickImageFile();
+    if (!picked || Array.isArray(picked)) return null;
+    const src = { imagePath: picked, pngBytes: null };
+    setActiveStampSource(src);
+    setMode("annotate");
+    setAnnotTool("stamp");
+    return src;
+  }, []);
+
+  const handleAddAnnotation = useCallback(
+    async (pageIdx: number, req: CreateAnnotationReq) => {
+      if (!activeTab) return;
+      try {
+        let finalReq = req;
+        if (req.kind === "stamp" && !req.image_path && !req.png_bytes) {
+          let src = activeStampSource;
+          if (!src) {
+            src = await handlePickStampImage();
+          }
+          if (!src) return;
+          finalReq = {
+            ...req,
+            image_path: src.imagePath,
+            png_bytes: src.pngBytes,
+            remove_white_bg: stampRemoveWhiteBg,
+            white_threshold: stampWhiteThreshold,
+          };
+        }
+        const updated = await pdfApi.addPageAnnotation(activeTab.doc.doc_id, pageIdx, finalReq);
+        updateActiveDoc(updated, tRef.current.toastAnnotAdded, pageIdx);
+      } catch (err) {
+        notify(tRef.current.errAnnot(String(err)));
+      }
+    },
+    [
+      activeTab,
+      activeStampSource,
+      handlePickStampImage,
+      stampRemoveWhiteBg,
+      stampWhiteThreshold,
+      updateActiveDoc,
+      notify,
+    ]
+  );
+
+  const handleDeleteAnnotationOnPage = useCallback(
+    async (pageIdx: number, annotIdx: number) => {
+      const tb = activeTabRef.current;
+      if (!tb) return;
+      try {
+        const updated = await pdfApi.deletePageAnnotation(tb.doc.doc_id, pageIdx, annotIdx);
+        setSelectedAnnotIndex((cur) => (cur === annotIdx ? null : cur));
+        updateActiveDoc(updated, tRef.current.toastAnnotDeleted, pageIdx);
+      } catch (err) {
+        notify(tRef.current.errAnnot(String(err)));
+      }
+    },
+    [updateActiveDoc, notify]
+  );
+
+  const handleDeleteAnnotation = useCallback(
+    async (annotIdx: number) => {
+      const tb = activeTabRef.current;
+      if (!tb) return;
+      await handleDeleteAnnotationOnPage(tb.currentPage, annotIdx);
+    },
+    [handleDeleteAnnotationOnPage]
+  );
+
+  const handleUpdateAnnotation = useCallback(
+    async (
+      pageIdx: number,
+      annotIdx: number,
+      newRect: NormRect | null,
+      newColor: [number, number, number, number] | null,
+      newContents: string | null
+    ) => {
+      const tb = activeTabRef.current;
+      if (!tb) return;
+      try {
+        const updated = await pdfApi.updatePageAnnotation(
+          tb.doc.doc_id,
+          pageIdx,
+          annotIdx,
+          newRect,
+          newColor,
+          newContents
+        );
+        updateActiveDoc(updated, undefined, pageIdx);
+      } catch (err) {
+        notify(tRef.current.errAnnot(String(err)));
+      }
+    },
+    [updateActiveDoc, notify]
+  );
+
+  const handleApplyRedactions = useCallback(async () => {
+    const tb = activeTabRef.current;
+    if (!tb || pendingRedactions.length === 0) return;
+    const fillRgba: [number, number, number, number] =
+      redactFill === "black" ? [0, 0, 0, 255] : [255, 255, 255, 255];
+    const byPage = new Map<number, NormRect[]>();
+    for (const item of pendingRedactions) {
+      const list = byPage.get(item.pageIndex) ?? [];
+      list.push(item.rect);
+      byPage.set(item.pageIndex, list);
+    }
+    try {
+      let lastUpdated: DocInfo | null = null;
+      for (const [pg, rects] of byPage.entries()) {
+        lastUpdated = await pdfApi.applyRedactions(tb.doc.doc_id, pg, rects, fillRgba);
+      }
+      setPendingRedactions([]);
+      if (lastUpdated) {
+        updateActiveDoc(
+          lastUpdated,
+          tRef.current.toastRedacted,
+          byPage.size === 1 ? Array.from(byPage.keys())[0] : undefined
+        );
+      }
+    } catch (err) {
+      notify(tRef.current.errGeneric(String(err)));
+    }
+  }, [pendingRedactions, redactFill, updateActiveDoc, notify]);
+
+  const handleFlattenAnnotations = useCallback(
+    async (allPages = false) => {
+      if (!activeTab) return;
+      const pages = allPages
+        ? activeTab.doc.pages.map((p) => p.index)
+        : [activeTab.currentPage];
+      try {
+        const updated = await pdfApi.flattenPageAnnotations(activeTab.doc.doc_id, pages);
+        updateActiveDoc(
+          updated,
+          tRef.current.toastFlattened,
+          allPages ? undefined : activeTab.currentPage
+        );
+      } catch (err) {
+        notify(tRef.current.errAnnot(String(err)));
+      }
+    },
+    [activeTab, updateActiveDoc, notify]
+  );
+
+  const handlePlaceSignature = useCallback(
+    async (pngBytes: number[]) => {
+      setActiveStampSource({ imagePath: null, pngBytes });
+      if (!activeTab) return;
+      await handleAddAnnotation(activeTab.currentPage, {
+        kind: "stamp",
+        image_path: null,
+        png_bytes: pngBytes,
+        rect: { x: 0.35, y: 0.72, w: 0.24, h: 0.1 },
+        remove_white_bg: true,
+        white_threshold: 240,
+      });
+    },
+    [activeTab, handleAddAnnotation]
+  );
+
+  const handleAddMeasurement = useCallback((item: Omit<MeasurementItem, "id">) => {
+    setMeasurements((prev) => [
+      ...prev,
+      { ...item, id: `m-${Date.now()}-${Math.random().toString(36).slice(2, 6)}` },
+    ]);
+  }, []);
+
+  const handleFinishCalibrate = useCallback(
+    (distPt: number, realMm: number) => {
+      if (distPt > 0 && realMm > 0) {
+        const mmPerPt = realMm / distPt;
+        setCalibratedMmPerPt(mmPerPt);
+        setCalibratingScale(false);
+        setMode("view");
+        notify(tRef.current.measureCalibrateDone(mmPerPt));
+      }
+    },
+    [notify]
+  );
+
+  const handleBurnMeasurement = useCallback(
+    async (m: MeasurementItem) => {
+      if (!activeTab) return;
+      try {
+        if (m.kind === "distance" && m.points.length >= 2) {
+          const updated = await pdfApi.addPageAnnotation(activeTab.doc.doc_id, m.pageIndex, {
+            kind: "arrow",
+            start: m.points[0],
+            end: m.points[1],
+            color_rgba: [229, 77, 46, 255],
+            stroke_width: 1.5,
+            label: m.label,
+          });
+          updateActiveDoc(updated, tRef.current.toastAnnotAdded, m.pageIndex);
+        } else if (m.points.length >= 2) {
+          const pLast = m.points[m.points.length - 1];
+          const updated = await pdfApi.addTextObject(
+            activeTab.doc.doc_id,
+            m.pageIndex,
+            m.label,
+            Math.max(0.02, Math.min(0.85, pLast[0])),
+            Math.max(0.02, Math.min(0.95, pLast[1])),
+            "Arial",
+            true,
+            false,
+            11,
+            [229, 77, 46, 255]
+          );
+          updateActiveDoc(updated, tRef.current.toastTextAdded, m.pageIndex);
+        }
+      } catch (err) {
+        notify(tRef.current.errAnnot(String(err)));
+      }
+    },
+    [activeTab, updateActiveDoc, notify]
+  );
+
+  const handleZoomChange = useCallback(
+    (z: number) => {
+      if (!activeDocId) return;
+      setTabs((prev) =>
+        prev.map((tb) => (tb.doc.doc_id === activeDocId ? { ...tb, zoom: z } : tb))
+      );
+    },
+    [activeDocId]
+  );
+
+  const handleCloseLeft = useCallback(() => setLeftOpen(false), []);
+  const handleCloseRight = useCallback(() => {
+    setRightOpen(false);
+  }, []);
+
+  const handleTransformObj = useCallback(
+    async (
+      targetPage: number,
+      objIdx: number,
+      dx: number,
+      dy: number,
+      sx: number,
+      sy: number
+    ) => {
+      const tb = activeTabRef.current;
+      if (!tb) return;
+      try {
+        const updated = await pdfApi.transformObject(
+          tb.doc.doc_id,
+          targetPage,
+          objIdx,
+          dx,
+          dy,
+          sx,
+          sy,
+          0
+        );
+        updateActiveDoc(updated, undefined, targetPage);
+      } catch (err) {
+        notify(tRef.current.errTransformObj(String(err)));
+        throw err;
+      }
+    },
+    [updateActiveDoc, notify]
+  );
+
+  const handleReplaceText = useCallback(
+    async (
+      targetPage: number,
+      objIdx: number,
+      text: string,
+      font: string,
+      bold: boolean,
+      italic: boolean,
+      size: number,
+      rgba: [number, number, number, number]
+    ) => {
+      const tb = activeTabRef.current;
+      if (!tb) return;
+      try {
+        const updated = await pdfApi.replaceTextObject(
+          tb.doc.doc_id,
+          targetPage,
+          objIdx,
+          text,
+          font,
+          bold,
+          italic,
+          size,
+          rgba
+        );
+        updateActiveDoc(updated, tRef.current.toastTextReplaced, targetPage);
+      } catch (err) {
+        notify(tRef.current.errReplaceText(String(err)));
+      }
+    },
+    [updateActiveDoc, notify]
+  );
+
+  const handleReplaceParagraph = useCallback(
+    async (req: ReplaceParagraphReq) => {
+      const tb = activeTabRef.current;
+      if (!tb) return;
+      try {
+        const updated = await pdfApi.replaceParagraphText(tb.doc.doc_id, req);
+        updateActiveDoc(updated, tRef.current.toastParagraphUpdated, req.page_index);
+      } catch (err) {
+        notify(tRef.current.errReplaceText(String(err)));
+      }
+    },
+    [updateActiveDoc, notify]
+  );
+
+  const handleSetShapeText = useCallback(
+    async (pageIdx: number, objIdx: number, spec: ShapeTextSpec) => {
+      const tb = activeTabRef.current;
+      if (!tb) return;
+      try {
+        const updated = await pdfApi.setShapeText(tb.doc.doc_id, pageIdx, objIdx, spec);
+        updateActiveDoc(updated, tRef.current.toastShapeTextUpdated, pageIdx);
+      } catch (err) {
+        notify(tRef.current.errReplaceText(String(err)));
+      }
+    },
+    [updateActiveDoc, notify]
+  );
+
+  const handleAddText = useCallback(
+    async (
+      targetPage: number,
+      text: string,
+      nx: number,
+      ny: number,
+      font: string,
+      bold: boolean,
+      italic: boolean,
+      size: number,
+      rgba: [number, number, number, number]
+    ) => {
+      const tb = activeTabRef.current;
+      if (!tb) return;
+      try {
+        const updated = await pdfApi.addTextObject(
+          tb.doc.doc_id,
+          targetPage,
+          text,
+          nx,
+          ny,
+          font,
+          bold,
+          italic,
+          size,
+          rgba
+        );
+        updateActiveDoc(updated, tRef.current.toastTextAdded, targetPage);
+      } catch (err) {
+        notify(tRef.current.errAddText(String(err)));
+      }
+    },
+    [updateActiveDoc, notify]
+  );
+
+  const selectedObj = objects.find((o) => o.index === selectedObjIndex) ?? null;
+
+  const handleOpenFiles = async () => {
+    const picked = await pdfApi.pickPdfFiles(true);
+    if (!picked) return;
+    const arr = Array.isArray(picked) ? picked : [picked];
+    for (const p of arr) await openPath(p);
+  };
+
+  const handleNewBlank = async () => {
+    try {
+      const info = await pdfApi.createBlankPdf();
+      setTabs((prev) => [
+        ...prev,
+        {
+          doc: info,
+          currentPage: 0,
+          zoom: 1.0,
+          bookmarks: [],
+          signatures: [],
+          pageRevisions: {},
+          globalRenderRev: 1,
+        },
+      ]);
+      setActiveDocId(info.doc_id);
+    } catch (err) {
+      notify(t.errNewBlank(String(err)));
+    }
+  };
+
+  const handleUndo = async () => {
+    if (!activeTab) return;
+    try {
+      updateActiveDoc(await pdfApi.undo(activeTab.doc.doc_id));
+    } catch (err) {
+      notify(t.errUndo(String(err)));
+    }
+  };
+
+  const handleRedo = async () => {
+    if (!activeTab) return;
+    try {
+      updateActiveDoc(await pdfApi.redo(activeTab.doc.doc_id));
+    } catch (err) {
+      notify(t.errRedo(String(err)));
+    }
+  };
+
+  const handleSearch = async () => {
+    if (!activeTab) return;
+    if (!searchQuery.trim()) {
+      setSearchMatches([]);
+      return;
+    }
+    try {
+      const res = await pdfApi.searchDoc(activeTab.doc.doc_id, searchQuery);
+      setSearchMatches(res);
+      if (res.length > 0) {
+        jumpToPage(res[0].page_index);
+      } else {
+        notify(t.toastSearchEmpty);
+      }
+    } catch (err) {
+      notify(t.errSearch(String(err)));
+    }
+  };
+
+  return (
+    <div className="app-shell">
+      <div className="qat-bar">
+        <div className="qat-left">
+          <button
+            type="button"
+            data-tool="qat-open"
+            className="qat-btn"
+            title={t.openFile}
+            onClick={() => void handleOpenFiles()}
+          >
+            <FolderOpen size={15} />
+          </button>
+          <button
+            type="button"
+            data-tool="qat-save"
+            className="qat-btn"
+            title={t.save}
+            disabled={!activeTab}
+            onClick={() => void handleSave()}
+          >
+            <Save size={15} />
+          </button>
+          <button
+            type="button"
+            data-tool="qat-print"
+            className="qat-btn"
+            title={t.printBtn}
+            disabled={!activeTab}
+            onClick={() => setModal("print")}
+          >
+            <Printer size={15} />
+          </button>
+          <button
+            type="button"
+            data-tool="qat-save-as"
+            className="qat-btn"
+            title={t.saveAs}
+            disabled={!activeTab}
+            onClick={() => void handleSaveAs()}
+          >
+            <SaveAll size={15} />
+          </button>
+          <button
+            type="button"
+            data-tool="qat-new"
+            className="qat-btn"
+            title={t.newBlank}
+            onClick={() => void handleNewBlank()}
+          >
+            <FilePlus2 size={15} />
+          </button>
+
+          <span className="qat-sep" />
+
+          <button
+            type="button"
+            data-tool="qat-undo"
+            className="qat-btn"
+            title={t.undo}
+            disabled={!activeTab?.doc.can_undo}
+            onClick={() => void handleUndo()}
+          >
+            <Undo2 size={15} />
+          </button>
+          <button
+            type="button"
+            data-tool="qat-redo"
+            className="qat-btn"
+            title={t.redo}
+            disabled={!activeTab?.doc.can_redo}
+            onClick={() => void handleRedo()}
+          >
+            <Redo2 size={15} />
+          </button>
+
+          <span className="qat-sep" />
+
+          <span className="qat-doc-label">
+            {activeTab
+              ? `${activeTab.doc.file_name}${activeTab.doc.dirty ? " *" : ""}`
+              : t.startTab}
+          </span>
+        </div>
+
+        <div className="qat-right">
+          <div className="qat-search">
+            <Search size={14} />
+            <input
+              type="text"
+              placeholder={t.searchPlaceholder}
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && void handleSearch()}
+            />
+            <button
+              type="button"
+              className="qat-search-btn"
+              title={t.searchBtn}
+              onClick={() => void handleSearch()}
+            >
+              <Search size={13} />
+            </button>
+          </div>
+
+          <div className="header-actions">
+            <button
+              type="button"
+              className={`icon-btn ${leftOpen ? "active" : ""}`}
+              title={t.toggleLeftPanel}
+              onClick={() => setLeftOpen((v) => !v)}
+            >
+              <PanelLeft size={14} />
+            </button>
+            <button
+              type="button"
+              className={`icon-btn ${rightOpen ? "active" : ""}`}
+              title={t.toggleRightPanel}
+              onClick={() => setRightOpen((v) => !v)}
+            >
+              <PanelRight size={14} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              data-tool="toggle-lang"
+              onClick={handleToggleLang}
+            >
+              {lang.toUpperCase()}
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              data-tool="toggle-theme"
+              onClick={handleToggleTheme}
+            >
+              {theme === "light" ? <Moon size={14} /> : <Sun size={14} />}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <Ribbon
+        lang={lang}
+        doc={activeTab?.doc ?? null}
+        activeTab={ribbonTab}
+        setActiveTab={(tab) => {
+          setFileMenuOpen(false);
+          setRibbonTab(tab);
+        }}
+        fileMenuOpen={fileMenuOpen}
+        onToggleFileMenu={() => setFileMenuOpen((v) => !v)}
+        mode={mode}
+        setMode={setMode}
+        scrollMode={scrollMode}
+        onToggleScrollMode={toggleScrollMode}
+        zoom={activeTab?.zoom ?? 1}
+        setZoom={handleZoomChange}
+        onFitWidth={() => triggerFit("width")}
+        onFitPage={() => triggerFit("page")}
+        onOpen={handleOpenFiles}
+        onRotateCurrent={async (delta) => {
+          if (!activeTab) return;
+          try {
+            const updated = await pdfApi.rotatePages(
+              activeTab.doc.doc_id,
+              [activeTab.currentPage],
+              delta
+            );
+            updateActiveDoc(updated);
+          } catch (err) {
+            notify(t.errRotate(String(err)));
+          }
+        }}
+        onAutoRotate={async () => {
+          if (!activeTab) return;
+          try {
+            const [recs, updated] = await pdfApi.smartAutoRotate(activeTab.doc.doc_id, true);
+            const changed = recs.filter(([, d]) => d !== 0).length;
+            if (updated) updateActiveDoc(updated, t.toastAutoRotated(changed));
+          } catch (err) {
+            notify(t.errAutoRotate(String(err)));
+          }
+        }}
+        onInsertImage={async () => {
+          if (!activeTab) return;
+          const img = await pdfApi.pickImageFile();
+          if (!img || Array.isArray(img)) return;
+          const pg = activeTab.currentPage;
+          try {
+            const updated = await pdfApi.insertImageObject(
+              activeTab.doc.doc_id,
+              pg,
+              img,
+              { x: 0.25, y: 0.25, w: 0.35, h: 0.25 }
+            );
+            setMode("edit_object");
+            updateActiveDoc(updated, t.toastImageInserted, pg);
+          } catch (err) {
+            notify(t.errInsertImage(String(err)));
+          }
+        }}
+        onInsertRect={async () => {
+          if (!activeTab) return;
+          const pg = activeTab.currentPage;
+          try {
+            pendingObjSelectRef.current = "last_path";
+            const updated = await pdfApi.insertRectObject(
+              activeTab.doc.doc_id,
+              pg,
+              { x: 0.2, y: 0.2, w: 0.3, h: 0.15 },
+              [255, 255, 255, 0],
+              [217, 74, 39, 255],
+              2.0
+            );
+            setMode("edit_object");
+            updateActiveDoc(updated, t.toastRectInserted, pg);
+          } catch (err) {
+            pendingObjSelectRef.current = null;
+            notify(t.errInsertRect(String(err)));
+          }
+        }}
+        onDeleteSelectedObj={async () => {
+          if (!activeTab || selectedObjIndex === null) return;
+          const pg = activeTab.currentPage;
+          try {
+            const updated = await pdfApi.deleteObject(
+              activeTab.doc.doc_id,
+              pg,
+              selectedObjIndex
+            );
+            setSelectedObjIndex(null);
+            updateActiveDoc(updated, t.toastObjectDeleted, pg);
+          } catch (err) {
+            notify(t.errDeleteObj(String(err)));
+          }
+        }}
+        onReorderObjZ={async (toFront) => {
+          const curIdx = selectedObjIndexRef.current;
+          if (!activeTab || curIdx === null) return;
+          const pg = activeTab.currentPage;
+          try {
+            const optimisticIdx = toFront ? Math.max(0, objects.length - 1) : 0;
+            selectedObjIndexRef.current = optimisticIdx;
+            pendingObjSelectRef.current = toFront ? "front" : "back";
+            const updated = await pdfApi.reorderObjectZ(
+              activeTab.doc.doc_id,
+              pg,
+              curIdx,
+              toFront
+            );
+            setSelectedObjIndex(optimisticIdx);
+            updateActiveDoc(updated, undefined, pg);
+          } catch (err) {
+            pendingObjSelectRef.current = null;
+            notify(t.errReorderZ(String(err)));
+          }
+        }}
+        hasSelectedObj={selectedObjIndex !== null}
+        onOpenModal={setModal}
+        annotTool={annotTool}
+        onSelectAnnotTool={(tool) => {
+          if (mode === "annotate" && annotTool === tool) {
+            setMode("view");
+          } else {
+            setAnnotTool(tool);
+            setMode("annotate");
+          }
+        }}
+        measureTool={measureTool}
+        onSelectMeasureTool={(tool) => {
+          if (mode === "measure" && measureTool === tool && !calibratingScale) {
+            setMode("view");
+          } else {
+            setCalibratingScale(false);
+            setMeasureTool(tool);
+            setMode("measure");
+          }
+        }}
+        calibratingScale={calibratingScale}
+        onStartCalibrate={() => {
+          setMode("measure");
+          setCalibratingScale((v) => !v);
+        }}
+        onFlattenCurrent={() => void handleFlattenAnnotations(false)}
+        reflowView={reflowView}
+        onToggleReflowView={() => setReflowView((v) => !v)}
+      />
+
+      <div className="doc-tabs-bar">
+        <button
+          type="button"
+          className={`start-tab-btn ${activeDocId === null ? "active" : ""}`}
+          onClick={() => setActiveDocId(null)}
+        >
+          {t.startTab}
+        </button>
+
+        <div className="doc-tabs">
+          {tabs.map((tb) => (
+            <div
+              key={tb.doc.doc_id}
+              className={`doc-tab ${tb.doc.doc_id === activeDocId ? "active" : ""}`}
+              title={tb.doc.file_path || tb.doc.file_name}
+              onClick={() => setActiveDocId(tb.doc.doc_id)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setTabContextMenu({
+                  docId: tb.doc.doc_id,
+                  x: Math.min(e.clientX, window.innerWidth - 220),
+                  y: Math.min(e.clientY, window.innerHeight - 160),
+                });
+              }}
+            >
+              <span className="doc-tab-title">
+                {tb.doc.file_name}
+                {tb.doc.dirty ? " *" : ""}
+              </span>
+              <button
+                type="button"
+                className="doc-tab-close"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  requestCloseTabs([tb.doc.doc_id]);
+                }}
+              >
+                <X size={12} />
+              </button>
+            </div>
+          ))}
+        </div>
+
+        <button
+          type="button"
+          className="doc-tab-add"
+          title={t.openFile}
+          onClick={() => void handleOpenFiles()}
+        >
+          <Plus size={14} />
+        </button>
+      </div>
+
+      {activeTab && activeTab.signatures.length > 0 && !activeTab.sigBannerDismissed && (() => {
+        const sigs = activeTab.signatures;
+        const anyInvalid = sigs.some((s) => !s.byte_range_valid || !s.crypto_valid);
+        const allTrusted =
+          !anyInvalid &&
+          sigs.every((s) => s.trust_status === "trusted" && s.covers_whole_document !== false);
+        const bannerKind = anyInvalid ? "invalid" : allTrusted ? "trusted" : "untrusted";
+        const bannerText = anyInvalid
+          ? t.sigBannerInvalid
+          : allTrusted
+          ? t.sigBannerValidTrusted
+          : t.sigBannerValidUntrusted;
+        return (
+          <div className={`sig-banner ${bannerKind}`} data-tool="sig-banner">
+            <div className="sig-banner-main">
+              {bannerKind === "trusted" ? (
+                <CheckCircle2 size={15} />
+              ) : bannerKind === "untrusted" ? (
+                <ShieldAlert size={15} />
+              ) : (
+                <XCircle size={15} />
+              )}
+              <span>{bannerText}</span>
+            </div>
+            <div className="sig-banner-actions">
+              <button
+                type="button"
+                className="sig-banner-btn"
+                data-tool="sig-banner-panel"
+                onClick={() => {
+                  setLeftOpen(true);
+                  setLeftRequestedTab({ tab: "signatures", seq: ++leftTabSeqRef.current });
+                }}
+              >
+                {t.sigBannerPanelBtn}
+              </button>
+              <button
+                type="button"
+                className="sig-banner-btn"
+                data-tool="sig-banner-details"
+                onClick={() => {
+                  setFocusedSigIndex(null);
+                  setModal("verify_sig");
+                }}
+              >
+                {t.sigBannerDetailsBtn}
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                style={{ width: 22, height: 22 }}
+                onClick={() =>
+                  setTabs((prev) =>
+                    prev.map((tb) =>
+                      tb.doc.doc_id === activeTab.doc.doc_id
+                        ? { ...tb, sigBannerDismissed: true }
+                        : tb
+                    )
+                  )
+                }
+              >
+                <X size={13} />
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {activeTab ? (
+        <div ref={workspaceRef} className="workspace">
+          {leftOpen && (
+            <>
+              <LeftSidebar
+                lang={lang}
+                doc={activeTab.doc}
+                globalRenderRev={activeTab.globalRenderRev}
+                pageRevisions={activeTab.pageRevisions}
+                width={leftWidth}
+                currentPage={activeTab.currentPage}
+                bookmarks={activeTab.bookmarks}
+                signatures={activeTab.signatures}
+                requestedTab={leftRequestedTab}
+                onInspectSignature={handleInspectSignature}
+                viewportTracker={viewportTrackerRef.current}
+                onSelectPage={jumpToPage}
+                onClose={handleCloseLeft}
+              />
+              <div
+                className="sidebar-resizer"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  startResize("left", e.clientX, e.currentTarget);
+                }}
+              />
+            </>
+          )}
+
+          <PageCanvas
+            lang={lang}
+            doc={activeTab.doc}
+            globalRenderRev={activeTab.globalRenderRev}
+            pageRevisions={activeTab.pageRevisions}
+            pageIndex={activeTab.currentPage}
+            onPageChange={setVisiblePage}
+            onJumpPage={jumpToPage}
+            scrollRequest={scrollRequest}
+            fitRequest={fitRequest}
+            scrollMode={scrollMode}
+            viewportTracker={viewportTrackerRef.current}
+            zoom={activeTab.zoom}
+            onZoomChange={handleZoomChange}
+            mode={mode}
+            objects={objects}
+            selectedObjIndex={selectedObjIndex}
+            onSelectObj={setSelectedObjIndex}
+            searchHighlights={searchMatches}
+            fonts={fonts}
+            cropRect={cropRect}
+            setCropRect={setCropRect}
+            onTransformObj={handleTransformObj}
+            onReplaceText={handleReplaceText}
+            onAddText={handleAddText}
+            onSetShapeText={handleSetShapeText}
+            onCopyText={handleCopyText}
+            annotTool={annotTool}
+            annotColor={annotColor}
+            annotStrokeWidth={annotStrokeWidth}
+            pageAnnotations={pageAnnotations}
+            selectedAnnotIndex={selectedAnnotIndex}
+            onSelectAnnot={setSelectedAnnotIndex}
+            onAddAnnotation={handleAddAnnotation}
+            onUpdateAnnotation={handleUpdateAnnotation}
+            onDeleteAnnotation={handleDeleteAnnotationOnPage}
+            measureTool={measureTool}
+            measureScaleRatio={measureScaleRatio}
+            measureUnit={measureUnit}
+            calibratingScale={calibratingScale}
+            calibratedMmPerPt={calibratedMmPerPt}
+            measurements={measurements}
+            onAddMeasurement={handleAddMeasurement}
+            onDeleteMeasurement={(id) =>
+              setMeasurements((prev) => prev.filter((m) => m.id !== id))
+            }
+            onFinishCalibrate={handleFinishCalibrate}
+            onCancelCalibrate={() => setCalibratingScale(false)}
+            pendingRedactions={pendingRedactions}
+            onAddPendingRedaction={(pageIndex, rect) =>
+              setPendingRedactions((prev) => [...prev, { pageIndex, rect }])
+            }
+            onRemovePendingRedaction={(index) =>
+              setPendingRedactions((prev) => prev.filter((_, i) => i !== index))
+            }
+            paragraphs={paragraphs}
+            onReplaceParagraph={handleReplaceParagraph}
+            reflowView={reflowView}
+            onExitReflow={() => setReflowView(false)}
+            onOpenOcr={() => setModal("ocr")}
+            signatures={activeTab.signatures}
+            onInspectSignature={handleInspectSignature}
+          />
+
+          {rightOpen && (
+            <>
+              <div
+                className="sidebar-resizer"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  startResize("right", e.clientX, e.currentTarget);
+                }}
+              />
+              <RightInspector
+                lang={lang}
+                doc={activeTab.doc}
+                currentPage={activeTab.currentPage}
+                mode={mode}
+                selectedObj={selectedObj}
+                cropRect={cropRect}
+                setCropRect={setCropRect}
+                onApplyCrop={async (pages) => {
+                  try {
+                    const updated = await pdfApi.cropPages(activeTab.doc.doc_id, pages, cropRect);
+                    setMode("view");
+                    updateActiveDoc(updated, t.toastCropped);
+                  } catch (err) {
+                    notify(t.errCrop(String(err)));
+                  }
+                }}
+                onDeleteObj={async () => {
+                  if (selectedObjIndex === null) return;
+                  const pg = activeTab.currentPage;
+                  try {
+                    const updated = await pdfApi.deleteObject(
+                      activeTab.doc.doc_id,
+                      pg,
+                      selectedObjIndex
+                    );
+                    setSelectedObjIndex(null);
+                    updateActiveDoc(updated, t.toastObjectDeleted, pg);
+                  } catch (err) {
+                    notify(t.errDeleteObj(String(err)));
+                  }
+                }}
+                onReorderZ={async (toFront) => {
+                  const curIdx = selectedObjIndexRef.current;
+                  if (curIdx === null) return;
+                  const pg = activeTab.currentPage;
+                  try {
+                    const optimisticIdx = toFront ? Math.max(0, objects.length - 1) : 0;
+                    selectedObjIndexRef.current = optimisticIdx;
+                    pendingObjSelectRef.current = toFront ? "front" : "back";
+                    const updated = await pdfApi.reorderObjectZ(
+                      activeTab.doc.doc_id,
+                      pg,
+                      curIdx,
+                      toFront
+                    );
+                    setSelectedObjIndex(optimisticIdx);
+                    updateActiveDoc(updated, undefined, pg);
+                  } catch (err) {
+                    pendingObjSelectRef.current = null;
+                    notify(t.errReorderZ(String(err)));
+                  }
+                }}
+                onStyleObj={async (fill, stroke, sw) => {
+                  if (selectedObjIndex === null) return;
+                  const pg = activeTab.currentPage;
+                  try {
+                    const updated = await pdfApi.setObjectStyle(
+                      activeTab.doc.doc_id,
+                      pg,
+                      selectedObjIndex,
+                      fill,
+                      stroke,
+                      sw
+                    );
+                    updateActiveDoc(updated, undefined, pg);
+                  } catch (err) {
+                    notify(t.errStyleObj(String(err)));
+                  }
+                }}
+                fonts={fonts}
+                onSetShapeText={(spec) => {
+                  if (selectedObjIndex === null) return;
+                  return handleSetShapeText(activeTab.currentPage, selectedObjIndex, spec);
+                }}
+                searchMatches={searchMatches}
+                onJumpToPage={jumpToPage}
+                onClose={handleCloseRight}
+                annotTool={annotTool}
+                setAnnotTool={setAnnotTool}
+                annotColor={annotColor}
+                setAnnotColor={setAnnotColor}
+                annotStrokeWidth={annotStrokeWidth}
+                setAnnotStrokeWidth={setAnnotStrokeWidth}
+                stampRemoveWhiteBg={stampRemoveWhiteBg}
+                setStampRemoveWhiteBg={setStampRemoveWhiteBg}
+                stampWhiteThreshold={stampWhiteThreshold}
+                setStampWhiteThreshold={setStampWhiteThreshold}
+                pageAnnotations={pageAnnotations}
+                selectedAnnotIndex={selectedAnnotIndex}
+                onSelectAnnot={setSelectedAnnotIndex}
+                onUpdateAnnotation={handleUpdateAnnotation}
+                onDeleteAnnotation={handleDeleteAnnotation}
+                onFlattenAnnotations={(all) => void handleFlattenAnnotations(all)}
+                onOpenSignaturePad={() => setModal("signature_pad")}
+                onPickStampImage={() => void handlePickStampImage()}
+                onCopyText={handleCopyText}
+                pendingRedactions={pendingRedactions}
+                redactFill={redactFill}
+                setRedactFill={setRedactFill}
+                onApplyRedactions={handleApplyRedactions}
+                onClearPendingRedactions={() => setPendingRedactions([])}
+                onOpenModal={setModal}
+                measureTool={measureTool}
+                setMeasureTool={setMeasureTool}
+                measureScaleRatio={measureScaleRatio}
+                onChangeScaleRatio={(ratio) => {
+                  setMeasureScaleRatio(ratio);
+                  setCalibratedMmPerPt(null);
+                }}
+                measureUnit={measureUnit}
+                setMeasureUnit={setMeasureUnit}
+                calibratingScale={calibratingScale}
+                onToggleCalibrate={() => setCalibratingScale((v) => !v)}
+                calibratedMmPerPt={calibratedMmPerPt}
+                measurements={measurements}
+                onDeleteMeasurement={(id) =>
+                  setMeasurements((prev) => prev.filter((m) => m.id !== id))
+                }
+                onClearMeasurements={() => setMeasurements([])}
+                onBurnMeasurement={handleBurnMeasurement}
+                editableTextCount={objects.filter((o) => o.obj_type === "text").length}
+              />
+            </>
+          )}
+        </div>
+      ) : (
+        <div className="welcome-screen">
+          <div className="welcome-hero">
+            <img src="/logo.svg" alt="RustPDF" />
+            <h2 style={{ margin: 0 }}>{t.dropTitle}</h2>
+            <p style={{ maxWidth: 520, color: "var(--text-muted)", margin: 0 }}>{t.dropDesc}</p>
+            <div className="welcome-actions">
+              <button
+                type="button"
+                className="primary-btn"
+                onClick={() => void handleOpenFiles()}
+              >
+                {t.openFile}
+              </button>
+              <button
+                type="button"
+                className="secondary-btn"
+                onClick={() => void handleNewBlank()}
+              >
+                {t.newBlank}
+              </button>
+            </div>
+          </div>
+
+          {defaultPdfStatus && !defaultPdfStatus.is_default && !hideDefaultBanner && (
+            <div className="default-pdf-banner" data-tool="default-pdf-banner">
+              <div className="default-pdf-banner-text">
+                <FileText size={16} color="var(--accent)" />
+                <span>{t.welcomeDefaultBannerText}</span>
+              </div>
+              <div className="default-pdf-banner-actions">
+                <button
+                  type="button"
+                  className="primary-btn"
+                  data-tool="welcome-set-default-btn"
+                  style={{ height: 30, padding: "0 12px", fontSize: 12 }}
+                  onClick={async () => {
+                    try {
+                      const next = await pdfApi.setDefaultPdfApp(true);
+                      setDefaultPdfStatus(next);
+                      notify(
+                        next.is_default
+                          ? t.toastDefaultPdfSet
+                          : t.toastDefaultPdfSettingsOpened
+                      );
+                    } catch (err) {
+                      notify(t.errGeneric(String(err)));
+                    }
+                  }}
+                >
+                  {t.welcomeDefaultBannerBtn}
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  data-tool="welcome-dismiss-default-btn"
+                  title={t.cancel}
+                  onClick={() => {
+                    setHideDefaultBanner(true);
+                    try {
+                      localStorage.setItem("rustpdf_hide_default_banner", "1");
+                    } catch {}
+                  }}
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="tool-wizard-section">
+            <div className="tool-wizard-title">{t.toolWizardTitle}</div>
+            <div className="tool-wizard-grid">
+              <button
+                type="button"
+                className="wizard-card"
+                onClick={async () => {
+                  if (tabs[0]) {
+                    setActiveDocId(tabs[0].doc.doc_id);
+                  } else {
+                    await handleOpenFiles();
+                  }
+                  setRibbonTab("edit");
+                  setMode("edit_text");
+                }}
+              >
+                <span className="wizard-icon wiz-blue">
+                  <Type size={18} />
+                </span>
+                <span className="wizard-card-body">
+                  <span className="wizard-card-title">{t.wizEditTitle}</span>
+                  <span className="wizard-card-desc">{t.wizEditDesc}</span>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                className="wizard-card"
+                onClick={() => setModal("merge")}
+              >
+                <span className="wizard-icon wiz-teal">
+                  <Files size={18} />
+                </span>
+                <span className="wizard-card-body">
+                  <span className="wizard-card-title">{t.wizMergeTitle}</span>
+                  <span className="wizard-card-desc">{t.wizMergeDesc}</span>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                className="wizard-card"
+                onClick={async () => {
+                  if (tabs[0]) {
+                    setActiveDocId(tabs[0].doc.doc_id);
+                    setModal("organize");
+                  } else {
+                    await handleOpenFiles();
+                    setModal("organize");
+                  }
+                }}
+              >
+                <span className="wizard-icon wiz-green">
+                  <LayoutGrid size={18} />
+                </span>
+                <span className="wizard-card-body">
+                  <span className="wizard-card-title">{t.wizOrganizeTitle}</span>
+                  <span className="wizard-card-desc">{t.wizOrganizeDesc}</span>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                className="wizard-card"
+                onClick={async () => {
+                  if (tabs[0]) {
+                    setActiveDocId(tabs[0].doc.doc_id);
+                  } else {
+                    await handleOpenFiles();
+                  }
+                  setRibbonTab("review");
+                  setAnnotTool("highlight");
+                  setMode("annotate");
+                }}
+              >
+                <span className="wizard-icon wiz-amber">
+                  <Highlighter size={18} />
+                </span>
+                <span className="wizard-card-body">
+                  <span className="wizard-card-title">{t.wizAnnotTitle}</span>
+                  <span className="wizard-card-desc">{t.wizAnnotDesc}</span>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                className="wizard-card"
+                onClick={async () => {
+                  if (tabs[0]) {
+                    setActiveDocId(tabs[0].doc.doc_id);
+                    setModal("export");
+                  } else {
+                    await handleOpenFiles();
+                    setModal("export");
+                  }
+                }}
+              >
+                <span className="wizard-icon wiz-pink">
+                  <FileOutput size={18} />
+                </span>
+                <span className="wizard-card-body">
+                  <span className="wizard-card-title">{t.wizExportTitle}</span>
+                  <span className="wizard-card-desc">{t.wizExportDesc}</span>
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div className="recent-files-card">
+            <div className="recent-files-head">
+              <span>{t.recentFilesTitle}</span>
+              {recentFiles.length > 0 && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => {
+                    setRecentFiles([]);
+                    try {
+                      localStorage.removeItem("rustpdf_recent_files");
+                    } catch {}
+                    void pdfApi.clearRecentFiles().catch(() => {});
+                  }}
+                >
+                  {t.recentFilesClear}
+                </button>
+              )}
+            </div>
+            {recentFiles.length > 0 ? (
+              <div className="recent-files-list">
+                {recentFiles.map((rf) => (
+                  <div
+                    key={rf.path}
+                    className="recent-file-row"
+                    onClick={() => void openPath(rf.path)}
+                  >
+                    <div className="recent-file-main">
+                      <span className="recent-file-name">{rf.name}</span>
+                      <span className="recent-file-path">{rf.path}</span>
+                    </div>
+                    <span className="recent-file-meta">
+                      {rf.size_bytes > 0
+                        ? `${Math.max(1, Math.round(rf.size_bytes / 1024))} KB`
+                        : ""}
+                    </span>
+                    <button
+                      type="button"
+                      className="recent-file-remove"
+                      title={t.removeRecentTip}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setRecentFiles((prev) => {
+                          const next = prev.filter((x) => x.path !== rf.path);
+                          try {
+                            localStorage.setItem("rustpdf_recent_files", JSON.stringify(next));
+                          } catch {}
+                          return next;
+                        });
+                        void pdfApi.removeRecentFile(rf.path).catch(() => {});
+                      }}
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="recent-empty">{t.backstageNoRecent}</div>
+            )}
+          </div>
+        </div>
+      )}
+
+      <div className="status-bar">
+        <div className="status-bar-group">
+          <button
+            type="button"
+            className={`status-pill-btn ${leftOpen ? "active" : ""}`}
+            onClick={() => setLeftOpen((v) => !v)}
+            title={t.toggleLeftPanel}
+          >
+            <PanelLeft size={12} />
+          </button>
+          {activeTab ? (
+            <div className="status-page-nav">
+              <button
+                type="button"
+                className="status-pill-btn"
+                title={t.prevPage}
+                disabled={activeTab.currentPage <= 0}
+                onClick={() => jumpToPage(activeTab.currentPage - 1)}
+              >
+                <ChevronLeft size={12} />
+              </button>
+              <span>{t.pageWord}</span>
+              <input
+                type="text"
+                className="status-page-input"
+                value={pageInput}
+                onChange={(e) => setPageInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    const n = parseInt(pageInput, 10);
+                    if (!Number.isNaN(n)) jumpToPage(n - 1);
+                  }
+                }}
+                onBlur={() => {
+                  const n = parseInt(pageInput, 10);
+                  if (!Number.isNaN(n)) jumpToPage(n - 1);
+                  else setPageInput(String(activeTab.currentPage + 1));
+                }}
+              />
+              <span>
+                / {activeTab.doc.page_count} ·{" "}
+                {Math.round(activeTab.doc.pages[activeTab.currentPage]?.width_pt ?? 0)} ×{" "}
+                {Math.round(activeTab.doc.pages[activeTab.currentPage]?.height_pt ?? 0)} pt
+              </span>
+              <button
+                type="button"
+                className="status-pill-btn"
+                title={t.nextPage}
+                disabled={activeTab.currentPage >= activeTab.doc.page_count - 1}
+                onClick={() => jumpToPage(activeTab.currentPage + 1)}
+              >
+                <ChevronRight size={12} />
+              </button>
+            </div>
+          ) : (
+            <span>{t.appSubtitle}</span>
+          )}
+        </div>
+        <div className="status-bar-group">
+          {activeTab && (
+            <>
+              <button
+                type="button"
+                className="status-pill-btn active"
+                onClick={toggleScrollMode}
+                title={t.toggleScrollModeTip}
+              >
+                {scrollMode === "continuous" ? (
+                  <GalleryVertical size={12} />
+                ) : (
+                  <FileText size={12} />
+                )}
+                <span>{scrollMode === "continuous" ? t.scrollContinuous : t.scrollSingle}</span>
+              </button>
+              <div className="status-zoom-group">
+                <button
+                  type="button"
+                  className="status-zoom-btn"
+                  title={t.zoomOut}
+                  onClick={() =>
+                    handleZoomChange(Math.max(0.25, +(activeTab.zoom - 0.15).toFixed(2)))
+                  }
+                >
+                  <Minus size={11} />
+                </button>
+                <button
+                  type="button"
+                  className="status-zoom-btn status-zoom-pct"
+                  title={t.zoomActual}
+                  onClick={() => handleZoomChange(1.0)}
+                >
+                  {Math.round(activeTab.zoom * 100)}%
+                </button>
+                <button
+                  type="button"
+                  className="status-zoom-btn"
+                  title={t.zoomIn}
+                  onClick={() =>
+                    handleZoomChange(Math.min(8.0, +(activeTab.zoom + 0.15).toFixed(2)))
+                  }
+                >
+                  <Plus size={11} />
+                </button>
+              </div>
+            </>
+          )}
+          <button
+            type="button"
+            className={`status-pill-btn ${rightOpen ? "active" : ""}`}
+            onClick={() => setRightOpen((v) => !v)}
+            title={t.toggleRightPanel}
+          >
+            <PanelRight size={12} />
+          </button>
+          <span>{t.engineBadge}</span>
+        </div>
+      </div>
+
+      {fileMenuOpen && (
+        <FileBackstage
+          lang={lang}
+          doc={activeTab?.doc ?? null}
+          currentPage={activeTab?.currentPage ?? 0}
+          recentFiles={recentFiles}
+          onClose={() => setFileMenuOpen(false)}
+          onOpenFiles={handleOpenFiles}
+          onOpenPath={openPath}
+          onNewBlank={handleNewBlank}
+          onSave={handleSave}
+          onOpenModal={setModal}
+          onDocUpdated={updateActiveDoc}
+          onCloseDoc={() => {
+            setFileMenuOpen(false);
+            if (!activeTab) return;
+            requestCloseTabs([activeTab.doc.doc_id]);
+          }}
+          onNotify={notify}
+        />
+      )}
+
+      {modal === "print" && activeTab && (
+        <PrintModal
+          lang={lang}
+          doc={activeTab.doc}
+          currentPage={activeTab.currentPage}
+          onClose={() => setModal(null)}
+          onNotify={notify}
+        />
+      )}
+
+      {(modal === "digital_sign" || modal === "verify_sig") && (
+        <SignSecurityModal
+          lang={lang}
+          modal={modal}
+          doc={activeTab?.doc ?? null}
+          currentPage={activeTab?.currentPage ?? 0}
+          focusedSigIndex={focusedSigIndex}
+          onJumpToPage={jumpToPage}
+          onOpenRestoredFile={(path) => void openPath(path)}
+          onClose={() => {
+            setFocusedSigIndex(null);
+            setModal(null);
+          }}
+          onDocUpdated={updateActiveDoc}
+          onNotify={notify}
+        />
+      )}
+
+      {modal === "organize" && activeTab && (
+        <OrganizeStudio
+          lang={lang}
+          doc={activeTab.doc}
+          onClose={() => setModal(null)}
+          onNotify={notify}
+          onApply={async (steps) => {
+            const updated = await pdfApi.organizePages(activeTab.doc.doc_id, steps);
+            updateActiveDoc(updated, t.toastOrganized);
+          }}
+          onExtractSelected={async (pages) => {
+            const out = await pdfApi.pickSavePdf("extracted.pdf");
+            if (!out) return;
+            await pdfApi.extractPagesToFile(activeTab.doc.doc_id, pages, out);
+            notify(t.toastExtracted(pages.length, out));
+          }}
+        />
+      )}
+
+      {modal !== "organize" &&
+        modal !== "print" &&
+        modal !== "digital_sign" &&
+        modal !== "verify_sig" && (
+          <ToolModals
+            lang={lang}
+            modal={modal}
+            doc={activeTab?.doc ?? null}
+            currentPage={activeTab?.currentPage ?? 0}
+            onClose={() => setModal(null)}
+            onDocUpdated={updateActiveDoc}
+            onNotify={notify}
+            onPlaceSignature={handlePlaceSignature}
+          />
+        )}
+
+      {passwordPrompt && (
+        <div className="modal-backdrop" onClick={() => setPasswordPrompt(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <span>{t.passwordTitle}</span>
+              <button type="button" className="icon-btn" onClick={() => setPasswordPrompt(null)}>
+                ✕
+              </button>
+            </div>
+            <div className="modal-body">
+              <div style={{ fontSize: 12, color: "var(--text-muted)", wordBreak: "break-all" }}>
+                {passwordPrompt.path}
+              </div>
+              <div className="field-row">
+                <label>{t.passwordLabel}</label>
+                <input
+                  type="password"
+                  className="input"
+                  autoFocus
+                  value={passwordPrompt.value}
+                  onChange={(e) =>
+                    setPasswordPrompt({ ...passwordPrompt, value: e.target.value })
+                  }
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && passwordPrompt.value) {
+                      void openPath(passwordPrompt.path, passwordPrompt.value);
+                    }
+                  }}
+                />
+              </div>
+              {passwordPrompt.error && (
+                <div style={{ color: "var(--danger)", fontSize: 12 }}>{passwordPrompt.error}</div>
+              )}
+            </div>
+            <div className="modal-foot">
+              <button type="button" className="secondary-btn" onClick={() => setPasswordPrompt(null)}>
+                {t.cancel}
+              </button>
+              <button
+                type="button"
+                className="primary-btn"
+                disabled={!passwordPrompt.value}
+                onClick={() => void openPath(passwordPrompt.path, passwordPrompt.value)}
+              >
+                {t.unlock}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tabContextMenu && (() => {
+        const idx = tabs.findIndex((x) => x.doc.doc_id === tabContextMenu.docId);
+        const othersIds = tabs.filter((x) => x.doc.doc_id !== tabContextMenu.docId).map((x) => x.doc.doc_id);
+        const rightIds = idx >= 0 ? tabs.slice(idx + 1).map((x) => x.doc.doc_id) : [];
+        const allIds = tabs.map((x) => x.doc.doc_id);
+        return (
+          <div
+            className="tab-context-menu"
+            style={{ left: tabContextMenu.x, top: tabContextMenu.y }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="tab-context-item"
+              data-tool="ctx-close-tab"
+              onClick={() => {
+                setTabContextMenu(null);
+                requestCloseTabs([tabContextMenu.docId]);
+              }}
+            >
+              {t.ctxCloseTab}
+            </button>
+            <button
+              type="button"
+              className="tab-context-item"
+              data-tool="ctx-close-others"
+              disabled={othersIds.length === 0}
+              onClick={() => {
+                setTabContextMenu(null);
+                requestCloseTabs(othersIds, { askMultiClean: othersIds.length >= 2 });
+              }}
+            >
+              {t.ctxCloseOthers}
+            </button>
+            <button
+              type="button"
+              className="tab-context-item"
+              data-tool="ctx-close-right"
+              disabled={rightIds.length === 0}
+              onClick={() => {
+                setTabContextMenu(null);
+                requestCloseTabs(rightIds, { askMultiClean: rightIds.length >= 2 });
+              }}
+            >
+              {t.ctxCloseRight}
+            </button>
+            <div className="tab-context-sep" />
+            <button
+              type="button"
+              className="tab-context-item"
+              data-tool="ctx-close-all"
+              onClick={() => {
+                setTabContextMenu(null);
+                requestCloseTabs(allIds, { askMultiClean: true });
+              }}
+            >
+              {t.ctxCloseAll}
+            </button>
+          </div>
+        );
+      })()}
+
+      {closePrompt && (
+        <div className="modal-backdrop" onClick={() => setClosePrompt(null)}>
+          <div
+            className="modal-card"
+            data-tool="close-confirm-modal"
+            style={{ width: "min(470px, 94vw)" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-head">
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                <AlertTriangle size={16} color="var(--accent)" />
+                {closePrompt.kind === "unsaved" ? t.unsavedTitle : t.multiCloseTitle}
+              </span>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setClosePrompt(null)}
+              >
+                ✕
+              </button>
+            </div>
+            <div className="modal-body" style={{ gap: 10 }}>
+              {closePrompt.kind === "unsaved" ? (
+                <>
+                  <div style={{ fontSize: 13, lineHeight: 1.5 }}>
+                    {closePrompt.dirtyNames.length === 1
+                      ? t.unsavedSingleDesc(closePrompt.dirtyNames[0])
+                      : t.unsavedMultiDesc(closePrompt.dirtyNames.length)}
+                  </div>
+                  {closePrompt.dirtyNames.length > 1 && (
+                    <ul className="close-confirm-list">
+                      {closePrompt.dirtyNames.map((n, i) => (
+                        <li key={`${n}-${i}`}>{n}</li>
+                      ))}
+                    </ul>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div style={{ fontSize: 13, lineHeight: 1.5 }}>
+                    {closePrompt.isAppExit
+                      ? t.multiCloseExitDesc(closePrompt.targetDocIds.length)
+                      : t.multiCloseTabsDesc(closePrompt.targetDocIds.length)}
+                  </div>
+                  <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      data-tool="always-close-all-chk"
+                      checked={alwaysCloseAll}
+                      onChange={(e) => setAlwaysCloseAll(e.target.checked)}
+                    />
+                    {t.alwaysCloseAllLabel}
+                  </label>
+                </>
+              )}
+            </div>
+            <div className="modal-foot">
+              <button
+                type="button"
+                className="secondary-btn"
+                data-tool="confirm-cancel"
+                onClick={() => setClosePrompt(null)}
+              >
+                {t.cancel}
+              </button>
+              {closePrompt.kind === "unsaved" ? (
+                <>
+                  <button
+                    type="button"
+                    className="danger-btn"
+                    data-tool="confirm-discard"
+                    onClick={() =>
+                      executeCloseTabs(closePrompt.targetDocIds, closePrompt.isAppExit)
+                    }
+                  >
+                    {t.discardChangesBtn}
+                  </button>
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    data-tool="confirm-save"
+                    onClick={() => void handleSaveAndClosePrompt()}
+                  >
+                    {closePrompt.dirtyNames.length > 1 ? t.saveAllAndCloseBtn : t.saveAndCloseBtn}
+                  </button>
+                </>
+              ) : (
+                <>
+                  {closePrompt.isAppExit && activeTab && (
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      data-tool="confirm-close-current"
+                      onClick={() => executeCloseTabs([activeTab.doc.doc_id], false)}
+                    >
+                      {t.closeCurrentTabBtn}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    data-tool="confirm-close-all"
+                    onClick={() =>
+                      executeCloseTabs(closePrompt.targetDocIds, closePrompt.isAppExit)
+                    }
+                  >
+                    {t.closeAllTabsBtn}
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {dupOpenPrompt && (
+        <div className="modal-backdrop" onClick={() => setDupOpenPrompt(null)}>
+          <div
+            className="modal-card"
+            data-tool="dup-open-modal"
+            style={{ width: "min(470px, 94vw)" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-head">
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                <AlertTriangle size={16} color="var(--accent)" />
+                {t.dupOpenTitle}
+              </span>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setDupOpenPrompt(null)}
+              >
+                ✕
+              </button>
+            </div>
+            <div className="modal-body">
+              <div style={{ fontSize: 13, lineHeight: 1.5 }}>
+                {t.dupOpenDesc(dupOpenPrompt.fileName)}
+              </div>
+            </div>
+            <div className="modal-foot">
+              <button
+                type="button"
+                className="secondary-btn"
+                data-tool="confirm-cancel"
+                onClick={() => setDupOpenPrompt(null)}
+              >
+                {t.cancel}
+              </button>
+              <button
+                type="button"
+                className="danger-btn"
+                data-tool="dup-reload"
+                onClick={async () => {
+                  const p = dupOpenPrompt;
+                  setDupOpenPrompt(null);
+                  executeCloseTabs([p.existingDocId], false);
+                  await openPath(p.path, undefined, true);
+                }}
+              >
+                {t.dupReloadBtn}
+              </button>
+              <button
+                type="button"
+                className="primary-btn"
+                data-tool="dup-switch"
+                onClick={() => {
+                  setActiveDocId(dupOpenPrompt.existingDocId);
+                  setDupOpenPrompt(null);
+                }}
+              >
+                {t.dupSwitchBtn}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {isDraggingFile && (
+        <div className="drop-zone-overlay">
+          <div className="drop-zone-card">{t.dropZonePrompt}</div>
+        </div>
+      )}
+
+      {toast && <div className="toast">{toast}</div>}
+    </div>
+  );
+};

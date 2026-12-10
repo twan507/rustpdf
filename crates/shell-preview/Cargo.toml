@@ -1,0 +1,31 @@
+[package]
+name = "rustpdf-shell-preview"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Windows Explorer COM Preview Handler (IPreviewHandler) for PDF documents powered by pdf-core"
+authors = ["RustPDF Contributors"]
+repository = "https://github.com/twan507/rustpdf"
+
+[lib]
+name = "rustpdf_shell_preview"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pdf-core = { path = "../pdf-core" }
+windows = { version = "0.62.2", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Com",
+  "Win32_System_Ole",
+  "Win32_System_Registry",
+  "Win32_System_LibraryLoader",
+  "Win32_System_SystemServices",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_PropertiesSystem",
+  "Win32_Graphics_Gdi",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Input_KeyboardAndMouse",
+] }
+windows-core = "0.62.2"
+windows-implement = "0.60.2"

@@ -1,0 +1,766 @@
+import React from "react";
+import {
+  AlignLeft,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpRight,
+  BadgeCheck,
+  BookOpen,
+  Compass,
+  Crop,
+  Eraser,
+  FileArchive,
+  FileOutput,
+  FileText,
+  Files,
+  FolderOpen,
+  GalleryVertical,
+  Grid2x2,
+  Hand,
+  Hash,
+  Highlighter,
+  ImagePlus,
+  Layers,
+  LayoutGrid,
+  Lock,
+  Maximize2,
+  MousePointer2,
+  MoveHorizontal,
+  PenTool,
+  Pilcrow,
+  RotateCcw,
+  RotateCw,
+  Ruler,
+  Scaling,
+  ScanText,
+  Scissors,
+  ShieldCheck,
+  Sparkles,
+  Square,
+  SquareDashedMousePointer,
+  Stamp,
+  StickyNote,
+  TextCursorInput,
+  Trash2,
+  Type,
+  Underline,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
+import type {
+  AnnotTool,
+  DocInfo,
+  InteractionMode,
+  MeasureTool,
+  ModalKind,
+  RibbonTab,
+  ScrollMode,
+} from "../types";
+import { strings, type Lang } from "../i18n/vi";
+
+interface RibbonProps {
+  lang: Lang;
+  doc: DocInfo | null;
+  activeTab: RibbonTab;
+  setActiveTab: (t: RibbonTab) => void;
+  fileMenuOpen: boolean;
+  onToggleFileMenu: () => void;
+  mode: InteractionMode;
+  setMode: (m: InteractionMode) => void;
+  annotTool: AnnotTool;
+  onSelectAnnotTool: (tool: AnnotTool) => void;
+  measureTool: MeasureTool;
+  onSelectMeasureTool: (tool: MeasureTool) => void;
+  calibratingScale: boolean;
+  onStartCalibrate: () => void;
+  onFlattenCurrent: () => void;
+  scrollMode: ScrollMode;
+  onToggleScrollMode: () => void;
+  zoom: number;
+  setZoom: (z: number) => void;
+  onFitWidth: () => void;
+  onFitPage: () => void;
+  onOpen: () => void;
+  onRotateCurrent: (delta: number) => void;
+  onAutoRotate: () => void;
+  onInsertImage: () => void;
+  onInsertRect: () => void;
+  onDeleteSelectedObj: () => void;
+  onReorderObjZ: (toFront: boolean) => void;
+  hasSelectedObj: boolean;
+  onOpenModal: (m: ModalKind) => void;
+  reflowView?: boolean;
+  onToggleReflowView?: () => void;
+}
+
+export const Ribbon: React.FC<RibbonProps> = React.memo((p) => {
+  const t = strings[p.lang];
+  const hasDoc = !!p.doc;
+  const toggleMode = (target: InteractionMode) => p.setMode(p.mode === target ? "view" : target);
+
+  return (
+    <div className="ribbon">
+      <div className="ribbon-tabs">
+        <div className="ribbon-tab-list">
+          <button
+            type="button"
+            data-tool="file-tab"
+            className={`file-tab-btn ${p.fileMenuOpen ? "active" : ""}`}
+            onClick={p.onToggleFileMenu}
+          >
+            {t.fileTab}
+          </button>
+
+          {(
+            [
+              ["home", t.tabHome],
+              ["edit", t.tabEdit],
+              ["review", t.tabReview],
+              ["page", t.tabPage],
+              ["impose", t.tabImpose],
+              ["protect", t.tabProtect],
+            ] as [RibbonTab, string][]
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              className={`ribbon-tab-btn ${!p.fileMenuOpen && p.activeTab === id ? "active" : ""}`}
+              onClick={() => p.setActiveTab(id)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="ribbon-bar">
+        {/* Persistent Hand & Select viewing modes pinned on every Ribbon tab */}
+        <div className="ribbon-group ribbon-group-modes">
+          <button
+            type="button"
+            data-tool="mode-hand"
+            className={`tool-btn ${p.mode === "hand" ? "active" : ""}`}
+            disabled={!hasDoc}
+            onClick={() => p.setMode("hand")}
+            title={t.modeHandTip}
+          >
+            <Hand size={17} />
+            <span>{t.modeHand}</span>
+          </button>
+          <button
+            type="button"
+            data-tool="mode-view"
+            className={`tool-btn ${p.mode === "view" ? "active" : ""}`}
+            disabled={!hasDoc}
+            onClick={() => p.setMode("view")}
+            title={t.modeSelectTip}
+          >
+            <MousePointer2 size={17} />
+            <span>{t.modeSelect}</span>
+          </button>
+        </div>
+
+        {p.activeTab === "home" && (
+          <>
+            <div className="ribbon-group">
+              <button
+                type="button"
+                data-tool="zoom-out"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.setZoom(Math.max(0.25, +(p.zoom - 0.15).toFixed(2)))}
+                title={t.zoomOut}
+              >
+                <ZoomOut size={17} />
+                <span>{Math.round(p.zoom * 100)}%</span>
+              </button>
+              <button
+                type="button"
+                data-tool="zoom-in"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.setZoom(Math.min(8.0, +(p.zoom + 0.15).toFixed(2)))}
+                title={t.zoomIn}
+              >
+                <ZoomIn size={17} />
+                <span>{t.zoomIn}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="fit-width"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={p.onFitWidth}
+              >
+                <MoveHorizontal size={17} />
+                <span>{t.fitWidth}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="fit-page"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={p.onFitPage}
+              >
+                <Maximize2 size={17} />
+                <span>{t.fitPage}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="zoom-100"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.setZoom(1.0)}
+              >
+                <Scaling size={17} />
+                <span>{t.zoomActual}</span>
+              </button>
+            </div>
+
+            <div className="ribbon-group">
+              <button
+                type="button"
+                data-tool="scroll-mode"
+                className={`tool-btn ${p.scrollMode === "continuous" ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={p.onToggleScrollMode}
+                title={t.toggleScrollModeTip}
+              >
+                {p.scrollMode === "continuous" ? (
+                  <GalleryVertical size={17} />
+                ) : (
+                  <FileText size={17} />
+                )}
+                <span>
+                  {p.scrollMode === "continuous" ? t.scrollContinuous : t.scrollSingle}
+                </span>
+              </button>
+              <button
+                type="button"
+                data-tool="rotate-left"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onRotateCurrent(-1)}
+              >
+                <RotateCcw size={17} />
+                <span>{t.rotateLeft}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="rotate-right"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onRotateCurrent(1)}
+              >
+                <RotateCw size={17} />
+                <span>{t.rotateRight}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="auto-rotate"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={p.onAutoRotate}
+              >
+                <Sparkles size={17} />
+                <span>{t.autoRotate}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="toggle-reflow"
+                className={`tool-btn ${p.reflowView ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={p.onToggleReflowView}
+              >
+                <AlignLeft size={17} />
+                <span>{t.reflowBtn}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="open-ocr"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onOpenModal("ocr")}
+              >
+                <ScanText size={17} />
+                <span>{t.ocrBtn}</span>
+              </button>
+            </div>
+
+            <div className="ribbon-group">
+              <button
+                type="button"
+                data-tool="home-edit-text"
+                className={`tool-btn ${p.mode === "edit_text" ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={() => toggleMode("edit_text")}
+              >
+                <Type size={17} />
+                <span>{t.modeEditText}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="home-edit-object"
+                className={`tool-btn ${p.mode === "edit_object" ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={() => toggleMode("edit_object")}
+              >
+                <SquareDashedMousePointer size={17} />
+                <span>{t.modeEditObject}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="home-add-text"
+                className={`tool-btn ${p.mode === "add_text" ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={() => toggleMode("add_text")}
+              >
+                <TextCursorInput size={17} />
+                <span>{t.modeAddText}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="home-highlight"
+                className={`tool-btn ${p.mode === "annotate" && p.annotTool === "highlight" ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={() => p.onSelectAnnotTool("highlight")}
+              >
+                <Highlighter size={17} />
+                <span>{t.annotHighlight}</span>
+              </button>
+            </div>
+
+            <div className="ribbon-group">
+              <button type="button" data-tool="open-file" className="tool-btn" onClick={p.onOpen}>
+                <FolderOpen size={17} />
+                <span>{t.openFile}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="export"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onOpenModal("export")}
+              >
+                <FileOutput size={17} />
+                <span>{t.exportBtn}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="doc-info"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onOpenModal("doc_info")}
+              >
+                <ShieldCheck size={17} />
+                <span>{t.docInfoBtn}</span>
+              </button>
+            </div>
+          </>
+        )}
+
+        {p.activeTab === "edit" && (
+          <>
+            <div className="ribbon-group">
+              <button
+                type="button"
+                data-tool="edit-text"
+                className={`tool-btn ${p.mode === "edit_text" ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={() => toggleMode("edit_text")}
+              >
+                <Type size={17} />
+                <span>{t.modeEditText}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="edit-paragraph"
+                className={`tool-btn ${p.mode === "edit_paragraph" ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={() => toggleMode("edit_paragraph")}
+              >
+                <Pilcrow size={17} />
+                <span>{t.modeEditParagraph}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="edit-ocr"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onOpenModal("ocr")}
+              >
+                <ScanText size={17} />
+                <span>{t.ocrBtn}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="edit-object"
+                className={`tool-btn ${p.mode === "edit_object" ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={() => toggleMode("edit_object")}
+              >
+                <SquareDashedMousePointer size={17} />
+                <span>{t.modeEditObject}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="add-text"
+                className={`tool-btn ${p.mode === "add_text" ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={() => toggleMode("add_text")}
+              >
+                <TextCursorInput size={17} />
+                <span>{t.modeAddText}</span>
+              </button>
+            </div>
+
+            <div className="ribbon-group">
+              <button
+                type="button"
+                data-tool="insert-image"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={p.onInsertImage}
+              >
+                <ImagePlus size={17} />
+                <span>{t.insertImage}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="insert-rect"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={p.onInsertRect}
+              >
+                <Square size={17} />
+                <span>{t.insertRect}</span>
+              </button>
+            </div>
+
+            <div className="ribbon-group">
+              <button
+                type="button"
+                data-tool="bring-front"
+                className="tool-btn"
+                disabled={!p.hasSelectedObj}
+                onClick={() => p.onReorderObjZ(true)}
+              >
+                <ArrowUp size={17} />
+                <span>{t.bringFront}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="send-back"
+                className="tool-btn"
+                disabled={!p.hasSelectedObj}
+                onClick={() => p.onReorderObjZ(false)}
+              >
+                <ArrowDown size={17} />
+                <span>{t.sendBack}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="delete-obj"
+                className="tool-btn"
+                disabled={!p.hasSelectedObj}
+                onClick={p.onDeleteSelectedObj}
+              >
+                <Trash2 size={17} />
+                <span>{t.deleteObj}</span>
+              </button>
+            </div>
+          </>
+        )}
+
+        {p.activeTab === "review" && (
+          <>
+            <div className="ribbon-group">
+              <button
+                type="button"
+                data-tool="annot-highlight"
+                className={`tool-btn ${p.mode === "annotate" && p.annotTool === "highlight" ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={() => p.onSelectAnnotTool("highlight")}
+              >
+                <Highlighter size={17} />
+                <span>{t.annotHighlight}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="annot-underline"
+                className={`tool-btn ${p.mode === "annotate" && p.annotTool === "underline" ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={() => p.onSelectAnnotTool("underline")}
+              >
+                <Underline size={17} />
+                <span>{t.annotUnderline}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="annot-note"
+                className={`tool-btn ${p.mode === "annotate" && p.annotTool === "note" ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={() => p.onSelectAnnotTool("note")}
+              >
+                <StickyNote size={17} />
+                <span>{t.annotNote}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="annot-arrow"
+                className={`tool-btn ${p.mode === "annotate" && p.annotTool === "arrow" ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={() => p.onSelectAnnotTool("arrow")}
+              >
+                <ArrowUpRight size={17} />
+                <span>{t.annotArrow}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="annot-stamp"
+                className={`tool-btn ${p.mode === "annotate" && p.annotTool === "stamp" ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={() => p.onSelectAnnotTool("stamp")}
+              >
+                <Stamp size={17} />
+                <span>{t.annotStamp}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="annot-flatten"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={p.onFlattenCurrent}
+              >
+                <Layers size={17} />
+                <span>{t.annotFlatten}</span>
+              </button>
+            </div>
+
+            <div className="ribbon-group">
+              <button
+                type="button"
+                data-tool="measure-distance"
+                className={`tool-btn ${p.mode === "measure" && p.measureTool === "distance" && !p.calibratingScale ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={() => p.onSelectMeasureTool("distance")}
+              >
+                <Ruler size={17} />
+                <span>{t.measureDistance}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="measure-area"
+                className={`tool-btn ${p.mode === "measure" && p.measureTool === "area" && !p.calibratingScale ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={() => p.onSelectMeasureTool("area")}
+              >
+                <Square size={17} />
+                <span>{t.measureArea}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="measure-calibrate"
+                className={`tool-btn ${p.calibratingScale ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={p.onStartCalibrate}
+              >
+                <Compass size={17} />
+                <span>{t.measureCalibrate}</span>
+              </button>
+            </div>
+          </>
+        )}
+
+        {p.activeTab === "page" && (
+          <>
+            <div className="ribbon-group">
+              <button
+                type="button"
+                data-tool="organize"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onOpenModal("organize")}
+              >
+                <LayoutGrid size={17} />
+                <span>{t.organizeStudio}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="mode-crop"
+                className={`tool-btn ${p.mode === "crop" ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={() => toggleMode("crop")}
+              >
+                <Crop size={17} />
+                <span>{t.modeCrop}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="split-page"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onOpenModal("split_page")}
+              >
+                <Scissors size={17} />
+                <span>{t.splitPage}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="resize-page"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onOpenModal("resize_page")}
+              >
+                <Scaling size={17} />
+                <span>{t.resizePage}</span>
+              </button>
+            </div>
+
+            <div className="ribbon-group">
+              <button
+                type="button"
+                data-tool="split-file"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onOpenModal("split_file")}
+              >
+                <Scissors size={17} />
+                <span>{t.splitFile}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="merge"
+                className="tool-btn"
+                onClick={() => p.onOpenModal("merge")}
+              >
+                <Files size={17} />
+                <span>{t.mergeFiles}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="compress"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onOpenModal("compress")}
+              >
+                <FileArchive size={17} />
+                <span>{t.compressPdf}</span>
+              </button>
+            </div>
+          </>
+        )}
+
+        {p.activeTab === "impose" && (
+          <>
+            <div className="ribbon-group">
+              <button
+                type="button"
+                data-tool="nup"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onOpenModal("nup")}
+              >
+                <Grid2x2 size={17} />
+                <span>{t.nupPages}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="booklet"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onOpenModal("booklet")}
+              >
+                <BookOpen size={17} />
+                <span>{t.booklet}</span>
+              </button>
+            </div>
+
+            <div className="ribbon-group">
+              <button
+                type="button"
+                data-tool="page-numbers"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onOpenModal("page_numbers")}
+              >
+                <Hash size={17} />
+                <span>{t.pageNumbers}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="watermark"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onOpenModal("watermark")}
+              >
+                <Stamp size={17} />
+                <span>{t.watermark}</span>
+              </button>
+            </div>
+          </>
+        )}
+
+        {p.activeTab === "protect" && (
+          <>
+            <div className="ribbon-group">
+              <button
+                type="button"
+                data-tool="digital-sign"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onOpenModal("digital_sign")}
+              >
+                <BadgeCheck size={17} />
+                <span>{t.digitalSignBtn}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="quick-sign"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onOpenModal("signature_pad")}
+              >
+                <PenTool size={17} />
+                <span>{t.annotInk}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="verify-sig"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onOpenModal("verify_sig")}
+              >
+                <ShieldCheck size={17} />
+                <span>{t.verifySigBtn}</span>
+              </button>
+            </div>
+
+            <div className="ribbon-group">
+              <button
+                type="button"
+                data-tool="mode-redact"
+                className={`tool-btn ${p.mode === "redact" ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={() => toggleMode("redact")}
+              >
+                <Eraser size={17} />
+                <span>{t.modeRedact}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="protect-password"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onOpenModal("doc_info")}
+              >
+                <Lock size={17} />
+                <span>{t.docInfoBtn}</span>
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+});

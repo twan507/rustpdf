@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="pdfBody" x1="68" y1="24" x2="444" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f25c2a" />
+      <stop offset="55%" stop-color="#d9421c" />
+      <stop offset="100%" stop-color="#b52d12" />
+    </linearGradient>
+    <linearGradient id="pdfFacet" x1="68" y1="200" x2="444" y2="330" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.02" />
+    </linearGradient>
+    <linearGradient id="pdfFold" x1="340" y1="24" x2="444" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffb370" />
+      <stop offset="100%" stop-color="#f4843b" />
+    </linearGradient>
+  </defs>
+
+  <!-- Main folded orange PDF document silhouette (transparent background) -->
+  <path
+    d="M90 24 H340 L444 128 V466 C444 478.15 434.15 488 422 488 H90 C77.85 488 68 478.15 68 466 V46 C68 33.85 77.85 24 90 24 Z"
+    fill="url(#pdfBody)"
+    stroke="#ff9e5e"
+    stroke-width="6"
+    stroke-linejoin="round"
+  />
+
+  <!-- Subtle diagonal sheen facet -->
+  <path
+    d="M71 290 L441 196 V466 C441 476.49 432.49 485 422 485 H90 C79.51 485 71 476.49 71 466 Z"
+    fill="url(#pdfFacet)"
+  />
+
+  <!-- Folded top-right corner -->
+  <path
+    d="M340 24 V112 C340 120.837 347.163 128 356 128 H444 Z"
+    fill="url(#pdfFold)"
+    stroke="#ffb370"
+    stroke-width="4"
+    stroke-linejoin="round"
+  />
+
+  <!-- Precision vector polyline & Bezier handle -->
+  <line x1="208" y1="206" x2="246" y2="136" stroke="#ffbd78" stroke-width="5" stroke-linecap="round" />
+  <circle cx="246" cy="136" r="11" fill="#ffbd78" />
+  <polyline
+    points="140,336 208,206 304,284 374,174"
+    stroke="#ffffff"
+    stroke-width="14"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Anchor control squares -->
+  <rect x="125" y="321" width="30" height="30" rx="5" fill="#181c24" stroke="#ffffff" stroke-width="6" />
+  <rect x="193" y="191" width="30" height="30" rx="5" fill="#181c24" stroke="#ffffff" stroke-width="6" />
+  <rect x="289" y="269" width="30" height="30" rx="5" fill="#181c24" stroke="#ffffff" stroke-width="6" />
+  <rect x="359" y="159" width="30" height="30" rx="5" fill="#181c24" stroke="#ffffff" stroke-width="6" />
+
+  <!-- Bold PDF label -->
+  <text
+    x="256"
+    y="444"
+    text-anchor="middle"
+    font-family="Segoe UI, Arial, sans-serif"
+    font-weight="800"
+    font-size="88"
+    letter-spacing="6"
+    fill="#ffffff"
+  >PDF</text>
+</svg>

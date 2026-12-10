@@ -1,0 +1,432 @@
+import { invoke } from "@tauri-apps/api/core";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import type {
+  AnnotationInfo,
+  BookmarkNode,
+  CompressPreset,
+  CompressResult,
+  CreateAnnotationReq,
+  DefaultPdfAppStatus,
+  DocInfo,
+  FitMode,
+  FontFamilyInfo,
+  MergeInput,
+  NormRect,
+  OcrLangInfo,
+  OcrPagesReq,
+  OcrPagesResult,
+  OrganizeStep,
+  PageNumberConfig,
+  PageObjectInfo,
+  PageTextMap,
+  ParagraphInfo,
+  PdfMetadataInfo,
+  PdfMetadataUpdate,
+  PdfSignatureStatus,
+  PrintConfig,
+  PrinterInfo,
+  RecentFileEntry,
+  ReplaceParagraphReq,
+  SearchMatch,
+  ShapeTextSpec,
+  ShellPreviewStatus,
+  SignPdfReq,
+  SigningCertInfo,
+  UserPreferences,
+  WatermarkConfig,
+} from "../types";
+
+export const pdfApi = {
+  getStartupFiles: () => invoke<string[]>("get_startup_files"),
+  setWindowTheme: (theme: "light" | "dark") => invoke<void>("set_window_theme", { theme }),
+  getUserPreferences: () => invoke<UserPreferences | null>("get_user_preferences"),
+  setUserPreferences: (prefs: Partial<UserPreferences>) =>
+    invoke<UserPreferences>("set_user_preferences", {
+      theme: prefs.theme ?? null,
+      lang: prefs.lang ?? null,
+    }),
+  openPdf: (path: string, password?: string) =>
+    invoke<DocInfo>("open_pdf", { path, password: password ?? null }),
+  createBlankPdf: (widthPt = 595.28, heightPt = 841.89) =>
+    invoke<DocInfo>("create_blank_pdf", { widthPt, heightPt }),
+  closeDoc: (docId: string) => invoke<void>("close_doc", { docId }),
+  saveDoc: (docId: string, targetPath?: string) =>
+    invoke<DocInfo>("save_doc", { docId, targetPath: targetPath ?? null }),
+  getDocInfo: (docId: string) => invoke<DocInfo>("get_doc_info", { docId }),
+  undo: (docId: string) => invoke<DocInfo>("undo", { docId }),
+  redo: (docId: string) => invoke<DocInfo>("redo", { docId }),
+  listSystemFonts: () => invoke<FontFamilyInfo[]>("list_system_fonts"),
+
+  renderPageUrl: async (docId: string, pageIndex: number, scale: number): Promise<string> => {
+    const buf = await invoke<ArrayBuffer>("render_page", { docId, pageIndex, scale });
+    const blob = new Blob([buf], { type: "image/png" });
+    return URL.createObjectURL(blob);
+  },
+
+  renderPageTileUrl: async (
+    docId: string,
+    pageIndex: number,
+    virtualW: number,
+    virtualH: number,
+    tileX: number,
+    tileY: number,
+    tileW: number,
+    tileH: number
+  ): Promise<string> => {
+    const buf = await invoke<ArrayBuffer>("render_page_tile", {
+      docId,
+      pageIndex,
+      virtualW,
+      virtualH,
+      tileX,
+      tileY,
+      tileW,
+      tileH,
+    });
+    const blob = new Blob([buf], { type: "image/png" });
+    return URL.createObjectURL(blob);
+  },
+
+  renderThumbnailUrl: async (
+    docId: string,
+    pageIndex: number,
+    maxWidth = 480
+  ): Promise<string> => {
+    const buf = await invoke<ArrayBuffer>("render_thumbnail", { docId, pageIndex, maxWidth });
+    const blob = new Blob([buf], { type: "image/png" });
+    return URL.createObjectURL(blob);
+  },
+
+  extractPageText: (docId: string, pageIndex: number) =>
+    invoke<string>("extract_page_text", { docId, pageIndex }),
+  searchDoc: (docId: string, query: string) =>
+    invoke<SearchMatch[]>("search_doc", { docId, query }),
+  getBookmarks: (docId: string) => invoke<BookmarkNode[]>("get_bookmarks", { docId }),
+
+  listPageObjects: (docId: string, pageIndex: number) =>
+    invoke<PageObjectInfo[]>("list_page_objects", { docId, pageIndex }),
+
+  transformObject: (
+    docId: string,
+    pageIndex: number,
+    objIndex: number,
+    dxNorm: number,
+    dyNorm: number,
+    scaleX: number,
+    scaleY: number,
+    rotateDeg: number
+  ) =>
+    invoke<DocInfo>("transform_object", {
+      docId,
+      pageIndex,
+      objIndex,
+      dxNorm,
+      dyNorm,
+      scaleX,
+      scaleY,
+      rotateDeg,
+    }),
+
+  setObjectStyle: (
+    docId: string,
+    pageIndex: number,
+    objIndex: number,
+    fillRgba: [number, number, number, number] | null,
+    strokeRgba: [number, number, number, number] | null,
+    strokeWidth: number | null
+  ) =>
+    invoke<DocInfo>("set_object_style", {
+      docId,
+      pageIndex,
+      objIndex,
+      fillRgba,
+      strokeRgba,
+      strokeWidth,
+    }),
+
+  setShapeText: (
+    docId: string,
+    pageIndex: number,
+    objIndex: number,
+    spec: ShapeTextSpec
+  ) =>
+    invoke<DocInfo>("set_shape_text", {
+      docId,
+      pageIndex,
+      objIndex,
+      spec,
+    }),
+
+  deleteObject: (docId: string, pageIndex: number, objIndex: number) =>
+    invoke<DocInfo>("delete_object", { docId, pageIndex, objIndex }),
+
+  reorderObjectZ: (docId: string, pageIndex: number, objIndex: number, toFront: boolean) =>
+    invoke<DocInfo>("reorder_object_z", { docId, pageIndex, objIndex, toFront }),
+
+  insertImageObject: (docId: string, pageIndex: number, imgPath: string, normRect: NormRect) =>
+    invoke<DocInfo>("insert_image_object", { docId, pageIndex, imgPath, normRect }),
+
+  insertRectObject: (
+    docId: string,
+    pageIndex: number,
+    normRect: NormRect,
+    fillRgba: [number, number, number, number],
+    strokeRgba: [number, number, number, number],
+    strokeWidth: number
+  ) =>
+    invoke<DocInfo>("insert_rect_object", {
+      docId,
+      pageIndex,
+      normRect,
+      fillRgba,
+      strokeRgba,
+      strokeWidth,
+    }),
+
+  replaceTextObject: (
+    docId: string,
+    pageIndex: number,
+    objIndex: number,
+    newText: string,
+    fontFamily: string,
+    bold: boolean,
+    italic: boolean,
+    fontSize: number,
+    fillRgba: [number, number, number, number]
+  ) =>
+    invoke<DocInfo>("replace_text_object", {
+      docId,
+      pageIndex,
+      objIndex,
+      newText,
+      fontFamily,
+      bold,
+      italic,
+      fontSize,
+      fillRgba,
+    }),
+
+  addTextObject: (
+    docId: string,
+    pageIndex: number,
+    text: string,
+    normX: number,
+    normY: number,
+    fontFamily: string,
+    bold: boolean,
+    italic: boolean,
+    fontSize: number,
+    fillRgba: [number, number, number, number]
+  ) =>
+    invoke<DocInfo>("add_text_object", {
+      docId,
+      pageIndex,
+      text,
+      normX,
+      normY,
+      fontFamily,
+      bold,
+      italic,
+      fontSize,
+      fillRgba,
+    }),
+
+  cropPages: (docId: string, pages: number[], cropNorm: NormRect) =>
+    invoke<DocInfo>("crop_pages", { docId, pages, cropNorm }),
+  rotatePages: (docId: string, pages: number[], deltaSteps90: number) =>
+    invoke<DocInfo>("rotate_pages", { docId, pages, deltaSteps90 }),
+  splitPageGrid: (docId: string, pages: number[], cols: number, rows: number) =>
+    invoke<DocInfo>("split_page_grid", { docId, pages, cols, rows }),
+  resizePages: (
+    docId: string,
+    pages: number[],
+    targetWPt: number,
+    targetHPt: number,
+    fitMode: FitMode
+  ) => invoke<DocInfo>("resize_pages", { docId, pages, targetWPt, targetHPt, fitMode }),
+  organizePages: (docId: string, steps: OrganizeStep[]) =>
+    invoke<DocInfo>("organize_pages", { docId, steps }),
+  smartAutoRotate: (docId: string, apply: boolean) =>
+    invoke<[[number, number][], DocInfo | null]>("smart_auto_rotate", { docId, apply }),
+
+  splitPdfToFolder: (docId: string, ranges: number[][], outputDir: string, baseName: string) =>
+    invoke<string[]>("split_pdf_to_folder", { docId, ranges, outputDir, baseName }),
+  extractPagesToFile: (docId: string, pages: number[], outputPath: string) =>
+    invoke<string>("extract_pages_to_file", { docId, pages, outputPath }),
+  mergeFilesToPdf: (inputs: MergeInput[], flattenDpi: number | null, outputPath: string) =>
+    invoke<string>("merge_files_to_pdf", { inputs, flattenDpi, outputPath }),
+  buildNupToFile: (
+    docId: string,
+    cols: number,
+    rows: number,
+    sheetWPt: number,
+    sheetHPt: number,
+    marginPt: number,
+    gapPt: number,
+    drawBorder: boolean,
+    outputPath: string
+  ) =>
+    invoke<string>("build_nup_to_file", {
+      docId,
+      cols,
+      rows,
+      sheetWPt,
+      sheetHPt,
+      marginPt,
+      gapPt,
+      drawBorder,
+      outputPath,
+    }),
+  buildBookletToFile: (
+    docId: string,
+    sheetWPt: number,
+    sheetHPt: number,
+    gutterPt: number,
+    drawFoldLine: boolean,
+    rtl: boolean,
+    outputPath: string
+  ) =>
+    invoke<string>("build_booklet_to_file", {
+      docId,
+      sheetWPt,
+      sheetHPt,
+      gutterPt,
+      drawFoldLine,
+      rtl,
+      outputPath,
+    }),
+  applyPageNumbers: (docId: string, cfg: PageNumberConfig) =>
+    invoke<DocInfo>("apply_page_numbers", { docId, cfg }),
+  applyWatermark: (docId: string, cfg: WatermarkConfig) =>
+    invoke<DocInfo>("apply_watermark", { docId, cfg }),
+
+  // Text Selection, Print, Export, Security & Recent Files
+  getRecentFiles: () => invoke<RecentFileEntry[]>("get_recent_files"),
+  removeRecentFile: (path: string) => invoke<RecentFileEntry[]>("remove_recent_file", { path }),
+  clearRecentFiles: () => invoke<void>("clear_recent_files"),
+  getPageTextMap: (docId: string, pageIndex: number) =>
+    invoke<PageTextMap>("get_page_text_map", { docId, pageIndex }),
+  listPrinters: () => invoke<PrinterInfo[]>("list_printers"),
+  printDoc: (docId: string, cfg: PrintConfig) => invoke<void>("print_doc", { docId, cfg }),
+  exportPagesToImages: (
+    docId: string,
+    pages: number[],
+    outputDir: string,
+    format: "png" | "jpg",
+    dpi: number
+  ) => invoke<string[]>("export_pages_to_images", { docId, pages, outputDir, format, dpi }),
+  exportDocToText: (docId: string, pages: number[], outputPath: string) =>
+    invoke<string>("export_doc_to_text", { docId, pages, outputPath }),
+  getDocMetadata: (docId: string) => invoke<PdfMetadataInfo>("get_doc_metadata", { docId }),
+  setDocMetadata: (docId: string, update: PdfMetadataUpdate) =>
+    invoke<DocInfo>("set_doc_metadata", { docId, update }),
+  setDocPassword: (docId: string, newPassword: string | null) =>
+    invoke<DocInfo>("set_doc_password", { docId, newPassword }),
+
+  // Annotations, Flatten & Compression
+  listPageAnnotations: (docId: string, pageIndex: number) =>
+    invoke<AnnotationInfo[]>("list_page_annotations", { docId, pageIndex }),
+  addPageAnnotation: (docId: string, pageIndex: number, req: CreateAnnotationReq) =>
+    invoke<DocInfo>("add_page_annotation", { docId, pageIndex, req }),
+  deletePageAnnotation: (docId: string, pageIndex: number, annotIndex: number) =>
+    invoke<DocInfo>("delete_page_annotation", { docId, pageIndex, annotIndex }),
+  updatePageAnnotation: (
+    docId: string,
+    pageIndex: number,
+    annotIndex: number,
+    newRect: NormRect | null,
+    newColor: [number, number, number, number] | null,
+    newContents: string | null
+  ) =>
+    invoke<DocInfo>("update_page_annotation", {
+      docId,
+      pageIndex,
+      annotIndex,
+      newRect,
+      newColor,
+      newContents,
+    }),
+  flattenPageAnnotations: (docId: string, pages: number[]) =>
+    invoke<DocInfo>("flatten_page_annotations", { docId, pages }),
+  compressPdf: (docId: string, preset: CompressPreset) =>
+    invoke<CompressResult>("compress_pdf", { docId, preset }),
+
+  // Save Variants, Digital Signing & Permanent Redaction
+  saveDocVariant: (
+    docId: string,
+    outputPath: string,
+    flattenAll: boolean,
+    compressPreset: CompressPreset | null,
+    password: string | null
+  ) =>
+    invoke<DocInfo>("save_doc_variant", {
+      docId,
+      outputPath,
+      flattenAll,
+      compressPreset,
+      password,
+    }),
+  listSigningCerts: () => invoke<SigningCertInfo[]>("list_signing_certs"),
+  signPdf: (docId: string, req: SignPdfReq) => invoke<DocInfo>("sign_pdf", { docId, req }),
+  verifyPdfSignatures: (docId: string) =>
+    invoke<PdfSignatureStatus[]>("verify_pdf_signatures", { docId }),
+  restoreSignedRevision: (docId: string, signedRevisionEnd: number, outputPath: string) =>
+    invoke<void>("restore_signed_revision", { docId, signedRevisionEnd, outputPath }),
+  applyRedactions: (
+    docId: string,
+    pageIndex: number,
+    rects: NormRect[],
+    fillRgba: [number, number, number, number]
+  ) => invoke<DocInfo>("apply_redactions", { docId, pageIndex, rects, fillRgba }),
+
+  // OCR, Reflow Paragraph Editing & Explorer Shell Preview
+  listOcrLanguages: () => invoke<OcrLangInfo[]>("list_ocr_languages"),
+  ocrPages: (docId: string, req: OcrPagesReq) => invoke<OcrPagesResult>("ocr_pages", { docId, req }),
+  listPageParagraphs: (docId: string, pageIndex: number) =>
+    invoke<ParagraphInfo[]>("list_page_paragraphs", { docId, pageIndex }),
+  replaceParagraphText: (docId: string, req: ReplaceParagraphReq) =>
+    invoke<DocInfo>("replace_paragraph_text", { docId, req }),
+  getShellPreviewStatus: () => invoke<ShellPreviewStatus>("get_shell_preview_status"),
+  setShellPreviewRegistered: (enable: boolean) =>
+    invoke<ShellPreviewStatus>("set_shell_preview_registered", { enable }),
+  getDefaultPdfStatus: () => invoke<DefaultPdfAppStatus>("get_default_pdf_status"),
+  setDefaultPdfApp: (openSettingsIfNeeded = true) =>
+    invoke<DefaultPdfAppStatus>("set_default_pdf_app", {
+      openSettingsIfNeeded,
+    }),
+  forceExitApp: () => invoke<void>("force_exit_app"),
+
+  pickPdfFiles: (multiple = false) =>
+    open({
+      multiple,
+      filters: [{ name: "PDF Documents", extensions: ["pdf"] }],
+    }),
+  pickPdfOrImageFiles: () =>
+    open({
+      multiple: true,
+      filters: [{ name: "PDF & Images", extensions: ["pdf", "png", "jpg", "jpeg"] }],
+    }),
+  pickImageFile: () =>
+    open({
+      multiple: false,
+      filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg"] }],
+    }),
+  pickSavePdf: (defaultName = "output.pdf") =>
+    save({
+      defaultPath: defaultName,
+      filters: [{ name: "PDF Document", extensions: ["pdf"] }],
+    }),
+  pickSaveTxt: (defaultName = "output.txt") =>
+    save({
+      defaultPath: defaultName,
+      filters: [{ name: "Text File", extensions: ["txt"] }],
+    }),
+  pickFolder: () => open({ directory: true, multiple: false }),
+  pickPfxFile: async (): Promise<string | null> => {
+    const res = await open({
+      multiple: false,
+      filters: [{ name: "Certificate", extensions: ["pfx", "p12"] }],
+    });
+    return typeof res === "string" ? res : null;
+  },
+};

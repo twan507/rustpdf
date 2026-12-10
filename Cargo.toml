@@ -1,0 +1,7 @@
+[workspace]
+members = [
+  "crates/pdf-core",
+  "crates/shell-preview",
+  "src-tauri",
+]
+resolver = "2"

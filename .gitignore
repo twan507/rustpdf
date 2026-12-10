@@ -1,0 +1,17 @@
+# Build outputs
+target/
+node_modules/
+dist/
+
+# Downloaded & compiled runtime binaries (keep resources/bin/PDFIUM_LICENSE)
+resources/bin/*.dll
+resources/bin/*.tgz
+resources/bin/_extract_tmp/
+
+# Logs & local environment files
+*.log
+.env*
+
+# OS metadata
+.DS_Store
+Thumbs.db

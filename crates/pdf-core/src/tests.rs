@@ -1,0 +1,2319 @@
+use crate::coords::PageGeometry;
+use crate::pdfium_ffi::{with_pdfium, OwnedDoc};
+use crate::render::render_page_bgra;
+use crate::types::{
+    FitMode, MergeInput, NormRect, OrganizeStep, PageNumberConfig, WatermarkConfig,
+};
+use crate::DocumentManager;
+
+fn approx_eq(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.01
+}
+
+#[test]
+fn test_coords_rotations_and_nonzero_cropbox() {
+    for rot in 0..4 {
+        let g = PageGeometry {
+            media_box: [0.0, 0.0, 600.0, 800.0],
+            crop_box: [50.0, 100.0, 550.0, 700.0], // 500x600
+            rotation: rot,
+        };
+        let rect = NormRect {
+            x: 0.2,
+            y: 0.3,
+            w: 0.4,
+            h: 0.25,
+        };
+        let pdf_box = g.norm_ui_rect_to_pdf(rect);
+        let back = g.pdf_rect_to_norm_ui(pdf_box);
+        assert!(approx_eq(rect.x, back.x), "rot={} x mismatch", rot);
+        assert!(approx_eq(rect.y, back.y), "rot={} y mismatch", rot);
+        assert!(approx_eq(rect.w, back.w), "rot={} w mismatch", rot);
+        assert!(approx_eq(rect.h, back.h), "rot={} h mismatch", rot);
+    }
+}
+
+#[test]
+fn test_real_vietnamese_unicode_text_add_and_replace_no_whiteout() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("create blank");
+
+    let old_phrase = "OLD_TEXT_TO_DELETE_999";
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        old_phrase,
+        0.1,
+        0.15,
+        "Arial",
+        false,
+        false,
+        16.0,
+        [0, 0, 0, 255],
+    )
+    .expect("add text");
+
+    let txt1 = mgr.extract_page_text(&info.doc_id, 0).expect("extract 1");
+    assert!(txt1.contains(old_phrase));
+
+    let objs = mgr.list_page_objects(&info.doc_id, 0).expect("list objs");
+    let text_obj = objs.iter().find(|o| o.obj_type == "text").expect("text obj");
+
+    let vn_phrase = "Cộng hòa Xã hội Chủ nghĩa Việt Nam — Đặng Ắ Ằ Ố Ứ";
+    mgr.replace_text_object(
+        &info.doc_id,
+        0,
+        text_obj.index,
+        vn_phrase,
+        "Arial",
+        true,
+        false,
+        18.0,
+        [20, 40, 120, 255],
+    )
+    .expect("replace text");
+
+    let txt2 = mgr.extract_page_text(&info.doc_id, 0).expect("extract 2");
+    assert!(!txt2.contains(old_phrase), "Old text MUST be completely gone, not covered!");
+    assert!(txt2.contains("Cộng hòa Xã hội"), "Vietnamese text must round-trip: {}", txt2);
+
+    // Undo restores old text, Redo restores Vietnamese text
+    mgr.undo(&info.doc_id).expect("undo");
+    let txt_undo = mgr.extract_page_text(&info.doc_id, 0).expect("extract undo");
+    assert!(txt_undo.contains(old_phrase));
+
+    mgr.redo(&info.doc_id).expect("redo");
+    let txt_redo = mgr.extract_page_text(&info.doc_id, 0).expect("extract redo");
+    assert!(txt_redo.contains("Cộng hòa Xã hội"));
+}
+
+#[test]
+fn test_real_object_move_and_delete() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(600.0, 800.0).expect("blank");
+
+    mgr.insert_rect_object(
+        &info.doc_id,
+        0,
+        NormRect {
+            x: 0.1,
+            y: 0.1,
+            w: 0.2,
+            h: 0.15,
+        },
+        [220, 30, 30, 255],
+        [0, 0, 0, 255],
+        2.0,
+    )
+    .expect("insert rect");
+
+    let objs1 = mgr.list_page_objects(&info.doc_id, 0).expect("list 1");
+    assert_eq!(objs1.len(), 1);
+    let orig_x = objs1[0].norm_rect.x;
+
+    mgr.transform_object(&info.doc_id, 0, 0, 0.25, 0.2, 1.0, 1.0, 0.0)
+        .expect("move rect");
+    let objs2 = mgr.list_page_objects(&info.doc_id, 0).expect("list 2");
+    assert!(objs2[0].norm_rect.x > orig_x + 0.20);
+
+    mgr.delete_object(&info.doc_id, 0, 0).expect("delete rect");
+    let objs3 = mgr.list_page_objects(&info.doc_id, 0).expect("list 3");
+    assert_eq!(objs3.len(), 0);
+}
+
+#[test]
+fn test_crop_and_split_a3_to_2xa4_pixel_verification() {
+    let mgr = DocumentManager::new();
+    // A3 Landscape: 1190.55 x 841.89 pt
+    let info = mgr.create_blank_pdf(1190.55, 841.89).expect("blank A3");
+
+    // Paint left half RED, right half BLUE
+    mgr.insert_rect_object(
+        &info.doc_id,
+        0,
+        NormRect {
+            x: 0.0,
+            y: 0.0,
+            w: 0.5,
+            h: 1.0,
+        },
+        [240, 20, 20, 255],
+        [240, 20, 20, 0],
+        0.0,
+    )
+    .expect("left red");
+    mgr.insert_rect_object(
+        &info.doc_id,
+        0,
+        NormRect {
+            x: 0.5,
+            y: 0.0,
+            w: 0.5,
+            h: 1.0,
+        },
+        [20, 40, 240, 255],
+        [20, 40, 240, 0],
+        0.0,
+    )
+    .expect("right blue");
+
+    // Split 2x1 -> 2 A4 portrait pages
+    let split_info = mgr
+        .split_page_grid(&info.doc_id, &[0], 2, 1)
+        .expect("split A3");
+    assert_eq!(split_info.page_count, 2);
+    assert!((split_info.pages[0].width_pt - 595.275).abs() < 1.0);
+    assert!((split_info.pages[1].width_pt - 595.275).abs() < 1.0);
+
+    let bytes = mgr.get_raw_bytes(&info.doc_id).expect("bytes");
+    with_pdfium(|api| {
+        let doc = OwnedDoc::from_bytes(api, bytes, None)?;
+        let (w0, h0, b0) = render_page_bgra(api, &doc, 0, 0.25, 512)?;
+        let idx0 = (((h0 / 2) * w0 + (w0 / 2)) * 4) as usize;
+        // BGRA: B=b0[idx0], G=b0[idx0+1], R=b0[idx0+2]
+        assert!(b0[idx0 + 2] > 200 && b0[idx0] < 50, "Page 0 center must be RED");
+
+        let (w1, h1, b1) = render_page_bgra(api, &doc, 1, 0.25, 512)?;
+        let idx1 = (((h1 / 2) * w1 + (w1 / 2)) * 4) as usize;
+        assert!(b1[idx1] > 200 && b1[idx1 + 2] < 50, "Page 1 center must be BLUE");
+        Ok(())
+    })
+    .expect("pixel verify");
+
+    // Also verify CropBox reduces visible page dimensions
+    let cropped = mgr
+        .crop_pages(
+            &info.doc_id,
+            &[0],
+            NormRect {
+                x: 0.1,
+                y: 0.1,
+                w: 0.8,
+                h: 0.8,
+            },
+        )
+        .expect("crop");
+    assert!((cropped.pages[0].width_pt - 595.275 * 0.8).abs() < 2.0);
+}
+
+#[test]
+fn test_organize_imposition_nup_booklet_and_merge() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+
+    // Organize: duplicate to 5 pages + 1 blank A3 = 6 pages
+    let steps = vec![
+        OrganizeStep::ExistingPage {
+            page_index: 0,
+            rotate_delta: 0,
+        },
+        OrganizeStep::ExistingPage {
+            page_index: 0,
+            rotate_delta: 1,
+        },
+        OrganizeStep::ExistingPage {
+            page_index: 0,
+            rotate_delta: 0,
+        },
+        OrganizeStep::ExistingPage {
+            page_index: 0,
+            rotate_delta: 0,
+        },
+        OrganizeStep::ExistingPage {
+            page_index: 0,
+            rotate_delta: 0,
+        },
+        OrganizeStep::BlankPage {
+            width_pt: 841.89,
+            height_pt: 1190.55,
+        },
+    ];
+    let org_info = mgr.organize_pages(&info.doc_id, &steps).expect("organize");
+    assert_eq!(org_info.page_count, 6);
+
+    // Resize page 5 to A4
+    let res_info = mgr
+        .resize_pages(&info.doc_id, &[5], 595.28, 841.89, FitMode::Fit)
+        .expect("resize");
+    assert!((res_info.pages[5].width_pt - 595.28).abs() < 1.0);
+
+    // Page numbers & Watermark
+    mgr.apply_page_numbers(
+        &info.doc_id,
+        &PageNumberConfig {
+            pages: vec![0, 1, 2, 3, 4, 5],
+            position: "bottom-center".into(),
+            start_number: 1,
+            format: "Trang {n}/{total}".into(),
+            font_family: "Arial".into(),
+            font_size: 10.0,
+            color_rgba: [40, 40, 40, 255],
+            margin_pt: 20.0,
+        },
+    )
+    .expect("page numbers");
+    mgr.apply_watermark(
+        &info.doc_id,
+        &WatermarkConfig {
+            pages: vec![0, 1],
+            text: "BẢN NHÁP NỘI BỘ".into(),
+            font_family: "Arial".into(),
+            font_size: 40.0,
+            color_rgba: [200, 30, 30, 100],
+            angle_deg: 45.0,
+        },
+    )
+    .expect("watermark");
+
+    let tmp_dir = std::env::temp_dir().join(format!("rustpdf_test_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // N-Up 2x2 -> 6 pages becomes 2 sheets
+    let nup_path = tmp_dir.join("nup.pdf");
+    mgr.build_nup_to_file(
+        &info.doc_id,
+        2,
+        2,
+        595.28,
+        841.89,
+        18.0,
+        8.0,
+        true,
+        nup_path.to_str().unwrap(),
+    )
+    .expect("nup");
+    let nup_doc = mgr.open_pdf(nup_path.to_str().unwrap(), None).expect("open nup");
+    assert_eq!(nup_doc.page_count, 2);
+
+    // Booklet: 6 pages -> padded to 8 -> 4 sides (2 sheets front+back)
+    let bk_path = tmp_dir.join("booklet.pdf");
+    mgr.build_booklet_to_file(
+        &info.doc_id,
+        841.89,
+        595.28,
+        12.0,
+        true,
+        false,
+        bk_path.to_str().unwrap(),
+    )
+    .expect("booklet");
+    let bk_doc = mgr.open_pdf(bk_path.to_str().unwrap(), None).expect("open booklet");
+    assert_eq!(bk_doc.page_count, 4);
+
+    // Merge vector + flatten
+    let merged_path = tmp_dir.join("merged.pdf");
+    mgr.merge_files_to_pdf(
+        &[
+            MergeInput::Pdf {
+                path: nup_path.to_string_lossy().to_string(),
+            },
+            MergeInput::Pdf {
+                path: bk_path.to_string_lossy().to_string(),
+            },
+        ],
+        None,
+        merged_path.to_str().unwrap(),
+    )
+    .expect("merge");
+    let merged_doc = mgr
+        .open_pdf(merged_path.to_str().unwrap(), None)
+        .expect("open merged");
+    assert_eq!(merged_doc.page_count, 6);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_rotated_text_page_numbers_watermark_and_object_resize() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+
+    let steps = vec![
+        OrganizeStep::ExistingPage {
+            page_index: 0,
+            rotate_delta: 0,
+        },
+        OrganizeStep::ExistingPage {
+            page_index: 0,
+            rotate_delta: 1,
+        },
+        OrganizeStep::ExistingPage {
+            page_index: 0,
+            rotate_delta: 2,
+        },
+        OrganizeStep::ExistingPage {
+            page_index: 0,
+            rotate_delta: 3,
+        },
+    ];
+    let org = mgr.organize_pages(&info.doc_id, &steps).expect("4 rotated pages");
+    assert_eq!(org.page_count, 4);
+
+    for p_idx in 0..4 {
+        mgr.add_text_object(
+            &info.doc_id,
+            p_idx,
+            "Chữ đứng tiếng Việt 123",
+            0.15,
+            0.2,
+            "Arial",
+            false,
+            false,
+            14.0,
+            [10, 10, 10, 255],
+        )
+        .expect("add upright text on rotated page");
+
+        let extracted = mgr.extract_page_text(&info.doc_id, p_idx).expect("extract");
+        assert!(
+            extracted.contains("Chữ đứng tiếng Việt"),
+            "page {} missing text: {}",
+            p_idx,
+            extracted
+        );
+    }
+
+    let (recs, _) = mgr.smart_auto_rotate(&info.doc_id, false).expect("auto rotate check");
+    for &(p_idx, delta) in &recs {
+        assert_eq!(
+            delta, 0,
+            "upright text on rotated page {} should have delta 0, got {}",
+            p_idx, delta
+        );
+    }
+
+    // Intentionally rotate page 0 by 90° CW so its text becomes sideways, then verify smart_auto_rotate fixes it back
+    mgr.rotate_pages(&info.doc_id, &[0], 1).expect("rotate p0 sideways");
+    let (recs2, applied) = mgr.smart_auto_rotate(&info.doc_id, true).expect("smart auto rotate apply");
+    assert_eq!(recs2[0].1, 3, "sideways page 0 should recommend delta 3 (90 CCW)");
+    assert!(applied.is_some());
+    let (recs3, _) = mgr.smart_auto_rotate(&info.doc_id, false).expect("after fix");
+    assert_eq!(recs3[0].1, 0, "after smart auto rotate, delta should be 0");
+
+    mgr.apply_page_numbers(
+        &info.doc_id,
+        &PageNumberConfig {
+            pages: vec![0, 1, 2, 3],
+            position: "bottom-right".into(),
+            start_number: 1,
+            format: "Trang {n}/{total}".into(),
+            font_family: "Arial".into(),
+            font_size: 10.0,
+            color_rgba: [30, 30, 30, 255],
+            margin_pt: 20.0,
+        },
+    )
+    .expect("page numbers on rotated pages");
+
+    mgr.apply_watermark(
+        &info.doc_id,
+        &WatermarkConfig {
+            pages: vec![1],
+            text: "XOAY 90".into(),
+            font_family: "Arial".into(),
+            font_size: 32.0,
+            color_rgba: [217, 74, 39, 100],
+            angle_deg: 30.0,
+        },
+    )
+    .expect("watermark on rotated page");
+
+    let objs_before = mgr.list_page_objects(&info.doc_id, 1).expect("list page 1");
+    let rect_info = mgr
+        .insert_rect_object(
+            &info.doc_id,
+            1,
+            NormRect {
+                x: 0.2,
+                y: 0.2,
+                w: 0.2,
+                h: 0.1,
+            },
+            [200, 50, 50, 128],
+            [0, 0, 0, 255],
+            1.0,
+        )
+        .expect("insert rect on rotated page");
+    assert_eq!(rect_info.page_count, 4);
+    let rect_idx = objs_before.len();
+    let objs_mid = mgr.list_page_objects(&info.doc_id, 1).expect("list mid");
+    let w_before = objs_mid[rect_idx].norm_rect.w;
+    let h_before = objs_mid[rect_idx].norm_rect.h;
+
+    mgr.transform_object(&info.doc_id, 1, rect_idx, 0.0, 0.0, 2.0, 1.0, 0.0)
+        .expect("scale x2 on rotated page");
+    let objs_after = mgr.list_page_objects(&info.doc_id, 1).expect("list after");
+    assert!(
+        (objs_after[rect_idx].norm_rect.w - w_before * 2.0).abs() < 0.03,
+        "expected width ~{}, got {}",
+        w_before * 2.0,
+        objs_after[rect_idx].norm_rect.w
+    );
+    assert!(
+        (objs_after[rect_idx].norm_rect.h - h_before).abs() < 0.03,
+        "expected height ~{}, got {}",
+        h_before,
+        objs_after[rect_idx].norm_rect.h
+    );
+}
+
+#[test]
+fn test_replace_text_multiline_empty_and_scaled_font_size() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "Chữ ban đầu",
+        0.1,
+        0.15,
+        "Arial",
+        false,
+        false,
+        12.0,
+        [0, 0, 0, 255],
+    )
+    .expect("add initial");
+
+    mgr.replace_text_object(
+        &info.doc_id,
+        0,
+        0,
+        "Dòng một\nDòng hai",
+        "Arial",
+        false,
+        false,
+        14.0,
+        [10, 20, 30, 255],
+    )
+    .expect("replace multiline");
+
+    let objs = mgr.list_page_objects(&info.doc_id, 0).expect("list objs");
+    let text_objs: Vec<_> = objs.iter().filter(|o| o.obj_type == "text").collect();
+    assert_eq!(text_objs.len(), 2, "expected 2 text objects for 2 lines");
+
+    let txt = mgr.extract_page_text(&info.doc_id, 0).expect("extract");
+    assert!(!txt.contains("Chữ ban đầu"));
+    assert!(txt.contains("Dòng một"));
+    assert!(txt.contains("Dòng hai"));
+
+    mgr.transform_object(&info.doc_id, 0, text_objs[0].index, 0.0, 0.0, 2.0, 2.0, 0.0)
+        .expect("scale text 2x");
+    let objs_scaled = mgr.list_page_objects(&info.doc_id, 0).expect("list scaled");
+    let scaled_size = objs_scaled[text_objs[0].index].font_size.unwrap_or(0.0);
+    assert!(
+        (scaled_size - 28.0).abs() < 1.0,
+        "expected effective scaled font_size ~28.0, got {}",
+        scaled_size
+    );
+
+    mgr.replace_text_object(
+        &info.doc_id,
+        0,
+        text_objs[0].index,
+        "",
+        "Arial",
+        false,
+        false,
+        14.0,
+        [0, 0, 0, 255],
+    )
+    .expect("replace with empty deletes object");
+    let objs_after_del = mgr.list_page_objects(&info.doc_id, 0).expect("list after del");
+    assert_eq!(objs_after_del.len(), 1);
+}
+
+#[test]
+fn test_generate_smoke_sample_if_requested() {
+    let Ok(out_path) = std::env::var("RUSTPDF_SMOKE_SAMPLE_PATH") else {
+        return;
+    };
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+    let steps = vec![
+        OrganizeStep::ExistingPage {
+            page_index: 0,
+            rotate_delta: 0,
+        },
+        OrganizeStep::BlankPage {
+            width_pt: 1190.55,
+            height_pt: 841.89,
+        },
+        OrganizeStep::ExistingPage {
+            page_index: 0,
+            rotate_delta: 1,
+        },
+    ];
+    mgr.organize_pages(&info.doc_id, &steps).expect("3 pages");
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "RustPDF Smoke Sample — Tiếng Việt Unicode",
+        0.1,
+        0.12,
+        "Arial",
+        true,
+        false,
+        18.0,
+        [27, 31, 39, 255],
+    )
+    .expect("p0 text");
+    mgr.insert_rect_object(
+        &info.doc_id,
+        0,
+        NormRect {
+            x: 0.1,
+            y: 0.25,
+            w: 0.35,
+            h: 0.15,
+        },
+        [217, 74, 39, 60],
+        [217, 74, 39, 255],
+        2.0,
+    )
+    .expect("p0 rect");
+    mgr.add_text_object(
+        &info.doc_id,
+        1,
+        "A3 Trái",
+        0.1,
+        0.2,
+        "Arial",
+        false,
+        false,
+        20.0,
+        [0, 0, 0, 255],
+    )
+    .expect("p1 left");
+    mgr.add_text_object(
+        &info.doc_id,
+        1,
+        "A3 Phải",
+        0.6,
+        0.2,
+        "Arial",
+        false,
+        false,
+        20.0,
+        [0, 0, 0, 255],
+    )
+    .expect("p1 right");
+    mgr.add_text_object(
+        &info.doc_id,
+        2,
+        "Trang xoay 90° — Chữ đứng",
+        0.15,
+        0.2,
+        "Arial",
+        false,
+        false,
+        16.0,
+        [20, 60, 140, 255],
+    )
+    .expect("p2 rotated text");
+
+    mgr.save_doc(&info.doc_id, Some(&out_path))
+        .expect("save smoke sample");
+}
+
+#[test]
+fn test_render_sharp_png_and_thumbnail_png() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "Kiểm tra độ nét PNG",
+        0.1,
+        0.15,
+        "Arial",
+        false,
+        false,
+        14.0,
+        [0, 0, 0, 255],
+    )
+    .expect("add text");
+    let page_png = mgr.render_page_png(&info.doc_id, 0, 2.0).expect("page png");
+    assert!(page_png.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+    let thumb_png = mgr.render_thumbnail_png(&info.doc_id, 0, 480).expect("thumb png");
+    assert!(thumb_png.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+}
+
+#[test]
+fn test_cached_doc_lifecycle_and_invalidation() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+    let steps: Vec<OrganizeStep> = (0..10)
+        .map(|_| OrganizeStep::ExistingPage {
+            page_index: 0,
+            rotate_delta: 0,
+        })
+        .collect();
+    let org = mgr.organize_pages(&info.doc_id, &steps).expect("10 pages");
+    assert_eq!(org.page_count, 10);
+
+    // Repeated reads hit OwnedDoc LRU cache
+    for p in 0..5 {
+        let png = mgr.render_thumbnail_png(&info.doc_id, p, 240).expect("thumb");
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+        let _ = mgr.list_page_objects(&info.doc_id, p).expect("objs");
+    }
+
+    // Mutate page 0 -> must invalidate cache
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "CACHE_INVALIDATED_OK",
+        0.1,
+        0.1,
+        "Arial",
+        false,
+        false,
+        14.0,
+        [0, 0, 0, 255],
+    )
+    .expect("add text");
+    let txt = mgr.extract_page_text(&info.doc_id, 0).expect("extract");
+    assert!(txt.contains("CACHE_INVALIDATED_OK"));
+
+    // Undo -> must invalidate cache and restore empty text
+    mgr.undo(&info.doc_id).expect("undo");
+    let txt_after_undo = mgr.extract_page_text(&info.doc_id, 0).expect("extract undo");
+    assert!(!txt_after_undo.contains("CACHE_INVALIDATED_OK"));
+
+    mgr.close_doc(&info.doc_id);
+}
+
+#[test]
+fn test_object_4corner_resize_style_drawmode_and_zorder_pixels() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(400.0, 400.0).expect("blank");
+
+    // 1. Insert stroke-only rect (fill alpha = 0)
+    mgr.insert_rect_object(
+        &info.doc_id,
+        0,
+        NormRect {
+            x: 0.25,
+            y: 0.25,
+            w: 0.5,
+            h: 0.5,
+        },
+        [0, 0, 0, 0],
+        [0, 0, 0, 255],
+        2.0,
+    )
+    .expect("insert stroke rect");
+
+    // 2. Enable solid GREEN fill via set_object_style (FPDFPath_SetDrawMode)
+    mgr.set_object_style(&info.doc_id, 0, 0, Some([20, 210, 40, 255]), None, None)
+        .expect("set green fill");
+
+    let b1 = mgr.get_raw_bytes(&info.doc_id).expect("bytes 1");
+    with_pdfium(|api| {
+        let doc = OwnedDoc::from_bytes(api, b1, None)?;
+        let (w, h, bgra) = render_page_bgra(api, &doc, 0, 0.5, 512)?;
+        let idx = (((h / 2) * w + (w / 2)) * 4) as usize;
+        assert!(
+            bgra[idx + 1] > 180 && bgra[idx + 2] < 60 && bgra[idx] < 60,
+            "Center must be GREEN after enabling fill"
+        );
+        Ok(())
+    })
+    .expect("verify green fill");
+
+    // 3. Insert BLUE rect on top -> center becomes BLUE -> send back -> center becomes GREEN
+    mgr.insert_rect_object(
+        &info.doc_id,
+        0,
+        NormRect {
+            x: 0.25,
+            y: 0.25,
+            w: 0.5,
+            h: 0.5,
+        },
+        [20, 40, 230, 255],
+        [0, 0, 0, 0],
+        0.0,
+    )
+    .expect("insert blue rect");
+
+    let b2 = mgr.get_raw_bytes(&info.doc_id).expect("bytes 2");
+    with_pdfium(|api| {
+        let doc = OwnedDoc::from_bytes(api, b2, None)?;
+        let (w, h, bgra) = render_page_bgra(api, &doc, 0, 0.5, 512)?;
+        let idx = (((h / 2) * w + (w / 2)) * 4) as usize;
+        assert!(bgra[idx] > 180 && bgra[idx + 1] < 80, "Center must be BLUE");
+        Ok(())
+    })
+    .expect("verify blue on top");
+
+    mgr.delete_object(&info.doc_id, 0, 1)
+        .expect("delete blue rect");
+    let b3 = mgr.get_raw_bytes(&info.doc_id).expect("bytes 3");
+    with_pdfium(|api| {
+        let doc = OwnedDoc::from_bytes(api, b3, None)?;
+        let (w, h, bgra) = render_page_bgra(api, &doc, 0, 0.5, 512)?;
+        let idx = (((h / 2) * w + (w / 2)) * 4) as usize;
+        assert!(
+            bgra[idx + 1] > 180 && bgra[idx] < 60,
+            "Center must be GREEN again after deleting blue rect, got BGRA=({},{},{},{})",
+            bgra[idx],
+            bgra[idx + 1],
+            bgra[idx + 2],
+            bgra[idx + 3]
+        );
+        Ok(())
+    })
+    .expect("verify green on top");
+
+    // 4. NW corner resize: expand by 1.5x while keeping bottom-right pinned
+    let objs_before = mgr.list_page_objects(&info.doc_id, 0).expect("objs before");
+    let r0 = objs_before[0].norm_rect;
+    let orig_right = r0.x + r0.w;
+    let orig_bottom = r0.y + r0.h;
+    let sx = 1.5f32;
+    let sy = 1.5f32;
+    let dx_center = -(r0.w * (sx - 1.0)) * 0.5;
+    let dy_center = -(r0.h * (sy - 1.0)) * 0.5;
+    mgr.transform_object(&info.doc_id, 0, 0, dx_center, dy_center, sx, sy, 0.0)
+        .expect("nw resize");
+    let objs_after = mgr.list_page_objects(&info.doc_id, 0).expect("objs after");
+    let r1 = objs_after[0].norm_rect;
+    assert!(
+        ((r1.x + r1.w) - orig_right).abs() < 0.02,
+        "NW resize should keep right edge pinned: {} vs {}",
+        r1.x + r1.w,
+        orig_right
+    );
+    assert!(
+        ((r1.y + r1.h) - orig_bottom).abs() < 0.02,
+        "NW resize should keep bottom edge pinned: {} vs {}",
+        r1.y + r1.h,
+        orig_bottom
+    );
+    assert!(r1.x < r0.x - 0.1 && r1.y < r0.y - 0.1);
+}
+
+#[test]
+fn test_get_page_text_map_extracts_chars_and_bounds() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "Bản vẽ Tiếng Việt",
+        0.15,
+        0.2,
+        "Arial",
+        false,
+        false,
+        16.0,
+        [0, 0, 0, 255],
+    )
+    .expect("add text");
+    let map = mgr.get_page_text_map(&info.doc_id, 0).expect("text map");
+    assert!(map.text.contains("Bản vẽ"));
+    assert_eq!(map.text.chars().count(), map.rects.len());
+    assert!(map.rects.iter().any(|r| r[2] > 0.001 && r[3] > 0.001));
+}
+
+#[test]
+fn test_export_images_and_text_files() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(400.0, 400.0).expect("blank");
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "ExportCheck123",
+        0.1,
+        0.2,
+        "Arial",
+        false,
+        false,
+        16.0,
+        [10, 20, 30, 255],
+    )
+    .expect("text");
+
+    let dir = std::env::temp_dir().join(format!("rustpdf_exp_{}", uuid::Uuid::new_v4()));
+    let pngs = mgr
+        .export_pages_to_images(&info.doc_id, &[0], &dir.to_string_lossy(), "png", 150)
+        .expect("export png");
+    assert_eq!(pngs.len(), 1);
+    assert!(std::fs::metadata(&pngs[0]).unwrap().len() > 200);
+
+    let jpgs = mgr
+        .export_pages_to_images(&info.doc_id, &[0], &dir.to_string_lossy(), "jpg", 150)
+        .expect("export jpg");
+    assert_eq!(jpgs.len(), 1);
+    assert!(std::fs::metadata(&jpgs[0]).unwrap().len() > 200);
+
+    let txt_path = dir.join("out.txt");
+    mgr.export_doc_to_text(&info.doc_id, &[0], &txt_path.to_string_lossy())
+        .expect("export txt");
+    let txt = std::fs::read_to_string(&txt_path).expect("read txt");
+    assert!(txt.contains("ExportCheck123"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_metadata_and_password_encrypt_decrypt_roundtrip() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+
+    mgr.set_doc_metadata(
+        &info.doc_id,
+        &crate::types::PdfMetadataUpdate {
+            title: "Hồ sơ thiết kế".to_string(),
+            author: "Ban QLDA".to_string(),
+            subject: "Bản vẽ".to_string(),
+            keywords: "CAD, PDF".to_string(),
+        },
+    )
+    .expect("set meta");
+
+    let meta = mgr.get_doc_metadata(&info.doc_id).expect("get meta");
+    assert_eq!(meta.title, "Hồ sơ thiết kế");
+    assert_eq!(meta.author, "Ban QLDA");
+    assert!(!meta.is_encrypted);
+
+    // Encrypt with password
+    mgr.set_doc_password(&info.doc_id, Some("MatKhau123".to_string()))
+        .expect("encrypt");
+    let meta_enc = mgr.get_doc_metadata(&info.doc_id).expect("meta enc");
+    assert!(meta_enc.is_encrypted);
+
+    let dir = std::env::temp_dir().join(format!("rustpdf_sec_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let enc_path = dir.join("locked.pdf");
+    mgr.save_doc(&info.doc_id, Some(&enc_path.to_string_lossy()))
+        .expect("save locked");
+
+    // Opening without password fails with LoadFailed(4)
+    let err_no_pw = mgr.open_pdf(&enc_path.to_string_lossy(), None).unwrap_err();
+    assert!(matches!(err_no_pw, crate::types::PdfError::LoadFailed(4)));
+
+    // Opening with password succeeds and preserves metadata
+    let reopened = mgr
+        .open_pdf(&enc_path.to_string_lossy(), Some("MatKhau123".to_string()))
+        .expect("reopen locked");
+    let meta2 = mgr.get_doc_metadata(&reopened.doc_id).expect("meta2");
+    assert_eq!(meta2.title, "Hồ sơ thiết kế");
+    assert!(meta2.is_encrypted);
+
+    // Remove password
+    mgr.set_doc_password(&reopened.doc_id, None)
+        .expect("remove pw");
+    let unlocked_path = dir.join("unlocked.pdf");
+    mgr.save_doc(&reopened.doc_id, Some(&unlocked_path.to_string_lossy()))
+        .expect("save unlocked");
+    let reopened_free = mgr
+        .open_pdf(&unlocked_path.to_string_lossy(), None)
+        .expect("open unlocked");
+    assert!(!mgr.get_doc_metadata(&reopened_free.doc_id).unwrap().is_encrypted);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_annotations_all_6_types_delete_and_flatten() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(400.0, 400.0).expect("blank");
+
+    // 1. Highlight
+    mgr.add_page_annotation(
+        &info.doc_id,
+        0,
+        &crate::types::CreateAnnotationReq::Highlight {
+            rects: vec![NormRect {
+                x: 0.1,
+                y: 0.1,
+                w: 0.3,
+                h: 0.08,
+            }],
+            color_rgba: [255, 230, 0, 140],
+        },
+    )
+    .expect("highlight");
+
+    // 2. Underline
+    mgr.add_page_annotation(
+        &info.doc_id,
+        0,
+        &crate::types::CreateAnnotationReq::Underline {
+            rects: vec![NormRect {
+                x: 0.1,
+                y: 0.25,
+                w: 0.3,
+                h: 0.06,
+            }],
+            color_rgba: [0, 180, 60, 255],
+        },
+    )
+    .expect("underline");
+
+    // 3. Sticky Note
+    mgr.add_page_annotation(
+        &info.doc_id,
+        0,
+        &crate::types::CreateAnnotationReq::Note {
+            x: 0.2,
+            y: 0.45,
+            contents: "Kiểm tra lại kích thước".to_string(),
+            color_rgba: [255, 200, 0, 255],
+        },
+    )
+    .expect("note");
+
+    // 4. Arrow
+    mgr.add_page_annotation(
+        &info.doc_id,
+        0,
+        &crate::types::CreateAnnotationReq::Arrow {
+            start: [0.55, 0.2],
+            end: [0.85, 0.2],
+            color_rgba: [220, 30, 30, 255],
+            stroke_width: 4.0,
+            label: Some("3.50 m".to_string()),
+        },
+    )
+    .expect("arrow");
+
+    // 5. Ink signature
+    mgr.add_page_annotation(
+        &info.doc_id,
+        0,
+        &crate::types::CreateAnnotationReq::Ink {
+            strokes: vec![vec![[0.15, 0.7], [0.45, 0.78], [0.7, 0.68]]],
+            color_rgba: [20, 70, 210, 255],
+            stroke_width: 3.0,
+        },
+    )
+    .expect("ink");
+
+    // 6. Stamp with white background removal
+    let mut img = image::RgbaImage::from_pixel(24, 24, image::Rgba([255, 255, 255, 255]));
+    for y in 6..18 {
+        for x in 6..18 {
+            img.put_pixel(x, y, image::Rgba([210, 25, 25, 255]));
+        }
+    }
+    let mut png_bytes = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .unwrap();
+    mgr.add_page_annotation(
+        &info.doc_id,
+        0,
+        &crate::types::CreateAnnotationReq::Stamp {
+            image_path: None,
+            png_bytes: Some(png_bytes),
+            rect: NormRect {
+                x: 0.55,
+                y: 0.55,
+                w: 0.25,
+                h: 0.25,
+            },
+            remove_white_bg: true,
+            white_threshold: 235,
+        },
+    )
+    .expect("stamp");
+
+    let list = mgr.list_page_annotations(&info.doc_id, 0).expect("list annots");
+    assert_eq!(list.len(), 6);
+    assert_eq!(list[2].contents.as_deref(), Some("Kiểm tra lại kích thước"));
+
+    // Delete first annotation
+    mgr.delete_page_annotation(&info.doc_id, 0, 0).expect("del annot");
+    assert_eq!(mgr.list_page_annotations(&info.doc_id, 0).unwrap().len(), 5);
+
+    // Flatten remaining annotations into page content
+    mgr.flatten_page_annotations(&info.doc_id, &[0]).expect("flatten");
+    assert_eq!(mgr.list_page_annotations(&info.doc_id, 0).unwrap().len(), 0);
+}
+
+#[test]
+fn test_compress_pdf_reduces_high_res_image_pdf_size() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+
+    // Create a large 1200x1200 noisy image so Strong compression downsamples it sharply
+    let mut img = image::RgbImage::new(1200, 1200);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        let v = (((x * 37) ^ (y * 19)) & 0xFF) as u8;
+        *px = image::Rgb([v, (v.wrapping_mul(3)), (255 - v)]);
+    }
+    let dir = std::env::temp_dir().join(format!("rustpdf_cmp_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_path = dir.join("big.png");
+    img.save(&img_path).unwrap();
+
+    mgr.insert_image_object(
+        &info.doc_id,
+        0,
+        &img_path.to_string_lossy(),
+        NormRect {
+            x: 0.1,
+            y: 0.1,
+            w: 0.4,
+            h: 0.4,
+        },
+    )
+    .expect("insert big img");
+
+    let res = mgr
+        .compress_pdf(&info.doc_id, crate::types::CompressPreset::Strong)
+        .expect("compress");
+    assert!(
+        res.compressed_bytes * 2 < res.original_bytes,
+        "Expected >50% compression, orig={} compressed={}",
+        res.original_bytes,
+        res.compressed_bytes
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_list_printers_enumerates_without_panic() {
+    let mgr = DocumentManager::new();
+    let printers = mgr.list_printers().expect("list_printers");
+    let _ = printers.len();
+}
+
+#[test]
+fn test_ocr_invisible_and_occluded_text_excluded_from_editable_objects() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+
+    // 1. Add text that will be occluded behind a full-page scanned image (idx 0)
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "Hidden Behind Scan",
+        0.2,
+        0.3,
+        "Arial",
+        false,
+        false,
+        14.0,
+        [0, 0, 0, 255],
+    )
+    .expect("occluded text");
+
+    // 2. Insert full-page scanned image on top of idx 0 (idx 1)
+    let dir = std::env::temp_dir().join(format!("rustpdf_ocr_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_path = dir.join("scan.png");
+    let img = image::RgbaImage::from_pixel(64, 64, image::Rgba([245, 245, 245, 255]));
+    img.save(&img_path).unwrap();
+    mgr.insert_image_object(
+        &info.doc_id,
+        0,
+        &img_path.to_string_lossy(),
+        NormRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        },
+    )
+    .expect("insert scan image");
+
+    // 3. Add transparent OCR text on top of the scan (alpha = 0, idx 2)
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "Transparent OCR",
+        0.2,
+        0.4,
+        "Arial",
+        false,
+        false,
+        14.0,
+        [0, 0, 0, 0],
+    )
+    .expect("transparent text");
+
+    // 4. Add visible foreground text (idx 3) and then mark another text as invisible 3 Tr (idx 4)
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "Visible Editable Text",
+        0.2,
+        0.55,
+        "Arial",
+        false,
+        false,
+        14.0,
+        [20, 20, 20, 255],
+    )
+    .expect("visible text");
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "Invisible 3Tr OCR",
+        0.2,
+        0.7,
+        "Arial",
+        false,
+        false,
+        14.0,
+        [0, 0, 0, 255],
+    )
+    .expect("invisible 3Tr text");
+
+    // Set render mode = 3 (INVISIBLE) on the last text object via PDFium FFI and reopen in DocumentManager
+    let raw = mgr.get_raw_bytes(&info.doc_id).expect("raw bytes");
+    let modified = with_pdfium(|api| {
+        let doc = OwnedDoc::from_bytes(api, raw, None)?;
+        let page = crate::pdfium_ffi::OwnedPage::load(api, doc.doc, 0)?;
+        let cnt = unsafe { (api.fpdf_page_count_objects)(page.page) };
+        let last_obj = unsafe { (api.fpdf_page_get_object)(page.page, cnt - 1) };
+        unsafe {
+            (api.fpdf_text_obj_set_text_render_mode)(
+                last_obj,
+                crate::pdfium_ffi::FPDF_TEXTRENDERMODE_INVISIBLE,
+            );
+            (api.fpdf_page_generate_content)(page.page);
+        }
+        drop(page);
+        doc.save_to_bytes()
+    })
+    .expect("mark 3 Tr");
+
+    let doc2 = mgr.open_bytes("ocr_test.pdf", modified).expect("reopen ocr_test");
+    let objs = mgr.list_page_objects(&doc2.doc_id, 0).expect("list objs");
+    let text_objs: Vec<_> = objs.iter().filter(|o| o.obj_type == "text").collect();
+    let img_objs: Vec<_> = objs.iter().filter(|o| o.obj_type == "image").collect();
+    assert_eq!(img_objs.len(), 1, "Scanned image must still be listed for Edit Objects");
+    assert_eq!(
+        text_objs.len(),
+        1,
+        "Only visible foreground text should be editable, got: {:?}",
+        text_objs.iter().map(|t| &t.text).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        text_objs[0].text.as_deref().map(|s| s.replace('\u{a0}', " ")),
+        Some("Visible Editable Text".to_string())
+    );
+
+    // Reading/copying text must still see the OCR text
+    let extracted = mgr.extract_page_text(&doc2.doc_id, 0).expect("extract");
+    assert!(extracted.contains("Invisible 3Tr OCR"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_render_page_tile_subregion_pixels() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(200.0, 200.0).expect("blank");
+    // Place bright red rect in bottom-right UI region x=0.75..0.95, y=0.75..0.95
+    mgr.insert_rect_object(
+        &info.doc_id,
+        0,
+        NormRect {
+            x: 0.75,
+            y: 0.75,
+            w: 0.20,
+            h: 0.20,
+        },
+        [255, 0, 0, 255],
+        [255, 0, 0, 255],
+        0.0,
+    )
+    .expect("rect");
+
+    // Virtual full page = 2000x2000; render bottom-right 600x600 tile [1400..2000, 1400..2000]
+    let png = mgr
+        .render_page_tile_png(&info.doc_id, 0, 2000, 2000, 1400, 1400, 600, 600)
+        .expect("tile png");
+    let img = image::load_from_memory(&png).expect("decode tile").to_rgb8();
+    assert_eq!(img.width(), 600);
+    assert_eq!(img.height(), 600);
+    // Local (200, 200) -> virtual (1600, 1600) -> norm (0.80, 0.80) -> RED
+    let p_in = img.get_pixel(200, 200);
+    assert!(p_in[0] > 200 && p_in[1] < 40 && p_in[2] < 40, "Expected RED inside rect, got {:?}", p_in);
+    // Local (30, 30) -> virtual (1430, 1430) -> norm (0.715, 0.715) -> WHITE
+    let p_out = img.get_pixel(30, 30);
+    assert!(p_out[0] > 240 && p_out[1] > 240 && p_out[2] > 240, "Expected WHITE outside rect, got {:?}", p_out);
+}
+
+#[test]
+fn test_update_page_annotation_move_resize_recolor_and_contents() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(400.0, 400.0).expect("blank");
+
+    // 1. Add a sticky note and update its contents, color, and rect
+    mgr.add_page_annotation(
+        &info.doc_id,
+        0,
+        &crate::types::CreateAnnotationReq::Note {
+            x: 0.2,
+            y: 0.2,
+            contents: "Old Note".to_string(),
+            color_rgba: [255, 200, 0, 255],
+        },
+    )
+    .expect("add note");
+
+    mgr.update_page_annotation(
+        &info.doc_id,
+        0,
+        0,
+        Some(NormRect {
+            x: 0.5,
+            y: 0.5,
+            w: 0.1,
+            h: 0.1,
+        }),
+        Some([30, 140, 240, 255]),
+        Some("Updated Vietnamese Ghi chú".to_string()),
+    )
+    .expect("update note");
+
+    let annots = mgr.list_page_annotations(&info.doc_id, 0).expect("list");
+    assert_eq!(annots.len(), 1);
+    assert_eq!(annots[0].contents.as_deref(), Some("Updated Vietnamese Ghi chú"));
+    assert_eq!(annots[0].color_rgba[0], 30);
+    assert!((annots[0].norm_rect.x - 0.5).abs() < 0.03);
+
+    // Undo restores old note contents
+    mgr.undo(&info.doc_id).expect("undo");
+    let annots_undo = mgr.list_page_annotations(&info.doc_id, 0).expect("list undo");
+    assert_eq!(annots_undo[0].contents.as_deref(), Some("Old Note"));
+
+    // 2. Add a Stamp (red square) in top-left, then move & resize it to bottom-right
+    let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([230, 20, 20, 255]));
+    let mut png_bytes = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .unwrap();
+    mgr.add_page_annotation(
+        &info.doc_id,
+        0,
+        &crate::types::CreateAnnotationReq::Stamp {
+            image_path: None,
+            png_bytes: Some(png_bytes),
+            rect: NormRect {
+                x: 0.05,
+                y: 0.05,
+                w: 0.2,
+                h: 0.2,
+            },
+            remove_white_bg: false,
+            white_threshold: 240,
+        },
+    )
+    .expect("add stamp");
+
+    mgr.update_page_annotation(
+        &info.doc_id,
+        0,
+        1,
+        Some(NormRect {
+            x: 0.65,
+            y: 0.65,
+            w: 0.25,
+            h: 0.25,
+        }),
+        None,
+        None,
+    )
+    .expect("move stamp");
+
+    let bytes = mgr.get_raw_bytes(&info.doc_id).expect("bytes");
+    with_pdfium(|api| {
+        let doc = OwnedDoc::from_bytes(api, bytes, None)?;
+        let (w, h, bgra) = render_page_bgra(api, &doc, 0, 0.5, 512)?;
+        // Old position (0.15, 0.15) should now be WHITE
+        let ox = ((w as f32) * 0.15) as u32;
+        let oy = ((h as f32) * 0.15) as u32;
+        let oidx = ((oy * w + ox) * 4) as usize;
+        assert!(
+            bgra[oidx + 2] > 240 && bgra[oidx + 1] > 240 && bgra[oidx] > 240,
+            "Old stamp area should be WHITE"
+        );
+        // New position (0.77, 0.77) should now be RED
+        let nx = ((w as f32) * 0.77) as u32;
+        let ny = ((h as f32) * 0.77) as u32;
+        let nidx = ((ny * w + nx) * 4) as usize;
+        assert!(
+            bgra[nidx + 2] > 180 && bgra[nidx] < 60,
+            "New stamp area should be RED, got BGRA=({},{},{},{})",
+            bgra[nidx],
+            bgra[nidx + 1],
+            bgra[nidx + 2],
+            bgra[nidx + 3]
+        );
+        Ok(())
+    })
+    .expect("verify moved stamp pixels");
+}
+
+#[test]
+fn test_digital_sign_self_signed_verify_and_tamper_detection() {
+    let mgr = DocumentManager::new();
+    let _certs = mgr.list_signing_certs().expect("list_signing_certs");
+
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "Contract Document Ready For Digital Signature",
+        0.1,
+        0.15,
+        "Arial",
+        false,
+        false,
+        14.0,
+        [0, 0, 0, 255],
+    )
+    .expect("add text");
+
+    let signed_info = mgr
+        .sign_pdf(
+            &info.doc_id,
+            &crate::types::SignPdfReq {
+                source: crate::types::SignCertSource::SelfSigned {
+                    common_name: "RustPDF Test Signer".to_string(),
+                },
+                page_index: 0,
+                rect: NormRect {
+                    x: 0.55,
+                    y: 0.75,
+                    w: 0.35,
+                    h: 0.14,
+                },
+                signer_label: "RustPDF Test Signer".to_string(),
+                reason: "Approved".to_string(),
+                location: "Hanoi".to_string(),
+                stamp_png_bytes: None,
+            },
+        )
+        .expect("sign_pdf");
+    assert!(signed_info.can_undo);
+
+    let sigs = mgr
+        .verify_pdf_signatures(&info.doc_id)
+        .expect("verify_pdf_signatures");
+    assert_eq!(sigs.len(), 1, "Expected 1 embedded PKCS#7 signature");
+    assert!(sigs[0].byte_range_valid, "ByteRange must be valid");
+    assert!(sigs[0].crypto_valid, "PKCS#7 crypto signature must be valid");
+    assert_eq!(sigs[0].sub_filter, "adbe.pkcs7.detached");
+    assert_eq!(sigs[0].reason, "Approved");
+    assert_eq!(sigs[0].location, "Hanoi");
+    assert!(sigs[0].signer_cn.contains("RustPDF Test Signer"));
+
+    // Tamper 1 byte inside the signed region and confirm crypto_valid becomes false!
+    let mut tampered = mgr.get_raw_bytes(&info.doc_id).expect("raw bytes");
+    // Flip a byte near byte 10 (inside the PDF header/first object, always inside ByteRange[0..l1])
+    tampered[12] ^= 0x01;
+    let tampered_sigs =
+        crate::signing::verify_pdf_signatures(&tampered).expect("verify tampered");
+    assert_eq!(tampered_sigs.len(), 1);
+    assert!(
+        !tampered_sigs[0].crypto_valid,
+        "Mutating 1 byte MUST invalidate PKCS#7 signature!"
+    );
+
+    // Undo restores unsigned state
+    mgr.undo(&info.doc_id).expect("undo sign");
+    let sigs_after_undo = mgr
+        .verify_pdf_signatures(&info.doc_id)
+        .expect("verify after undo");
+    assert_eq!(sigs_after_undo.len(), 0);
+}
+
+#[test]
+fn test_apply_redactions_removes_text_and_scrubs_image() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(400.0, 400.0).expect("blank");
+
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "SECRET_TOKEN_98765",
+        0.1,
+        0.15,
+        "Arial",
+        false,
+        false,
+        14.0,
+        [0, 0, 0, 255],
+    )
+    .expect("secret text");
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "PUBLIC_KEEP_12345",
+        0.1,
+        0.8,
+        "Arial",
+        false,
+        false,
+        14.0,
+        [0, 0, 0, 255],
+    )
+    .expect("public text");
+
+    // Insert bright red image in middle [0.2..0.8, 0.35..0.65]
+    let dir = std::env::temp_dir().join(format!("rustpdf_redact_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_path = dir.join("red.png");
+    let img = image::RgbaImage::from_pixel(64, 64, image::Rgba([240, 20, 20, 255]));
+    img.save(&img_path).unwrap();
+    mgr.insert_image_object(
+        &info.doc_id,
+        0,
+        &img_path.to_string_lossy(),
+        NormRect {
+            x: 0.2,
+            y: 0.35,
+            w: 0.6,
+            h: 0.3,
+        },
+    )
+    .expect("insert red img");
+
+    // Redact secret text area and center of the red image
+    mgr.apply_redactions(
+        &info.doc_id,
+        0,
+        &[
+            NormRect {
+                x: 0.05,
+                y: 0.08,
+                w: 0.7,
+                h: 0.14,
+            },
+            NormRect {
+                x: 0.4,
+                y: 0.45,
+                w: 0.2,
+                h: 0.1,
+            },
+        ],
+        [0, 0, 0, 255],
+    )
+    .expect("apply_redactions");
+
+    let text_after = mgr.extract_page_text(&info.doc_id, 0).expect("extract");
+    assert!(
+        !text_after.contains("SECRET_TOKEN_98765"),
+        "Redacted text MUST be permanently removed from PDF text layer: {}",
+        text_after
+    );
+    assert!(
+        text_after.contains("PUBLIC_KEEP_12345"),
+        "Non-redacted text must remain intact: {}",
+        text_after
+    );
+
+    // Verify center pixel (0.5, 0.5) is BLACK
+    let bytes = mgr.get_raw_bytes(&info.doc_id).expect("bytes");
+    with_pdfium(|api| {
+        let doc = OwnedDoc::from_bytes(api, bytes, None)?;
+        let (w, h, bgra) = render_page_bgra(api, &doc, 0, 0.5, 512)?;
+        let idx = (((h / 2) * w + (w / 2)) * 4) as usize;
+        assert!(
+            bgra[idx] < 20 && bgra[idx + 1] < 20 && bgra[idx + 2] < 20,
+            "Redacted image center must be BLACK, got BGRA=({},{},{},{})",
+            bgra[idx],
+            bgra[idx + 1],
+            bgra[idx + 2],
+            bgra[idx + 3]
+        );
+        Ok(())
+    })
+    .expect("verify redacted pixels");
+
+    // Undo restores secret text
+    mgr.undo(&info.doc_id).expect("undo redaction");
+    let text_undo = mgr.extract_page_text(&info.doc_id, 0).expect("extract undo");
+    assert!(text_undo.contains("SECRET_TOKEN_98765"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_save_doc_variant_flatten_compress_and_encrypt() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(400.0, 400.0).expect("blank");
+
+    mgr.add_page_annotation(
+        &info.doc_id,
+        0,
+        &crate::types::CreateAnnotationReq::Note {
+            x: 0.3,
+            y: 0.3,
+            contents: "Will be flattened".to_string(),
+            color_rgba: [255, 220, 0, 255],
+        },
+    )
+    .expect("add note");
+
+    let dir = std::env::temp_dir().join(format!("rustpdf_var_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out_path = dir.join("variant.pdf");
+
+    mgr.save_doc_variant(
+        &info.doc_id,
+        &out_path.to_string_lossy(),
+        true,
+        Some(crate::types::CompressPreset::Balanced),
+        Some("SecretPass42".to_string()),
+    )
+    .expect("save_doc_variant");
+
+    assert!(out_path.is_file());
+
+    // Opening without password must fail with LoadFailed(4)
+    let err = mgr.open_pdf(&out_path.to_string_lossy(), None).unwrap_err();
+    assert!(matches!(err, crate::types::PdfError::LoadFailed(4)));
+
+    // Opening with password succeeds and has 0 unflattened annotations
+    let reopened = mgr
+        .open_pdf(
+            &out_path.to_string_lossy(),
+            Some("SecretPass42".to_string()),
+        )
+        .expect("reopen variant");
+    assert_eq!(
+        mgr.list_page_annotations(&reopened.doc_id, 0).unwrap().len(),
+        0,
+        "Annotations must be flattened in variant"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_ocr_languages_and_searchable_layer_on_rasterized_pdf() {
+    let mgr = DocumentManager::new();
+    let langs = mgr.list_ocr_languages().expect("list_ocr_languages");
+    if langs.is_empty() {
+        // Gracefully skip OCR assertion if 0 Windows OCR language packs are installed
+        return;
+    }
+
+    // 1. Create a source PDF with large crisp "RUSTPDF" text and rasterize it to PNG
+    let src = mgr.create_blank_pdf(500.0, 220.0).expect("src blank");
+    mgr.add_text_object(
+        &src.doc_id,
+        0,
+        "RUSTPDF",
+        0.15,
+        0.25,
+        "Arial",
+        true,
+        false,
+        54.0,
+        [0, 0, 0, 255],
+    )
+    .expect("add big text");
+
+    let png_bytes = mgr.render_page_png(&src.doc_id, 0, 2.0).expect("render png");
+    let dir = std::env::temp_dir().join(format!("rustpdf_ocr_win_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let png_path = dir.join("scan.png");
+    std::fs::write(&png_path, &png_bytes).unwrap();
+
+    // 2. Build a pure-image scanned PDF (0 text objects)
+    let scan = mgr.create_blank_pdf(500.0, 220.0).expect("scan blank");
+    mgr.insert_image_object(
+        &scan.doc_id,
+        0,
+        &png_path.to_string_lossy(),
+        NormRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        },
+    )
+    .expect("insert scan");
+    assert!(
+        mgr.extract_page_text(&scan.doc_id, 0)
+            .unwrap()
+            .trim()
+            .is_empty(),
+        "Scanned image PDF must initially have no text"
+    );
+
+    // 3. Run Windows WinRT OCR with embed_searchable_layer = true
+    let ocr_res = mgr
+        .ocr_pages(
+            &scan.doc_id,
+            &crate::types::OcrPagesReq {
+                pages: vec![0],
+                lang_tag: None,
+                embed_searchable_layer: true,
+            },
+        )
+        .expect("ocr_pages");
+    assert_eq!(ocr_res.pages_processed, 1);
+    assert!(
+        ocr_res.recognized_text.to_ascii_uppercase().contains("RUSTPDF"),
+        "OCR should recognize RUSTPDF, got: {:?}",
+        ocr_res.recognized_text
+    );
+
+    // 4. Verify searchable text layer is extractable while invisible to list_page_objects
+    let extracted = mgr.extract_page_text(&scan.doc_id, 0).expect("extract after ocr");
+    assert!(
+        extracted.to_ascii_uppercase().contains("RUSTPDF"),
+        "Searchable OCR text layer must be extractable, got: {:?}",
+        extracted
+    );
+    let objs = mgr.list_page_objects(&scan.doc_id, 0).expect("list objs");
+    let editable_texts: Vec<_> = objs.iter().filter(|o| o.obj_type == "text").collect();
+    assert!(
+        editable_texts.is_empty(),
+        "Invisible OCR text (3 Tr) must NOT pollute editable list_page_objects"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_paragraph_clustering_reflow_wrap_and_push_below() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank A4");
+
+    // Paragraph 1 (2 close lines at y=0.10 and y=0.118)
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "First line of the opening paragraph.",
+        0.1,
+        0.10,
+        "Arial",
+        false,
+        false,
+        12.0,
+        [20, 20, 20, 255],
+    )
+    .expect("p1 line 1");
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "Second line right below it.",
+        0.1,
+        0.118,
+        "Arial",
+        false,
+        false,
+        12.0,
+        [20, 20, 20, 255],
+    )
+    .expect("p1 line 2");
+
+    // Paragraph 2 further down at y=0.22
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "Lower section heading below paragraph.",
+        0.1,
+        0.22,
+        "Arial",
+        true,
+        false,
+        14.0,
+        [20, 20, 20, 255],
+    )
+    .expect("p2");
+
+    let paras_before = mgr
+        .list_page_paragraphs(&info.doc_id, 0)
+        .expect("list_page_paragraphs");
+    assert_eq!(paras_before.len(), 2, "Expected 2 paragraphs");
+    assert_eq!(paras_before[0].line_count, 2);
+    assert_eq!(paras_before[0].obj_indices.len(), 2);
+    let p2_y_before = paras_before[1].norm_rect.y;
+
+    // Replace paragraph 1 with much longer text constrained to 180pt width -> wraps into 5+ lines and pushes p2 down
+    let long_text = "Đây là đoạn văn bản tiếng Việt dài hơn rất nhiều để kiểm tra tính năng tự động xuống dòng theo độ rộng cột và đẩy đoạn bên dưới xuống mà không bị chồng chéo chữ.";
+    mgr.replace_paragraph_text(
+        &info.doc_id,
+        &crate::types::ReplaceParagraphReq {
+            page_index: 0,
+            obj_indices: paras_before[0].obj_indices.clone(),
+            column_width_pt: 180.0,
+            orig_norm_rect: paras_before[0].norm_rect,
+            new_text: long_text.to_string(),
+            font_family: "Arial".to_string(),
+            bold: false,
+            italic: false,
+            font_size: 12.0,
+            fill_rgba: [20, 20, 20, 255],
+            push_below: true,
+        },
+    )
+    .expect("replace_paragraph_text");
+
+    let paras_after = mgr
+        .list_page_paragraphs(&info.doc_id, 0)
+        .expect("list_page_paragraphs after");
+    assert_eq!(paras_after.len(), 2, "Should still have 2 coherent paragraphs");
+    assert!(
+        paras_after[0].line_count >= 4,
+        "Long text wrapped to 180pt must produce >= 4 lines, got {}",
+        paras_after[0].line_count
+    );
+    let p2_y_after = paras_after[1].norm_rect.y;
+    assert!(
+        p2_y_after > p2_y_before + 0.02,
+        "Lower paragraph must be pushed down: before={}, after={}",
+        p2_y_before,
+        p2_y_after
+    );
+
+    let extracted = mgr.extract_page_text(&info.doc_id, 0).expect("extract");
+    assert!(!extracted.contains("First line of the opening paragraph"));
+    assert!(extracted.contains("tiếng Việt"));
+    assert!(extracted.contains("Lower section heading"));
+}
+
+#[test]
+fn test_no_color_fill_stroke_and_shape_text_2d_alignment_and_transform() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank A4");
+    let rect = NormRect {
+        x: 0.15,
+        y: 0.15,
+        w: 0.70,
+        h: 0.40,
+    };
+
+    // 1. Insert rectangle with solid blue fill + red border
+    mgr.insert_rect_object(
+        &info.doc_id,
+        0,
+        rect,
+        [40, 120, 220, 255],
+        [220, 40, 40, 255],
+        3.0,
+    )
+    .expect("insert rect");
+
+    // Helper: count dark ink pixels (r,g,b < 90) inside a normalized box region
+    let count_dark = |png: &[u8], nx0: f32, ny0: f32, nx1: f32, ny1: f32| -> usize {
+        let img = image::load_from_memory(png).expect("decode").to_rgb8();
+        let (w, h) = (img.width() as f32, img.height() as f32);
+        let x0 = ((nx0 * w).max(0.0) as u32).min(img.width().saturating_sub(1));
+        let y0 = ((ny0 * h).max(0.0) as u32).min(img.height().saturating_sub(1));
+        let x1 = ((nx1 * w).ceil() as u32).min(img.width());
+        let y1 = ((ny1 * h).ceil() as u32).min(img.height());
+        let mut cnt = 0usize;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let p = img.get_pixel(px, py);
+                if p[0] < 90 && p[1] < 90 && p[2] < 90 {
+                    cnt += 1;
+                }
+            }
+        }
+        cnt
+    };
+
+    // 2. Set Fill to No Color (alpha=0) -> interior becomes pure white, border remains red
+    mgr.set_object_style(&info.doc_id, 0, 0, Some([40, 120, 220, 0]), None, None)
+        .expect("no fill");
+    let objs_nf = mgr.list_page_objects(&info.doc_id, 0).expect("list no fill");
+    assert_eq!(objs_nf.len(), 1);
+    assert_eq!(objs_nf[0].fill_rgba[3], 0, "Fill must report alpha=0");
+    assert_eq!(objs_nf[0].stroke_rgba[3], 255, "Stroke must stay visible");
+    let png_nf = mgr.render_page_png(&info.doc_id, 0, 1.0).expect("render no fill");
+    let img_nf = image::load_from_memory(&png_nf).expect("dec").to_rgb8();
+    let center_px = img_nf.get_pixel(img_nf.width() / 2, (img_nf.height() as f32 * 0.35) as u32);
+    assert!(
+        center_px[0] > 245 && center_px[1] > 245 && center_px[2] > 245,
+        "Interior of no-fill rect must be white paper, got {:?}",
+        center_px
+    );
+
+    // 3. Set Stroke to No Color too (BOTH Fill=No Color & Stroke=No Color!) -> shape must survive!
+    mgr.set_object_style(&info.doc_id, 0, 0, None, Some([220, 40, 40, 0]), None)
+        .expect("no stroke");
+    let objs_both = mgr
+        .list_page_objects(&info.doc_id, 0)
+        .expect("list both no color");
+    assert_eq!(
+        objs_both.len(),
+        1,
+        "Transparent borderless shape must NOT be dropped by GenerateContent"
+    );
+    assert_eq!(objs_both[0].fill_rgba[3], 0);
+    assert_eq!(objs_both[0].stroke_rgba[3], 0);
+
+    // 4. Re-enable stroke and set Vietnamese text centered both horizontally & vertically
+    mgr.set_object_style(&info.doc_id, 0, 0, None, Some([217, 74, 39, 255]), Some(2.0))
+        .expect("restore stroke");
+    let base_spec = crate::types::ShapeTextSpec {
+        text: "CỘNG HÒA\nĐộc lập".to_string(),
+        font_family: "Arial".to_string(),
+        font_size: 20.0,
+        bold: true,
+        italic: false,
+        color_rgba: [15, 15, 15, 255],
+        h_align: "center".to_string(),
+        v_align: "middle".to_string(),
+    };
+    mgr.set_shape_text(&info.doc_id, 0, 0, base_spec.clone())
+        .expect("set_shape_text center/middle");
+
+    let objs_txt = mgr.list_page_objects(&info.doc_id, 0).expect("list with text");
+    assert_eq!(
+        objs_txt.len(),
+        1,
+        "Shape child text lines must stay grouped with shape (not standalone objects)"
+    );
+    let st = objs_txt[0]
+        .shape_text
+        .as_ref()
+        .expect("shape_text metadata must round-trip via PDF Marked Content");
+    assert_eq!(st.text, "CỘNG HÒA\nĐộc lập");
+    assert_eq!(st.h_align, "center");
+    assert_eq!(st.v_align, "middle");
+
+    let extracted = mgr.extract_page_text(&info.doc_id, 0).expect("extract text");
+    assert!(extracted.contains("CỘNG HÒA"), "extracted={extracted}");
+    assert!(extracted.contains("Độc lập"), "extracted={extracted}");
+
+    let png_cm = mgr.render_page_png(&info.doc_id, 0, 1.0).expect("render cm");
+    let dark_center = count_dark(&png_cm, 0.32, 0.26, 0.68, 0.44);
+    let dark_tl_cm = count_dark(&png_cm, 0.16, 0.16, 0.34, 0.25);
+    assert!(
+        dark_center > 80 && dark_tl_cm == 0,
+        "Center/Middle text must render in center ({dark_center}), not top-left ({dark_tl_cm})"
+    );
+
+    // 5. Switch alignment to Left + Top -> dark ink shifts into top-left quadrant
+    let mut lt_spec = base_spec.clone();
+    lt_spec.h_align = "left".to_string();
+    lt_spec.v_align = "top".to_string();
+    mgr.set_shape_text(&info.doc_id, 0, 0, lt_spec)
+        .expect("set_shape_text left/top");
+    let png_lt = mgr.render_page_png(&info.doc_id, 0, 1.0).expect("render lt");
+    let dark_tl_lt = count_dark(&png_lt, 0.16, 0.16, 0.45, 0.26);
+    let dark_br_lt = count_dark(&png_lt, 0.55, 0.44, 0.84, 0.54);
+    assert!(
+        dark_tl_lt > 80 && dark_br_lt == 0,
+        "Left/Top text must appear in top-left ({dark_tl_lt}), not bottom-right ({dark_br_lt})"
+    );
+
+    // 6. Switch alignment to Right + Bottom -> dark ink shifts into bottom-right quadrant
+    let mut rb_spec = base_spec;
+    rb_spec.h_align = "right".to_string();
+    rb_spec.v_align = "bottom".to_string();
+    mgr.set_shape_text(&info.doc_id, 0, 0, rb_spec)
+        .expect("set_shape_text right/bottom");
+    let png_rb = mgr.render_page_png(&info.doc_id, 0, 1.0).expect("render rb");
+    let dark_br_rb = count_dark(&png_rb, 0.55, 0.44, 0.84, 0.54);
+    let dark_tl_rb = count_dark(&png_rb, 0.16, 0.16, 0.45, 0.26);
+    assert!(
+        dark_br_rb > 80 && dark_tl_rb == 0,
+        "Right/Bottom text must appear in bottom-right ({dark_br_rb}), not top-left ({dark_tl_rb})"
+    );
+
+    // 7. Move shape down by dy=+0.30 -> shape text automatically moves & re-lays out with it!
+    mgr.transform_object(&info.doc_id, 0, 0, 0.0, 0.30, 1.0, 1.0, 0.0)
+        .expect("transform shape");
+    let png_moved = mgr.render_page_png(&info.doc_id, 0, 1.0).expect("render moved");
+    let dark_old_br = count_dark(&png_moved, 0.55, 0.44, 0.84, 0.54);
+    let dark_new_br = count_dark(&png_moved, 0.55, 0.74, 0.84, 0.84);
+    assert!(
+        dark_old_br == 0 && dark_new_br > 80,
+        "Shape text must move with shape (old={dark_old_br}, new={dark_new_br})"
+    );
+
+    // 8. Delete shape -> both shape AND child text lines are cleanly removed!
+    mgr.delete_object(&info.doc_id, 0, 0).expect("delete shape");
+    assert!(
+        mgr.list_page_objects(&info.doc_id, 0).expect("list after del").is_empty(),
+        "No objects should remain after deleting shape"
+    );
+    assert!(
+        mgr.extract_page_text(&info.doc_id, 0)
+            .expect("extract after del")
+            .trim()
+            .is_empty(),
+        "Child shape text must be deleted with parent shape"
+    );
+}
+
+#[test]
+fn test_signature_widget_ap_renders_via_ffldraw_and_tiles() {
+    use lopdf::{Dictionary, Document, Object, Stream, StringFormat};
+
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.0, 842.0).expect("blank");
+    let (base_bytes, _) = mgr.read_snapshot(&info.doc_id).expect("snapshot");
+
+    // Inject a /Subtype /Widget /FT /Sig annotation whose visual appearance lives ONLY in /AP /N
+    let mut lo_doc = Document::load_mem(&base_bytes).expect("lopdf load");
+    let page_id = *lo_doc.get_pages().get(&1).expect("page 1");
+
+    let mut ap_dict = Dictionary::new();
+    ap_dict.set(b"Type", Object::Name(b"XObject".to_vec()));
+    ap_dict.set(b"Subtype", Object::Name(b"Form".to_vec()));
+    ap_dict.set(b"FormType", Object::Integer(1));
+    ap_dict.set(
+        b"BBox",
+        Object::Array(vec![
+            Object::Real(0.0),
+            Object::Real(0.0),
+            Object::Real(150.0),
+            Object::Real(70.0),
+        ]),
+    );
+    let ap_stream = Stream::new(ap_dict, b"0 0.25 0.85 rg 0 0 150 70 re f".to_vec());
+    let ap_id = lo_doc.add_object(ap_stream);
+
+    let mut ap_map = Dictionary::new();
+    ap_map.set(b"N", Object::Reference(ap_id));
+
+    let mut widget = Dictionary::new();
+    widget.set(b"Type", Object::Name(b"Annot".to_vec()));
+    widget.set(b"Subtype", Object::Name(b"Widget".to_vec()));
+    widget.set(b"FT", Object::Name(b"Sig".to_vec()));
+    widget.set(
+        b"T",
+        Object::String(b"WidgetSigOnlyAP".to_vec(), StringFormat::Literal),
+    );
+    widget.set(b"P", Object::Reference(page_id));
+    widget.set(
+        b"Rect",
+        Object::Array(vec![
+            Object::Real(350.0),
+            Object::Real(250.0),
+            Object::Real(500.0),
+            Object::Real(320.0),
+        ]),
+    );
+    widget.set(b"F", Object::Integer(132));
+    widget.set(b"AP", Object::Dictionary(ap_map));
+    let widget_id = lo_doc.add_object(widget);
+
+    if let Ok(page_dict) = lo_doc.get_dictionary_mut(page_id) {
+        page_dict.set(b"Annots", Object::Array(vec![Object::Reference(widget_id)]));
+    }
+    let root_id = lo_doc
+        .trailer
+        .get(b"Root")
+        .and_then(|o| o.as_reference())
+        .expect("root");
+    let mut acro = Dictionary::new();
+    acro.set(b"Fields", Object::Array(vec![Object::Reference(widget_id)]));
+    acro.set(b"SigFlags", Object::Integer(3));
+    let acro_id = lo_doc.add_object(acro);
+    if let Ok(root_dict) = lo_doc.get_dictionary_mut(root_id) {
+        root_dict.set(b"AcroForm", Object::Reference(acro_id));
+    }
+
+    let mut widget_pdf = Vec::new();
+    lo_doc.save_to(&mut widget_pdf).expect("save widget pdf");
+    let tmp = std::env::temp_dir().join("rustpdf_widget_ap_ffldraw.pdf");
+    std::fs::write(&tmp, &widget_pdf).expect("write tmp");
+    let opened = mgr
+        .open_pdf(tmp.to_str().unwrap(), None)
+        .expect("open widget pdf");
+
+    // 1. Full-page render must draw the blue signature widget via FPDF_FFLDraw
+    let full_png = mgr
+        .render_page_png(&opened.doc_id, 0, 1.0)
+        .expect("render full");
+    let img = image::load_from_memory(&full_png).expect("decode full").to_rgb8();
+    // PDF [350..500, 250..320] on 595x842 -> UI y = [522..592]
+    let mut blue_full = 0usize;
+    for y in 525..588 {
+        for x in 355..495 {
+            let p = img.get_pixel(x, y);
+            if p[2] > 170 && p[0] < 50 {
+                blue_full += 1;
+            }
+        }
+    }
+    assert!(
+        blue_full > 4000,
+        "Full-page FPDF_FFLDraw must render /AP /N widget appearance (got {blue_full} blue px)"
+    );
+
+    // 2. High-DPI zoomed tile covering the widget box must also render via FPDF_FFLDraw
+    let tile_png = mgr
+        .render_page_tile_png(&opened.doc_id, 0, 1190, 1684, 680, 1020, 360, 200)
+        .expect("render tile");
+    let timg = image::load_from_memory(&tile_png).expect("decode tile").to_rgb8();
+    let mut blue_tile = 0usize;
+    for p in timg.pixels() {
+        if p[2] > 170 && p[0] < 50 {
+            blue_tile += 1;
+        }
+    }
+    assert!(
+        blue_tile > 15000,
+        "Zoomed viewport tile FPDF_FFLDraw must render /AP /N widget appearance (got {blue_tile} blue px)"
+    );
+
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn test_verify_multi_format_and_incremental_signatures() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+
+    // 1. Standard adbe.pkcs7.detached self-signed signature
+    mgr.sign_pdf(
+        &info.doc_id,
+        &crate::types::SignPdfReq {
+            source: crate::types::SignCertSource::SelfSigned {
+                common_name: "RustPDF MultiFormat Signer".to_string(),
+            },
+            page_index: 0,
+            rect: NormRect {
+                x: 0.55,
+                y: 0.72,
+                w: 0.35,
+                h: 0.12,
+            },
+            signer_label: "RustPDF MultiFormat Signer".to_string(),
+            reason: "Contract Signoff".to_string(),
+            location: "Hanoi".to_string(),
+            stamp_png_bytes: None,
+        },
+    )
+    .expect("sign_pdf");
+
+    let sigs = mgr.verify_pdf_signatures(&info.doc_id).expect("verify");
+    assert_eq!(sigs.len(), 1);
+    let s = &sigs[0];
+    assert!(s.byte_range_valid && s.crypto_valid);
+    assert!(s.covers_whole_document);
+    assert_eq!(s.trust_status, "untrusted");
+    assert_eq!(s.signer_cn, "RustPDF MultiFormat Signer");
+    assert_eq!(s.issuer_cn, "RustPDF MultiFormat Signer");
+    assert!(!s.cert_valid_from.is_empty() && !s.cert_valid_to.is_empty());
+    assert_eq!(s.page_index, Some(0));
+    assert!(s.norm_rect.is_some());
+
+    // 2. Append incremental update after %%EOF (multi-signature / LTV revision) & test Restore Signed Version
+    let (signed_bytes, _) = mgr.read_snapshot(&info.doc_id).expect("snapshot");
+    let mut incremental = signed_bytes.clone();
+    incremental.extend_from_slice(b"\n% Incremental update comment\n%%EOF\n");
+    let inc_sigs = crate::signing::verify_pdf_signatures(&incremental).expect("verify incremental");
+    assert_eq!(inc_sigs.len(), 1);
+    assert!(inc_sigs[0].byte_range_valid && inc_sigs[0].crypto_valid);
+    assert!(!inc_sigs[0].covers_whole_document);
+    assert_eq!(inc_sigs[0].status_detail, "valid_partial_revision");
+    let rev_end = inc_sigs[0]
+        .signed_revision_end
+        .expect("incremental signature must report signed_revision_end");
+    let tmp_inc = std::env::temp_dir().join("rustpdf_inc_sig_test.pdf");
+    let tmp_restored = std::env::temp_dir().join("rustpdf_restored_sig_test.pdf");
+    std::fs::write(&tmp_inc, &incremental).expect("write inc");
+    let inc_doc = mgr.open_pdf(tmp_inc.to_str().unwrap(), None).expect("open inc");
+    mgr.restore_signed_revision(&inc_doc.doc_id, rev_end, tmp_restored.to_str().unwrap())
+        .expect("restore_signed_revision");
+    let restored_doc = mgr
+        .open_pdf(tmp_restored.to_str().unwrap(), None)
+        .expect("open restored");
+    let restored_sigs = mgr
+        .verify_pdf_signatures(&restored_doc.doc_id)
+        .expect("verify restored");
+    assert_eq!(restored_sigs.len(), 1);
+    assert!(restored_sigs[0].byte_range_valid && restored_sigs[0].crypto_valid);
+    assert!(restored_sigs[0].covers_whole_document);
+    assert!(restored_sigs[0].signed_revision_end.is_none());
+    let _ = std::fs::remove_file(&tmp_inc);
+    let _ = std::fs::remove_file(&tmp_restored);
+
+    // 3. Tamper 1 byte inside ByteRange (valid PDF syntax) -> crypto_valid == false, STILL extracts signer & issuer CN
+    let mut tampered = signed_bytes.clone();
+    if let Some(pos) = tampered.windows(5).position(|w| w == b"Hanoi") {
+        tampered[pos + 4] = b'j';
+    } else {
+        let len = tampered.len();
+        tampered[len / 2] ^= 0x01;
+    }
+    let tamp_sigs = crate::signing::verify_pdf_signatures(&tampered).expect("verify tampered");
+    assert_eq!(tamp_sigs.len(), 1);
+    assert!(!tamp_sigs[0].crypto_valid);
+    assert_eq!(tamp_sigs[0].trust_status, "invalid");
+    assert_eq!(tamp_sigs[0].signer_cn, "RustPDF MultiFormat Signer");
+    assert_eq!(tamp_sigs[0].issuer_cn, "RustPDF MultiFormat Signer");
+
+    // 4. adbe.pkcs7.sha1 attached CMS signature verification + PDF date formatting
+    #[cfg(windows)]
+    {
+        let blank2 = mgr.create_blank_pdf(595.28, 841.89).expect("blank2");
+        let (clean2, _) = mgr.read_snapshot(&blank2.doc_id).expect("snap2");
+        let sha1_pdf = crate::signing::build_test_pkcs7_sha1_pdf(&clean2, "Legacy SHA1 Signer")
+            .expect("build sha1 pdf");
+        let sha1_sigs = crate::signing::verify_pdf_signatures(&sha1_pdf).expect("verify sha1");
+        assert_eq!(sha1_sigs.len(), 1);
+        assert!(
+            sha1_sigs[0].byte_range_valid && sha1_sigs[0].crypto_valid,
+            "adbe.pkcs7.sha1 must verify validly: {:?}",
+            sha1_sigs[0]
+        );
+        assert_eq!(sha1_sigs[0].sub_filter, "adbe.pkcs7.sha1");
+        assert_eq!(sha1_sigs[0].signer_cn, "Legacy SHA1 Signer");
+        assert_eq!(sha1_sigs[0].signing_time, "2026-12-10 00:31:01 +07:00");
+    }
+
+    // 5. Optional real-world external signed PDF verification via env var (zero hardcoded paths)
+    if let Ok(ext_path) = std::env::var("RUSTPDF_TEST_SIGNED_PDF") {
+        let ext_doc = mgr.open_pdf(&ext_path, None).expect("open external signed pdf");
+        let ext_png = mgr
+            .render_page_png(&ext_doc.doc_id, 0, 1.0)
+            .expect("render external signed pdf");
+        let img = image::load_from_memory(&ext_png).expect("decode").to_rgb8();
+        let ext_sigs = mgr
+            .verify_pdf_signatures(&ext_doc.doc_id)
+            .expect("verify external");
+        assert!(!ext_sigs.is_empty(), "Expected >= 1 signature in external PDF");
+        let s0 = &ext_sigs[0];
+        assert!(!s0.signer_cn.is_empty(), "Expected non-empty signer_cn");
+        assert!(!s0.issuer_cn.is_empty(), "Expected non-empty issuer_cn");
+        assert!(s0.norm_rect.is_some(), "Expected signature widget norm_rect");
+        let nr = s0.norm_rect.unwrap();
+        let (w, h) = img.dimensions();
+        let x0 = ((nr.x * w as f32).floor() as u32).min(w - 1);
+        let x1 = (((nr.x + nr.w) * w as f32).ceil() as u32).min(w);
+        let y0 = ((nr.y * h as f32).floor() as u32).min(h - 1);
+        let y1 = (((nr.y + nr.h) * h as f32).ceil() as u32).min(h);
+        let mut non_white = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = img.get_pixel(x, y);
+                if p[0] < 250 || p[1] < 250 || p[2] < 250 {
+                    non_white += 1;
+                }
+            }
+        }
+        println!(
+            "EXTERNAL_SIGNED_PDF_CHECK: non_white_px={non_white}, signer={:?}, issuer={:?}, valid_from={:?}, valid_to={:?}, time={:?}, sub_filter={:?}, page={:?}",
+            s0.signer_cn, s0.issuer_cn, s0.cert_valid_from, s0.cert_valid_to, s0.signing_time, s0.sub_filter, s0.page_index
+        );
+        assert!(
+            non_white > 1000,
+            "External signed PDF widget must visibly render (got {non_white} non-white px)"
+        );
+    }
+}
+
+#[test]
+fn test_inplace_text_color_edit_no_font_bloat_and_preserves_signed_revision() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "Payment Request",
+        0.1,
+        0.2,
+        "Arial",
+        false,
+        false,
+        14.0,
+        [20, 20, 20, 255],
+    )
+    .expect("add text");
+
+    // 1. In-place text color edit on unsigned PDF must NOT embed another 900KB+ Windows TTF font!
+    let (before_color_bytes, _) = mgr.read_snapshot(&info.doc_id).expect("before color snap");
+    let objs0 = mgr.list_page_objects(&info.doc_id, 0).expect("list objs0");
+    let target0 = objs0
+        .iter()
+        .find(|o| o.text.as_deref().map(|s| s.contains("Payment")).unwrap_or(false))
+        .expect("find Payment Request text object");
+    let exact_text0 = target0.text.clone().unwrap();
+    mgr.replace_text_object(
+        &info.doc_id,
+        0,
+        target0.index,
+        &exact_text0,
+        "Arial",
+        false,
+        false,
+        14.0,
+        [30, 90, 200, 255],
+    )
+    .expect("in-place color edit");
+    let (after_color_bytes, _) = mgr.read_snapshot(&info.doc_id).expect("after color snap");
+    let color_delta = after_color_bytes
+        .len()
+        .saturating_sub(before_color_bytes.len());
+    assert!(
+        color_delta < 20_000,
+        "In-place color edit must NOT embed a new TTF font (delta was +{color_delta} bytes)"
+    );
+
+    // 2. Sign the document, then edit text color -> FPDF_INCREMENTAL preserves exact signed bytes!
+    mgr.sign_pdf(
+        &info.doc_id,
+        &crate::types::SignPdfReq {
+            source: crate::types::SignCertSource::SelfSigned {
+                common_name: "Color Edit Test Signer".to_string(),
+            },
+            page_index: 0,
+            rect: NormRect {
+                x: 0.55,
+                y: 0.72,
+                w: 0.35,
+                h: 0.12,
+            },
+            signer_label: "Color Edit Test Signer".to_string(),
+            reason: "Approved".to_string(),
+            location: "Hanoi".to_string(),
+            stamp_png_bytes: None,
+        },
+    )
+    .expect("sign_pdf");
+
+    let (signed_bytes, _) = mgr.read_snapshot(&info.doc_id).expect("signed snap");
+    let signed_len = signed_bytes.len();
+
+    let objs = mgr.list_page_objects(&info.doc_id, 0).expect("list objs");
+    let target = objs
+        .iter()
+        .find(|o| o.text.as_deref().map(|s| s.contains("Payment")).unwrap_or(false))
+        .expect("find Payment Request text object after sign");
+    let exact_text = target.text.clone().unwrap();
+
+    mgr.replace_text_object(
+        &info.doc_id,
+        0,
+        target.index,
+        &exact_text,
+        "Arial",
+        false,
+        false,
+        14.0,
+        [200, 20, 20, 255],
+    )
+    .expect("replace color on signed doc");
+
+    let (edited_bytes, _) = mgr.read_snapshot(&info.doc_id).expect("edited snap");
+    assert_eq!(
+        &edited_bytes[..signed_len],
+        &signed_bytes[..],
+        "Editing a signed PDF must use FPDF_INCREMENTAL so original signed bytes stay intact"
+    );
+
+    // Signature must still be valid for the signed revision and offer signed_revision_end!
+    let sigs = mgr.verify_pdf_signatures(&info.doc_id).expect("verify after edit");
+    assert_eq!(sigs.len(), 1);
+    assert!(sigs[0].byte_range_valid && sigs[0].crypto_valid);
+    assert!(!sigs[0].covers_whole_document);
+    assert_eq!(sigs[0].signed_revision_end, Some(signed_len));
+
+    // Restoring signed revision recovers the exact untouched signed PDF
+    let tmp_out = std::env::temp_dir().join("rustpdf_restored_after_color_edit.pdf");
+    mgr.restore_signed_revision(&info.doc_id, signed_len, tmp_out.to_str().unwrap())
+        .expect("restore_signed_revision");
+    let restored_bytes = std::fs::read(&tmp_out).expect("read restored");
+    assert_eq!(restored_bytes, signed_bytes);
+    let _ = std::fs::remove_file(&tmp_out);
+}

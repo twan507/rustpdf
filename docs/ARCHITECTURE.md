@@ -1,0 +1,194 @@
+# RustPDF Engineering Architecture
+
+RustPDF is a standalone, native Windows x64 PDF viewer, editor, imposition suite, and document security workstation built in **Rust**, **Google PDFium**, **Tauri v2**, and **React + TypeScript**. It operates completely offline with zero dependency on Electron, JavaScript PDF runtimes, Python, or external office suites.
+
+---
+
+## 1. Workspace & Crate Layout
+
+The repository is structured as a three-crate Rust workspace paired with a Vite + React 18 frontend:
+
+```mermaid
+flowchart LR
+    UI["Frontend UI\n(src/ · React 18 + TypeScript + Vite)"]
+    IPC["Tauri v2 Bridge\n(src-tauri/ · Async Commands & Binary IPC)"]
+    CORE["Pure-Rust PDF Engine\n(crates/pdf-core/)"]
+    PDFIUM["Google PDFium\n(resources/bin/pdfium.dll · FFI)"]
+    LOPDF["lopdf\n(Object Tree · AES-128 · PKCS#7)"]
+    WIN["Win32 & WinRT APIs\n(GDI/Winspool · Crypt32 · WinRT OCR · DWM)"]
+    SHELL["Explorer Shell Extension\n(crates/shell-preview/ · COM DLL)"]
+
+    UI <-->|"JSON Commands & Binary PNG/JPEG"| IPC
+    IPC -->|"Arc<DocumentManager> + spawn_blocking"| CORE
+    CORE -->|"libloading FFI (PDFIUM_LOCK)"| PDFIUM
+    CORE --> LOPDF
+    CORE --> WIN
+    SHELL -->|"Shared pdfium.dll"| PDFIUM
+    SHELL -->|"IThumbnailProvider / IPreviewHandler"| WIN
+```
+
+### Component Responsibilities
+
+| Module / Crate | Role | Key Files |
+| :--- | :--- | :--- |
+| **`crates/pdf-core`** | Core PDF engine: rendering, coordinate transforms, true text/object editing, paragraph reflow, annotations, CAD measurement, page organization, imposition, printing, compression, redaction, PKCS#7 signing, and offline WinRT OCR. | `lib.rs`, `pdfium_ffi.rs`, `coords.rs`, `fonts.rs`, `render.rs`, `objects.rs`, `text_edit.rs`, `reflow.rs`, `annotations.rs`, `organize.rs`, `document_ops.rs`, `printing.rs`, `security.rs`, `compress.rs`, `signing.rs`, `redact.rs`, `ocr.rs`, `types.rs` |
+| **`crates/shell-preview`** | Native Windows Explorer COM DLL (`rustpdf_shell_preview.dll`) providing File Explorer thumbnails and live preview panes (registered system-wide via NSIS `perMachine` or per-user via HKCU in-app). | `crates/shell-preview/src/lib.rs` |
+| **`src-tauri`** | Tauri v2 desktop application shell, command router, Win32 DWM titlebar synchronization, CLI `.pdf` argument ingestion, and window-close guardrails. | `src-tauri/src/{main.rs, lib.rs, commands.rs}`, `tauri.conf.json` |
+| **`src/`** | Desktop Ribbon & Multi-Pane Backstage frontend, 60fps canvas viewport with high-DPI tiling, interactive object/annotation/redaction overlays, Print Preview, and bilingual (`vi` / `en`) i18n layer. | `App.tsx`, `api/pdfApi.ts`, `i18n/vi.ts`, `components/*.tsx`, `styles/app.css` |
+
+---
+
+## 2. PDFium FFI, Concurrency & Binary IPC
+
+### Dynamic Library Resolution (`pdfium_ffi.rs`)
+`PdfiumApi::load` dynamically loads `pdfium.dll` via `libloading` using a deterministic fallback chain:
+1. `RUSTPDF_PDFIUM_PATH` environment variable (used by tests and `rustpdf_shell_preview.dll`).
+2. Executable directory (`<app-dir>/pdfium.dll` or `<app-dir>/bin/pdfium.dll`).
+3. Development workspace fallback (`resources/bin/pdfium.dll`).
+
+Once loaded, `FPDF_InitLibrary` executes inside a process-wide `OnceLock<Result<PdfiumApi, String>>`.
+
+### Thread Safety & LRU `OwnedDoc` Read Cache
+Because PDFium's C API is not re-entrant across concurrent threads, all FFI invocations serialize through a single `PDFIUM_LOCK` mutex (`Mutex<Vec<CachedReadDoc>>`).
+
+- **`OwnedDoc<'a>` Memory Safety:** `FPDF_LoadMemDocument` borrows raw PDF bytes for the entire lifetime of the handle. `OwnedDoc` pairs `FpdfDocument` with its owning `Vec<u8>` backing buffer and implements `Drop` to guarantee `FPDF_CloseDocument` always executes **before** the buffer is deallocated.
+- **LRU Read Cache (`MAX_READ_CACHE = 3`):** Read-only operations (`render_page`, `render_page_tile`, `render_thumbnail`, `extract_page_text`, `list_page_objects`, etc.) resolve documents via `with_cached_doc(doc_id, revision, ...)`. Repeated renders and tile requests against an unmodified revision hit an already-parsed `OwnedDoc` in memory with zero re-parse latency. Any mutation increments `session.revision` and invalidates stale entries via `evict_cached_doc`.
+- **Multi-Tab Sessions & Bounded Undo/Redo (`lib.rs`):** `DocumentManager` manages concurrent open tabs (`HashMap<String, DocSession>`), caching page dimensions (`cached_pages`) and retaining per-document immutable byte snapshots in `undo_stack` / `redo_stack` capped at **20 steps** or **150 MB** per document.
+
+### Non-Blocking Async Commands & Binary Transfer
+All heavy PDF operations in `src-tauri/src/commands.rs` run asynchronously on Tokio's blocking pool via `tauri::async_runtime::spawn_blocking` holding an `Arc<DocumentManager>`.
+
+- **Lock Splitting for Raster Encoding:** `render_page`, `render_page_tile`, and `render_thumbnail` hold `PDFIUM_LOCK` strictly while PDFium rasterizes into a BGRA buffer, then **release `PDFIUM_LOCK`** before converting BGRA → RGB8 PNG or JPEG (`encode_bgra_to_rgb_png` / `encode_bgra_to_jpeg`). This keeps the Win32 UI thread responsive during window resizing and concurrent thumbnail rendering.
+- **Zero-Base64 Binary IPC:** Image endpoints return `tauri::ipc::Response` carrying raw PNG/JPEG bytes directly over Tauri's IPC channel, which the frontend wraps in `Blob` / `ObjectURL` without Base64 expansion or JSON serialization overhead.
+
+---
+
+## 3. Coordinate Math: `/Rotate` & `CropBox` Normalization
+
+PDF pages use bottom-left user-space coordinates (Y upward) and can carry both an arbitrary non-zero `CropBox` origin (`[cl, cb, cr, ct]`) and a `/Rotate` attribute (`0`, `1` = 90° CW, `2` = 180°, `3` = 270° CW).
+
+`PageGeometry` (`crates/pdf-core/src/coords.rs`) centralizes all transformations between PDF points and UI normalized coordinates `[0..1, 0..1]` (top-left origin, Y downward):
+
+1. **Visible Box Selection:** Uses `CropBox` whenever its width and height exceed `0.5 pt`, falling back to `MediaBox`.
+2. **Bidirectional Point Mapping:**
+   - `pdf_point_to_norm_ui(px, py)`: normalizes `(px, py)` into unrotated `[0..1]` coordinates relative to `visible_box()`, then applies the exact rotation permutation for `0° / 90° / 180° / 270°`.
+   - `norm_ui_to_pdf_point(nx, ny)`: applies the inverse rotation permutation before un-normalizing back into `[l..r, b..t]`.
+3. **Visual Basis & Upright Text Matrix:**
+   - `visual_basis()` returns orthogonal unit vectors `(right_vec, up_vec)` in PDF user-space aligned with the viewer's visual screen axes.
+   - `upright_text_matrix(norm_x, norm_y, dx_vis_right, dy_vis_up, angle_deg)` synthesizes a 6-element PDF affine matrix `[a, b, c, d, e, f]` so newly added text, page numbers, watermarks, and shape captions always render upright regardless of `/Rotate` or offset `CropBox`.
+4. **Object Transform Axis Swap:** When dragging or scaling objects on 90°/270° rotated pages (`transform_object`), scale factors `(sx, sy)` and displacements are mapped through `PageGeometry` so visual drag handles match on-screen movement 1:1.
+
+---
+
+## 4. High-DPI & >200% Viewport Tile Rendering
+
+Zooming deeply into architectural plans or dense CAD sheets at 300%–600% cannot naively rasterize full pages without exhausting memory or stalling frames. RustPDF uses a two-tier rendering strategy:
+
+1. **Base Layer (`render_page_bgra`):** Renders the full page with `FPDF_ANNOT | FPDF_FORCEHALFTONE`, clamping total pixels to **12 MP** (`MAX_PIXELS = 12_000_000`). This keeps full-page renders fast and ensures instant frontend LRU hits when panning or zooming.
+2. **High-Resolution Viewport Tile Layer (`render_page_tile_bgra`):** Whenever zoom exceeds 180%–200%, the frontend computes the visible viewport rectangle in virtual page pixels `(virtual_w, virtual_h, tile_x, tile_y, tile_w, tile_h)` and invokes `render_page_tile`.
+   - PDFium renders only the visible crop by passing **negative offsets** `(-tile_x, -tile_y)` with full virtual dimensions `(virtual_w, virtual_h)` into `FPDF_RenderPageBitmap`.
+   - Tile buffers are bounded to **6 MP** (`MAX_TILE_PIXELS = 6_000_000`), composited smoothly over the base canvas as `.page-hi-tile` while preserving scroll center coordinates and pausing off-screen neighbor prefetch.
+3. **Flicker-Free Frontend Pipeline:** Rendered blobs are pre-decoded off-DOM via `Image().decode()` before swapping `src`, stored in a 28-entry LRU cache with delayed `URL.revokeObjectURL` cleanup (`8000 ms`), eliminating white flashes during zoom transitions.
+
+---
+
+## 5. True Unicode CID Text Editing & Paragraph Reflow
+
+### True Text Replacement (`text_edit.rs` & `fonts.rs`)
+Unlike editors that paint white masking rectangles over existing text, RustPDF edits the PDF content stream natively:
+
+1. `fonts::load_font_bytes` resolves requested system TrueType (`.ttf`) fonts directly from `C:\Windows\Fonts` (supporting full Vietnamese diacritics and Unicode).
+2. `replace_text_object` loads the font into PDFium as a **CID TrueType font** (`FPDFText_LoadFont(doc, ptr, len, FPDF_FONT_TRUETYPE, /*cid=*/1)`), extracts the original object's affine orientation and baseline (`FPDFPageObj_GetMatrix`), **permanently removes and destroys** the old `FPDF_PAGEOBJ_TEXT` (`FPDFPage_RemoveObject` + `FPDFPageObj_Destroy`), inserts one or more new Unicode text objects (supporting multi-line `\n` edits), and regenerates the page stream (`FPDFPage_GenerateContent`). Submitting empty text cleanly removes the object.
+3. **Scanned-Page OCR Guard (`objects.rs`):** When listing editable text objects, `list_page_objects` filters out invisible/clipped OCR layers (`FPDF_TEXTRENDERMODE_INVISIBLE == 3`, `FPDF_TEXTRENDERMODE_CLIP == 7`), transparent glyphs (`alpha <= 3`), and text occluded beneath scanned bitmaps—while keeping `extract_page_text` and `get_page_text_map` fully active for selection, copy, and search.
+
+### Paragraph Reflow Engine (`reflow.rs`)
+- `list_page_paragraphs` sorts native text objects top-to-bottom / left-to-right, clusters co-linear fragments into visual lines within vertical baseline tolerance, and merges consecutive lines sharing column bounds and line-spacing heuristics into `ParagraphInfo` blocks.
+- `replace_paragraph_text` removes all member text objects of the selected paragraph, word-wraps the edited Unicode string against the column width using measured glyph bounds, regenerates aligned CID TrueType lines, and optionally shifts lower page content downward (`push_below`) when the edited paragraph grows vertically.
+
+---
+
+## 6. PDF Marked-Content Shapes, Transparent Styles & 2D Shape Text
+
+`crates/pdf-core/src/objects.rs` integrates **7 PDFium Marked-Content FFI bindings** (`FPDFPageObj_AddMark`, `CountMarks`, `GetMark`, `RemoveMark`, `GetName`, `SetStringParam`, `GetParamStringValue`) to store structured shape-text relationships directly inside standard PDF content streams:
+
+- **Parent Shape Mark (`/RustPDFShape`):** Stores a stable shape ID (`sid`) and an ASCII-hex serialized `ShapeTextSpec` (`text`, `font_family`, `font_size`, `bold`, `italic`, `color_rgba`, `h_align`, `v_align`) in the `/Meta` string parameter. Because the metadata lives inside PDF Marked Content, shapes remain editable even after saving and reopening the file.
+- **Child Text Marks (`/RustPDFShapeText`):** Each rendered text line belonging to a shape carries `/Sid` linking it back to its parent shape.
+- **2D Alignment & Exact Glyph Wrapping (`set_shape_text`):** Measures real rendered widths via `FPDFPageObj_GetBounds`, wraps Unicode text to the shape's interior padding, and computes 2D placement for all 9 alignment combinations (`left | center | right` × `top | middle | bottom`) using `PageGeometry::visual_basis()` so alignment remains exact across `0° / 90° / 180° / 270°` page rotations.
+- **Synchronized Lifecycle:** Moving or resizing a shape (`transform_object`) automatically re-wraps and re-aligns its child text lines; reordering z-index (`reorder_object_z`) moves the linked text lines together with the parent frame; deleting a shape (`delete_object`) purges all associated `/RustPDFShapeText` children.
+- **No-Color Transparent Fill & Stroke:** When both Fill and Stroke are set to **No Color** (`alpha == 0`), `set_object_style` and `insert_rect_object` configure `FPDF_FILLMODE_ALTERNATE` with transparent fill alpha (`0`) instead of `FPDF_FILLMODE_NONE` without stroke—preventing `FPDFPage_GenerateContent` from pruning invisible borderless text frames during serialization.
+
+---
+
+## 7. Native Win32 `DEVMODEW` GDI Vector Duplex Printing
+
+`crates/pdf-core/src/printing.rs` prints directly to Windows print drivers without rasterizing temporary PDFs or shelling out to third-party utilities:
+
+1. **Printer Enumeration:** `EnumPrintersW` (`PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS`) + `GetDefaultPrinterW` report installed local/network printers and system default status.
+2. **Real `DEVMODEW` Hardware Configuration (`build_printer_devmode`):** Opens the target printer via `OpenPrinterW` and queries/modifies its driver `DEVMODEW` structure through `DocumentPropertiesW` (`DM_OUT_BUFFER` → mutate → `DM_IN_BUFFER | DM_OUT_BUFFER`):
+   - **Duplex (`DM_DUPLEX`):** Maps `simplex` → `DMDUP_SIMPLEX`, `long_edge` → `DMDUP_VERTICAL`, and `short_edge` → `DMDUP_HORIZONTAL`.
+   - **Orientation (`DM_ORIENTATION`):** `DMORIENT_PORTRAIT` / `DMORIENT_LANDSCAPE`.
+   - **Color (`DM_COLOR`):** `DMCOLOR_MONOCHROME` when grayscale is requested.
+3. **Direct Vector Rendering to HDC:** Passes the configured `DEVMODEW` into `CreateDCW`, queries printable area and DPI via `GetDeviceCaps` (`HORZRES`, `VERTRES`, `LOGPIXELSX`, `LOGPIXELSY`, `PHYSICALWIDTH`, `PHYSICALHEIGHT`, `PHYSICALOFFSETX`, `PHYSICALOFFSETY`), and invokes `FPDF_RenderPage` inside `StartDocW` / `StartPage` / `EndPage` / `EndDoc` with `FPDF_PRINTING` (plus optional `FPDF_GRAYSCALE` and `FPDF_ANNOT`), supporting custom page ranges, odd/even subsets, reverse order, scale modes, and 1/2/4-per-sheet N-Up layouts.
+
+---
+
+## 8. PKCS#7 Digital Signing & Verification
+
+`crates/pdf-core/src/signing.rs` implements standards-compliant detached PDF digital signatures (`/SubFilter /adbe.pkcs7.detached`) using Win32 **`crypt32.dll`** and **`lopdf`**:
+
+- **Certificate Sources:**
+  - **Windows Certificate Store / USB Hardware Token (`MY` store):** Enumerates X.509 certificates possessing private keys (supports both legacy CryptoAPI and modern CNG / `CERT_NCRYPT_KEY_SPEC`).
+  - **`.pfx` / `.p12` Archive:** Imports credentials into an ephemeral memory store (`PKCS12_NO_PERSIST_KEY`) without polluting the user's Windows key store.
+  - **Self-Signed X.509:** Generates an ephemeral RSA-SHA256 (`OID 1.2.840.113549.1.1.11`) certificate on the fly for local signing or testing.
+- **Two-Pass `ByteRange` Assembly:**
+  1. Optional visible signature stamp (signer CN, reason, location, timestamp) is rendered onto the target page corner.
+  2. `lopdf` appends an AcroForm `/Sig` widget annotation and signature dictionary containing a fixed-length `/ByteRange` placeholder and an **8,192-byte** zero-padded hex `/Contents` reservation.
+  3. The serialized PDF bytes are scanned to compute exact byte offsets `[0, contents_start, contents_end, trailing_len]`, `/ByteRange` is patched in-place, the concatenated byte ranges are signed into a detached PKCS#7 CMS envelope via `CryptSignMessage`, and the hex-encoded DER signature is written into `/Contents`.
+- **Tamper Verification (`verify_pdf_signatures`):** Parses `/ByteRange` and `/Contents` from every `/Sig` dictionary, checks byte-coverage integrity, and verifies the detached CMS signature via `CryptVerifyDetachedMessageSignature`, reporting signer identity, signing time, and validity status.
+
+---
+
+## 9. True Permanent Object & Pixel Redaction
+
+`crates/pdf-core/src/redact.rs` destroys sensitive data permanently rather than covering it visually:
+
+1. Converts UI normalized redaction boxes into PDF user-space rectangles via `PageGeometry::norm_ui_rect_to_pdf`.
+2. Iterates through every page object:
+   - **Text & Vector Paths (`FPDF_PAGEOBJ_TEXT`, `FPDF_PAGEOBJ_PATH`):** Any object whose bounding box intersects a redaction rectangle is permanently removed (`FPDFPage_RemoveObject` + `FPDFPageObj_Destroy`).
+   - **Embedded Images (`FPDF_PAGEOBJ_IMAGE`):** Extracts raw image pixels via `FPDFImageObj_GetBitmap` (supporting 1-bpp Grayscale, 3-bpp BGR, 4-bpp BGRx, and 4-bpp BGRA), projects intersecting redaction rectangles into bitmap pixel space, overwrites those pixels with the solid redaction color (`fill_rgba`), and writes the scrubbed bitmap back to the image object.
+3. Stamps opaque cover rectangles (`FPDF_FILLMODE_WINDING`) and commits the modified page stream (`FPDFPage_GenerateContent`), pushing a pre-redaction snapshot to the Undo stack so accidental selections can still be reverted prior to saving.
+
+---
+
+## 10. Offline Windows WinRT OCR
+
+`crates/pdf-core/src/ocr.rs` harnesses Windows' built-in **`Windows.Media.Ocr::OcrEngine`** via `windows-rs`—delivering 100% offline optical character recognition with zero external Tesseract binaries or cloud uploads:
+
+1. `list_ocr_languages` queries `OcrEngine::AvailableRecognizerLanguages()` and prioritizes Vietnamese (`vi` / `vi-*`) when installed in Windows Language Settings.
+2. Each target page is rasterized to BGRA within `OcrEngine::MaxImageDimension()`, wrapped into a WinRT `SoftwareBitmap` (`BitmapPixelFormat::Bgra8`), and processed by `engine.RecognizeAsync(...)`.
+3. Word bounding boxes are normalized and—when **Searchable PDF** mode is enabled—injected back onto the page using a CID TrueType font with `FPDF_TEXTRENDERMODE_INVISIBLE` (`3 Tr`), creating a fully selectable, searchable hidden text layer while leaving the scanned image visually untouched.
+
+---
+
+## 11. Pure-Rust Windows Explorer Shell Extension COM DLL & Default PDF App Registration
+
+`crates/shell-preview` compiles to a native Windows DLL (`rustpdf_shell_preview.dll`, ~300 KB) registered under CLSID `{D94A2701-5255-5354-5044-465052455631}`:
+
+- **Automatic `perMachine` NSIS Installer Hooks (`src-tauri/nsis/hooks.nsh`):** Configured with `installMode: "perMachine"`, the installer elevates via UAC, installs to `C:\Program Files\RustPDF` (64-bit native registry via `SetRegView 64`), and in `NSIS_HOOK_POSTINSTALL` writes `RustPDF.Document` (with `icons\rustpdf-doc.ico`), `Applications\rustpdf.exe`, `.pdf\OpenWithProgids`, Windows 10/11 `Software\RustPDF\Capabilities\FileAssociations`, `Software\RegisteredApplications`, and Explorer Preview COM DLL entries under `SHCTX` (`HKLM`), calls `SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_FLUSH)`, and—if Windows 10/11 `UserChoice` already locks `.pdf` to another handler during interactive install—launches `ms-settings:defaultapps?registeredAppMachine=RustPDF` via `nsis_tauri_utils::RunAsUser "$WINDIR\explorer.exe"` for 1-click confirmation (`NSIS_HOOK_POSTUNINSTALL` cleanly removes both `SHCTX` and any per-user `HKCU` entries).
+- **In-App Default PDF & Preview Commands (`src-tauri/src/commands.rs`):** `get_default_pdf_status` and `get_shell_preview_status` inspect both `HKCU` and `HKLM`; `set_default_pdf_app` reuses an existing matching `HKLM` registration (opening `ms-settings:defaultapps?registeredAppMachine=RustPDF`) or falls back to elevation-free `HKCU` registration (`registeredAppUser=RustPDF`) for portable/dev builds.
+
+- **COM Interfaces Implemented:**
+  - `IClassFactory` (`DllGetClassObject`, `DllCanUnloadNow`)
+  - `IInitializeWithStream` & `IInitializeWithFile` (with a **64 MB** memory safety cap for shell isolation)
+  - `IThumbnailProvider` (IID `{E357FCCD-A995-4576-B01F-234630154E96}`): renders crisp page-1 `HBITMAP` thumbnails via `CreateDIBSection`.
+  - `IPreviewHandler`, `IOleWindow`, and `IObjectWithSite` (IID `{8895b1c6-b41f-4c1c-a562-0d564250836f}`): hosts an interactive child Win32 preview window inside Windows' `prevhost.exe` surrogate (`AppID {6d2b5079-2f0b-48dd-ab7f-97cec514d30b}`) with keyboard and mouse-wheel page navigation (`StretchDIBits` `HALFTONE`).
+- **Shared Engine & Dual-Scope Registration:** Automatically resolves sibling `pdfium.dll` next to the DLL via `GetModuleFileNameW`. The NSIS `perMachine` installer registers it system-wide under **`HKEY_LOCAL_MACHINE`** (all users), while RustPDF's File Backstage also supports elevation-free **`HKEY_CURRENT_USER`** registration for portable or dev builds (calling `SHChangeNotify(SHCNE_ASSOCCHANGED)`).
+
+---
+
+## 12. Desktop UI, Theming & Safety Guardrails
+
+- **Desktop Ribbon & Multi-Pane Backstage (`src/components/`):** 4-row desktop chrome combining a Quick Access Toolbar (`.qat-bar`), 6 Ribbon tabs (`Home`, `Edit`, `Comment`, `Pages`, `Layout`, `Protect & Sign`) plus a multi-pane `File` Backstage (`FileBackstage.tsx`), a persistent left navigation group (`Hand` + `Select`), and a multi-document tab strip (`.doc-tabs-bar`) with long-filename ellipsis truncation and right-click context menu.
+- **60fps Resizable Panels:** Left and right sidebars resize via CSS custom properties (`--left-sidebar-w`, `--right-sidebar-w`) directly on the DOM root without triggering React re-renders during drag, paired with `React.memo` and rAF-throttled `ResizeObserver`.
+- **Win11 DWM Titlebar Sync (`src-tauri/src/commands.rs`):** Light and Dark themes synchronize the native Win32 caption bar via `DwmSetWindowAttribute` (`DWMWA_USE_IMMERSIVE_DARK_MODE`, `DWMWA_CAPTION_COLOR`, `DWMWA_TEXT_COLOR`) and `WebviewWindow::set_theme`.
+- **Multi-Tab & Unsaved-Changes Guardrails:** `src-tauri/src/lib.rs` intercepts `WindowEvent::CloseRequested` whenever any tab has unsaved edits (`dirty`) or multiple tabs are open, emitting `app-close-requested` so the UI prompts cleanly (`Save & Close` / `Don't Save` / `Cancel`, or `Close All Tabs` / `Close Current Tab`) before invoking `force_exit_app`. Opening an already-open document focuses the existing tab (or asks whether to switch vs. reload from disk when unsaved edits exist).
