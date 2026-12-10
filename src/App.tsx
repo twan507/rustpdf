@@ -78,6 +78,8 @@ interface TabState {
   sigBannerDismissed?: boolean;
   pageRevisions: Record<number, number>;
   globalRenderRev: number;
+  searchQuery: string;
+  searchMatches: SearchMatch[];
 }
 
 export const App: React.FC = () => {
@@ -111,8 +113,6 @@ export const App: React.FC = () => {
   const selectedObjIndexRef = useRef<number | null>(null);
   selectedObjIndexRef.current = selectedObjIndex;
   const pendingObjSelectRef = useRef<"last_path" | "front" | "back" | null>(null);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [searchMatches, setSearchMatches] = useState<SearchMatch[]>([]);
   const [cropRect, setCropRect] = useState<NormRect>({ x: 0.06, y: 0.06, w: 0.88, h: 0.88 });
   const [toast, setToast] = useState<string | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
@@ -158,7 +158,7 @@ export const App: React.FC = () => {
 
   const [scrollMode, setScrollMode] = useState<ScrollMode>("continuous");
   const [leftOpen, setLeftOpen] = useState(true);
-  const [leftWidth, setLeftWidth] = useState(268);
+  const [leftWidth, setLeftWidth] = useState(288);
   const leftTabSeqRef = useRef(0);
   const [leftRequestedTab, setLeftRequestedTab] = useState<{
     tab: "thumbs" | "bookmarks" | "signatures";
@@ -234,6 +234,19 @@ export const App: React.FC = () => {
     x: number;
     y: number;
   } | null>(null);
+  const docTabsBarRef = useRef<HTMLDivElement | null>(null);
+  const docTabsRef = useRef<HTMLDivElement | null>(null);
+  const suppressNextClickRef = useRef(false);
+  const [tabDrag, setTabDrag] = useState<{
+    docId: string;
+    fileName: string;
+    dirty: boolean;
+    sourceIndex: number;
+    targetIndex: number;
+    clientX: number;
+    clientY: number;
+    isDetaching: boolean;
+  } | null>(null);
 
   const t = strings[lang];
   const tRef = useRef(t);
@@ -244,6 +257,8 @@ export const App: React.FC = () => {
   const activeTab = tabs.find((x) => x.doc.doc_id === activeDocId) ?? null;
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
+  const activeSearchQuery = activeTab?.searchQuery ?? "";
+  const activeSearchMatches = activeTab?.searchMatches ?? [];
   const alwaysCloseAllRef = useRef(alwaysCloseAll);
   alwaysCloseAllRef.current = alwaysCloseAll;
 
@@ -426,6 +441,119 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const handleDetachTab = useCallback(
+    async (docId: string, screenX?: number, screenY?: number) => {
+      if (tabsRef.current.length < 2) return;
+      try {
+        await pdfApi.detachTabToNewWindow(docId, screenX, screenY);
+        executeCloseTabs([docId], false);
+      } catch (err) {
+        notify(tRef.current.errDetachTab(String(err)));
+      }
+    },
+    [executeCloseTabs, notify]
+  );
+
+  const handleTabMouseDown = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>, tb: TabState, sourceIndex: number) => {
+      if (e.button !== 0) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest(".doc-tab-close")) return;
+
+      const docId = tb.doc.doc_id;
+      const fileName = tb.doc.file_name;
+      const dirty = tb.doc.dirty;
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let started = false;
+      let currentTargetIndex = sourceIndex;
+      let currentIsDetaching = false;
+      const prevUserSelect = document.body.style.userSelect;
+
+      const onMove = (ev: MouseEvent) => {
+        if (!started) {
+          if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) {
+            return;
+          }
+          started = true;
+          suppressNextClickRef.current = true;
+          document.body.style.userSelect = "none";
+          setTabContextMenu(null);
+        }
+
+        const barRect = docTabsBarRef.current?.getBoundingClientRect();
+        const outsideBar =
+          !!barRect &&
+          (ev.clientY < barRect.top - 48 ||
+            ev.clientY > barRect.bottom + 52 ||
+            ev.clientX < barRect.left - 60 ||
+            ev.clientX > barRect.right + 60);
+        const isDetaching = outsideBar && tabsRef.current.length >= 2;
+        currentIsDetaching = isDetaching;
+
+        let targetIndex = sourceIndex;
+        if (!isDetaching && docTabsRef.current) {
+          const tabEls = Array.from(
+            docTabsRef.current.querySelectorAll<HTMLElement>(".doc-tab")
+          );
+          let countBefore = 0;
+          for (let i = 0; i < tabEls.length; i++) {
+            if (i === sourceIndex) continue;
+            const rect = tabEls[i].getBoundingClientRect();
+            const mid = rect.left + rect.width / 2;
+            if (ev.clientX >= mid) {
+              countBefore++;
+            }
+          }
+          targetIndex = countBefore;
+        }
+        currentTargetIndex = targetIndex;
+
+        setTabDrag({
+          docId,
+          fileName,
+          dirty,
+          sourceIndex,
+          targetIndex,
+          clientX: ev.clientX,
+          clientY: ev.clientY,
+          isDetaching,
+        });
+      };
+
+      const onUp = (ev: MouseEvent) => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        document.body.style.userSelect = prevUserSelect;
+        setTabDrag(null);
+
+        if (started) {
+          setTimeout(() => {
+            suppressNextClickRef.current = false;
+          }, 0);
+          if (currentIsDetaching) {
+            void handleDetachTab(docId, Math.round(ev.screenX), Math.round(ev.screenY));
+          } else if (currentTargetIndex !== sourceIndex) {
+            setTabs((prev) => {
+              const fromIdx = prev.findIndex((x) => x.doc.doc_id === docId);
+              if (fromIdx < 0) return prev;
+              const toIdx = Math.max(0, Math.min(prev.length - 1, currentTargetIndex));
+              if (fromIdx === toIdx) return prev;
+              const next = [...prev];
+              const [moved] = next.splice(fromIdx, 1);
+              next.splice(toIdx, 0, moved);
+              return next;
+            });
+          }
+        }
+      };
+
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    [handleDetachTab]
+  );
+
   const requestCloseTabs = useCallback(
     (targetDocIds: string[], opts?: { isAppExit?: boolean; askMultiClean?: boolean }) => {
       const isAppExit = !!opts?.isAppExit;
@@ -544,6 +672,8 @@ export const App: React.FC = () => {
             signatures: [],
             pageRevisions: {},
             globalRenderRev: 1,
+            searchQuery: "",
+            searchMatches: [],
           },
         ]);
         setActiveDocId(info.doc_id);
@@ -601,13 +731,77 @@ export const App: React.FC = () => {
     pdfApi
       .getStartupFiles()
       .then((files) => {
-        files.forEach((f) => void openPath(f));
+        void (async () => {
+          for (const f of files) {
+            await openPath(f);
+          }
+        })();
+      })
+      .catch(() => {});
+    pdfApi
+      .getDetachedStartupDoc()
+      .then(async (info) => {
+        if (!info) return;
+        const bookmarks = await pdfApi.getBookmarks(info.doc_id).catch(() => []);
+        setTabs((prev) => {
+          if (prev.some((tb) => tb.doc.doc_id === info.doc_id)) return prev;
+          return [
+            ...prev,
+            {
+              doc: info,
+              currentPage: 0,
+              zoom: 1.0,
+              bookmarks,
+              signatures: [],
+              pageRevisions: {},
+              globalRenderRev: 1,
+              searchQuery: "",
+              searchMatches: [],
+            },
+          ];
+        });
+        setActiveDocId(info.doc_id);
+        refreshTabSignatures(info.doc_id);
       })
       .catch(() => {});
     pdfApi
       .getDefaultPdfStatus()
       .then((st) => setDefaultPdfStatus(st))
       .catch(() => {});
+  }, [openPath, refreshTabSignatures]);
+
+  useEffect(() => {
+    const openExternalBatch = async (paths: string[]) => {
+      for (const p of paths) {
+        if (typeof p === "string" && p.trim()) {
+          await openPath(p);
+        }
+      }
+    };
+    const onBrowserExternal = (ev: Event) => {
+      const detail = (ev as CustomEvent<string[]>).detail;
+      if (Array.isArray(detail) && detail.length > 0) {
+        void openExternalBatch(detail);
+      }
+    };
+    window.addEventListener("rustpdf:open-external-files", onBrowserExternal);
+    let unlisten: (() => void) | undefined;
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      void listen<string[]>("open-external-files", (event) => {
+        const paths = event.payload;
+        if (Array.isArray(paths) && paths.length > 0) {
+          void openExternalBatch(paths);
+        }
+      })
+        .then((fn) => {
+          unlisten = fn;
+        })
+        .catch(() => {});
+    }
+    return () => {
+      window.removeEventListener("rustpdf:open-external-files", onBrowserExternal);
+      if (unlisten) unlisten();
+    };
   }, [openPath]);
 
   useEffect(() => {
@@ -662,12 +856,11 @@ export const App: React.FC = () => {
       mode === "crop" ||
       mode === "annotate" ||
       mode === "measure" ||
-      mode === "redact" ||
-      searchMatches.length > 0;
+      mode === "redact";
     if (shouldOpen) {
       setRightOpen(true);
     }
-  }, [selectedObjIndex, selectedAnnotIndex, mode, searchMatches.length]);
+  }, [selectedObjIndex, selectedAnnotIndex, mode]);
 
   const startResize = useCallback(
     (side: "left" | "right", startX: number, resizerEl: HTMLDivElement | null) => {
@@ -684,7 +877,7 @@ export const App: React.FC = () => {
         const dx = ev.clientX - startX;
         latestWidth =
           side === "left"
-            ? Math.max(160, Math.min(480, Math.round(initWidth + dx)))
+            ? Math.max(200, Math.min(480, Math.round(initWidth + dx)))
             : Math.max(280, Math.min(480, Math.round(initWidth - dx)));
         if (latestWidth !== lastAppliedWidth) {
           lastAppliedWidth = latestWidth;
@@ -1422,6 +1615,8 @@ export const App: React.FC = () => {
           signatures: [],
           pageRevisions: {},
           globalRenderRev: 1,
+          searchQuery: "",
+          searchMatches: [],
         },
       ]);
       setActiveDocId(info.doc_id);
@@ -1449,21 +1644,31 @@ export const App: React.FC = () => {
   };
 
   const handleSearch = async () => {
-    if (!activeTab) return;
-    if (!searchQuery.trim()) {
-      setSearchMatches([]);
+    const tb = activeTabRef.current;
+    if (!tb) return;
+    const targetDocId = tb.doc.doc_id;
+    const q = tb.searchQuery;
+    if (!q.trim()) {
+      setTabs((prev) =>
+        prev.map((x) => (x.doc.doc_id === targetDocId ? { ...x, searchMatches: [] } : x))
+      );
       return;
     }
     try {
-      const res = await pdfApi.searchDoc(activeTab.doc.doc_id, searchQuery);
-      setSearchMatches(res);
+      const res = await pdfApi.searchDoc(targetDocId, q);
+      setTabs((prev) =>
+        prev.map((x) => (x.doc.doc_id === targetDocId ? { ...x, searchMatches: res } : x))
+      );
       if (res.length > 0) {
-        jumpToPage(res[0].page_index);
+        if (activeTabRef.current?.doc.doc_id === targetDocId) {
+          setRightOpen(true);
+          jumpToPage(res[0].page_index);
+        }
       } else {
-        notify(t.toastSearchEmpty);
+        notify(tRef.current.toastSearchEmpty);
       }
     } catch (err) {
-      notify(t.errSearch(String(err)));
+      notify(tRef.current.errSearch(String(err)));
     }
   };
 
@@ -1558,14 +1763,30 @@ export const App: React.FC = () => {
             <input
               type="text"
               placeholder={t.searchPlaceholder}
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              disabled={!activeTab}
+              value={activeSearchQuery}
+              onChange={(e) => {
+                if (!activeDocId) return;
+                const val = e.target.value;
+                setTabs((prev) =>
+                  prev.map((tb) =>
+                    tb.doc.doc_id === activeDocId
+                      ? {
+                          ...tb,
+                          searchQuery: val,
+                          searchMatches: val.trim() ? tb.searchMatches : [],
+                        }
+                      : tb
+                  )
+                );
+              }}
               onKeyDown={(e) => e.key === "Enter" && void handleSearch()}
             />
             <button
               type="button"
               className="qat-search-btn"
               title={t.searchBtn}
+              disabled={!activeTab}
               onClick={() => void handleSearch()}
             >
               <Search size={13} />
@@ -1756,7 +1977,7 @@ export const App: React.FC = () => {
         onToggleReflowView={() => setReflowView((v) => !v)}
       />
 
-      <div className="doc-tabs-bar">
+      <div ref={docTabsBarRef} className="doc-tabs-bar">
         <button
           type="button"
           className={`start-tab-btn ${activeDocId === null ? "active" : ""}`}
@@ -1765,38 +1986,64 @@ export const App: React.FC = () => {
           {t.startTab}
         </button>
 
-        <div className="doc-tabs">
-          {tabs.map((tb) => (
-            <div
-              key={tb.doc.doc_id}
-              className={`doc-tab ${tb.doc.doc_id === activeDocId ? "active" : ""}`}
-              title={tb.doc.file_path || tb.doc.file_name}
-              onClick={() => setActiveDocId(tb.doc.doc_id)}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                setTabContextMenu({
-                  docId: tb.doc.doc_id,
-                  x: Math.min(e.clientX, window.innerWidth - 220),
-                  y: Math.min(e.clientY, window.innerHeight - 160),
-                });
-              }}
-            >
-              <span className="doc-tab-title">
-                {tb.doc.file_name}
-                {tb.doc.dirty ? " *" : ""}
-              </span>
-              <button
-                type="button"
-                className="doc-tab-close"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  requestCloseTabs([tb.doc.doc_id]);
+        <div ref={docTabsRef} className="doc-tabs">
+          {tabs.map((tb, tabIdx) => {
+            const isDraggingThis = tabDrag?.docId === tb.doc.doc_id;
+            const showDropBefore =
+              !!tabDrag &&
+              !tabDrag.isDetaching &&
+              tabDrag.targetIndex !== tabDrag.sourceIndex &&
+              tabDrag.targetIndex < tabDrag.sourceIndex &&
+              tabIdx === tabDrag.targetIndex;
+            const showDropAfter =
+              !!tabDrag &&
+              !tabDrag.isDetaching &&
+              tabDrag.targetIndex !== tabDrag.sourceIndex &&
+              tabDrag.targetIndex > tabDrag.sourceIndex &&
+              tabIdx === tabDrag.targetIndex;
+            return (
+              <div
+                key={tb.doc.doc_id}
+                data-tool="doc-tab"
+                data-doc-id={tb.doc.doc_id}
+                className={`doc-tab ${tb.doc.doc_id === activeDocId ? "active" : ""}${
+                  isDraggingThis ? " dragging" : ""
+                }${showDropBefore ? " drop-before" : ""}${showDropAfter ? " drop-after" : ""}`}
+                title={tb.doc.file_path || tb.doc.file_name}
+                onMouseDown={(e) => handleTabMouseDown(e, tb, tabIdx)}
+                onClick={() => {
+                  if (suppressNextClickRef.current) {
+                    suppressNextClickRef.current = false;
+                    return;
+                  }
+                  setActiveDocId(tb.doc.doc_id);
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setTabContextMenu({
+                    docId: tb.doc.doc_id,
+                    x: Math.min(e.clientX, window.innerWidth - 220),
+                    y: Math.min(e.clientY, window.innerHeight - 200),
+                  });
                 }}
               >
-                <X size={12} />
-              </button>
-            </div>
-          ))}
+                <span className="doc-tab-title">
+                  {tb.doc.file_name}
+                  {tb.doc.dirty ? " *" : ""}
+                </span>
+                <button
+                  type="button"
+                  className="doc-tab-close"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    requestCloseTabs([tb.doc.doc_id]);
+                  }}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            );
+          })}
         </div>
 
         <button
@@ -1812,15 +2059,19 @@ export const App: React.FC = () => {
       {activeTab && activeTab.signatures.length > 0 && !activeTab.sigBannerDismissed && (() => {
         const sigs = activeTab.signatures;
         const anyInvalid = sigs.some((s) => !s.byte_range_valid || !s.crypto_valid);
-        const allTrusted =
-          !anyInvalid &&
-          sigs.every((s) => s.trust_status === "trusted" && s.covers_whole_document !== false);
+        const anyUntrusted = !anyInvalid && sigs.some((s) => s.trust_status !== "trusted");
+        const anyPartial = !anyInvalid && sigs.some((s) => s.covers_whole_document === false);
+        const allTrusted = !anyInvalid && !anyUntrusted && !anyPartial;
         const bannerKind = anyInvalid ? "invalid" : allTrusted ? "trusted" : "untrusted";
         const bannerText = anyInvalid
           ? t.sigBannerInvalid
           : allTrusted
           ? t.sigBannerValidTrusted
-          : t.sigBannerValidUntrusted;
+          : anyUntrusted && anyPartial
+          ? t.sigBannerUntrustedAndPartial
+          : anyPartial
+          ? t.sigBannerPartialOnly
+          : t.sigBannerUntrustedOnly;
         return (
           <div className={`sig-banner ${bannerKind}`} data-tool="sig-banner">
             <div className="sig-banner-main">
@@ -1858,8 +2109,10 @@ export const App: React.FC = () => {
               </button>
               <button
                 type="button"
-                className="icon-btn"
-                style={{ width: 22, height: 22 }}
+                className="sig-banner-close"
+                data-tool="sig-banner-close"
+                title={t.close}
+                aria-label={t.close}
                 onClick={() =>
                   setTabs((prev) =>
                     prev.map((tb) =>
@@ -1870,7 +2123,7 @@ export const App: React.FC = () => {
                   )
                 }
               >
-                <X size={13} />
+                <X size={16} strokeWidth={2.2} />
               </button>
             </div>
           </div>
@@ -1924,7 +2177,7 @@ export const App: React.FC = () => {
             objects={objects}
             selectedObjIndex={selectedObjIndex}
             onSelectObj={setSelectedObjIndex}
-            searchHighlights={searchMatches}
+            searchHighlights={activeSearchMatches}
             fonts={fonts}
             cropRect={cropRect}
             setCropRect={setCropRect}
@@ -2054,7 +2307,7 @@ export const App: React.FC = () => {
                   if (selectedObjIndex === null) return;
                   return handleSetShapeText(activeTab.currentPage, selectedObjIndex, spec);
                 }}
-                searchMatches={searchMatches}
+                searchMatches={activeSearchMatches}
                 onJumpToPage={jumpToPage}
                 onClose={handleCloseRight}
                 annotTool={annotTool}
@@ -2615,6 +2868,20 @@ export const App: React.FC = () => {
             <button
               type="button"
               className="tab-context-item"
+              data-tool="ctx-move-new-window"
+              disabled={tabs.length < 2}
+              onClick={() => {
+                const id = tabContextMenu.docId;
+                setTabContextMenu(null);
+                void handleDetachTab(id);
+              }}
+            >
+              {t.ctxMoveToNewWindow}
+            </button>
+            <div className="tab-context-sep" />
+            <button
+              type="button"
+              className="tab-context-item"
               data-tool="ctx-close-tab"
               onClick={() => {
                 setTabContextMenu(null);
@@ -2839,6 +3106,21 @@ export const App: React.FC = () => {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {tabDrag?.isDetaching && (
+        <div
+          className="tab-detach-ghost"
+          data-tool="tab-detach-ghost"
+          style={{ left: tabDrag.clientX + 14, top: tabDrag.clientY + 14 }}
+        >
+          <FileText size={14} />
+          <span className="tab-detach-ghost-name">
+            {tabDrag.fileName}
+            {tabDrag.dirty ? " *" : ""}
+          </span>
+          <span className="tab-detach-ghost-hint">{t.tabDetachHint}</span>
         </div>
       )}
 

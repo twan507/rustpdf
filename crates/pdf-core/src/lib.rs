@@ -36,6 +36,15 @@ use uuid::Uuid;
 const MAX_UNDO_BYTES: usize = 150 * 1024 * 1024;
 const MAX_UNDO_STEPS: usize = 20;
 
+#[derive(Debug, Clone)]
+pub struct DetachedSessionSnapshot {
+    pub file_path: Option<String>,
+    pub file_name: String,
+    pub dirty: bool,
+    pub bytes: Vec<u8>,
+    pub password: Option<String>,
+}
+
 struct DocSession {
     doc_id: String,
     file_path: Option<String>,
@@ -151,6 +160,47 @@ impl DocumentManager {
             password: None,
             cached_pages,
             dirty: false,
+            revision: 1,
+            undo_stack: VecDeque::new(),
+            redo_stack: VecDeque::new(),
+        };
+        let info = Self::build_info_cached(&session);
+        self.sessions.lock().unwrap().insert(doc_id, session);
+        Ok(info)
+    }
+
+    pub fn export_session_snapshot(&self, doc_id: &str) -> PdfResult<DetachedSessionSnapshot> {
+        let guard = self.sessions.lock().unwrap();
+        let s = guard
+            .get(doc_id)
+            .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
+        Ok(DetachedSessionSnapshot {
+            file_path: s.file_path.clone(),
+            file_name: s.file_name.clone(),
+            dirty: s.dirty,
+            bytes: s.bytes.clone(),
+            password: s.password.clone(),
+        })
+    }
+
+    pub fn open_detached_bytes(
+        &self,
+        bytes: Vec<u8>,
+        file_name: String,
+        original_path: Option<String>,
+        dirty: bool,
+        password: Option<String>,
+    ) -> PdfResult<DocInfo> {
+        let cached_pages = Self::compute_pages(&bytes, password.as_deref())?;
+        let doc_id = Uuid::new_v4().to_string();
+        let session = DocSession {
+            doc_id: doc_id.clone(),
+            file_path: original_path,
+            file_name,
+            bytes,
+            password,
+            cached_pages,
+            dirty,
             revision: 1,
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),

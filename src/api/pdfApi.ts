@@ -38,6 +38,13 @@ import type {
 
 export const pdfApi = {
   getStartupFiles: () => invoke<string[]>("get_startup_files"),
+  getDetachedStartupDoc: () => invoke<DocInfo | null>("get_detached_startup_doc"),
+  detachTabToNewWindow: (docId: string, screenX?: number, screenY?: number) =>
+    invoke<void>("detach_tab_to_new_window", {
+      docId,
+      screenX: screenX ?? null,
+      screenY: screenY ?? null,
+    }),
   setWindowTheme: (theme: "light" | "dark") => invoke<void>("set_window_theme", { theme }),
   getUserPreferences: () => invoke<UserPreferences | null>("get_user_preferences"),
   setUserPreferences: (prefs: Partial<UserPreferences>) =>

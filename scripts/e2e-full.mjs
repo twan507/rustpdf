@@ -270,6 +270,8 @@ async function main() {
             }
 
             if (cmd === "get_startup_files") return [];
+            if (cmd === "get_detached_startup_doc") return null;
+            if (cmd === "detach_tab_to_new_window") return null;
             if (cmd === "list_system_fonts") {
               return [
                 { family: "Arial", has_bold: true, has_italic: true },
@@ -2197,7 +2199,189 @@ async function main() {
 
     assert(exceptions.length === 0, `Suite 26: Uncaught JS exceptions detected: ${JSON.stringify(exceptions)}`);
     console.log("SUITE 26 PASS: Interactive Digital Signatures (Banner, Sidebar Tab, On-Page Hotspot & 0 EN Leaks)");
-    console.log("\nALL 26 E2E SUITES PASSED!");
+
+    // =========================================================================
+    // SUITE 27: Per-Tab Search Isolation, External File Tab-Append, Tab Drag-Reorder, Tear-Off Detach & 288px Sidebar
+    // =========================================================================
+    // (a) Per-tab search isolation: open Tab B alongside Tab A (from Suite 26)
+    await evalJs(`window.__NEXT_PICK_PDF__ = "C:\\\\Temp\\\\TabB_Isolation.pdf"`);
+    await evalJs(`document.querySelector('[data-tool="qat-open"]').click()`);
+    await sleep(240);
+    const twoTabIds = await evalJs(`Array.from(document.querySelectorAll('[data-tool="doc-tab"]')).map(el => el.getAttribute('data-doc-id'))`);
+    assert(twoTabIds.length >= 2, `Suite 27: Expected >= 2 open tabs, got ${twoTabIds.length}`);
+    const tabAId = twoTabIds[0];
+    const tabBId = twoTabIds[1];
+
+    // Switch to Tab A and run a search
+    await evalJs(`document.querySelector('[data-tool="doc-tab"][data-doc-id="${tabAId}"]').click()`);
+    await sleep(160);
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await evalJs(`(() => {
+      const inp = document.querySelector('.qat-search input');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(inp, 'keyword');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await sleep(60);
+    await evalJs(`document.querySelector('.qat-search-btn').click()`);
+    await sleep(240);
+    assert(
+      await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'search_doc' && c.args.docId === '${tabAId}')`),
+      `Suite 27: search_doc was not called with Tab A docId (${tabAId})`
+    );
+    assert(
+      (await evalJs(`document.querySelectorAll('.search-hl').length`)) > 0 &&
+        (await evalJs(`document.querySelector('.qat-search input').value`)) === "keyword",
+      "Suite 27: Tab A search highlights or search input query missing"
+    );
+
+    // Switch to Tab B -> search input, highlights, and RightInspector search matches must be isolated/empty
+    await evalJs(`document.querySelector('[data-tool="doc-tab"][data-doc-id="${tabBId}"]').click()`);
+    await sleep(180);
+    const tabBSearchState = await evalJs(`({
+      q: document.querySelector('.qat-search input')?.value ?? '',
+      hl: document.querySelectorAll('.search-hl').length,
+      inspectorItems: document.querySelectorAll('.sidebar-right .inspector-list-item').length
+    })`);
+    assert(
+      tabBSearchState.q === "" && tabBSearchState.hl === 0 && tabBSearchState.inspectorItems === 0,
+      `Suite 27: Search state leaked into Tab B: ${JSON.stringify(tabBSearchState)}`
+    );
+
+    // Switch back to Tab A -> query & highlights restored
+    await evalJs(`document.querySelector('[data-tool="doc-tab"][data-doc-id="${tabAId}"]').click()`);
+    await sleep(180);
+    const tabARestored = await evalJs(`({
+      q: document.querySelector('.qat-search input')?.value ?? '',
+      hl: document.querySelectorAll('.search-hl').length
+    })`);
+    assert(
+      tabARestored.q === "keyword" && tabARestored.hl > 0,
+      `Suite 27: Tab A search query/highlights not restored on switch-back: ${JSON.stringify(tabARestored)}`
+    );
+
+    // (b) External file tab-append via rustpdf:open-external-files
+    const countBeforeExt = await evalJs(`document.querySelectorAll('[data-tool="doc-tab"]').length`);
+    await evalJs(`window.dispatchEvent(new CustomEvent('rustpdf:open-external-files', { detail: ['C:\\\\Temp\\\\ExplorerDoc3.pdf'] }))`);
+    await sleep(260);
+    const afterExt1 = await evalJs(`({
+      count: document.querySelectorAll('[data-tool="doc-tab"]').length,
+      activeTitle: document.querySelector('.doc-tab.active .doc-tab-title')?.textContent?.trim() || ''
+    })`);
+    assert(
+      afterExt1.count === countBeforeExt + 1 && afterExt1.activeTitle.includes("ExplorerDoc3.pdf"),
+      `Suite 27: External file did not append and activate new tab: ${JSON.stringify(afterExt1)}`
+    );
+    // Switch to Tab A first, then re-dispatch same external file -> must NOT duplicate, must switch back to ExplorerDoc3.pdf
+    await evalJs(`document.querySelector('[data-tool="doc-tab"][data-doc-id="${tabAId}"]').click()`);
+    await sleep(120);
+    await evalJs(`window.dispatchEvent(new CustomEvent('rustpdf:open-external-files', { detail: ['C:\\\\Temp\\\\ExplorerDoc3.pdf'] }))`);
+    await sleep(220);
+    const afterExt2 = await evalJs(`({
+      count: document.querySelectorAll('[data-tool="doc-tab"]').length,
+      activeTitle: document.querySelector('.doc-tab.active .doc-tab-title')?.textContent?.trim() || ''
+    })`);
+    assert(
+      afterExt2.count === afterExt1.count && afterExt2.activeTitle.includes("ExplorerDoc3.pdf"),
+      `Suite 27: Duplicate external file opened extra tab or failed to switch: ${JSON.stringify(afterExt2)}`
+    );
+
+    // (c) Tab pointer drag-and-drop reorder inside .doc-tabs-bar
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    const orderBefore = await evalJs(`Array.from(document.querySelectorAll('[data-tool="doc-tab"]')).map(el => el.getAttribute('data-doc-id'))`);
+    const reorderCoords = await evalJs(`(() => {
+      const tabs = document.querySelectorAll('[data-tool="doc-tab"]');
+      const r0 = tabs[0].getBoundingClientRect();
+      const r1 = tabs[1].getBoundingClientRect();
+      return {
+        x0: r0.left + r0.width / 2,
+        y0: r0.top + r0.height / 2,
+        x1: r1.right - 6,
+        y1: r1.top + r1.height / 2
+      };
+    })()`);
+    await mouseMove(reorderCoords.x0, reorderCoords.y0, 0);
+    await mouseDown(reorderCoords.x0, reorderCoords.y0);
+    await mouseMove(reorderCoords.x0 + 12, reorderCoords.y0, 1);
+    await sleep(40);
+    await mouseMove(reorderCoords.x1, reorderCoords.y1, 1);
+    await sleep(60);
+    await mouseUp(reorderCoords.x1, reorderCoords.y1);
+    await sleep(160);
+    const orderAfter = await evalJs(`Array.from(document.querySelectorAll('[data-tool="doc-tab"]')).map(el => el.getAttribute('data-doc-id'))`);
+    const detachCalledDuringReorder = await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'detach_tab_to_new_window')`);
+    assert(
+      orderAfter.length === orderBefore.length &&
+        orderAfter[0] !== orderBefore[0] &&
+        !detachCalledDuringReorder,
+      `Suite 27: Tab drag-reorder failed before=${JSON.stringify(orderBefore)} after=${JSON.stringify(orderAfter)} detachCalled=${detachCalledDuringReorder}`
+    );
+
+    // (d) Tab tear-off detach to new window
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    const countBeforeDetach = orderAfter.length;
+    const detachInfo = await evalJs(`(() => {
+      const tabs = document.querySelectorAll('[data-tool="doc-tab"]');
+      const target = tabs[tabs.length - 1];
+      const r = target.getBoundingClientRect();
+      const bar = document.querySelector('.doc-tabs-bar').getBoundingClientRect();
+      return {
+        docId: target.getAttribute('data-doc-id'),
+        x: r.left + r.width / 2,
+        y: r.top + r.height / 2,
+        dropY: bar.bottom + 120
+      };
+    })()`);
+    await mouseMove(detachInfo.x, detachInfo.y, 0);
+    await mouseDown(detachInfo.x, detachInfo.y);
+    await mouseMove(detachInfo.x, detachInfo.y + 16, 1);
+    await sleep(40);
+    await mouseMove(detachInfo.x, detachInfo.dropY, 1);
+    await sleep(80);
+    const ghostCheck = await evalJs(`(() => {
+      const g = document.querySelector('[data-tool="tab-detach-ghost"]');
+      return { visible: !!g, text: g?.innerText || '' };
+    })()`);
+    assert(
+      ghostCheck.visible && !new RegExp(viRe).test(ghostCheck.text),
+      `Suite 27: Tab detach ghost missing or has VI leak in EN mode: ${JSON.stringify(ghostCheck)}`
+    );
+    await mouseUp(detachInfo.x, detachInfo.dropY);
+    await sleep(220);
+    const detachCall = await evalJs(`window.__E2E_CALLS__.find(c => c.cmd === 'detach_tab_to_new_window') || null`);
+    const countAfterDetach = await evalJs(`document.querySelectorAll('[data-tool="doc-tab"]').length`);
+    assert(
+      detachCall &&
+        detachCall.args?.docId === detachInfo.docId &&
+        typeof detachCall.args?.screenX === "number" &&
+        typeof detachCall.args?.screenY === "number" &&
+        countAfterDetach === countBeforeDetach - 1,
+      `Suite 27: Tab tear-off detach failed call=${JSON.stringify(detachCall)} count=${countBeforeDetach}->${countAfterDetach}`
+    );
+
+    // (e) Left sidebar >= 280px, single-line .sidebar-tab heights <= 36px, and 0 VI leaks in EN mode on signature banner
+    await evalJs(`document.querySelector('[data-tool="doc-tab"][data-doc-id="${tabAId}"]').click()`);
+    await sleep(160);
+    const sidebarAndBanner = await evalJs(`(() => {
+      const sb = document.querySelector('.sidebar-left')?.getBoundingClientRect();
+      const tabHeights = Array.from(document.querySelectorAll('.sidebar-tab')).map(b => b.getBoundingClientRect().height);
+      const bannerText = document.querySelector('[data-tool="sig-banner"]')?.innerText || '';
+      return { w: sb?.width || 0, tabHeights, bannerText };
+    })()`);
+    assert(
+      sidebarAndBanner.w >= 280 &&
+        sidebarAndBanner.tabHeights.length > 0 &&
+        sidebarAndBanner.tabHeights.every((h) => h <= 36),
+      `Suite 27: Left sidebar width < 280 or wrapped tabs: ${JSON.stringify(sidebarAndBanner)}`
+    );
+    assert(
+      sidebarAndBanner.bannerText.length > 0 && !new RegExp(viRe).test(sidebarAndBanner.bannerText),
+      `Suite 27: Signature banner missing or has VI leak in EN mode: ${JSON.stringify(sidebarAndBanner.bannerText)}`
+    );
+
+    assert(exceptions.length === 0, `Suite 27: Uncaught JS exceptions detected: ${JSON.stringify(exceptions)}`);
+    console.log("SUITE 27 PASS: Per-Tab Search Isolation, External File Tab-Append, Drag-Reorder, Tear-Off Detach & 288px Sidebar");
+    console.log("\nALL 27 E2E SUITES PASSED!");
     ws.close();
   } finally {
     try { edgeProc?.kill("SIGKILL"); } catch {}

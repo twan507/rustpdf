@@ -2417,7 +2417,7 @@ dependencies = [
 
 [[package]]
 name = "pdf-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "image",
  "libloading 0.8.9",
@@ -2791,7 +2791,7 @@ dependencies = [
 
 [[package]]
 name = "rustpdf"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pdf-core",
  "serde",
@@ -2803,7 +2803,7 @@ dependencies = [
 
 [[package]]
 name = "rustpdf-shell-preview"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pdf-core",
  "windows",

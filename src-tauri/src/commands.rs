@@ -6,9 +6,11 @@ use pdf_core::types::{
     PrinterInfo, ReplaceParagraphReq, SearchMatch, ShapeTextSpec, ShellPreviewStatus, SignPdfReq,
     SigningCertInfo, WatermarkConfig,
 };
+use crate::single_instance::{ForwardState, InstanceMutexGuard};
 use pdf_core::DocumentManager;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::ipc::Response;
@@ -171,7 +173,10 @@ fn record_recent_file(file_path: &str) {
 
 pub struct AppState {
     pub manager: Arc<DocumentManager>,
-    pub startup_files: Mutex<Vec<String>>,
+    pub startup_files: Arc<Mutex<Vec<String>>>,
+    pub forward_state: Arc<Mutex<ForwardState>>,
+    pub detached_manifest: Mutex<Option<String>>,
+    pub _instance_guard: Option<InstanceMutexGuard>,
 }
 
 #[tauri::command]
@@ -196,8 +201,126 @@ where
 
 #[tauri::command]
 pub fn get_startup_files(state: State<'_, AppState>) -> Vec<String> {
+    let mut fs = state.forward_state.lock().unwrap();
+    fs.frontend_ready = true;
     let mut guard = state.startup_files.lock().unwrap();
     std::mem::take(&mut *guard)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DetachedManifest {
+    temp_pdf: String,
+    file_name: String,
+    original_path: Option<String>,
+    dirty: bool,
+    password: Option<String>,
+}
+
+static DETACH_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn next_detach_id() -> String {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = DETACH_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{pid}-{nanos:x}-{seq}")
+}
+
+#[tauri::command]
+pub async fn detach_tab_to_new_window(
+    state: State<'_, AppState>,
+    doc_id: String,
+    screen_x: Option<i32>,
+    screen_y: Option<i32>,
+) -> Result<(), String> {
+    run_blocking(&state, move |mgr| {
+        let snapshot = mgr.export_session_snapshot(&doc_id).map_err(err_str)?;
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Failed to locate executable: {e}"))?;
+
+        let mut args: Vec<String> = vec!["--new-window".to_string()];
+        if let (Some(x), Some(y)) = (screen_x, screen_y) {
+            args.push("--window-pos".to_string());
+            args.push(format!("{x},{y}"));
+        }
+
+        if !snapshot.dirty && snapshot.file_path.is_some() && snapshot.password.is_none() {
+            if let Some(fp) = snapshot.file_path {
+                args.push(fp);
+            }
+        } else {
+            let id = next_detach_id();
+            let tmp_dir = std::env::temp_dir();
+            let temp_pdf = tmp_dir.join(format!("rustpdf-detach-{id}.pdf"));
+            let manifest_path = tmp_dir.join(format!("rustpdf-detach-{id}.json"));
+
+            std::fs::write(&temp_pdf, &snapshot.bytes)
+                .map_err(|e| format!("Failed to write detached PDF temp file: {e}"))?;
+
+            let manifest = DetachedManifest {
+                temp_pdf: temp_pdf.to_string_lossy().to_string(),
+                file_name: snapshot.file_name,
+                original_path: snapshot.file_path,
+                dirty: snapshot.dirty,
+                password: snapshot.password,
+            };
+            let json = serde_json::to_string(&manifest)
+                .map_err(|e| format!("Failed to serialize detached manifest: {e}"))?;
+            if let Err(e) = std::fs::write(&manifest_path, json) {
+                let _ = std::fs::remove_file(&temp_pdf);
+                return Err(format!("Failed to write detached manifest: {e}"));
+            }
+
+            args.push("--detach-manifest".to_string());
+            args.push(manifest_path.to_string_lossy().to_string());
+        }
+
+        std::process::Command::new(&exe)
+            .args(&args)
+            .spawn()
+            .map_err(|e| format!("Failed to launch new window: {e}"))?;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_detached_startup_doc(
+    state: State<'_, AppState>,
+) -> Result<Option<DocInfo>, String> {
+    let manifest_path = state.detached_manifest.lock().unwrap().take();
+    let Some(manifest_path) = manifest_path else {
+        return Ok(None);
+    };
+
+    run_blocking(&state, move |mgr| {
+        let raw = std::fs::read_to_string(&manifest_path)
+            .map_err(|e| format!("Failed to read detached manifest: {e}"));
+        let _ = std::fs::remove_file(&manifest_path);
+        let raw = raw?;
+
+        let manifest: DetachedManifest = serde_json::from_str(&raw)
+            .map_err(|e| format!("Failed to parse detached manifest: {e}"))?;
+
+        let bytes_res = std::fs::read(&manifest.temp_pdf)
+            .map_err(|e| format!("Failed to read detached PDF temp file: {e}"));
+        let _ = std::fs::remove_file(&manifest.temp_pdf);
+        let bytes = bytes_res?;
+
+        let info = mgr
+            .open_detached_bytes(
+                bytes,
+                manifest.file_name,
+                manifest.original_path,
+                manifest.dirty,
+                manifest.password,
+            )
+            .map_err(err_str)?;
+        Ok(Some(info))
+    })
+    .await
 }
 
 #[tauri::command]

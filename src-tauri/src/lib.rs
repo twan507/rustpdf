@@ -1,37 +1,54 @@
 mod commands;
+mod single_instance;
 
 use commands::AppState;
 use pdf_core::DocumentManager;
-use std::path::Path;
+use single_instance::{ForwardState, SingleInstanceOutcome};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let startup_files: Vec<String> = std::env::args()
-        .skip(1)
-        .filter(|arg| {
-            let p = Path::new(arg);
-            p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("pdf"))
-                    .unwrap_or(false)
-        })
-        .collect();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let cli = single_instance::parse_cli_args(&raw_args);
+
+    let startup_files = Arc::new(Mutex::new(cli.files.clone()));
+    let forward_state = Arc::new(Mutex::new(ForwardState::new(Arc::clone(&startup_files))));
+
+    let instance_guard = match single_instance::acquire_or_forward(&cli, Arc::clone(&forward_state))
+    {
+        SingleInstanceOutcome::Forwarded => return,
+        SingleInstanceOutcome::Primary(guard) => guard,
+    };
+
+    let window_pos = cli.window_pos;
+    let forward_state_for_setup = Arc::clone(&forward_state);
 
     let state = AppState {
         manager: Arc::new(DocumentManager::new()),
-        startup_files: Mutex::new(startup_files),
+        startup_files,
+        forward_state,
+        detached_manifest: Mutex::new(cli.detach_manifest),
+        _instance_guard: instance_guard,
     };
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(state)
-        .setup(|app| {
+        .setup(move |app| {
+            {
+                let mut fs = forward_state_for_setup.lock().unwrap();
+                fs.app_handle = Some(app.handle().clone());
+            }
             if let Some(win) = app.get_webview_window("main") {
                 let prefs = commands::load_user_preferences();
                 commands::apply_win32_titlebar_theme(&win, prefs.theme == "dark");
+                if let Some((x, y)) = window_pos {
+                    let _ = win.set_position(tauri::LogicalPosition::new(
+                        (x - 160).max(20) as f64,
+                        (y - 30).max(20) as f64,
+                    ));
+                }
             }
             Ok(())
         })
@@ -48,6 +65,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::force_exit_app,
             commands::get_startup_files,
+            commands::detach_tab_to_new_window,
+            commands::get_detached_startup_doc,
             commands::set_window_theme,
             commands::get_user_preferences,
             commands::set_user_preferences,
@@ -228,6 +247,155 @@ mod tests {
         let norm = commands::load_user_preferences_from_path(&path).expect("reload normalized");
         assert_eq!(norm.theme, "light");
         assert_eq!(norm.lang, "en");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_cli_args_variants() {
+        use super::single_instance::parse_cli_args;
+
+        let dir = std::env::temp_dir().join(format!("rustpdf-cli-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let pdf1 = dir.join("alpha.pdf");
+        let pdf2 = dir.join("BETA.PDF");
+        let txt = dir.join("notes.txt");
+        std::fs::write(&pdf1, b"%PDF-1.4\n").expect("write pdf1");
+        std::fs::write(&pdf2, b"%PDF-1.4\n").expect("write pdf2");
+        std::fs::write(&txt, b"hello").expect("write txt");
+
+        let p1 = pdf1.to_string_lossy().to_string();
+        let p2 = pdf2.to_string_lossy().to_string();
+        let pt = txt.to_string_lossy().to_string();
+        let missing = dir.join("missing.pdf").to_string_lossy().to_string();
+
+        // Normal PDFs (non-pdf and non-existent files are ignored)
+        let normal = parse_cli_args(&[p1.clone(), pt, missing, p2.clone()]);
+        assert!(!normal.new_window);
+        assert_eq!(normal.window_pos, None);
+        assert_eq!(normal.detach_manifest, None);
+        assert_eq!(normal.files, vec![p1.clone(), p2.clone()]);
+
+        // --new-window --window-pos 300,200
+        let torn = parse_cli_args(&[
+            "--new-window".to_string(),
+            "--window-pos".to_string(),
+            "300,200".to_string(),
+            p1.clone(),
+        ]);
+        assert!(torn.new_window);
+        assert_eq!(torn.window_pos, Some((300, 200)));
+        assert_eq!(torn.detach_manifest, None);
+        assert_eq!(torn.files, vec![p1]);
+
+        // --detach-manifest
+        let manifest_path = dir.join("detach.json").to_string_lossy().to_string();
+        let detached = parse_cli_args(&[
+            "--new-window".to_string(),
+            "--window-pos=120,80".to_string(),
+            "--detach-manifest".to_string(),
+            manifest_path.clone(),
+        ]);
+        assert!(detached.new_window);
+        assert_eq!(detached.window_pos, Some((120, 80)));
+        assert_eq!(detached.detach_manifest, Some(manifest_path));
+        assert!(detached.files.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_named_pipe_forwarding_roundtrip_and_ok_ack() {
+        use super::single_instance::win32;
+
+        let pipe_name = format!("\\\\.\\pipe\\RustPDF_TestPipe_{}", std::process::id());
+        let pipe = win32::create_pipe_instance(&pipe_name);
+        assert!(
+            pipe != 0 && pipe != win32::INVALID_HANDLE_VALUE,
+            "failed to create test named pipe"
+        );
+
+        let server = std::thread::spawn(move || win32::accept_and_read_one(pipe));
+
+        let expected = vec![
+            r"C:\Docs\plan-a.pdf".to_string(),
+            r"D:\Drawings\bản vẽ 01.pdf".to_string(),
+        ];
+        let ok = win32::send_files_to_pipe(&pipe_name, &expected, 10, 50);
+        assert!(ok, "client should receive OK ack from test pipe server");
+
+        let received = server
+            .join()
+            .expect("pipe server thread panicked")
+            .expect("pipe server should decode file list");
+        assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn test_document_manager_detach_snapshot_roundtrip() {
+        use pdf_core::DocumentManager;
+
+        let dir = std::env::temp_dir().join(format!("rustpdf-detach-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let saved_path = dir.join("source.pdf").to_string_lossy().to_string();
+
+        let mgr = DocumentManager::new();
+        let created = mgr.create_blank_pdf(595.28, 841.89).expect("create blank");
+        let saved = mgr
+            .save_doc(&created.doc_id, Some(&saved_path))
+            .expect("save source pdf");
+        assert!(!saved.dirty);
+        assert_eq!(saved.file_name, "source.pdf");
+        assert_eq!(saved.file_path.as_deref(), Some(saved_path.as_str()));
+
+        // Mutate document so dirty becomes true
+        let edited = mgr
+            .add_text_object(
+                &created.doc_id,
+                0,
+                "Detached dirty content",
+                0.15,
+                0.2,
+                "Arial",
+                false,
+                false,
+                14.0,
+                [0, 0, 0, 255],
+            )
+            .expect("add text");
+        assert!(edited.dirty);
+
+        let snapshot = mgr
+            .export_session_snapshot(&created.doc_id)
+            .expect("export snapshot");
+        assert!(snapshot.dirty);
+        assert_eq!(snapshot.file_name, "source.pdf");
+        assert_eq!(snapshot.file_path.as_deref(), Some(saved_path.as_str()));
+        assert!(!snapshot.bytes.is_empty());
+
+        let mgr2 = DocumentManager::new();
+        let reopened = mgr2
+            .open_detached_bytes(
+                snapshot.bytes,
+                snapshot.file_name,
+                snapshot.file_path,
+                snapshot.dirty,
+                snapshot.password,
+            )
+            .expect("open detached bytes");
+        assert!(reopened.dirty);
+        assert_eq!(reopened.file_name, "source.pdf");
+        assert_eq!(reopened.file_path.as_deref(), Some(saved_path.as_str()));
+        assert_eq!(reopened.page_count, 1);
+
+        let extracted = mgr2
+            .extract_page_text(&reopened.doc_id, 0)
+            .expect("extract text");
+        assert!(extracted.contains("Detached dirty content"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

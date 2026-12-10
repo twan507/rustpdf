@@ -1,5 +1,27 @@
-; RustPDF NSIS installer hooks — Windows 10/11 Default PDF Association & Explorer Preview registration
+; RustPDF NSIS installer hooks — Modern Setup UI, Windows 10/11 Default PDF Association & Explorer Preview registration
 ; Included automatically by Tauri v2 NSIS bundler via bundle.windows.nsis.installerHooks.
+
+; Modern MUI2 visual polish
+!define MUI_HEADERIMAGE_RIGHT
+!define MUI_HEADERIMAGE_BITMAP_STRETCH "AspectFitHeight"
+!define MUI_HEADERIMAGE_UNBITMAP_STRETCH "AspectFitHeight"
+!define MUI_WELCOMEFINISHPAGE_BITMAP_STRETCH "FitControl"
+!define MUI_UNWELCOMEFINISHPAGE_BITMAP "${TAURIDIR}\nsis\sidebar.bmp"
+!define MUI_UNWELCOMEFINISHPAGE_BITMAP_STRETCH "FitControl"
+!define MUI_BGCOLOR "FFFFFF"
+!define MUI_TEXTCOLOR "1C1917"
+!define MUI_ABORTWARNING
+
+!define MUI_WELCOMEPAGE_TITLE "Welcome to RustPDF Setup"
+!define MUI_WELCOMEPAGE_TEXT "Setup will install RustPDF on your computer.$\r$\n$\r$\n• Crisp PDF viewer & native text/object editor$\r$\n• CAD annotations, measurements & PKI signing$\r$\n• Windows Explorer preview & .pdf file integration$\r$\n$\r$\nClick Next to continue."
+
+!macro NSIS_HOOK_PREFINISHPAGE
+  !define MUI_FINISHPAGE_TITLE "RustPDF is ready to use"
+  !define MUI_FINISHPAGE_TEXT "RustPDF ${VERSION} has been installed on your computer.$\r$\n$\r$\nClick Finish to close Setup."
+  !define MUI_FINISHPAGE_LINK "Visit RustPDF on GitHub"
+  !define MUI_FINISHPAGE_LINK_LOCATION "https://github.com/twan507/rustpdf"
+  !define MUI_FINISHPAGE_LINK_COLOR "D94A27"
+!macroend
 
 !macro NSIS_HOOK_POSTINSTALL
   ; 1. Clean RustPDF.Document ProgID with custom document icon
