@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="public/logo.svg" width="84" alt="Logo RustPDF" />
+  <img src="public/logo.png" width="84" alt="Logo RustPDF" />
   <h1>RustPDF</h1>
   <p><strong>Phần mềm đọc, chỉnh sửa nội dung thật, đo đạc bản vẽ CAD, dàn trang và bảo mật PDF độc lập trên Windows — xây dựng bằng Rust thuần &amp; Google PDFium.</strong></p>
 

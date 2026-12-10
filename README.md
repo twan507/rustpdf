@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="public/logo.svg" width="84" alt="RustPDF Logo" />
+  <img src="public/logo.png" width="84" alt="RustPDF Logo" />
   <h1>RustPDF</h1>
   <p><strong>Standalone, ultra-fast Windows PDF viewer, true content editor, CAD markup suite, and document security workstation — powered by pure Rust &amp; Google PDFium.</strong></p>
 
