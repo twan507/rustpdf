@@ -1223,11 +1223,17 @@ body,
   object-fit: contain;
 }
 
+.thumb-list.is-scrubbing {
+  user-select: none;
+}
+
 .thumb-viewport-indicator {
   position: absolute;
   top: 0;
   left: 0;
-  pointer-events: none;
+  pointer-events: auto;
+  cursor: grab;
+  touch-action: none;
   border: 2.5px solid var(--accent);
   background: rgba(217, 74, 39, 0.10);
   border-radius: 4px;
@@ -1235,6 +1241,18 @@ body,
   z-index: 5;
   will-change: transform, width, height;
   opacity: 0;
+  transition: background 0.12s ease, box-shadow 0.12s ease;
+}
+
+.thumb-viewport-indicator:hover {
+  background: rgba(217, 74, 39, 0.16);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.8) inset, 0 3px 10px rgba(217, 74, 39, 0.32);
+}
+
+.thumb-viewport-indicator.dragging {
+  cursor: grabbing;
+  background: rgba(217, 74, 39, 0.22);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.85) inset, 0 4px 14px rgba(217, 74, 39, 0.38);
 }
 
 .canvas-viewport {
@@ -4137,4 +4155,123 @@ html[data-theme="dark"] .sig-status-badge.invalid {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+
+/* ============================================================================
+   F11 Fullscreen Presentation Mode & Floating Auto-Hide HUD
+   ============================================================================ */
+.app-shell.is-fullscreen {
+  background: #0b0d12;
+}
+
+.app-shell.is-fullscreen .workspace {
+  height: 100vh;
+  background: #0b0d12;
+}
+
+.app-shell.is-fullscreen .canvas-viewport {
+  background: #0b0d12;
+  padding: 18px 24px;
+}
+
+.app-shell.is-fullscreen .page-stage {
+  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.06);
+}
+
+.present-hud {
+  position: fixed;
+  left: 50%;
+  bottom: 22px;
+  transform: translateX(-50%) translateY(14px);
+  z-index: 950;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  border-radius: 999px;
+  background: rgba(18, 21, 28, 0.86);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.48);
+  color: #f4f6fa;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.22s ease, transform 0.22s ease;
+  user-select: none;
+}
+
+.present-hud.visible {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateX(-50%) translateY(0);
+}
+
+.present-hud-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: #f4f6fa;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.present-hud-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.present-hud-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.present-hud-counter {
+  min-width: 56px;
+  text-align: center;
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: #f4f6fa;
+  padding: 0 4px;
+}
+
+.present-hud-zoom {
+  min-width: 42px;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: rgba(244, 246, 250, 0.82);
+}
+
+.present-hud-sep {
+  width: 1px;
+  height: 18px;
+  margin: 0 4px;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.present-hud-exit {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: filter 0.14s ease;
+}
+
+.present-hud-exit:hover {
+  filter: brightness(1.08);
 }

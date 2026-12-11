@@ -6,6 +6,7 @@ import type {
   DocInfo,
   PageDimensionInfo,
   PdfSignatureStatus,
+  ScrollMode,
   ViewportSlice,
   ViewportTracker,
 } from "../types";
@@ -24,6 +25,7 @@ interface LeftSidebarProps {
   requestedTab?: { tab: "thumbs" | "bookmarks" | "signatures"; seq: number } | null;
   onInspectSignature?: (sig: PdfSignatureStatus, idx: number) => void;
   viewportTracker: ViewportTracker;
+  scrollMode?: ScrollMode;
   onClose: () => void;
 }
 
@@ -158,6 +160,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = memo(({
   requestedTab = null,
   onInspectSignature,
   viewportTracker,
+  scrollMode = "continuous",
   onClose,
 }) => {
   const t = strings[lang];
@@ -179,6 +182,22 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = memo(({
   const indicatorRef = useRef<HTMLDivElement>(null);
   const thumbBoxRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const isHoveringListRef = useRef(false);
+  const isDraggingIndicatorRef = useRef(false);
+  const [draggingIndicator, setDraggingIndicator] = useState(false);
+  const autoScrollRafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (autoScrollRafRef.current !== null) {
+        cancelAnimationFrame(autoScrollRafRef.current);
+        autoScrollRafRef.current = null;
+      }
+      if (isDraggingIndicatorRef.current) {
+        isDraggingIndicatorRef.current = false;
+        document.body.style.cursor = "";
+      }
+    };
+  }, []);
 
   const registerBoxRef = useCallback((idx: number, el: HTMLDivElement | null) => {
     if (el) {
@@ -219,7 +238,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = memo(({
     indEl.style.width = `${Math.max(16, rightPx - leftPx + 6)}px`;
     indEl.style.height = `${Math.max(14, bottomPx - topPx)}px`;
 
-    if (!isHoveringListRef.current) {
+    if (!isHoveringListRef.current && !isDraggingIndicatorRef.current) {
       if (topPx < listEl.scrollTop + 12) {
         listEl.scrollTop = Math.max(0, topPx - 12);
       } else if (bottomPx > listEl.scrollTop + listEl.clientHeight - 12) {
@@ -227,6 +246,173 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = memo(({
       }
     }
   }, []);
+
+  const mapContentYToPageFrac = useCallback(
+    (contentY: number, listEl: HTMLDivElement, listRect: DOMRect) => {
+      let prevIdx = -1;
+      let prevBottom = 0;
+      let lastIdx = Math.max(0, doc.page_count - 1);
+
+      for (let i = 0; i < doc.page_count; i++) {
+        const boxEl = thumbBoxRefs.current.get(i);
+        if (!boxEl) continue;
+        const r = boxEl.getBoundingClientRect();
+        const boxTop = r.top - listRect.top + listEl.scrollTop;
+        const boxH = Math.max(1, r.height);
+        const boxBottom = boxTop + boxH;
+        lastIdx = i;
+
+        if (prevIdx === -1 && contentY <= boxTop) {
+          return { pageIndex: i, fracInPage: 0 };
+        }
+        if (prevIdx !== -1 && contentY > prevBottom && contentY < boxTop) {
+          const gapFrac = (contentY - prevBottom) / Math.max(1, boxTop - prevBottom);
+          return { pageIndex: prevIdx, fracInPage: 1 + gapFrac };
+        }
+        if (contentY >= boxTop && contentY <= boxBottom) {
+          return { pageIndex: i, fracInPage: Math.max(0, Math.min(1, (contentY - boxTop) / boxH)) };
+        }
+        prevIdx = i;
+        prevBottom = boxBottom;
+      }
+
+      return { pageIndex: lastIdx, fracInPage: 1 };
+    },
+    [doc.page_count]
+  );
+
+  const findPageAtContentY = useCallback(
+    (contentY: number, listEl: HTMLDivElement, listRect: DOMRect) => {
+      let bestPage = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < doc.page_count; i++) {
+        const boxEl = thumbBoxRefs.current.get(i);
+        if (!boxEl) continue;
+        const r = boxEl.getBoundingClientRect();
+        const boxTop = r.top - listRect.top + listEl.scrollTop;
+        const boxBottom = boxTop + Math.max(1, r.height);
+        if (contentY >= boxTop && contentY <= boxBottom) return i;
+        const dist = contentY < boxTop ? boxTop - contentY : contentY - boxBottom;
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestPage = i;
+        }
+      }
+      return bestPage;
+    },
+    [doc.page_count]
+  );
+
+  const handleIndicatorMouseDown = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      const listEl = listRef.current;
+      const indEl = indicatorRef.current;
+      if (!listEl || !indEl) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      const indRect = indEl.getBoundingClientRect();
+      const grabOffsetY = e.clientY - indRect.top;
+      const indHeight = Math.max(14, indRect.height);
+      const startClientY = e.clientY;
+      let lastClientY = e.clientY;
+      let hasDragged = false;
+
+      isDraggingIndicatorRef.current = true;
+      setDraggingIndicator(true);
+      document.body.style.cursor = "grabbing";
+
+      const applyScrub = (clientY: number) => {
+        const listRect = listEl.getBoundingClientRect();
+        const targetTopY = clientY - listRect.top + listEl.scrollTop - grabOffsetY;
+        const cur = viewportTracker.getCurrent();
+        if (
+          scrollMode === "single" &&
+          cur.startPage === cur.endPage &&
+          cur.endFrac - cur.startFrac >= 0.95
+        ) {
+          const centerY = targetTopY + indHeight * 0.5;
+          const hitPage = findPageAtContentY(centerY, listEl, listRect);
+          viewportTracker.scrubTo(hitPage, 0);
+          return;
+        }
+        const { pageIndex, fracInPage } = mapContentYToPageFrac(targetTopY, listEl, listRect);
+        viewportTracker.scrubTo(pageIndex, fracInPage);
+      };
+
+      const EDGE_ZONE = 44;
+      let prevTime = performance.now();
+      const tick = (now: number) => {
+        if (!isDraggingIndicatorRef.current) return;
+        const dt = Math.min(48, Math.max(0, now - prevTime));
+        prevTime = now;
+        if (hasDragged) {
+          const listRect = listEl.getBoundingClientRect();
+          const distTop = lastClientY - listRect.top;
+          const distBottom = listRect.bottom - lastClientY;
+          const maxScroll = Math.max(0, listEl.scrollHeight - listEl.clientHeight);
+          if (distTop < EDGE_ZONE && listEl.scrollTop > 0) {
+            const intensity = Math.min(2.2, (EDGE_ZONE - distTop) / EDGE_ZONE);
+            const step = (900 * Math.pow(intensity, 1.5) + 60 * intensity) * (dt / 1000);
+            const prev = listEl.scrollTop;
+            listEl.scrollTop = Math.max(0, prev - step);
+            if (listEl.scrollTop !== prev) {
+              applyScrub(lastClientY);
+            }
+          } else if (distBottom < EDGE_ZONE && listEl.scrollTop < maxScroll - 0.5) {
+            const intensity = Math.min(2.2, (EDGE_ZONE - distBottom) / EDGE_ZONE);
+            const step = (900 * Math.pow(intensity, 1.5) + 60 * intensity) * (dt / 1000);
+            const prev = listEl.scrollTop;
+            listEl.scrollTop = Math.min(maxScroll, prev + step);
+            if (listEl.scrollTop !== prev) {
+              applyScrub(lastClientY);
+            }
+          }
+        }
+        autoScrollRafRef.current = requestAnimationFrame(tick);
+      };
+      autoScrollRafRef.current = requestAnimationFrame(tick);
+
+      const onWinMove = (ev: MouseEvent) => {
+        lastClientY = ev.clientY;
+        if (!hasDragged && Math.abs(ev.clientY - startClientY) >= 3) {
+          hasDragged = true;
+        }
+        if (hasDragged) {
+          applyScrub(ev.clientY);
+        }
+      };
+
+      const cleanup = (ev?: MouseEvent) => {
+        if (autoScrollRafRef.current !== null) {
+          cancelAnimationFrame(autoScrollRafRef.current);
+          autoScrollRafRef.current = null;
+        }
+        isDraggingIndicatorRef.current = false;
+        setDraggingIndicator(false);
+        document.body.style.cursor = "";
+        window.removeEventListener("mousemove", onWinMove);
+        window.removeEventListener("mouseup", onWinUp);
+        window.removeEventListener("blur", onWinBlur);
+        if (ev && !hasDragged) {
+          const listRect = listEl.getBoundingClientRect();
+          const clickY = ev.clientY - listRect.top + listEl.scrollTop;
+          const hitPage = findPageAtContentY(clickY, listEl, listRect);
+          onSelectPage(hitPage);
+        }
+      };
+
+      const onWinUp = (ev: MouseEvent) => cleanup(ev);
+      const onWinBlur = () => cleanup();
+
+      window.addEventListener("mousemove", onWinMove);
+      window.addEventListener("mouseup", onWinUp);
+      window.addEventListener("blur", onWinBlur);
+    },
+    [scrollMode, viewportTracker, mapContentYToPageFrac, findPageAtContentY, onSelectPage]
+  );
 
   useEffect(() => {
     if (tab !== "thumbs") return;
@@ -292,7 +478,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = memo(({
       {tab === "thumbs" ? (
         <div
           ref={listRef}
-          className="thumb-list"
+          className={`thumb-list${draggingIndicator ? " is-scrubbing" : ""}`}
           onMouseEnter={() => {
             isHoveringListRef.current = true;
           }}
@@ -300,7 +486,13 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = memo(({
             isHoveringListRef.current = false;
           }}
         >
-          <div ref={indicatorRef} className="thumb-viewport-indicator" />
+          <div
+            ref={indicatorRef}
+            className={`thumb-viewport-indicator${draggingIndicator ? " dragging" : ""}`}
+            data-tool="thumb-viewport-indicator"
+            title={t.thumbViewportDragTip}
+            onMouseDown={handleIndicatorMouseDown}
+          />
           {doc.pages.map((p) => (
             <ThumbItem
               key={p.index}

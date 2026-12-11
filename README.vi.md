@@ -8,7 +8,7 @@
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?logo=windows&logoColor=white" alt="Nền tảng: Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Core-Rust%20%2B%20PDFium-EA580C?logo=rust&logoColor=white" alt="Lõi: Rust + PDFium" />
     <img src="https://img.shields.io/badge/Framework-Tauri%20v2-24C8DB?logo=tauri&logoColor=white" alt="Khung ứng dụng: Tauri v2" />
-    <a href="https://github.com/twan507/rustpdf/releases/latest"><img src="https://img.shields.io/badge/Download-v0.2.0%20Setup-16A34A?logo=github&logoColor=white" alt="Tải về v0.2.0" /></a>
+    <a href="https://github.com/twan507/rustpdf/releases/latest"><img src="https://img.shields.io/badge/Download-v0.2.1%20Setup-16A34A?logo=github&logoColor=white" alt="Tải về v0.2.1" /></a>
     <img src="https://img.shields.io/badge/Installer-~14.4%20MB-16A34A" alt="Bộ cài: ~14.4 MB" />
     <img src="https://img.shields.io/badge/Tests-49%20Rust%20%C2%B7%2028%20E2E-10B981" alt="Kiểm thử: 49 Rust · 28 E2E" />
   </p>
@@ -63,7 +63,7 @@ Phần lớn công cụ PDF trên desktop hiện nay hoặc quá nặng nề do 
 
 | Ưu điểm cốt lõi | Giá trị mang lại |
 | :--- | :--- |
-| **Bộ cài độc lập chỉ ~14.4 MB** | Một tệp cài đặt NSIS duy nhất (`RustPDF_0.2.0_x64-setup.exe`) chứa đầy đủ nhân Rust, `pdfium.dll`, bộ OCR Tesseract 5.5 Tiếng Việt + Tiếng Anh tích hợp sẵn và tiện ích xem trước Explorer — hoàn toàn không cần Electron, `PDF.js`, Python hay .NET. |
+| **Bộ cài độc lập chỉ ~14.4 MB** | Một tệp cài đặt NSIS duy nhất (`RustPDF_0.2.1_x64-setup.exe`) chứa đầy đủ nhân Rust, `pdfium.dll`, bộ OCR Tesseract 5.5 Tiếng Việt + Tiếng Anh tích hợp sẵn và tiện ích xem trước Explorer — hoàn toàn không cần Electron, `PDF.js`, Python hay .NET. |
 | **100% Rust thuần + PDFium FFI** | Kết nối trực tiếp Google PDFium qua `libloading` FFI, tuần tự hóa an toàn bằng `PDFIUM_LOCK`, bộ nhớ đệm LRU `OwnedDoc`, xử lý bất đồng bộ `spawn_blocking`, giải mã ảnh đa định dạng thuần Rust (gồm cả **AVIF** qua `av1oxide`) và truyền ảnh nhị phân không qua Base64. |
 | **Lõi chỉnh sửa & bảo mật thật** | Chỉnh sửa đối tượng chữ thật hỗ trợ tiếng Việt Unicode bằng phông CID TrueType (không vẽ hộp trắng che chữ), xóa mật phá hủy hoàn toàn văn bản & điểm ảnh, ký số chuẩn PKCS#7 / X.509. |
 | **OCR Tiếng Việt & Tiếng Anh tích hợp sẵn** | Đóng gói sẵn **Tesseract 5.5** (`vie.traineddata` + `eng.traineddata`) chạy 100% ngoại tuyến ngay khi cài xong (kèm tự động dự phòng `Windows.Media.Ocr`) — không cần cài thêm gói ngôn ngữ Windows. |
@@ -76,7 +76,8 @@ Phần lớn công cụ PDF trên desktop hiện nay hoặc quá nặng nề do 
 
 ### 1. Xem tài liệu, Điều hướng & Bảo vệ Đa thẻ
 - **Thanh tiêu đề Windows 11 hợp nhất & Giao diện Ribbon hiện đại:** Thiết kế cửa sổ không viền đồng bộ Windows 11 gộp logo 3D RustPDF, thanh truy cập nhanh, tên tệp + ô tìm kiếm ở giữa, nút chuyển Sáng/Tối & Anh/Việt cùng cụm nút điều khiển cửa sổ; 6 tab Ribbon (*Trang chủ*, *Chỉnh sửa*, *Đánh dấu*, *Trang*, *Dàn trang*, *Bảo mật & Ký số*) có thể thu gọn/mở rộng, nhóm **Kéo trang / Chọn chữ** ghim cố định mọi tab, Backstage đa khung và màn hình Bắt đầu với danh sách Tệp mở gần đây cắt gọn `...` sạch đẹp.
-- **Hai chế độ cuộn linh hoạt:** Chuyển đổi tức thì giữa **Cuộn liên tục** (khung chỉ báo thumbnail trượt mượt giữa các trang) và **Từng trang** căn giữa với thao tác lăn chuột chuyển trang mượt mà.
+- **Hai chế độ cuộn & Kéo thả khung nhìn trang bên trái:** Chuyển đổi tức thì giữa **Cuộn liên tục** và **Từng trang**; cầm kéo trực tiếp khung cam ở bảng Trang bên trái lên/xuống để cuộn mượt tài liệu 60fps kèm tự động cuộn tiếp khi kéo tới mép trên/dưới.
+- **Trình chiếu toàn màn hình (`F11`):** Bật toàn màn hình Windows bản địa từ phím `F11`, nút **Trình chiếu** trên Ribbon hoặc thanh trạng thái trên nền tối `#0b0d12` kèm thanh điều khiển nổi tự ẩn, điều hướng slide bằng bàn phím (`Mũi tên`, `Space`, `Enter`, `Home`/`End`, `Esc`) và khôi phục nguyên trạng khi thoát.
 - **Hiển thị siêu nét >200% bằng kỹ thuật chia ô (Viewport Tiling):** Giữ lớp nền toàn trang ở mức tối ưu 12 MP để chạm cache tức thì, đồng thời render lớp chi tiết vùng nhìn thấy (tối đa 6 MP/tile) khi phóng đại sâu kết hợp giải mã ảnh ngoài DOM (`Image().decode()`) loại bỏ hoàn toàn hiện tượng nhấp nháy.
 - **Kéo giãn khung làm việc 60fps:** Bảng điều hướng (Trang thu nhỏ & Mục lục) và Bảng thuộc tính co giãn mượt qua biến CSS mà không gây re-render giao diện.
 - **Tìm kiếm thông minh song ngữ, tự động OCR & Mục lục:** Tìm kiếm không phân biệt hoa/thường & có dấu/không dấu tiếng Việt, gợi ý từ gần đúng (*Damerau-Levenshtein + Jaro-Winkler*), tự động chạy OCR trên trang ảnh scan, chuyển đổi **Tệp này ↔ Tất cả thẻ** với nhóm kết quả thu gọn/mở rộng theo từng thẻ, chế độ **Đọc cuộn chữ (Reflow Reader)** và cây Mục lục phân cấp.
@@ -193,7 +194,7 @@ pnpm tauri dev
 
 ### Đóng gói bản phát hành (Một lệnh duy nhất)
 
-Tự động biên dịch `rustpdf_shell_preview.dll`, tải PDFium + Tesseract OCR nếu chưa có, đóng gói giao diện, biên dịch `rustpdf.exe` tối ưu và tạo bộ cài đặt NSIS độc lập (`target/release/bundle/nsis/RustPDF_0.2.0_x64-setup.exe`):
+Tự động biên dịch `rustpdf_shell_preview.dll`, tải PDFium + Tesseract OCR nếu chưa có, đóng gói giao diện, biên dịch `rustpdf.exe` tối ưu và tạo bộ cài đặt NSIS độc lập (`target/release/bundle/nsis/RustPDF_0.2.1_x64-setup.exe`):
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1
@@ -225,6 +226,7 @@ pnpm run test:e2e
 | `Ctrl + Z` / `Ctrl + Y` | Hoàn tác / Làm lại (tối đa 20 bước) |
 | `Ctrl + C` | Sao chép văn bản đang chọn vào khay nhớ tạm |
 | `Ctrl + Cuộn chuột` | Phóng to / Thu nhỏ mượt mà |
+| `F11` | Bật/tắt chế độ Toàn màn hình trình chiếu (`Mũi tên`/`Space`/`Enter` chuyển trang, `Esc` để thoát) |
 | `H` hoặc giữ `Space` | Bật nhanh chế độ **Kéo trang (Hand)** |
 | `V` | Quay lại chế độ **Chọn chữ (Select)** |
 | `Esc` | Đóng hộp thoại/menu, bỏ chọn hoặc thoát công cụ hiện tại |

@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.2.1] - 2026-12-11
+
+### Added
+- **F11 Fullscreen Presentation Mode:** Native Windows fullscreen presentation (`F11`, Home Ribbon **Present** button, or Status Bar toggle) on a dark `#0b0d12` theater stage with an auto-hiding floating glassmorphism HUD, full slide keyboard navigation (`Arrows`, `Space`, `Enter`, `PageUp`/`PageDown`, `Home`/`End`, `Esc`), and automatic restoration of scroll mode, zoom, and panels on exit.
+- **Interactive Thumbnail Viewport Drag-Scrolling & Edge Auto-Scroll:** Grab and drag the orange viewport indicator directly inside the Left Sidebar Pages panel to scrub-scroll the main PDF canvas at 60fps in both Continuous and Single-Page modes, with smooth continuous edge auto-scrolling when dragging toward the top or bottom edge.
+
+### Fixed
+- **Isolated E2E Dev Server & CDP Ports:** `scripts/e2e-full.mjs` now allocates isolated ephemeral ports for Vite and Edge CDP instead of reusing port `1420`, preventing collisions with other local dev servers.
+
+---
+
 ## [0.2.0] - 2026-12-11
 
 ### Added
@@ -44,6 +55,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Initial open-source MIT release of **RustPDF** for Windows 10/11 x64.
 - Pure-Rust + Google PDFium engine (`pdf-core`), Tauri v2 desktop Ribbon & Backstage UI, true Unicode Vietnamese CID text editing, Paragraph Reflow, No-Color shapes with 2D-aligned shape text, native `FPDFAnnot_*` annotations, CAD measurement, Organize Studio, Imposition, 2-stage compression, AES-128 encryption, PKI digital signing, permanent redaction, native Win32 GDI vector duplex printing, and pure-Rust Explorer Preview COM DLL (`rustpdf-shell-preview`).
 
+[0.2.1]: https://github.com/twan507/rustpdf/releases/tag/v0.2.1
 [0.2.0]: https://github.com/twan507/rustpdf/releases/tag/v0.2.0
 [0.1.1]: https://github.com/twan507/rustpdf/releases/tag/v0.1.1
 [0.1.0]: https://github.com/twan507/rustpdf/releases/tag/v0.1.0

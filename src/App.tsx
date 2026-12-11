@@ -17,6 +17,9 @@ import {
   GalleryVertical,
   Highlighter,
   LayoutGrid,
+  Maximize,
+  Maximize2,
+  Minimize2,
   Minus,
   Moon,
   PanelLeft,
@@ -168,6 +171,18 @@ export const App: React.FC = () => {
   const [fitRequest, setFitRequest] = useState<{ kind: "page" | "width"; seq: number } | null>(null);
 
   const [scrollMode, setScrollMode] = useState<ScrollMode>("continuous");
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [presentHudVisible, setPresentHudVisible] = useState(true);
+  const preFullscreenRef = useRef<{
+    scrollMode: ScrollMode;
+    zoom: number;
+    leftOpen: boolean;
+    rightOpen: boolean;
+    mode: InteractionMode;
+    reflowView: boolean;
+  } | null>(null);
+  const hudTimerRef = useRef<number | null>(null);
+  const fsFitTimersRef = useRef<number[]>([]);
   const [leftOpen, setLeftOpen] = useState(true);
   const [leftWidth, setLeftWidth] = useState(288);
   const leftTabSeqRef = useRef(0);
@@ -195,6 +210,9 @@ export const App: React.FC = () => {
     endFrac: 1,
   });
   const viewportListenersRef = useRef<Set<(s: ViewportSlice) => void>>(new Set());
+  const viewportScrubListenersRef = useRef<
+    Set<(pageIndex: number, fracInPage: number) => void>
+  >(new Set());
   const viewportTrackerRef = useRef<ViewportTracker>({
     getCurrent: () => viewportStateRef.current,
     emit: (slice) => {
@@ -205,6 +223,15 @@ export const App: React.FC = () => {
       viewportListenersRef.current.add(fn);
       return () => {
         viewportListenersRef.current.delete(fn);
+      };
+    },
+    scrubTo: (pageIndex, fracInPage) => {
+      viewportScrubListenersRef.current.forEach((fn) => fn(pageIndex, fracInPage));
+    },
+    subscribeScrub: (fn) => {
+      viewportScrubListenersRef.current.add(fn);
+      return () => {
+        viewportScrubListenersRef.current.delete(fn);
       };
     },
   });
@@ -378,6 +405,153 @@ export const App: React.FC = () => {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
   }, []);
+
+  const bumpPresentHud = useCallback(() => {
+    setPresentHudVisible(true);
+    if (hudTimerRef.current !== null) {
+      window.clearTimeout(hudTimerRef.current);
+    }
+    hudTimerRef.current = window.setTimeout(() => {
+      setPresentHudVisible(false);
+    }, 2600);
+  }, []);
+
+  const enterFullscreen = useCallback(async () => {
+    const curTab = activeTabRef.current;
+    if (!curTab) return;
+    if (!preFullscreenRef.current) {
+      preFullscreenRef.current = {
+        scrollMode,
+        zoom: curTab.zoom,
+        leftOpen,
+        rightOpen,
+        mode,
+        reflowView,
+      };
+    }
+    setFileMenuOpen(false);
+    setTabContextMenu(null);
+    setModal(null);
+    setReflowView(false);
+    setMode("view");
+    setScrollMode("single");
+    setIsFullscreen(true);
+    bumpPresentHud();
+    notify(tRef.current.presentHintToast);
+
+    const hasTauriInvoke =
+      typeof window !== "undefined" &&
+      typeof (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } })
+        .__TAURI_INTERNALS__?.invoke === "function";
+    if (hasTauriInvoke) {
+      try {
+        await getCurrentWindow().setFullscreen(true);
+      } catch {
+        // Fallback ignored in mock/browser
+      }
+    } else if (typeof document !== "undefined" && document.documentElement.requestFullscreen) {
+      try {
+        await document.documentElement.requestFullscreen();
+      } catch {
+        // Ignore user-gesture or unsupported restrictions
+      }
+    }
+
+    fsFitTimersRef.current.forEach((id) => window.clearTimeout(id));
+    fsFitTimersRef.current = [
+      window.setTimeout(() => triggerFit("page"), 80),
+      window.setTimeout(() => triggerFit("page"), 260),
+    ];
+  }, [scrollMode, leftOpen, rightOpen, mode, reflowView, bumpPresentHud, notify, triggerFit]);
+
+  const exitFullscreen = useCallback(async () => {
+    const snap = preFullscreenRef.current;
+    preFullscreenRef.current = null;
+    fsFitTimersRef.current.forEach((id) => window.clearTimeout(id));
+    fsFitTimersRef.current = [];
+    if (hudTimerRef.current !== null) {
+      window.clearTimeout(hudTimerRef.current);
+      hudTimerRef.current = null;
+    }
+    setIsFullscreen(false);
+    setPresentHudVisible(true);
+
+    const hasTauriInvoke =
+      typeof window !== "undefined" &&
+      typeof (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } })
+        .__TAURI_INTERNALS__?.invoke === "function";
+    if (hasTauriInvoke) {
+      try {
+        await getCurrentWindow().setFullscreen(false);
+      } catch {
+        // Ignore in mock/browser
+      }
+    } else if (typeof document !== "undefined" && document.fullscreenElement && document.exitFullscreen) {
+      try {
+        await document.exitFullscreen();
+      } catch {
+        // Ignore
+      }
+    }
+
+    if (snap) {
+      setScrollMode(snap.scrollMode);
+      setLeftOpen(snap.leftOpen);
+      setRightOpen(snap.rightOpen);
+      setMode(snap.mode);
+      setReflowView(snap.reflowView);
+      const docId = activeTabRef.current?.doc.doc_id;
+      if (docId) {
+        setTabs((prev) =>
+          prev.map((tb) => (tb.doc.doc_id === docId ? { ...tb, zoom: snap.zoom } : tb))
+        );
+      }
+    }
+  }, []);
+
+  const toggleFullscreen = useCallback(async () => {
+    if (isFullscreen) {
+      await exitFullscreen();
+    } else {
+      await enterFullscreen();
+    }
+  }, [isFullscreen, enterFullscreen, exitFullscreen]);
+
+  // Auto-hide Presentation HUD after inactivity; refit slide on window resize; exit if doc closed
+  useEffect(() => {
+    if (!isFullscreen) return;
+    if (!activeTab) {
+      void exitFullscreen();
+      return;
+    }
+    const onMove = () => bumpPresentHud();
+    const onResize = () => triggerFit("page");
+    const onFsChange = () => {
+      if (
+        typeof document !== "undefined" &&
+        !document.fullscreenElement &&
+        !(
+          typeof window !== "undefined" &&
+          typeof (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } })
+            .__TAURI_INTERNALS__?.invoke === "function"
+        )
+      ) {
+        void exitFullscreen();
+      }
+    };
+    window.addEventListener("mousemove", onMove, { passive: true });
+    window.addEventListener("resize", onResize);
+    document.addEventListener("fullscreenchange", onFsChange);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("resize", onResize);
+      document.removeEventListener("fullscreenchange", onFsChange);
+      if (hudTimerRef.current !== null) {
+        window.clearTimeout(hudTimerRef.current);
+        hudTimerRef.current = null;
+      }
+    };
+  }, [isFullscreen, activeTab, bumpPresentHud, triggerFit, exitFullscreen]);
 
   useEffect(() => {
     document.documentElement.lang = lang;
@@ -1297,6 +1471,12 @@ export const App: React.FC = () => {
           target.tagName === "SELECT" ||
           target.isContentEditable);
 
+      if (e.key === "F11") {
+        e.preventDefault();
+        void toggleFullscreen();
+        return;
+      }
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
         void handleSave();
@@ -1322,6 +1502,9 @@ export const App: React.FC = () => {
           setPasswordPrompt(null);
         } else if (modal) {
           setModal(null);
+        } else if (isFullscreen) {
+          e.preventDefault();
+          void exitFullscreen();
         } else if (selectedObjIndex !== null) {
           setSelectedObjIndex(null);
         } else if (selectedAnnotIndex !== null) {
@@ -1342,6 +1525,41 @@ export const App: React.FC = () => {
         dupOpenPrompt
       ) {
         return;
+      }
+
+      if (isFullscreen && activeTab) {
+        if (
+          e.key === "ArrowRight" ||
+          e.key === "ArrowDown" ||
+          e.key === "PageDown" ||
+          e.key === "Enter" ||
+          e.key === " " ||
+          e.code === "Space"
+        ) {
+          e.preventDefault();
+          jumpToPage(activeTab.currentPage + 1);
+          return;
+        }
+        if (
+          e.key === "ArrowLeft" ||
+          e.key === "ArrowUp" ||
+          e.key === "PageUp" ||
+          e.key === "Backspace"
+        ) {
+          e.preventDefault();
+          jumpToPage(activeTab.currentPage - 1);
+          return;
+        }
+        if (e.key === "Home") {
+          e.preventDefault();
+          jumpToPage(0);
+          return;
+        }
+        if (e.key === "End") {
+          e.preventDefault();
+          jumpToPage(activeTab.doc.page_count - 1);
+          return;
+        }
       }
 
       if (!e.ctrlKey && !e.metaKey && !e.altKey && activeTab) {
@@ -1447,6 +1665,9 @@ export const App: React.FC = () => {
     updateActiveDoc,
     notify,
     jumpToPage,
+    isFullscreen,
+    toggleFullscreen,
+    exitFullscreen,
   ]);
 
   // Load page annotations when active page or revision changes
@@ -2098,8 +2319,9 @@ export const App: React.FC = () => {
   }, []);
 
   return (
-    <div className="app-shell">
-      <div className="qat-bar" data-tauri-drag-region>
+    <div className={`app-shell${isFullscreen ? " is-fullscreen" : ""}`}>
+      {!isFullscreen && (
+        <div className="qat-bar" data-tauri-drag-region>
         <div className="qat-left" data-tauri-drag-region>
           <img
             src="/logo.png"
@@ -2353,24 +2575,28 @@ export const App: React.FC = () => {
             </button>
           </div>
         </div>
-      </div>
+        </div>
+      )}
 
-      <Ribbon
-        lang={lang}
-        doc={activeTab?.doc ?? null}
-        activeTab={ribbonTab}
-        collapsed={ribbonCollapsed}
-        setActiveTab={(tab) => {
-          setFileMenuOpen(false);
-          setRibbonCollapsed(false);
-          setRibbonTab(tab);
-        }}
-        fileMenuOpen={fileMenuOpen}
-        onToggleFileMenu={() => setFileMenuOpen((v) => !v)}
-        mode={mode}
-        setMode={setMode}
-        scrollMode={scrollMode}
-        onToggleScrollMode={toggleScrollMode}
+      {!isFullscreen && (
+        <Ribbon
+          lang={lang}
+          doc={activeTab?.doc ?? null}
+          activeTab={ribbonTab}
+          collapsed={ribbonCollapsed}
+          setActiveTab={(tab) => {
+            setFileMenuOpen(false);
+            setRibbonCollapsed(false);
+            setRibbonTab(tab);
+          }}
+          fileMenuOpen={fileMenuOpen}
+          onToggleFileMenu={() => setFileMenuOpen((v) => !v)}
+          mode={mode}
+          setMode={setMode}
+          scrollMode={scrollMode}
+          onToggleScrollMode={toggleScrollMode}
+          isFullscreen={isFullscreen}
+          onToggleFullscreen={() => void toggleFullscreen()}
         zoom={activeTab?.zoom ?? 1}
         setZoom={handleZoomChange}
         onFitWidth={() => triggerFit("width")}
@@ -2503,11 +2729,13 @@ export const App: React.FC = () => {
         reflowView={reflowView}
         onToggleReflowView={() => setReflowView((v) => !v)}
       />
+      )}
 
-      <div
-        ref={docTabsBarRef}
-        className={`doc-tabs-bar${dockPreview?.active ? " dock-target" : ""}`}
-      >
+      {!isFullscreen && (
+        <div
+          ref={docTabsBarRef}
+          className={`doc-tabs-bar${dockPreview?.active ? " dock-target" : ""}`}
+        >
         {dockPreview?.active && (
           <div className="dock-drop-banner" data-tool="dock-drop-banner">
             <Files size={13} />
@@ -2601,9 +2829,10 @@ export const App: React.FC = () => {
         >
           {ribbonCollapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
         </button>
-      </div>
+        </div>
+      )}
 
-      {activeTab && activeTab.signatures.length > 0 && !activeTab.sigBannerDismissed && (() => {
+      {!isFullscreen && activeTab && activeTab.signatures.length > 0 && !activeTab.sigBannerDismissed && (() => {
         const sigs = activeTab.signatures;
         const anyInvalid = sigs.some((s) => !s.byte_range_valid || !s.crypto_valid);
         const anyUntrusted = !anyInvalid && sigs.some((s) => s.trust_status !== "trusted");
@@ -2679,7 +2908,7 @@ export const App: React.FC = () => {
 
       {activeTab ? (
         <div ref={workspaceRef} className="workspace">
-          {leftOpen && (
+          {!isFullscreen && leftOpen && (
             <>
               <LeftSidebar
                 lang={lang}
@@ -2693,6 +2922,7 @@ export const App: React.FC = () => {
                 requestedTab={leftRequestedTab}
                 onInspectSignature={handleInspectSignature}
                 viewportTracker={viewportTrackerRef.current}
+                scrollMode={scrollMode}
                 onSelectPage={jumpToPage}
                 onClose={handleCloseLeft}
               />
@@ -2770,7 +3000,7 @@ export const App: React.FC = () => {
             onInspectSignature={handleInspectSignature}
           />
 
-          {rightOpen && (
+          {!isFullscreen && rightOpen && (
             <>
               <div
                 className="sidebar-resizer"
@@ -3158,7 +3388,89 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      <div className="status-bar">
+      {isFullscreen && activeTab && (
+        <div
+          className={`present-hud${presentHudVisible ? " visible" : ""}`}
+          data-tool="present-hud"
+          onMouseEnter={() => {
+            if (hudTimerRef.current !== null) {
+              window.clearTimeout(hudTimerRef.current);
+              hudTimerRef.current = null;
+            }
+            setPresentHudVisible(true);
+          }}
+          onMouseLeave={() => bumpPresentHud()}
+        >
+          <button
+            type="button"
+            className="present-hud-btn"
+            data-tool="present-prev"
+            title={t.prevPage}
+            disabled={activeTab.currentPage <= 0}
+            onClick={() => jumpToPage(activeTab.currentPage - 1)}
+          >
+            <ChevronLeft size={16} />
+          </button>
+          <span className="present-hud-counter" data-tool="present-counter">
+            {activeTab.currentPage + 1} / {activeTab.doc.page_count}
+          </span>
+          <button
+            type="button"
+            className="present-hud-btn"
+            data-tool="present-next"
+            title={t.nextPage}
+            disabled={activeTab.currentPage >= activeTab.doc.page_count - 1}
+            onClick={() => jumpToPage(activeTab.currentPage + 1)}
+          >
+            <ChevronRight size={16} />
+          </button>
+          <span className="present-hud-sep" />
+          <button
+            type="button"
+            className="present-hud-btn"
+            data-tool="present-fit"
+            title={t.fitPage}
+            onClick={() => triggerFit("page")}
+          >
+            <Maximize2 size={14} />
+          </button>
+          <button
+            type="button"
+            className="present-hud-btn"
+            title={t.zoomOut}
+            onClick={() =>
+              handleZoomChange(Math.max(0.25, +(activeTab.zoom - 0.15).toFixed(2)))
+            }
+          >
+            <Minus size={14} />
+          </button>
+          <span className="present-hud-zoom">{Math.round(activeTab.zoom * 100)}%</span>
+          <button
+            type="button"
+            className="present-hud-btn"
+            title={t.zoomIn}
+            onClick={() =>
+              handleZoomChange(Math.min(8.0, +(activeTab.zoom + 0.15).toFixed(2)))
+            }
+          >
+            <Plus size={14} />
+          </button>
+          <span className="present-hud-sep" />
+          <button
+            type="button"
+            className="present-hud-exit"
+            data-tool="present-exit"
+            title={t.presentExit}
+            onClick={() => void exitFullscreen()}
+          >
+            <Minimize2 size={14} />
+            <span>{t.presentExit}</span>
+          </button>
+        </div>
+      )}
+
+      {!isFullscreen && (
+        <div className="status-bar">
         <div className="status-bar-group">
           <button
             type="button"
@@ -3262,6 +3574,15 @@ export const App: React.FC = () => {
                   <Plus size={11} />
                 </button>
               </div>
+              <button
+                type="button"
+                className="status-pill-btn"
+                data-tool="status-fullscreen"
+                title={t.presentTip}
+                onClick={() => void toggleFullscreen()}
+              >
+                <Maximize size={12} />
+              </button>
             </>
           )}
           <button
@@ -3275,6 +3596,7 @@ export const App: React.FC = () => {
           <span>{t.engineBadge}</span>
         </div>
       </div>
+      )}
 
       {fileMenuOpen && (
         <FileBackstage

@@ -1715,6 +1715,9 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
   const prevScrollModeRef = useRef<ScrollMode>(scrollMode);
   const lastSingleFlipRef = useRef<number>(0);
   const pendingLandBottomRef = useRef<boolean>(false);
+  const pendingScrubFracRef = useRef<number | null>(null);
+  const pageIndexLiveRef = useRef<number>(pageIndex);
+  pageIndexLiveRef.current = pageIndex;
   const lastAppliedFitSeqRef = useRef<number>(0);
   const lastAppliedScrollSeqRef = useRef<number>(0);
   const zoomRef = useRef<number>(zoom);
@@ -1778,6 +1781,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
   useEffect(() => {
     const onSpaceDown = (e: KeyboardEvent) => {
       if (e.code !== "Space" || e.repeat) return;
+      if (document.querySelector(".app-shell.is-fullscreen")) return;
       const el = document.activeElement as HTMLElement | null;
       const tag = (el?.tagName ?? "").toLowerCase();
       if (tag === "input" || tag === "textarea" || tag === "select" || el?.isContentEditable) {
@@ -2444,6 +2448,70 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
       endFrac,
     });
   }, [doc.pages, pageIndex, scrollMode, viewportTracker]);
+
+  // Subscribe to interactive left-sidebar viewport frame scrubbing
+  useEffect(() => {
+    const unsub = viewportTracker.subscribeScrub((targetPage, fracInPage) => {
+      const vp = viewportRef.current;
+      if (!vp || doc.pages.length === 0) return;
+      const safePage = Math.max(0, Math.min(doc.pages.length - 1, targetPage));
+      programmaticScrollUntilRef.current = 0;
+
+      if (scrollMode === "single") {
+        const clampedFrac = Math.max(0, Math.min(1, fracInPage));
+        if (safePage !== pageIndexLiveRef.current) {
+          pendingScrubFracRef.current = clampedFrac;
+          onPageChange(safePage);
+        } else {
+          const el = pageRefs.current.get(safePage);
+          if (el && vp.scrollHeight > vp.clientHeight) {
+            const maxScroll = Math.max(0, vp.scrollHeight - vp.clientHeight);
+            vp.scrollTop = Math.max(
+              0,
+              Math.min(maxScroll, el.offsetTop + el.offsetHeight * clampedFrac)
+            );
+          }
+          emitViewportSlice();
+        }
+        return;
+      }
+
+      const el = pageRefs.current.get(safePage);
+      if (!el) return;
+      const elTop = el.offsetTop;
+      const elH = Math.max(1, el.offsetHeight);
+      let rawTop: number;
+      if (fracInPage <= 1) {
+        rawTop = elTop + elH * Math.max(0, fracInPage);
+      } else {
+        const nextEl = pageRefs.current.get(safePage + 1);
+        const gapProg = Math.min(1, fracInPage - 1);
+        const gapEnd = nextEl ? nextEl.offsetTop : elTop + elH;
+        rawTop = elTop + elH + (gapEnd - (elTop + elH)) * gapProg;
+      }
+      const maxScroll = Math.max(0, vp.scrollHeight - vp.clientHeight);
+      vp.scrollTop = Math.max(0, Math.min(maxScroll, rawTop));
+      emitViewportSlice();
+    });
+    return unsub;
+  }, [doc.pages.length, scrollMode, onPageChange, viewportTracker, emitViewportSlice]);
+
+  // Apply deferred vertical scrub offset after Single-Page mode switches page
+  useEffect(() => {
+    if (scrollMode !== "single" || pendingScrubFracRef.current === null) return;
+    const frac = pendingScrubFracRef.current;
+    pendingScrubFracRef.current = null;
+    const rafId = requestAnimationFrame(() => {
+      const vp = viewportRef.current;
+      const el = pageRefs.current.get(pageIndex);
+      if (vp && el && vp.scrollHeight > vp.clientHeight) {
+        const maxScroll = Math.max(0, vp.scrollHeight - vp.clientHeight);
+        vp.scrollTop = Math.max(0, Math.min(maxScroll, el.offsetTop + el.offsetHeight * frac));
+      }
+      emitViewportSlice();
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [pageIndex, scrollMode, emitViewportSlice]);
 
   useEffect(() => {
     setTextEditor(null);

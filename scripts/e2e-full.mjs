@@ -1,21 +1,32 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
 const EDGE_EXE = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
-const CDP_PORT = 9232;
-const CDP_URL = `http://127.0.0.1:${CDP_PORT}`;
-const APP_URL = "http://localhost:1420/";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function assert(cond, msg) {
   if (!cond) throw new Error(msg);
 }
 
-async function isViteReady() {
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+async function isViteReady(url) {
   try {
-    const res = await fetch(APP_URL);
+    const res = await fetch(url);
     return res.ok;
   } catch {
     return false;
@@ -28,21 +39,31 @@ async function main() {
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "rustpdf-e2e-profile-"));
 
   try {
-    if (!(await isViteReady())) {
-      viteProc = spawn(
-        process.execPath,
-        [path.join(process.cwd(), "node_modules", "vite", "bin", "vite.js")],
-        {
-          cwd: process.cwd(),
-          stdio: "ignore",
-        }
-      );
-      for (let i = 0; i < 60; i++) {
-        if (await isViteReady()) break;
-        await sleep(250);
+    const vitePort = Number(process.env.E2E_PORT) || (await getFreePort());
+    const cdpPort = Number(process.env.E2E_CDP_PORT) || (await getFreePort());
+    const CDP_URL = `http://127.0.0.1:${cdpPort}`;
+    const APP_URL = `http://127.0.0.1:${vitePort}/`;
+
+    viteProc = spawn(
+      process.execPath,
+      [
+        path.join(process.cwd(), "node_modules", "vite", "bin", "vite.js"),
+        "--port",
+        String(vitePort),
+        "--strictPort",
+        "--host",
+        "127.0.0.1",
+      ],
+      {
+        cwd: process.cwd(),
+        stdio: "ignore",
       }
-      assert(await isViteReady(), "Vite dev server did not become ready on :1420");
+    );
+    for (let i = 0; i < 60; i++) {
+      if (await isViteReady(APP_URL)) break;
+      await sleep(250);
     }
+    assert(await isViteReady(APP_URL), `Vite dev server did not become ready on :${vitePort}`);
 
     edgeProc = spawn(
       EDGE_EXE,
@@ -52,7 +73,7 @@ async function main() {
         "--disable-smooth-scrolling",
         "--no-first-run",
         "--no-default-browser-check",
-        `--remote-debugging-port=${CDP_PORT}`,
+        `--remote-debugging-port=${cdpPort}`,
         `--user-data-dir=${userDataDir}`,
         "about:blank",
       ],
@@ -254,6 +275,11 @@ async function main() {
             if (cmd === "plugin:event|listen" || cmd === "plugin:event|unlisten") return 0;
             if (cmd === "force_exit_app") return null;
             if (cmd === "plugin:window|is_maximized") return false;
+            if (cmd === "plugin:window|is_fullscreen") return !!window.__MOCK_FULLSCREEN__;
+            if (cmd === "plugin:window|set_fullscreen") {
+              window.__MOCK_FULLSCREEN__ = !!(args && args.value);
+              return null;
+            }
             if (cmd === "plugin:window|minimize" || cmd === "plugin:window|toggle_maximize") return null;
             if (cmd === "plugin:window|close") {
               window.dispatchEvent(new CustomEvent("rustpdf:close-requested"));
@@ -1067,7 +1093,77 @@ async function main() {
     })()`);
     await sleep(180);
     assert((await evalJs(`document.querySelector('.status-page-input').value`)) === "1", "Suite 3: Page input jumper failed");
-    console.log("SUITE 3 PASS: Continuous scroll, sliding indicator, thumb/status/keyboard navigation");
+
+    // Drag viewport indicator frame in Left Sidebar to scrub main canvas + continuous edge auto-scroll
+    await evalJs(`document.querySelector('.thumb-list').scrollTop = 0`);
+    await sleep(120);
+    const indGeom = await evalJs(`(() => {
+      const ind = document.querySelector('[data-tool="thumb-viewport-indicator"]').getBoundingClientRect();
+      const list = document.querySelector('.thumb-list').getBoundingClientRect();
+      return {
+        ix: ind.left + ind.width / 2,
+        iy: ind.top + ind.height / 2,
+        listTop: list.top,
+        listBottom: list.bottom
+      };
+    })()`);
+    await mouseMove(indGeom.ix, indGeom.iy, 0);
+    await mouseDown(indGeom.ix, indGeom.iy);
+    for (let step = 1; step <= 8; step++) {
+      await mouseMove(indGeom.ix, indGeom.iy + step * 42, 1);
+      await sleep(25);
+    }
+    await sleep(60);
+    const afterDragScrub = await evalJs(`({
+      isDragging: document.querySelector('[data-tool="thumb-viewport-indicator"]').classList.contains('dragging'),
+      canvasScroll: document.querySelector('.canvas-viewport').scrollTop,
+      pageVal: parseInt(document.querySelector('.status-page-input').value, 10)
+    })`);
+    assert(
+      afterDragScrub.isDragging && afterDragScrub.canvasScroll > 700 && afterDragScrub.pageVal > 1,
+      `Suite 3: Thumbnail viewport indicator drag-scrub failed: ${JSON.stringify(afterDragScrub)}`
+    );
+
+    // Hold drag at bottom edge of .thumb-list -> continuous downward edge auto-scroll
+    await mouseMove(indGeom.ix, indGeom.listBottom - 8, 1);
+    await sleep(450);
+    const afterBottomEdge = await evalJs(`({
+      thumbScroll: document.querySelector('.thumb-list').scrollTop,
+      canvasScroll: document.querySelector('.canvas-viewport').scrollTop
+    })`);
+    assert(
+      afterBottomEdge.thumbScroll > 80 && afterBottomEdge.canvasScroll > afterDragScrub.canvasScroll + 300,
+      `Suite 3: Bottom-edge auto-scroll failed: ${JSON.stringify(afterBottomEdge)} vs ${JSON.stringify(afterDragScrub)}`
+    );
+
+    // Hold drag at top edge of .thumb-list -> continuous upward edge auto-scroll
+    await mouseMove(indGeom.ix, indGeom.listTop + 8, 1);
+    await sleep(450);
+    const afterTopEdge = await evalJs(`({
+      thumbScroll: document.querySelector('.thumb-list').scrollTop,
+      canvasScroll: document.querySelector('.canvas-viewport').scrollTop
+    })`);
+    assert(
+      afterTopEdge.thumbScroll < afterBottomEdge.thumbScroll - 40 && afterTopEdge.canvasScroll < afterBottomEdge.canvasScroll - 250,
+      `Suite 3: Top-edge auto-scroll failed: ${JSON.stringify(afterTopEdge)} vs ${JSON.stringify(afterBottomEdge)}`
+    );
+
+    await mouseUp(indGeom.ix, indGeom.listTop + 8);
+    await sleep(100);
+    assert(
+      !(await evalJs(`document.querySelector('[data-tool="thumb-viewport-indicator"]').classList.contains('dragging')`)),
+      "Suite 3: Dragging class did not clear after mouseUp"
+    );
+    // Reset cleanly to Page 1 for Suite 4
+    await evalJs(`(() => {
+      const inp = document.querySelector('.status-page-input');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(inp, '1');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    })()`);
+    await sleep(180);
+    console.log("SUITE 3 PASS: Continuous scroll, sliding indicator drag-scrub & edge auto-scroll, thumb/status/keyboard navigation");
 
     // =========================================================================
     // SUITE 4: Single-Page Mode + ALL Zoom Controls (Regression Guard!)
@@ -1144,7 +1240,53 @@ async function main() {
     await evalJs(`document.querySelector('[data-tool="zoom-100"]').click()`); // 100%
     await sleep(150);
     assert(parseInt(await evalJs(`document.querySelector('.status-zoom-pct').innerText`), 10) === 100, "Suite 4: Continuous 100% failed");
-    console.log("SUITE 4 PASS: Single-Page & Continuous Zoom (In/Out/100%/Fit/Ctrl+Wheel/Scroll/Flip)");
+
+    // F11 Fullscreen Presentation Mode: keyboard toggle, slide navigation, Esc exit, & Ribbon/HUD round-trip
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await keyPress("F11", "F11");
+    await sleep(320);
+    const fsEnter = await evalJs(`({
+      shellFs: document.querySelector('.app-shell').classList.contains('is-fullscreen'),
+      mockFs: !!window.__MOCK_FULLSCREEN__,
+      hasRibbon: !!document.querySelector('.ribbon'),
+      hasStatus: !!document.querySelector('.status-bar'),
+      hasHud: !!document.querySelector('[data-tool="present-hud"]'),
+      counter: document.querySelector('[data-tool="present-counter"]')?.textContent?.trim(),
+      isSingle: document.querySelector('.canvas-viewport')?.classList.contains('single-page')
+    })`);
+    assert(
+      fsEnter.shellFs && fsEnter.mockFs && !fsEnter.hasRibbon && !fsEnter.hasStatus && fsEnter.hasHud && fsEnter.isSingle && fsEnter.counter === "1 / 20",
+      `Suite 4: F11 enter fullscreen failed: ${JSON.stringify(fsEnter)}`
+    );
+    await keyPress("ArrowRight", "ArrowRight");
+    await sleep(150);
+    assert((await evalJs(`document.querySelector('[data-tool="present-counter"]').textContent.trim()`)) === "2 / 20", "Suite 4: Fullscreen ArrowRight next slide failed");
+    await keyPress("ArrowLeft", "ArrowLeft");
+    await sleep(150);
+    assert((await evalJs(`document.querySelector('[data-tool="present-counter"]').textContent.trim()`)) === "1 / 20", "Suite 4: Fullscreen ArrowLeft prev slide failed");
+    await keyPress("Escape", "Escape");
+    await sleep(220);
+    const fsExit = await evalJs(`({
+      shellFs: document.querySelector('.app-shell').classList.contains('is-fullscreen'),
+      mockFs: !!window.__MOCK_FULLSCREEN__,
+      hasRibbon: !!document.querySelector('.ribbon'),
+      hasStatus: !!document.querySelector('.status-bar'),
+      pages: document.querySelectorAll('.page-stage').length,
+      zoomPct: parseInt(document.querySelector('.status-zoom-pct').innerText, 10)
+    })`);
+    assert(
+      !fsExit.shellFs && !fsExit.mockFs && fsExit.hasRibbon && fsExit.hasStatus && fsExit.pages === 20 && fsExit.zoomPct === 100,
+      `Suite 4: Esc exit fullscreen restore failed: ${JSON.stringify(fsExit)}`
+    );
+
+    // Ribbon Present button -> HUD Exit button round-trip
+    await evalJs(`document.querySelector('[data-tool="fullscreen-present"]').click()`);
+    await sleep(250);
+    assert(await evalJs(`document.querySelector('.app-shell').classList.contains('is-fullscreen') && !!document.querySelector('[data-tool="present-exit"]')`), "Suite 4: Ribbon Present button failed");
+    await evalJs(`document.querySelector('[data-tool="present-exit"]').click()`);
+    await sleep(220);
+    assert(await evalJs(`!document.querySelector('.app-shell').classList.contains('is-fullscreen') && !!document.querySelector('.ribbon')`), "Suite 4: HUD Exit button failed");
+    console.log("SUITE 4 PASS: Single-Page, Continuous Zoom & F11 Fullscreen Presentation Mode");
 
     // =========================================================================
     // SUITE 5: Window Resize & Sidebar Drag-Resize Smoothness (Regression Guard!)

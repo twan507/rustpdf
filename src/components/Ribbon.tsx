@@ -29,6 +29,7 @@ import {
   MoveHorizontal,
   PenTool,
   Pilcrow,
+  Presentation,
   RotateCcw,
   RotateCw,
   Ruler,
@@ -77,6 +78,8 @@ interface RibbonProps {
   onFlattenCurrent: () => void;
   scrollMode: ScrollMode;
   onToggleScrollMode: () => void;
+  isFullscreen?: boolean;
+  onToggleFullscreen?: () => void;
   zoom: number;
   setZoom: (z: number) => void;
   onFitWidth: () => void;
@@ -236,6 +239,17 @@ export const Ribbon: React.FC<RibbonProps> = React.memo((p) => {
                 <span>
                   {p.scrollMode === "continuous" ? t.scrollContinuous : t.scrollSingle}
                 </span>
+              </button>
+              <button
+                type="button"
+                data-tool="fullscreen-present"
+                className={`tool-btn ${p.isFullscreen ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={p.onToggleFullscreen}
+                title={t.presentTip}
+              >
+                <Presentation size={17} />
+                <span>{t.presentBtn}</span>
               </button>
               <button
                 type="button"

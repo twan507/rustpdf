@@ -8,7 +8,7 @@
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?logo=windows&logoColor=white" alt="Platform: Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Core-Rust%20%2B%20PDFium-EA580C?logo=rust&logoColor=white" alt="Core: Rust + PDFium" />
     <img src="https://img.shields.io/badge/Framework-Tauri%20v2-24C8DB?logo=tauri&logoColor=white" alt="Framework: Tauri v2" />
-    <a href="https://github.com/twan507/rustpdf/releases/latest"><img src="https://img.shields.io/badge/Download-v0.2.0%20Setup-16A34A?logo=github&logoColor=white" alt="Download v0.2.0" /></a>
+    <a href="https://github.com/twan507/rustpdf/releases/latest"><img src="https://img.shields.io/badge/Download-v0.2.1%20Setup-16A34A?logo=github&logoColor=white" alt="Download v0.2.1" /></a>
     <img src="https://img.shields.io/badge/Installer-~14.4%20MB-16A34A" alt="Installer: ~14.4 MB" />
     <img src="https://img.shields.io/badge/Tests-49%20Rust%20%C2%B7%2028%20E2E-10B981" alt="Tests: 49 Rust · 28 E2E" />
   </p>
@@ -63,7 +63,7 @@ Most desktop PDF tools either bundle hundreds of megabytes of Electron and JavaS
 
 | Pillar | What RustPDF Delivers |
 | :--- | :--- |
-| **~14.4 MB Standalone Installer** | Ships as a single lightweight NSIS installer (`RustPDF_0.2.0_x64-setup.exe`) bundling native Rust binaries, `pdfium.dll`, bundled Tesseract 5.5 Vietnamese/English OCR, and the Explorer shell extension—no Electron, `PDF.js`, Python, or .NET runtime bloat. |
+| **~14.4 MB Standalone Installer** | Ships as a single lightweight NSIS installer (`RustPDF_0.2.1_x64-setup.exe`) bundling native Rust binaries, `pdfium.dll`, bundled Tesseract 5.5 Vietnamese/English OCR, and the Explorer shell extension—no Electron, `PDF.js`, Python, or .NET runtime bloat. |
 | **100% Pure Rust + PDFium FFI** | Direct `libloading` FFI to Google PDFium with thread-safe `PDFIUM_LOCK` serialization, LRU `OwnedDoc` caching, async `spawn_blocking`, universal pure-Rust image decoding (including **AVIF** via `av1oxide`), and zero-Base64 binary PNG/JPEG IPC. |
 | **True PDF Content Engine** | Edits real `FPDF_PAGEOBJ_TEXT` objects with full Unicode CID TrueType fonts (never whiteout patches), burns true object/pixel redactions, and signs ISO 32000 PKCS#7 detached envelopes. |
 | **Bundled Offline Vietnamese & English OCR** | Ships with **Tesseract 5.5** (`vie.traineddata` + `eng.traineddata`) dynamically loaded via C API (with automatic Windows `Windows.Media.Ocr` fallback) — zero extra OS language packs required, 100% offline. |
@@ -76,7 +76,8 @@ Most desktop PDF tools either bundle hundreds of megabytes of Electron and JavaS
 
 ### 1. Viewing, Navigation & Multi-Tab Safety
 - **Unified Frameless Windows 11 Titlebar & Desktop Ribbon:** Seamless borderless Windows 11 chrome merging the 3D RustPDF logo, Quick Access Toolbar, centered document title & inline search bar, theme/language switchers, and native Win11 caption controls; 6 focused Ribbon tabs (*Home*, *Edit*, *Comment*, *Pages*, *Layout*, *Protect & Sign*) with collapsible Ribbon toggle, persistent **Hand / Select** controls on every tab, a multi-pane **File** Backstage, and a Start screen with Quick Tools and clean ellipsis-truncated Recent Files.
-- **Continuous & Single-Page Modes:** Switch effortlessly between Continuous scrolling (with smooth cross-page thumbnail tracking) and centered Single-Page viewing with mouse-wheel page stepping.
+- **Continuous & Single-Page Modes + Interactive Thumbnail Scrubbing:** Switch effortlessly between Continuous scrolling and centered Single-Page viewing, or grab and drag the orange viewport frame directly inside the left Pages panel to scrub-scroll the canvas at 60fps with continuous top/bottom edge auto-scrolling.
+- **F11 Fullscreen Presentation Mode:** Native Windows fullscreen slide presentation (`F11`, Home Ribbon **Present**, or Status Bar toggle) on a dark `#0b0d12` theater stage with an auto-hiding floating glassmorphism HUD, full keyboard slide controls (`Arrows`, `Space`, `Enter`, `Home`/`End`, `Esc`), and automatic state restore on exit.
 - **Ultra-Sharp >200% Viewport Tile Rendering:** Caps base full-page bitmaps at 12 MP for instant LRU hits while dynamically rendering crisp high-DPI viewport tiles (up to 6 MP/tile) at deep zoom levels with off-DOM `Image().decode()` pre-decoding for zero flicker.
 - **60fps Resizable Workspace:** Smooth CSS-variable resizing for both the Navigation Pane (Thumbnails & Bookmarks) and Properties Inspector without triggering React re-renders.
 - **Smart Bilingual Search, Auto-OCR & Bookmarks:** Vietnamese diacritic-insensitive + English full-text search with hybrid **Damerau-Levenshtein + Jaro-Winkler** *"Did you mean"* suggestion chips, automatic offline OCR scanning on image-only pages, **Current File ↔ All Open Tabs** toggle with collapsible per-tab result groups, dedicated **Reflow Reader** view, and hierarchical document bookmarks.
@@ -193,7 +194,7 @@ pnpm tauri dev
 
 ### Production Release Build (One Command)
 
-Builds `rustpdf_shell_preview.dll`, fetches PDFium + Tesseract OCR if missing, bundles the frontend, compiles `rustpdf.exe`, and packages the standalone NSIS installer (`target/release/bundle/nsis/RustPDF_0.2.0_x64-setup.exe`):
+Builds `rustpdf_shell_preview.dll`, fetches PDFium + Tesseract OCR if missing, bundles the frontend, compiles `rustpdf.exe`, and packages the standalone NSIS installer (`target/release/bundle/nsis/RustPDF_0.2.1_x64-setup.exe`):
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1
@@ -225,6 +226,7 @@ pnpm run test:e2e
 | `Ctrl + Z` / `Ctrl + Y` | Undo / Redo (up to 20 steps) |
 | `Ctrl + C` | Copy selected text to clipboard |
 | `Ctrl + Scroll Wheel` | Smooth zoom in / out |
+| `F11` | Toggle Fullscreen Presentation Mode (`Arrows`/`Space`/`Enter` to navigate slides, `Esc` to exit) |
 | `H` or hold `Space` | Switch to / temporarily engage **Hand** pan mode |
 | `V` | Switch back to **Select** mode |
 | `Esc` | Dismiss menu/modal, clear selection, or exit active tool |

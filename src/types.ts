@@ -188,6 +188,8 @@ export interface ViewportTracker {
   getCurrent: () => ViewportSlice;
   emit: (slice: ViewportSlice) => void;
   subscribe: (fn: (slice: ViewportSlice) => void) => () => void;
+  scrubTo: (pageIndex: number, fracInPage: number) => void;
+  subscribeScrub: (fn: (pageIndex: number, fracInPage: number) => void) => () => void;
 }
 export type RibbonTab = "home" | "edit" | "review" | "page" | "impose" | "protect";
 export type ModalKind =
