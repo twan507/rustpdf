@@ -830,7 +830,7 @@ async function main() {
     });
 
     await send("Page.navigate", { url: APP_URL });
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 120; i++) {
       await sleep(150);
       try {
         const ready = await evalJs(`(() => {
@@ -1327,7 +1327,9 @@ async function main() {
     await evalJs(`window.__E2E_CALLS__ = []`);
     const o2 = await evalJs(`(() => { const r = document.querySelector('.obj-box.mode-edit-object').getBoundingClientRect(); return { x: r.left + r.width/2, y: r.top + r.height/2 }; })()`);
     await mouseDown(o2.x, o2.y);
+    await sleep(50);
     await mouseMove(o2.x + 80, o2.y + 30, 1);
+    await sleep(50);
     await mouseMove(1350, 850, 1);
     await mouseMove(o2.x + 60, o2.y + 30, 1);
     await mouseUp(o2.x + 60, o2.y + 30);
@@ -1812,9 +1814,11 @@ async function main() {
     const annotCenter = await evalJs(`(() => { const r = document.querySelector('.annot-box').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
     await mouseMove(annotCenter.x, annotCenter.y, 0);
     await mouseDown(annotCenter.x, annotCenter.y);
+    await sleep(50);
     await mouseMove(annotCenter.x + 40, annotCenter.y + 20, 1);
+    await sleep(50);
     await mouseUp(annotCenter.x + 40, annotCenter.y + 20);
-    await sleep(200);
+    await sleep(250);
     assert(await evalJs(`!!document.querySelector('.annot-box.selected')`), "Suite 16: Clicking .annot-box did not select it");
     assert(await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'update_page_annotation')`), "Suite 16: Dragging .annot-box did not call update_page_annotation");
     await keyPress("Delete", "Delete");

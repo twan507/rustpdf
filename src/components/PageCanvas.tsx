@@ -2666,7 +2666,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
 
   // Global window drag tracking so dragging never gets stuck outside canvas
   const isDraggingActive = !!dragState && !dragState.committing;
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!isDraggingActive) return;
 
     const onWinMove = (e: MouseEvent) => {
