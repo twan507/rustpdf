@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions (Questions, Ideas & Show-and-Tell)
+    url: https://github.com/twan507/rustpdf/discussions
+    about: Ask usage questions, share feedback, or discuss architecture ideas with the community.
+  - name: Report a Security Vulnerability Privately
+    url: https://github.com/twan507/rustpdf/security/advisories/new
+    about: Do not open public issues for security vulnerabilities. Use GitHub Security Advisories instead.

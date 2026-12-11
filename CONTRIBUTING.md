@@ -31,9 +31,10 @@ Make sure the following toolchains are installed before cloning and building:
    git clone https://github.com/twan507/rustpdf.git
    cd rustpdf
    ```
-2. **Download the Google PDFium binary** (`resources/bin/pdfium.dll` + `resources/bin/PDFIUM_LICENSE`):
+2. **Download the Google PDFium & bundled Tesseract 5.5 OCR runtimes** (`resources/bin/pdfium.dll`, `tesseract55.dll`, `leptonica-1.87.0.dll`, and `resources/tessdata/{vie,eng}.traineddata`):
    ```powershell
    pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-pdfium.ps1
+   pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-ocr.ps1
    ```
 3. **Install frontend dependencies:**
    ```powershell
@@ -51,7 +52,7 @@ pnpm tauri dev
 ```
 
 ### One-Command Production Release Build
-Compiles the Windows Explorer Shell Extension COM DLL (`rustpdf_shell_preview.dll`), bundles the frontend, compiles the Rust backend in release mode, and generates the standalone NSIS installer (`target/release/bundle/nsis/RustPDF_0.1.0_x64-setup.exe`):
+Compiles the Windows Explorer Shell Extension COM DLL (`rustpdf_shell_preview.dll`), fetches PDFium + Tesseract OCR if missing, bundles the frontend, compiles the Rust backend in release mode, and generates the standalone NSIS installer (`target/release/bundle/nsis/RustPDF_0.2.0_x64-setup.exe`):
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1
 ```
@@ -68,18 +69,18 @@ pnpm exec tsc --noEmit
 pnpm run build
 ```
 
-### 2. Rust Workspace Unit & Integration Tests (29 Tests)
-Covers all 3 crates (`pdf-core`: 27 tests, `rustpdf_lib`: 1 test, `rustpdf-shell-preview`: 1 COM `IThumbnailProvider` HBITMAP test):
+### 2. Rust Workspace Unit & Integration Tests (49 Tests)
+Covers all 3 crates (`pdf-core`: 41 tests, `rustpdf_lib`: 7 tests, `rustpdf-shell-preview`: 1 COM `IThumbnailProvider` HBITMAP test):
 ```powershell
 cargo test --workspace -- --nocapture
 ```
 
-### 3. End-to-End UI & Feature Verification (24 Suites)
+### 3. End-to-End UI & Feature Verification (28 Suites)
 Runs the headless Microsoft Edge CDP E2E test harness against the live Vite bundle and mock IPC contract:
 ```powershell
 pnpm run test:e2e
 ```
-Expected result: **24/24 suites passed** with **0 uncaught JS exceptions**.
+Expected result: **28/28 suites passed** with **0 uncaught JS exceptions**.
 
 ---
 
@@ -109,3 +110,4 @@ RustPDF is 100% bilingual (**English** and **Vietnamese**).
    - Frontend workflows → add a suite in `scripts/e2e-full.mjs`.
 4. **Update documentation:** If you add a new crate, IPC pattern, or user-facing shortcut, update `docs/ARCHITECTURE.md`, `README.md`, and `README.vi.md`.
 5. **Verify CI cleanliness:** Confirm `tsc`, `vite build`, `cargo test --workspace`, `pnpm run test:e2e`, and zero hardcoded UI strings in `.tsx` before requesting review.
+6. **Follow community standards:** Please review our [Code of Conduct](CODE_OF_CONDUCT.md), [Security Policy](SECURITY.md), and use the built-in Issue and Pull Request templates when opening discussions or submissions.

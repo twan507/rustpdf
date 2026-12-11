@@ -44,6 +44,10 @@ jobs:
         shell: pwsh
         run: pwsh -File scripts/fetch-pdfium.ps1
 
+      - name: Fetch bundled OCR runtime (Tesseract 5.5 + vie/eng)
+        shell: pwsh
+        run: pwsh -File scripts/fetch-ocr.ps1
+
       - name: Install frontend dependencies
         shell: pwsh
         run: pnpm install --frozen-lockfile
@@ -71,9 +75,13 @@ jobs:
           New-Item -ItemType Directory -Force -Path resources/bin | Out-Null
           Copy-Item -Force target/release/rustpdf_shell_preview.dll resources/bin/rustpdf_shell_preview.dll
 
-      - name: Run Rust workspace tests
+      - name: Run Rust workspace tests (49 tests)
         shell: pwsh
         run: cargo test --workspace -- --nocapture
+
+      - name: Run headless Edge E2E tests (28 suites)
+        shell: pwsh
+        run: pnpm run test:e2e
 
       - name: Build Tauri NSIS installer
         shell: pwsh

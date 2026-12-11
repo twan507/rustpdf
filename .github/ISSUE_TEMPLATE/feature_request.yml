@@ -1,0 +1,52 @@
+name: Feature Request
+description: Suggest a new capability, workflow improvement, or UI polish for RustPDF
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        We love hearing ideas from the community! Please describe the problem or workflow you want RustPDF to solve.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Feature Area
+      options:
+        - Viewer / Navigation / Tabs
+        - Content Editing (Text / Objects / Reflow)
+        - Annotations & CAD Measurement
+        - Organize Studio / Imposition / Page Numbers
+        - OCR & Smart Search
+        - Printing & Export
+        - Digital Signatures / Security / Redaction
+        - Windows Integration / Explorer Preview
+        - Localization (i18n) / Accessibility
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What task are you trying to accomplish, and what is currently missing or frustrating?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How would you like this feature to work (UI, keyboard shortcuts, behavior)?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives / References (Optional)
+      description: Any screenshots, sketches, or reference workflows from other tools.
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contribution Interest
+      options:
+        - label: I would be interested in submitting a Pull Request for this feature.
+          required: false
