@@ -1,11 +1,13 @@
 mod commands;
 mod single_instance;
+mod window_ipc;
 
 use commands::AppState;
 use pdf_core::DocumentManager;
 use single_instance::{ForwardState, SingleInstanceOutcome};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
+use window_ipc::WindowIpcState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -23,16 +25,21 @@ pub fn run() {
 
     let window_pos = cli.window_pos;
     let forward_state_for_setup = Arc::clone(&forward_state);
+    let manager = Arc::new(DocumentManager::new());
+    let window_ipc = Arc::new(WindowIpcState::new());
+    let manager_for_setup = Arc::clone(&manager);
+    let window_ipc_for_setup = Arc::clone(&window_ipc);
 
     let state = AppState {
-        manager: Arc::new(DocumentManager::new()),
+        manager,
         startup_files,
         forward_state,
+        window_ipc,
         detached_manifest: Mutex::new(cli.detach_manifest),
         _instance_guard: instance_guard,
     };
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(state)
         .setup(move |app| {
@@ -49,11 +56,17 @@ pub fn run() {
                         (y - 30).max(20) as f64,
                     ));
                 }
+                window_ipc::register_window_and_start_server(
+                    app.handle().clone(),
+                    &win,
+                    Arc::clone(&window_ipc_for_setup),
+                    Arc::clone(&manager_for_setup),
+                );
             }
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 let state = window.state::<AppState>();
                 let (count, any_dirty) = state.manager.open_summary();
                 if any_dirty || count >= 2 {
@@ -61,12 +74,20 @@ pub fn run() {
                     let _ = window.emit("app-close-requested", ());
                 }
             }
+            tauri::WindowEvent::Moved(_) => {
+                window_ipc::on_window_moved(window.app_handle(), window);
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::force_exit_app,
             commands::get_startup_files,
             commands::detach_tab_to_new_window,
             commands::get_detached_startup_doc,
+            commands::probe_tab_drop_target,
+            commands::clear_tab_drop_preview,
+            commands::transfer_tabs_to_peer_window,
+            commands::take_pending_imported_tabs,
             commands::set_window_theme,
             commands::get_user_preferences,
             commands::set_user_preferences,
@@ -83,6 +104,7 @@ pub fn run() {
             commands::render_thumbnail,
             commands::extract_page_text,
             commands::search_doc,
+            commands::search_smart,
             commands::get_bookmarks,
             commands::list_page_objects,
             commands::transform_object,
@@ -102,9 +124,13 @@ pub fn run() {
             commands::smart_auto_rotate,
             commands::split_pdf_to_folder,
             commands::extract_pages_to_file,
+            commands::extract_pages_to_doc,
             commands::merge_files_to_pdf,
             commands::build_nup_to_file,
+            commands::build_nup_to_doc,
             commands::build_booklet_to_file,
+            commands::build_booklet_to_doc,
+            commands::read_image_thumb_png,
             commands::apply_page_numbers,
             commands::apply_watermark,
             commands::get_recent_files,
@@ -139,8 +165,14 @@ pub fn run() {
             commands::get_default_pdf_status,
             commands::set_default_pdf_app,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running RustPDF");
+        .build(tauri::generate_context!())
+        .expect("error while building RustPDF");
+
+    app.run(|_app_handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            window_ipc::unregister_self();
+        }
+    });
 }
 
 #[cfg(test)]
@@ -398,5 +430,77 @@ mod tests {
         assert!(extracted.contains("Detached dirty content"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_window_peer_ipc_import_and_dock_preview_roundtrip() {
+        use crate::window_ipc::{win32_ipc, TransferredTabSpec, WindowPeerMessage};
+        use crate::single_instance::win32::{create_pipe_instance, INVALID_HANDLE_VALUE};
+
+        let pipe_name = format!(
+            "\\\\.\\pipe\\RustPDF_WinIpcTest_{}",
+            std::process::id()
+        );
+        let p_srv = pipe_name.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let srv = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            for _ in 0..2 {
+                let h = create_pipe_instance(&p_srv);
+                assert!(h != INVALID_HANDLE_VALUE && h != 0);
+                let _ = tx.send(());
+                if let Some(m) = win32_ipc::accept_one_peer_message(h) {
+                    got.push(m);
+                }
+            }
+            got
+        });
+
+        let _ = rx.recv();
+        win32_ipc::send_peer_message(
+            &pipe_name,
+            &WindowPeerMessage::DockPreview {
+                active: true,
+                tab_count: 2,
+            },
+        )
+        .expect("send dock preview");
+
+        let _ = rx.recv();
+        win32_ipc::send_peer_message(
+            &pipe_name,
+            &WindowPeerMessage::ImportTabs {
+                tabs: vec![TransferredTabSpec {
+                    temp_pdf: None,
+                    file_path: Some("C:\\Temp\\MergeMe.pdf".to_string()),
+                    file_name: "MergeMe.pdf".to_string(),
+                    dirty: false,
+                    password: None,
+                    current_page: 2,
+                    zoom: 1.25,
+                }],
+            },
+        )
+        .expect("send import tabs");
+
+        let received = srv.join().expect("server thread");
+        assert_eq!(received.len(), 2);
+        match &received[0] {
+            WindowPeerMessage::DockPreview { active, tab_count } => {
+                assert!(*active);
+                assert_eq!(*tab_count, 2);
+            }
+            other => panic!("Expected DockPreview, got {other:?}"),
+        }
+        match &received[1] {
+            WindowPeerMessage::ImportTabs { tabs } => {
+                assert_eq!(tabs.len(), 1);
+                assert_eq!(tabs[0].file_name, "MergeMe.pdf");
+                assert_eq!(tabs[0].current_page, 2);
+            }
+            other => panic!("Expected ImportTabs, got {other:?}"),
+        }
     }
 }

@@ -25,6 +25,7 @@ import {
   Lock,
   Maximize2,
   MousePointer2,
+  MousePointerClick,
   MoveHorizontal,
   PenTool,
   Pilcrow,
@@ -91,6 +92,7 @@ interface RibbonProps {
   onOpenModal: (m: ModalKind) => void;
   reflowView?: boolean;
   onToggleReflowView?: () => void;
+  collapsed?: boolean;
 }
 
 export const Ribbon: React.FC<RibbonProps> = React.memo((p) => {
@@ -133,7 +135,7 @@ export const Ribbon: React.FC<RibbonProps> = React.memo((p) => {
         </div>
       </div>
 
-      <div className="ribbon-bar">
+      {!p.collapsed && <div className="ribbon-bar">
         {/* Persistent Hand & Select viewing modes pinned on every Ribbon tab */}
         <div className="ribbon-group ribbon-group-modes">
           <button
@@ -172,7 +174,7 @@ export const Ribbon: React.FC<RibbonProps> = React.memo((p) => {
                 title={t.zoomOut}
               >
                 <ZoomOut size={17} />
-                <span>{Math.round(p.zoom * 100)}%</span>
+                <span>{t.zoomOut}</span>
               </button>
               <button
                 type="button"
@@ -364,6 +366,26 @@ export const Ribbon: React.FC<RibbonProps> = React.memo((p) => {
             <div className="ribbon-group">
               <button
                 type="button"
+                data-tool="edit-all"
+                className={`tool-btn ${p.mode === "edit_all" ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={() => toggleMode("edit_all")}
+              >
+                <MousePointerClick size={17} />
+                <span>{t.modeEditAll}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="edit-object"
+                className={`tool-btn ${p.mode === "edit_object" ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={() => toggleMode("edit_object")}
+              >
+                <SquareDashedMousePointer size={17} />
+                <span>{t.modeEditObject}</span>
+              </button>
+              <button
+                type="button"
                 data-tool="edit-text"
                 className={`tool-btn ${p.mode === "edit_text" ? "active" : ""}`}
                 disabled={!hasDoc}
@@ -391,16 +413,6 @@ export const Ribbon: React.FC<RibbonProps> = React.memo((p) => {
               >
                 <ScanText size={17} />
                 <span>{t.ocrBtn}</span>
-              </button>
-              <button
-                type="button"
-                data-tool="edit-object"
-                className={`tool-btn ${p.mode === "edit_object" ? "active" : ""}`}
-                disabled={!hasDoc}
-                onClick={() => toggleMode("edit_object")}
-              >
-                <SquareDashedMousePointer size={17} />
-                <span>{t.modeEditObject}</span>
               </button>
               <button
                 type="button"
@@ -529,6 +541,7 @@ export const Ribbon: React.FC<RibbonProps> = React.memo((p) => {
                 type="button"
                 data-tool="annot-flatten"
                 className="tool-btn"
+                title={t.annotFlattenTip}
                 disabled={!hasDoc}
                 onClick={p.onFlattenCurrent}
               >
@@ -760,7 +773,7 @@ export const Ribbon: React.FC<RibbonProps> = React.memo((p) => {
             </div>
           </>
         )}
-      </div>
+      </div>}
     </div>
   );
 });

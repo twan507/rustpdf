@@ -6,7 +6,9 @@ dist/
 # Downloaded & compiled runtime binaries (keep resources/bin/PDFIUM_LICENSE)
 resources/bin/*.dll
 resources/bin/*.tgz
+resources/bin/*.zip
 resources/bin/_extract_tmp/
+resources/tessdata/
 
 # Logs & local environment files
 *.log

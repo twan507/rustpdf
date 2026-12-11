@@ -2,7 +2,7 @@ use crate::types::{PdfError, PdfResult};
 use libloading::Library;
 use std::ffi::{c_char, c_double, c_float, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub type FpdfDocument = *mut c_void;
 pub type FpdfPage = *mut c_void;
@@ -500,7 +500,7 @@ struct CachedReadDoc {
     doc: OwnedDoc<'static>,
 }
 
-const MAX_READ_CACHE: usize = 3;
+const MAX_READ_CACHE: usize = 6;
 
 static PDFIUM_INSTANCE: OnceLock<Result<PdfiumApi, String>> = OnceLock::new();
 static PDFIUM_LOCK: Mutex<Vec<CachedReadDoc>> = Mutex::new(Vec::new());
@@ -816,7 +816,7 @@ pub fn with_cached_doc<L, F, R>(
     f: F,
 ) -> PdfResult<R>
 where
-    L: FnOnce() -> PdfResult<(Vec<u8>, Option<String>)>,
+    L: FnOnce() -> PdfResult<(Arc<Vec<u8>>, Option<String>)>,
     F: FnOnce(&PdfiumApi, &OwnedDoc<'static>) -> PdfResult<R>,
 {
     let mut cache = PDFIUM_LOCK
@@ -842,7 +842,7 @@ where
 
     cache.retain(|c| c.doc_id != doc_id);
     let (bytes, pw) = load_snapshot()?;
-    let doc = OwnedDoc::from_bytes(api, bytes, pw.as_deref())?;
+    let doc = OwnedDoc::from_arc_bytes(api, bytes, pw.as_deref())?;
     while cache.len() >= MAX_READ_CACHE {
         cache.remove(0);
     }
@@ -869,14 +869,18 @@ pub struct OwnedDoc<'a> {
     pub doc: FpdfDocument,
     pub form_handle: FpdfFormHandle,
     _form_info: Option<Box<FpdfFormFillInfo>>,
-    _backing: Vec<u8>,
+    _backing: Arc<Vec<u8>>,
 }
 
 // SAFETY: All access to cached `OwnedDoc<'static>` instances is serialized by `PDFIUM_LOCK`.
 unsafe impl Send for OwnedDoc<'static> {}
 
 impl<'a> OwnedDoc<'a> {
-    pub fn from_bytes(api: &'a PdfiumApi, bytes: Vec<u8>, password: Option<&str>) -> PdfResult<Self> {
+    pub fn from_arc_bytes(
+        api: &'a PdfiumApi,
+        bytes: Arc<Vec<u8>>,
+        password: Option<&str>,
+    ) -> PdfResult<Self> {
         let c_pw = password.map(|s| std::ffi::CString::new(s).unwrap_or_default());
         let pw_ptr = c_pw.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
         let doc = unsafe {
@@ -912,6 +916,10 @@ impl<'a> OwnedDoc<'a> {
         })
     }
 
+    pub fn from_bytes(api: &'a PdfiumApi, bytes: Vec<u8>, password: Option<&str>) -> PdfResult<Self> {
+        Self::from_arc_bytes(api, Arc::new(bytes), password)
+    }
+
     pub fn new_empty(api: &'a PdfiumApi) -> PdfResult<Self> {
         let doc = unsafe { (api.fpdf_create_new_document)() };
         if doc.is_null() {
@@ -922,7 +930,7 @@ impl<'a> OwnedDoc<'a> {
             doc,
             form_handle: std::ptr::null_mut(),
             _form_info: None,
-            _backing: Vec::new(),
+            _backing: Arc::new(Vec::new()),
         })
     }
 

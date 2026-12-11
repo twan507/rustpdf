@@ -253,6 +253,12 @@ async function main() {
 
             if (cmd === "plugin:event|listen" || cmd === "plugin:event|unlisten") return 0;
             if (cmd === "force_exit_app") return null;
+            if (cmd === "plugin:window|is_maximized") return false;
+            if (cmd === "plugin:window|minimize" || cmd === "plugin:window|toggle_maximize") return null;
+            if (cmd === "plugin:window|close") {
+              window.dispatchEvent(new CustomEvent("rustpdf:close-requested"));
+              return null;
+            }
 
             if (cmd === "plugin:dialog|open") {
               const opts = args.options || args;
@@ -272,6 +278,15 @@ async function main() {
             if (cmd === "get_startup_files") return [];
             if (cmd === "get_detached_startup_doc") return null;
             if (cmd === "detach_tab_to_new_window") return null;
+            if (cmd === "probe_tab_drop_target") {
+              return window.__MOCK_PEER_TARGET__ || null;
+            }
+            if (cmd === "clear_tab_drop_preview") return null;
+            if (cmd === "transfer_tabs_to_peer_window") {
+              if (args.targetPipe || window.__MOCK_PEER_TARGET__) return true;
+              return false;
+            }
+            if (cmd === "take_pending_imported_tabs") return [];
             if (cmd === "list_system_fonts") {
               return [
                 { family: "Arial", has_bold: true, has_italic: true },
@@ -316,9 +331,56 @@ async function main() {
             }
             if (cmd === "search_doc") {
               return [
-                { page_index: 3, snippet: "Matched keyword on page 4", rects: [{ x: 0.2, y: 0.3, w: 0.2, h: 0.03 }] },
-                { page_index: 8, snippet: "Second match on page 9", rects: [{ x: 0.3, y: 0.4, w: 0.15, h: 0.03 }] }
+                { page_index: 3, snippet: "Matched keyword on page 4", rects: [{ x: 0.2, y: 0.3, w: 0.2, h: 0.03 }], from_ocr: false },
+                { page_index: 8, snippet: "Second match on page 9", rects: [{ x: 0.3, y: 0.4, w: 0.15, h: 0.03 }], from_ocr: false }
               ];
+            }
+            if (cmd === "search_smart") {
+              const q = String(args.query || "").trim().toLowerCase();
+              const ids = Array.isArray(args.docIds) ? args.docIds : [];
+              if (q === "thanh taon") {
+                return {
+                  query: args.query,
+                  docs: ids.map(id => ({ doc_id: id, file_name: docs.get(id)?.file_name || id, matches: [], ocr_pages_scanned: 1 })),
+                  total_matches: 0,
+                  total_ocr_pages: ids.length,
+                  suggestions: [
+                    { term: "thanh toán", count: 5, similarity: 0.91 },
+                    { term: "tạm ứng", count: 2, similarity: 0.72 }
+                  ]
+                };
+              }
+              const docResults = ids.map((id, idx) => {
+                const st = docs.get(id);
+                return {
+                  doc_id: id,
+                  file_name: st?.file_name || id,
+                  matches: [
+                    {
+                      page_index: idx === 0 ? 3 : 1,
+                      snippet: "Matched " + args.query + " in " + (st?.file_name || id),
+                      rects: [{ x: 0.2, y: 0.3, w: 0.2, h: 0.03 }],
+                      from_ocr: idx === 1
+                    },
+                    ...(idx === 0 ? [{
+                      page_index: 8,
+                      snippet: "Second match on page 9",
+                      rects: [{ x: 0.3, y: 0.4, w: 0.15, h: 0.03 }],
+                      from_ocr: false
+                    }] : [])
+                  ],
+                  ocr_pages_scanned: idx === 1 ? 2 : 0
+                };
+              });
+              const totalMatches = docResults.reduce((a, d) => a + d.matches.length, 0);
+              const totalOcr = docResults.reduce((a, d) => a + d.ocr_pages_scanned, 0);
+              return {
+                query: args.query,
+                docs: docResults,
+                total_matches: totalMatches,
+                total_ocr_pages: totalOcr,
+                suggestions: []
+              };
             }
             if (cmd === "render_page" || cmd === "render_page_tile" || cmd === "render_thumbnail") {
               return PNG_1X1.buffer.slice(0);
@@ -662,10 +724,34 @@ async function main() {
               return toDocInfo(st);
             }
             // OCR, reflow editing & Explorer preview mock commands
+            if (cmd === "extract_pages_to_doc") {
+              docCounter += 1;
+              const cnt = Array.isArray(args.pages) && args.pages.length > 0 ? args.pages.length : 1;
+              const st = createDocState("doc-" + docCounter, "Extracted_" + docCounter + ".pdf", null, cnt);
+              st.dirty = true;
+              return toDocInfo(st);
+            }
+            if (cmd === "build_nup_to_doc") {
+              docCounter += 1;
+              const st = createDocState("doc-" + docCounter, "Nup_" + docCounter + ".pdf", null, 2);
+              st.dirty = true;
+              return toDocInfo(st);
+            }
+            if (cmd === "build_booklet_to_doc") {
+              docCounter += 1;
+              const st = createDocState("doc-" + docCounter, "Booklet_" + docCounter + ".pdf", null, 2);
+              st.dirty = true;
+              return toDocInfo(st);
+            }
+            if (cmd === "read_image_thumb_png") {
+              return PNG_1X1.buffer.slice(0);
+            }
             if (cmd === "list_ocr_languages") {
               return [
-                { tag: "en-US", display_name: "English (United States)", is_vietnamese: false },
-                { tag: "vi", display_name: "Vietnamese", is_vietnamese: true }
+                { tag: "vie+eng", display_name: "Vietnamese + English (Built-in)", is_vietnamese: true },
+                { tag: "vie", display_name: "Vietnamese (Built-in)", is_vietnamese: true },
+                { tag: "eng", display_name: "English (Built-in)", is_vietnamese: false },
+                { tag: "en-US", display_name: "English (United States)", is_vietnamese: false }
               ];
             }
             if (cmd === "ocr_pages") {
@@ -680,6 +766,9 @@ async function main() {
               };
             }
             if (cmd === "list_page_paragraphs") {
+              const st = docs.get(args.docId);
+              const pageObjs = st?.objectsByPage?.[args.pageIndex] || [];
+              if (!pageObjs.some(o => o.obj_type === "text")) return [];
               return [
                 {
                   id: 0,
@@ -741,13 +830,24 @@ async function main() {
     });
 
     await send("Page.navigate", { url: APP_URL });
-    await sleep(900);
+    for (let i = 0; i < 40; i++) {
+      await sleep(150);
+      try {
+        const ready = await evalJs(`(() => {
+          const img = document.querySelector('.welcome-screen img[src="/logo.png"]');
+          return !!(img && img.complete && img.naturalWidth > 0);
+        })()`);
+        if (ready) break;
+      } catch {
+        // Ignore transient context destruction during Vite dep re-optimization reload
+      }
+    }
 
     // =========================================================================
     // SUITE 1: Welcome Screen, Transparent Logo, Balanced Buttons & Multi-Tab
     // =========================================================================
     const s1 = await evalJs(`(() => {
-      const logo = document.querySelector('.welcome-screen img[src="/logo.svg"]');
+      const logo = document.querySelector('.welcome-screen img[src="/logo.png"]');
       const desc = document.querySelector('.welcome-screen p')?.textContent || "";
       const btns = Array.from(document.querySelectorAll('.welcome-actions button'));
       const r = btns.map(b => b.getBoundingClientRect());
@@ -760,7 +860,7 @@ async function main() {
         cyDiff: r[0] && r[1] ? Math.abs((r[0].top + r[0].height/2) - (r[1].top + r[1].height/2)) : 999,
       };
     })()`);
-    assert(s1.logoLoaded, "Suite 1: SVG logo not loaded");
+    assert(s1.logoLoaded, "Suite 1: Brand logo not loaded");
     assert(!s1.desc.includes("Unicode") && !s1.desc.includes("PDFium") && s1.desc.length < 80, `Suite 1: dropDesc too technical: ${s1.desc}`);
     assert(s1.btnCount === 2 && s1.hDiff <= 0.5 && s1.wDiff <= 1.0 && s1.cyDiff <= 0.5, `Suite 1: welcome buttons unbalanced: ${JSON.stringify(s1)}`);
 
@@ -774,29 +874,68 @@ async function main() {
     await sleep(200);
     assert((await evalJs(`document.querySelectorAll('.doc-tab').length`)) === 1, "Suite 1: Expected 1 doc tab after close");
 
-    // Verify 4-row Ribbon layout hierarchy & zero duplicate header logos
+    // Verify unified frameless titlebar, 3 Win11 caption controls, Ribbon collapse & zero duplicate logos
     const layoutCheck = await evalJs(`(() => {
-      const dupLogos = document.querySelectorAll('.qat-bar img, .ribbon img, .doc-tabs-bar img, .brand-pill').length;
+      const titlebarLogos = document.querySelectorAll('.qat-bar img.titlebar-brand-icon').length;
+      const dupLogos = document.querySelectorAll('.ribbon img, .doc-tabs-bar img, .brand-pill').length;
+      const winControls = document.querySelectorAll('.win-controls button').length;
+      const zoomOutText = (document.querySelector('[data-tool="zoom-out"] span')?.textContent || "").trim();
       const qat = document.querySelector('.qat-bar')?.getBoundingClientRect();
       const rtabs = document.querySelector('.ribbon-tabs')?.getBoundingClientRect();
       const rbar = document.querySelector('.ribbon-bar')?.getBoundingClientRect();
       const dtabs = document.querySelector('.doc-tabs-bar')?.getBoundingClientRect();
       return {
+        titlebarLogos,
         dupLogos,
+        winControls,
+        zoomOutText,
         orderOk: !!(qat && rtabs && rbar && dtabs && qat.top < rtabs.top && rtabs.top < rbar.top && rbar.top < dtabs.top),
       };
     })()`);
-    assert(layoutCheck.dupLogos === 0, `Suite 1: Expected 0 duplicate logos in top bars, got ${layoutCheck.dupLogos}`);
+    assert(layoutCheck.titlebarLogos === 1, `Suite 1: Expected 1 titlebar brand icon, got ${layoutCheck.titlebarLogos}`);
+    assert(layoutCheck.dupLogos === 0, `Suite 1: Expected 0 duplicate logos in lower bars, got ${layoutCheck.dupLogos}`);
+    assert(layoutCheck.winControls === 3, `Suite 1: Expected 3 Win11 caption controls, got ${layoutCheck.winControls}`);
+    assert(layoutCheck.zoomOutText && !layoutCheck.zoomOutText.includes("%"), `Suite 1: zoom-out button should not show percentage, got "${layoutCheck.zoomOutText}"`);
     assert(layoutCheck.orderOk, "Suite 1: 4-row vertical order (qat -> ribbon-tabs -> ribbon-bar -> doc-tabs-bar) failed");
+
+    // Verify ribbon collapse / expand chevron toggle
+    await evalJs(`document.querySelector('[data-tool="toggle-ribbon-collapse"]').click()`);
+    await sleep(60);
+    assert((await evalJs(`!document.querySelector('.ribbon-bar')`)), "Suite 1: Ribbon did not collapse");
+    await evalJs(`document.querySelector('[data-tool="toggle-ribbon-collapse"]').click()`);
+    await sleep(60);
+    assert((await evalJs(`!!document.querySelector('.ribbon-bar')`)), "Suite 1: Ribbon did not expand back");
 
     // Verify Start tab switches to welcome-screen without closing open doc tab, then clicking doc-tab returns to workspace
     await evalJs(`document.querySelector('.start-tab-btn').click()`);
     await sleep(120);
     assert(await evalJs(`!!document.querySelector('.welcome-screen') && document.querySelectorAll('.doc-tab').length === 1`), "Suite 1: Start tab did not show welcome screen while preserving doc tab");
+    const rfCheck = await evalJs(`(() => {
+      const card = document.querySelector('.recent-files-card');
+      const rows = Array.from(document.querySelectorAll('.recent-file-row'));
+      if (!card || rows.length === 0) return { ok: true, count: 0 };
+      const cr = card.getBoundingClientRect();
+      const pathCs = getComputedStyle(rows[0].querySelector('.recent-file-path'));
+      const btn = rows[0].querySelector('.recent-file-remove');
+      const btnCs = btn ? getComputedStyle(btn) : null;
+      const noOverflow = rows.every(r => r.getBoundingClientRect().right <= cr.right + 1);
+      const rights = rows.map(r => r.querySelector('.recent-file-remove')?.getBoundingClientRect().right || 0);
+      const aligned = rights.every(x => Math.abs(x - rights[0]) <= 1);
+      return {
+        ok: noOverflow && aligned && pathCs.textOverflow === 'ellipsis' && btnCs?.borderTopStyle === 'none' && btnCs?.backgroundColor === 'rgba(0, 0, 0, 0)',
+        count: rows.length,
+        noOverflow,
+        aligned,
+        textOverflow: pathCs.textOverflow,
+        border: btnCs?.borderTopStyle,
+        bg: btnCs?.backgroundColor,
+      };
+    })()`);
+    assert(rfCheck.ok, `Suite 1: Recent files ellipsis / borderless X alignment failed: ${JSON.stringify(rfCheck)}`);
     await evalJs(`document.querySelector('.doc-tab').click()`);
     await sleep(120);
     assert(await evalJs(`!!document.querySelector('.workspace')`), "Suite 1: Clicking doc-tab did not return to workspace");
-    console.log("SUITE 1 PASS: Welcome screen, SVG logo, 4-row Ribbon layout & multi-tab lifecycle");
+    console.log("SUITE 1 PASS: Welcome screen, PNG logo, unified Win11 titlebar, Ribbon collapse & multi-tab lifecycle");
 
     // =========================================================================
     // SUITE 2: Default Light + EN, Full EN <-> VI Bilingual (0 leaks) & Theme
@@ -939,7 +1078,7 @@ async function main() {
       const vp = document.querySelector('.canvas-viewport');
       const st = document.querySelectorAll('.page-stage');
       const img = st[0]?.querySelector('img');
-      const zoomText = document.querySelector('[data-tool="zoom-out"]')?.innerText;
+      const zoomText = document.querySelector('.status-zoom-pct')?.innerText;
       return { isSingle: vp.classList.contains('single-page'), count: st.length, imgOk: !!(img && img.complete && img.naturalWidth > 0), zoomText, w: st[0]?.getBoundingClientRect().width };
     })()`);
     assert(singleInit.isSingle && singleInit.count === 1 && singleInit.imgOk, `Suite 4: Single init failed: ${JSON.stringify(singleInit)}`);
@@ -952,7 +1091,7 @@ async function main() {
     }
     await sleep(350);
     const afterZoomIn = await evalJs(`({
-      pct: parseInt(document.querySelector('[data-tool="zoom-out"]').innerText, 10),
+      pct: parseInt(document.querySelector('.status-zoom-pct').innerText, 10),
       w: document.querySelector('.page-stage').getBoundingClientRect().width
     })`);
     assert(afterZoomIn.pct >= fitPct + 40 && afterZoomIn.w > singleInit.w + 100, `Suite 4: Single-page Zoom In snapped back or failed! fit=${fitPct}% got=${JSON.stringify(afterZoomIn)}`);
@@ -960,18 +1099,18 @@ async function main() {
     // Zoom Out & verify stays
     await evalJs(`document.querySelector('[data-tool="zoom-out"]').click()`); // ZoomOut
     await sleep(250);
-    const afterZoomOutPct = parseInt(await evalJs(`document.querySelector('[data-tool="zoom-out"]').innerText`), 10);
+    const afterZoomOutPct = parseInt(await evalJs(`document.querySelector('.status-zoom-pct').innerText`), 10);
     assert(afterZoomOutPct === afterZoomIn.pct - 15, `Suite 4: Zoom Out failed: ${afterZoomIn.pct} -> ${afterZoomOutPct}`);
 
     // 100% button & verify stays
     await evalJs(`document.querySelector('[data-tool="zoom-100"]').click()`); // 100%
     await sleep(250);
-    assert(parseInt(await evalJs(`document.querySelector('[data-tool="zoom-out"]').innerText`), 10) === 100, "Suite 4: 100% button failed");
+    assert(parseInt(await evalJs(`document.querySelector('.status-zoom-pct').innerText`), 10) === 100, "Suite 4: 100% button failed");
 
     // Ctrl+Wheel up/down in Single Page mode
     await evalJs(`document.querySelector('.canvas-viewport').dispatchEvent(new WheelEvent('wheel', { deltaY: -120, ctrlKey: true, bubbles: true, cancelable: true }))`);
     await sleep(250);
-    assert(parseInt(await evalJs(`document.querySelector('[data-tool="zoom-out"]').innerText`), 10) === 115, "Suite 4: Ctrl+Wheel zoom in failed");
+    assert(parseInt(await evalJs(`document.querySelector('.status-zoom-pct').innerText`), 10) === 115, "Suite 4: Ctrl+Wheel zoom in failed");
 
     // At 115% (taller than viewport), verify vertical scrolling works inside the page
     const vpScrollBefore = await evalJs(`document.querySelector('.canvas-viewport').scrollTop`);
@@ -983,11 +1122,11 @@ async function main() {
     // Fit Width & Fit Page
     await evalJs(`document.querySelector('[data-tool="fit-width"]').click()`); // Fit Width
     await sleep(250);
-    const fitWidthPct = parseInt(await evalJs(`document.querySelector('[data-tool="zoom-out"]').innerText`), 10);
+    const fitWidthPct = parseInt(await evalJs(`document.querySelector('.status-zoom-pct').innerText`), 10);
     assert(fitWidthPct > 90, `Suite 4: Fit Width unexpected: ${fitWidthPct}`);
     await evalJs(`document.querySelector('[data-tool="fit-page"]').click()`); // Fit Page
     await sleep(250);
-    const fitPagePct2 = parseInt(await evalJs(`document.querySelector('[data-tool="zoom-out"]').innerText`), 10);
+    const fitPagePct2 = parseInt(await evalJs(`document.querySelector('.status-zoom-pct').innerText`), 10);
     assert(fitPagePct2 <= fitPct + 2 && fitPagePct2 >= fitPct - 2, `Suite 4: Fit Page unexpected: ${fitPagePct2} vs ${fitPct}`);
 
     // Wheel flip Page 1 -> 2 -> 1
@@ -1004,7 +1143,7 @@ async function main() {
     assert((await evalJs(`document.querySelectorAll('.page-stage').length`)) === 20, "Suite 4: Return to continuous failed");
     await evalJs(`document.querySelector('[data-tool="zoom-100"]').click()`); // 100%
     await sleep(150);
-    assert(parseInt(await evalJs(`document.querySelector('[data-tool="zoom-out"]').innerText`), 10) === 100, "Suite 4: Continuous 100% failed");
+    assert(parseInt(await evalJs(`document.querySelector('.status-zoom-pct').innerText`), 10) === 100, "Suite 4: Continuous 100% failed");
     console.log("SUITE 4 PASS: Single-Page & Continuous Zoom (In/Out/100%/Fit/Ctrl+Wheel/Scroll/Flip)");
 
     // =========================================================================
@@ -1015,7 +1154,7 @@ async function main() {
       await sleep(50);
     }
     await sleep(150);
-    assert(parseInt(await evalJs(`document.querySelector('[data-tool="zoom-out"]').innerText`), 10) === 100, "Suite 5: Window resize reset zoom unexpectedly");
+    assert(parseInt(await evalJs(`document.querySelector('.status-zoom-pct').innerText`), 10) === 100, "Suite 5: Window resize reset zoom unexpectedly");
 
     await evalJs(`window.__E2E_CALLS__ = []`);
     const resizer = await evalJs(`(() => { const r = document.querySelector('.sidebar-resizer').getBoundingClientRect(); return { x: r.left + r.width/2, y: r.top + r.height/2 }; })()`);
@@ -1242,7 +1381,33 @@ async function main() {
     for (const req of ["transform_object", "reorder_object_z", "set_object_style", "insert_rect_object", "insert_image_object", "delete_object"]) {
       assert(s9Cmds.includes(req), `Suite 9: Missing command ${req}`);
     }
-    console.log("SUITE 9 PASS: Non-text Object editing, persistent RightInspector, resize, style, z-order & delete");
+    // Verify Edit All mode renders BOTH text & non-text overlays with context-sensitive hover cursors
+    await evalJs(`document.querySelector('[data-tool="edit-all"]').click()`);
+    await sleep(140);
+    const editAllCheck = await evalJs(`(() => {
+      const stage = document.querySelector('.page-stage');
+      const txtBox = document.querySelector('.obj-box.type-text');
+      const objBox = document.querySelector('.obj-box:not(.type-text)');
+      const imgBox = document.querySelector('.obj-box.type-image');
+      return {
+        txtCount: document.querySelectorAll('.obj-box.type-text').length,
+        objCount: document.querySelectorAll('.obj-box:not(.type-text)').length,
+        stageCursor: stage ? getComputedStyle(stage).cursor : '',
+        txtCursor: txtBox ? getComputedStyle(txtBox).cursor : '',
+        objCursor: objBox ? getComputedStyle(objBox).cursor : '',
+        imgCursor: imgBox ? getComputedStyle(imgBox).cursor : '',
+      };
+    })()`);
+    assert(
+      editAllCheck.txtCount >= 1 &&
+      editAllCheck.objCount >= 1 &&
+      editAllCheck.stageCursor === 'default' &&
+      editAllCheck.txtCursor === 'text' &&
+      (editAllCheck.objCursor === 'pointer' || editAllCheck.objCursor === 'grab') &&
+      (!editAllCheck.imgCursor || editAllCheck.imgCursor === 'grab'),
+      `Suite 9: Edit All overlays/cursors check failed: ${JSON.stringify(editAllCheck)}`
+    );
+    console.log("SUITE 9 PASS: Non-text Object editing, Edit All & smart hover cursors, persistent RightInspector, resize, style, z-order & delete");
 
     // =========================================================================
     // SUITE 10: Interactive Crop Mode
@@ -1259,25 +1424,146 @@ async function main() {
     console.log("SUITE 10 PASS: Interactive Crop mode & Apply");
 
     // =========================================================================
-    // SUITE 11: Organize Studio
+    // SUITE 11: Organize Studio (including smooth pointer drag-and-drop reorder)
     // =========================================================================
     await evalJs(`window.__E2E_CALLS__ = []`);
     await evalJs(`document.querySelector('[data-tool="organize"]').click()`); // Organize Studio
     await sleep(250);
     assert((await evalJs(`document.querySelectorAll('.org-card').length`)) === 20, "Suite 11: Expected 20 cards");
+
+    // Drag card 0 (Page 1) onto the right half of card 2 (Page 3) -> Page 1 moves to slot #3
+    const dragInfo = await evalJs(`(() => {
+      const cards = document.querySelectorAll('.org-card');
+      const r0 = cards[0].getBoundingClientRect();
+      const r2 = cards[2].getBoundingClientRect();
+      cards[0].dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, clientX: r0.left + r0.width / 2, clientY: r0.top + r0.height / 2 }));
+      window.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, cancelable: true, clientX: r0.left + r0.width / 2 + 12, clientY: r0.top + r0.height / 2 }));
+      window.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, cancelable: true, clientX: r2.left + r2.width * 0.78, clientY: r2.top + r2.height / 2 }));
+      return { ok: true };
+    })()`);
+    await sleep(60);
+    const dragCheck = await evalJs(`(() => {
+      const ghost = document.querySelector('[data-tool="org-drag-ghost"]');
+      const ghostCard = document.querySelector('.org-drag-ghost-card');
+      const gridDragging = !!document.querySelector('.org-grid.is-dragging');
+      const dropAfterActive = !!document.querySelector('.org-card.drop-after');
+      const line = document.querySelector('.org-drop-line.after');
+      const lr = line ? line.getBoundingClientRect() : null;
+      const shadow = ghostCard ? getComputedStyle(ghostCard).boxShadow : "none";
+      return {
+        ghostVisible: !!ghost,
+        gridDragging,
+        dropAfterActive,
+        lineW: lr ? lr.width : 0,
+        lineH: lr ? lr.height : 0,
+        hasShadow: !!(shadow && shadow !== "none"),
+      };
+    })()`);
+    assert(
+      dragCheck.ghostVisible &&
+      dragCheck.gridDragging &&
+      dragCheck.dropAfterActive &&
+      dragCheck.lineW >= 3 &&
+      dragCheck.lineH >= 80 &&
+      dragCheck.hasShadow,
+      `Suite 11: Drag shadow or insertion line check failed: ${JSON.stringify(dragCheck)}`
+    );
+    await captureShot("e2e-shot-4-org-drag.png");
+    await evalJs(`window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }))`);
+    await sleep(80);
+    const labelsAfterDrag = await evalJs(`Array.from(document.querySelectorAll('.org-card')).slice(0, 3).map(el => el.innerText.trim())`);
+    assert(
+      labelsAfterDrag[0].includes('#1') && labelsAfterDrag[0].includes('2') &&
+      labelsAfterDrag[2].includes('#3') && labelsAfterDrag[2].includes('1'),
+      `Suite 11: Drag-and-drop reorder failed: ${JSON.stringify(labelsAfterDrag)}`
+    );
+
     await evalJs(`document.querySelectorAll('.org-card')[0].click()`);
     await sleep(60);
-    await evalJs(`document.querySelectorAll('.modal-card.wide .icon-btn')[2].click()`); // Rotate right
-    await evalJs(`document.querySelectorAll('.modal-card.wide .icon-btn')[4].click()`); // + Blank A4
-    await evalJs(`document.querySelectorAll('.modal-card.wide .icon-btn')[7].click()`); // Extract selected
-    await sleep(120);
+    // Verify initial single-selection semantics: plain click selects ONLY 1 card; A4/A3 visible
+    assert(
+      (await evalJs(`document.querySelectorAll('.org-card.selected').length`)) === 1 &&
+      (await evalJs(`!!document.querySelector('[data-tool="org-blank-a4"]')`)) &&
+      (await evalJs(`!!document.querySelector('[data-tool="org-blank-a3"]')`)),
+      "Suite 11: Expected single selected card with A4/A3 icon buttons visible"
+    );
+
+    // Ctrl+Click card #2 -> selects 2 cards AND hides A4/A3 blank-page buttons
+    await evalJs(`document.querySelectorAll('.org-card')[1].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }))`);
+    await sleep(60);
+    assert(
+      (await evalJs(`document.querySelectorAll('.org-card.selected').length`)) === 2 &&
+      !(await evalJs(`!!document.querySelector('[data-tool="org-blank-a4"]')`)) &&
+      !(await evalJs(`!!document.querySelector('[data-tool="org-blank-a3"]')`)),
+      "Suite 11: Multi-select via Ctrl+Click must select 2 cards and hide A4/A3 buttons"
+    );
+
+    // Plain click card #1 (index 0) -> single selection restored; Rotate Right + Auto-Rotate
+    await evalJs(`document.querySelectorAll('.org-card')[0].click()`);
+    await sleep(60);
+    assert(
+      (await evalJs(`document.querySelectorAll('.org-card.selected').length`)) === 1 &&
+      (await evalJs(`!!document.querySelector('[data-tool="org-blank-a4"]')`)),
+      "Suite 11: Plain click must restore single selection and A4 button"
+    );
+    await evalJs(`document.querySelector('[data-tool="org-rotate-right"]').click()`); // Rotate right
+    await sleep(60);
+    assert(await evalJs(`!!document.querySelector('[data-tool="org-rot-badge"]')`), "Suite 11: Rotation badge missing after Rotate Right");
+    await evalJs(`document.querySelector('[data-tool="org-auto-rotate"]').click()`); // Auto-rotate
+    await sleep(100);
+
+    // Plain click card #2 (index 1) -> click A4 -> popover opens -> Insert before page #2
+    await evalJs(`document.querySelectorAll('.org-card')[1].click()`);
+    await sleep(60);
+    await evalJs(`document.querySelector('[data-tool="org-blank-a4"]').click()`);
+    await sleep(60);
+    assert(
+      await evalJs(`!!document.querySelector('[data-tool="org-insert-popover"]')`),
+      "Suite 11: Expected Before/After popover on A4 click"
+    );
+    await evalJs(`document.querySelector('[data-tool="org-insert-before"]').click()`);
+    await sleep(60);
+    assert(
+      (await evalJs(`document.querySelectorAll('.org-card').length`)) === 21,
+      "Suite 11: Expected 21 cards after inserting blank A4 before page #2"
+    );
     await evalJs(`document.querySelector('.modal-card.wide .primary-btn').click()`); // Apply
     await sleep(200);
-    assert((await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'extract_pages_to_file')`)) && (await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'organize_pages')`)), "Suite 11: Organize Studio calls missing");
-    console.log("SUITE 11 PASS: Organize Studio (rotate, blank A4, extract, apply)");
+    const orgCall = await evalJs(`window.__E2E_CALLS__.find(c => c.cmd === 'organize_pages')`);
+    assert(
+      (await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'smart_auto_rotate')`)) &&
+      orgCall &&
+      orgCall.args.steps[0]?.page_index === 1 &&
+      orgCall.args.steps[1]?.kind === 'blank_page' &&
+      orgCall.args.steps[3]?.page_index === 0,
+      `Suite 11: Organize Studio calls or reordered/inserted steps invalid: ${JSON.stringify(orgCall?.args?.steps?.slice(0, 4))}`
+    );
+
+    // Re-open Organize Studio & verify Extract Selected opens directly as a NEW unsaved tab (no Save dialog!)
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    const tabCountBeforeExtract = await evalJs(`document.querySelectorAll('.doc-tab').length`);
+    await evalJs(`document.querySelector('[data-tool="organize"]').click()`);
+    await sleep(180);
+    await evalJs(`document.querySelectorAll('.org-card')[0].click()`);
+    await sleep(60);
+    await evalJs(`document.querySelector('[data-tool="org-extract"]').click()`);
+    await sleep(200);
+    const tabCountAfterExtract = await evalJs(`document.querySelectorAll('.doc-tab').length`);
+    assert(
+      (await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'extract_pages_to_doc')`)) &&
+      !(await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'plugin:dialog|save')`)) &&
+      tabCountAfterExtract === tabCountBeforeExtract + 1,
+      `Suite 11: Extract should open a new unsaved tab directly (${tabCountBeforeExtract} -> ${tabCountAfterExtract})`
+    );
+    // Close the extracted unsaved tab (discard) so Suite 12 runs on Doc 1 cleanly
+    await evalJs(`document.querySelectorAll('.doc-tab-close')[document.querySelectorAll('.doc-tab-close').length - 1].click()`);
+    await sleep(100);
+    await evalJs(`document.querySelector('[data-tool="confirm-discard"]')?.click()`);
+    await sleep(120);
+    console.log("SUITE 11 PASS: Organize Studio (drag-drop reorder, rotate, auto-rotate, blank A4, extract-to-tab, apply)");
 
     // =========================================================================
-    // SUITE 12: ALL 8 Page & Layout ToolModals Execution
+    // SUITE 12: ALL 8 Page & Layout ToolModals Execution (incl. N-Up & Booklet Live Preview -> New Tab)
     // =========================================================================
     await evalJs(`window.__E2E_CALLS__ = []`);
     for (const [tabIdx, toolName, addMergeInput] of [
@@ -1293,22 +1579,72 @@ async function main() {
       await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[${tabIdx}].click()`);
       await sleep(50);
       await evalJs(`document.querySelector('[data-tool="${toolName}"]').click()`);
-      await sleep(80);
+      await sleep(100);
+      if (toolName === "nup" || toolName === "booklet") {
+        const previewCheck = await evalJs(`(() => {
+          const sheets = document.querySelectorAll('[data-tool="impose-preview-sheet"]').length;
+          const body = document.querySelector('.modal-body.impose-body')?.getBoundingClientRect();
+          const grid = document.querySelector('[data-tool="impose-preview-grid"]')?.getBoundingClientRect();
+          return { sheets, bodyH: body?.height || 0, gridH: grid?.height || 0 };
+        })()`);
+        assert(
+          previewCheck.sheets >= 1 && previewCheck.gridH >= previewCheck.bodyH * 0.65,
+          `Suite 12: Imposition preview layout failed for ${toolName}: ${JSON.stringify(previewCheck)}`
+        );
+        if (toolName === "nup") {
+          await evalJs(`document.querySelector('[data-tool="nup-preset-4"]').click()`);
+          await sleep(60);
+        }
+        if (toolName === "booklet") {
+          await sleep(160);
+          const requestedLastPage = await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'render_thumbnail' && c.args.pageIndex === 19)`);
+          assert(requestedLastPage, "Suite 12: Booklet preview must fetch back-page thumbnail (pageIndex 19)");
+          await evalJs(`document.querySelector('[data-tool="booklet-rtl"]').click()`);
+          await sleep(60);
+        }
+      }
+      if (toolName === "page-numbers") {
+        const pnCheck = await evalJs(`(() => {
+          const presets = document.querySelectorAll('[data-tool="pn-preset-btn"]').length;
+          const posOpts = Array.from(document.querySelectorAll('[data-tool="pn-position-select"] option')).map(o => o.value);
+          const anchors = document.querySelectorAll('[data-tool^="pn-pos-"]').length;
+          return { presets, posOpts, anchors };
+        })()`);
+        assert(
+          pnCheck.presets >= 14 &&
+          pnCheck.posOpts.length === 6 &&
+          pnCheck.posOpts.includes("top-left") &&
+          pnCheck.anchors === 6,
+          `Suite 12: Page Numbers presets or 6-position controls invalid: ${JSON.stringify(pnCheck)}`
+        );
+        await evalJs(`document.querySelector('[data-tool="pn-pos-top-left"]').click()`);
+        await evalJs(`document.querySelector('[data-tool="pn-preset-btn"][data-format="{ROMAN}"]').click()`);
+        await sleep(60);
+        const liveTxt = await evalJs(`document.querySelector('[data-tool="pn-live-badge"]')?.textContent?.trim()`);
+        assert(liveTxt === "I", `Suite 12: Expected live preview 'I' for {ROMAN}, got '${liveTxt}'`);
+      }
       if (addMergeInput) {
         await evalJs(`document.querySelector('.modal-body .icon-btn').click()`);
         await sleep(80);
       }
       await evalJs(`document.querySelector('.modal-foot .primary-btn').click()`);
-      await sleep(120);
+      await sleep(140);
+      if (toolName === "nup" || toolName === "booklet") {
+        // Close newly generated unsaved tab so subsequent modals run on original doc
+        await evalJs(`document.querySelectorAll('.doc-tab-close')[document.querySelectorAll('.doc-tab-close').length - 1].click()`);
+        await sleep(80);
+        await evalJs(`document.querySelector('[data-tool="confirm-discard"]')?.click()`);
+        await sleep(100);
+      }
     }
     const s12Cmds = await evalJs(`window.__E2E_CALLS__.map(c => c.cmd)`);
     for (const cmd of [
       "split_page_grid", "resize_pages", "split_pdf_to_folder", "merge_files_to_pdf",
-      "build_nup_to_file", "build_booklet_to_file", "apply_page_numbers", "apply_watermark"
+      "build_nup_to_doc", "build_booklet_to_doc", "apply_page_numbers", "apply_watermark"
     ]) {
       assert(s12Cmds.includes(cmd), `Suite 12: Missing modal command ${cmd}`);
     }
-    console.log("SUITE 12 PASS: All 8 Page & Layout ToolModals executed");
+    console.log("SUITE 12 PASS: All 8 Page & Layout ToolModals (incl. N-Up & Booklet preview -> new tab)");
 
     // =========================================================================
     // SUITE 13: Save / Save As (Ctrl+S), Password-Protected PDF & 0 Exceptions
@@ -1538,6 +1874,47 @@ async function main() {
     await evalJs(`Array.from(document.querySelectorAll('.sidebar-right .icon-btn')).find(b => b.textContent.includes('PDF'))?.click()`);
     await sleep(120);
     assert(await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'add_page_annotation' && c.args.req?.kind === 'arrow')`), "Suite 17: Burn measurement arrow not called");
+
+    // Area polygon measurement: click 3 vertices inside visible stage intersection, verify inline Finish button appears, press Enter to commit cleanly
+    const badgesBeforeArea = await evalJs(`document.querySelectorAll('.measure-badge').length`);
+    await evalJs(`document.querySelector('[data-tool="measure-area"]').click()`);
+    await sleep(80);
+    const areaBox = await evalJs(`(() => {
+      const vp = document.querySelector('.canvas-viewport').getBoundingClientRect();
+      const r = document.querySelector('.page-stage').getBoundingClientRect();
+      const visLeft = Math.max(vp.left + 30, r.left + 30);
+      const visRight = Math.min(vp.right - 30, r.right - 30);
+      const visTop = Math.max(vp.top + 30, r.top + 30);
+      const visBot = Math.min(vp.bottom - 30, r.bottom - 30);
+      return { x: visLeft, w: Math.max(80, visRight - visLeft), y: visTop, h: Math.max(80, visBot - visTop) };
+    })()`);
+    await mouseDown(areaBox.x + areaBox.w * 0.25, areaBox.y + areaBox.h * 0.25);
+    await mouseUp(areaBox.x + areaBox.w * 0.25, areaBox.y + areaBox.h * 0.25);
+    await sleep(60);
+    await mouseDown(areaBox.x + areaBox.w * 0.70, areaBox.y + areaBox.h * 0.25);
+    await mouseUp(areaBox.x + areaBox.w * 0.70, areaBox.y + areaBox.h * 0.25);
+    await sleep(60);
+    await mouseDown(areaBox.x + areaBox.w * 0.48, areaBox.y + areaBox.h * 0.78);
+    await mouseUp(areaBox.x + areaBox.w * 0.48, areaBox.y + areaBox.h * 0.78);
+    await sleep(80);
+    const areaDiag = await evalJs(`({
+      hasFinish: !!document.querySelector('[data-tool="measure-finish-btn"]'),
+      areaActive: document.querySelector('[data-tool="measure-area"]')?.classList.contains('active'),
+      circles: document.querySelectorAll('.annot-svg-layer circle').length,
+      badges: document.querySelectorAll('.measure-badge').length,
+    })`);
+    assert(
+      areaDiag.hasFinish,
+      `Suite 17: Expected inline Finish (Enter) button during Area polygon draft: ${JSON.stringify(areaDiag)}`
+    );
+    await keyPress("Enter", "Enter");
+    await sleep(100);
+    const badgesAfterArea = await evalJs(`document.querySelectorAll('.measure-badge').length`);
+    const finishBtnGone = await evalJs(`!document.querySelector('[data-tool="measure-finish-btn"]')`);
+    assert(
+      finishBtnGone && badgesAfterArea === badgesBeforeArea + 1,
+      `Suite 17: Pressing Enter did not finalize Area polygon (${badgesBeforeArea} -> ${badgesAfterArea}, finishBtnGone=${finishBtnGone})`
+    );
 
     // Capture Screenshot #1: compact text selection toolbar + crisp CAD distance badge
     await evalJs(`document.querySelector('[data-tool="mode-view"]').click()`);
@@ -2226,8 +2603,8 @@ async function main() {
     await evalJs(`document.querySelector('.qat-search-btn').click()`);
     await sleep(240);
     assert(
-      await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'search_doc' && c.args.docId === '${tabAId}')`),
-      `Suite 27: search_doc was not called with Tab A docId (${tabAId})`
+      await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'search_smart' && Array.isArray(c.args.docIds) && c.args.docIds.length === 1 && c.args.docIds[0] === '${tabAId}')`),
+      `Suite 27: search_smart was not called exclusively with Tab A docId (${tabAId})`
     );
     assert(
       (await evalJs(`document.querySelectorAll('.search-hl').length`)) > 0 &&
@@ -2381,7 +2758,163 @@ async function main() {
 
     assert(exceptions.length === 0, `Suite 27: Uncaught JS exceptions detected: ${JSON.stringify(exceptions)}`);
     console.log("SUITE 27 PASS: Per-Tab Search Isolation, External File Tab-Append, Drag-Reorder, Tear-Off Detach & 288px Sidebar");
-    console.log("\nALL 27 E2E SUITES PASSED!");
+
+    // =========================================================================
+    // SUITE 28: Smart Search (All Tabs Scope, Fuzzy Suggestions, OCR Badge) & Cross-Window Tab Merge
+    // =========================================================================
+    // (a) Toggle search scope to All Open Tabs -> verify search_smart called with all open docIds & grouped results
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await evalJs(`document.querySelector('[data-tool="search-scope-toggle"]').click()`);
+    await sleep(220);
+    const allTabsSearchCheck = await evalJs(`(() => {
+      const call = window.__E2E_CALLS__.find(c => c.cmd === 'search_smart');
+      const groups = document.querySelectorAll('[data-tool="search-doc-group"]').length;
+      const ocrBadge = document.querySelector('[data-tool="search-ocr-badge"]')?.innerText || '';
+      return { docIdCount: call?.args?.docIds?.length || 0, groups, ocrBadge };
+    })()`);
+    assert(
+      allTabsSearchCheck.docIdCount >= 2 && allTabsSearchCheck.groups >= 2 && allTabsSearchCheck.ocrBadge.length > 0,
+      `Suite 28: All-tabs search or OCR badge failed: ${JSON.stringify(allTabsSearchCheck)}`
+    );
+
+    // Verify full-height search results list & collapsible per-tab accordion toggle
+    const fullHeightAndCollapse = await evalJs(`(() => {
+      const listEl = document.querySelector('.inspector-card.search-results-card .inspector-list');
+      const maxH = listEl ? getComputedStyle(listEl).maxHeight : '';
+      const beforeItems = document.querySelectorAll('[data-tool="search-match-item"]').length;
+      document.querySelector('[data-tool="search-doc-group-toggle"]').click();
+      return { maxH, beforeItems };
+    })()`);
+    await sleep(60);
+    const afterCollapseItems = await evalJs(`document.querySelectorAll('[data-tool="search-match-item"]').length`);
+    assert(
+      fullHeightAndCollapse.maxH === "none" && afterCollapseItems < fullHeightAndCollapse.beforeItems,
+      `Suite 28: Search full-height (${fullHeightAndCollapse.maxH}) or group collapse (${fullHeightAndCollapse.beforeItems} -> ${afterCollapseItems}) failed`
+    );
+    // Re-expand group 0
+    await evalJs(`document.querySelector('[data-tool="search-doc-group-toggle"]').click()`);
+    await sleep(60);
+
+    // Clicking a match item from another tab switches to that tab
+    const secondGroupDocId = await evalJs(`document.querySelectorAll('[data-tool="search-match-item"][data-doc-id]')[2]?.getAttribute('data-doc-id') || ''`);
+    if (secondGroupDocId) {
+      await evalJs(`document.querySelectorAll('[data-tool="search-match-item"][data-doc-id]')[2].click()`);
+      await sleep(160);
+      const activeAfterJump = await evalJs(`document.querySelector('.doc-tab.active')?.getAttribute('data-doc-id') || ''`);
+      assert(activeAfterJump === secondGroupDocId, `Suite 28: Cross-tab match click did not switch tab (${activeAfterJump} vs ${secondGroupDocId})`);
+    }
+
+    // (b) Fuzzy typo query -> 0 direct highlights, clickable suggestion chip triggers exact search!
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await evalJs(`(() => {
+      const inp = document.querySelector('.qat-search input');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(inp, 'thanh taon');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await sleep(60);
+    await evalJs(`document.querySelector('.qat-search-btn').click()`);
+    await sleep(220);
+    const fuzzyCheck = await evalJs(`(() => {
+      const hls = document.querySelectorAll('.search-hl').length;
+      const chips = Array.from(document.querySelectorAll('[data-tool="search-suggestion-chip"]')).map(el => el.innerText.trim());
+      return { hls, chips };
+    })()`);
+    assert(
+      fuzzyCheck.hls === 0 && fuzzyCheck.chips.some(c => c.includes("thanh toán")),
+      `Suite 28: Fuzzy suggestion check failed: ${JSON.stringify(fuzzyCheck)}`
+    );
+    // Click the suggestion chip -> runs exact search and highlights matches
+    await evalJs(`document.querySelector('[data-tool="search-suggestion-chip"]').click()`);
+    await sleep(220);
+    assert(
+      (await evalJs(`document.querySelectorAll('.search-hl').length`)) > 0,
+      "Suite 28: Clicking fuzzy suggestion chip did not execute search and highlight matches"
+    );
+    // Switch scope back to Current
+    await evalJs(`document.querySelector('[data-tool="search-scope-toggle"]').click()`);
+    await sleep(140);
+
+    // (c) Dock preview banner on receiving window + importing transferred tabs
+    await evalJs(`window.dispatchEvent(new CustomEvent('rustpdf:dock-preview', { detail: { active: true, tabCount: 2 } }))`);
+    await sleep(80);
+    const dockBannerText = await evalJs(`document.querySelector('[data-tool="dock-drop-banner"]')?.innerText || ''`);
+    assert(
+      dockBannerText.length > 0 && !new RegExp(viRe).test(dockBannerText),
+      `Suite 28: Dock preview banner missing or VI leak in EN mode: "${dockBannerText}"`
+    );
+    await evalJs(`window.dispatchEvent(new CustomEvent('rustpdf:dock-preview', { detail: { active: false, tabCount: 0 } }))`);
+    await sleep(60);
+
+    const tabsBeforeImport = await evalJs(`document.querySelectorAll('[data-tool="doc-tab"]').length`);
+    await evalJs(`window.dispatchEvent(new CustomEvent('rustpdf:import-transferred-tabs', {
+      detail: [{
+        doc: { doc_id: 'imp-doc-1', file_path: 'C:\\\\Temp\\\\MergedFromPeer.pdf', file_name: 'MergedFromPeer.pdf', page_count: 5, pages: Array.from({length:5}, (_,i)=>({index:i,width_pt:595.28,height_pt:841.89,rotation:0})), dirty: false, can_undo: false, can_redo: false, revision: 1 },
+        current_page: 2,
+        zoom: 1.25
+      }]
+    }))`);
+    await sleep(200);
+    const afterImport = await evalJs(`({
+      count: document.querySelectorAll('[data-tool="doc-tab"]').length,
+      activeName: document.querySelector('.doc-tab.active .doc-tab-title')?.textContent?.trim() || ''
+    })`);
+    assert(
+      afterImport.count === tabsBeforeImport + 1 && afterImport.activeName.includes("MergedFromPeer.pdf"),
+      `Suite 28: Importing transferred tab failed: ${JSON.stringify(afterImport)}`
+    );
+
+    // (d) Whole-window drag merge-all request -> sends all open tabs in order & calls force_exit_app
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    const openCountBeforeMergeAll = afterImport.count;
+    await evalJs(`window.dispatchEvent(new CustomEvent('rustpdf:window-merge-all-request', { detail: { targetPipe: '\\\\\\\\.\\\\pipe\\\\RustPDF_Win_99999' } }))`);
+    await sleep(220);
+    const mergeAllCheck = await evalJs(`(() => {
+      const tr = window.__E2E_CALLS__.find(c => c.cmd === 'transfer_tabs_to_peer_window');
+      const exited = window.__E2E_CALLS__.some(c => c.cmd === 'force_exit_app');
+      return { transferredCount: tr?.args?.tabs?.length || 0, targetPipe: tr?.args?.targetPipe || '', exited };
+    })()`);
+    assert(
+      mergeAllCheck.transferredCount === openCountBeforeMergeAll &&
+        mergeAllCheck.targetPipe.includes("RustPDF_Win_99999") &&
+        mergeAllCheck.exited,
+      `Suite 28: Whole-window merge-all failed: ${JSON.stringify(mergeAllCheck)}`
+    );
+
+    // (e) Single-tab window drag-to-merge into peer window (tabs.length === 1!)
+    await evalJs(`document.querySelector('[data-tool="qat-new"]').click()`);
+    await sleep(250);
+    assert((await evalJs(`document.querySelectorAll('[data-tool="doc-tab"]').length`)) === 1, "Suite 28: Expected 1 tab for single-tab drag test");
+    await evalJs(`window.__E2E_CALLS__ = []; window.__MOCK_PEER_TARGET__ = { pid: 88888, pipe_name: '\\\\\\\\.\\\\pipe\\\\RustPDF_Win_88888' };`);
+    const singleTabCoords = await evalJs(`(() => {
+      const tab = document.querySelector('[data-tool="doc-tab"]');
+      const r = tab.getBoundingClientRect();
+      const bar = document.querySelector('.doc-tabs-bar').getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, dropY: bar.bottom + 120 };
+    })()`);
+    await mouseMove(singleTabCoords.x, singleTabCoords.y, 0);
+    await mouseDown(singleTabCoords.x, singleTabCoords.y);
+    await mouseMove(singleTabCoords.x, singleTabCoords.y + 16, 1);
+    await sleep(40);
+    await mouseMove(singleTabCoords.x, singleTabCoords.dropY, 1);
+    await sleep(120);
+    const singleMergeGhost = await evalJs(`!!document.querySelector('[data-tool="tab-detach-ghost"].merge-mode')`);
+    assert(singleMergeGhost, "Suite 28: Single-tab drag over peer window did not show merge-mode ghost");
+    await mouseUp(singleTabCoords.x, singleTabCoords.dropY);
+    await sleep(240);
+    const singleMergeDone = await evalJs(`({
+      transferred: window.__E2E_CALLS__.some(c => c.cmd === 'transfer_tabs_to_peer_window'),
+      exited: window.__E2E_CALLS__.some(c => c.cmd === 'force_exit_app')
+    })`);
+    await evalJs(`window.__MOCK_PEER_TARGET__ = null`);
+    assert(
+      singleMergeDone.transferred && singleMergeDone.exited,
+      `Suite 28: Single-tab drag-to-merge failed: ${JSON.stringify(singleMergeDone)}`
+    );
+
+    assert(exceptions.length === 0, `Suite 28: Uncaught JS exceptions detected: ${JSON.stringify(exceptions)}`);
+    console.log("SUITE 28 PASS: Smart Search (All Tabs, Fuzzy Suggestions, OCR Badge) & Cross-Window Tab/Window Merge");
+    console.log("\nALL 28 E2E SUITES PASSED!");
     ws.close();
   } finally {
     try { edgeProc?.kill("SIGKILL"); } catch {}

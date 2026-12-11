@@ -50,10 +50,15 @@ try {
         }
     }
 
-    # 2. Download PDFium runtime DLL if missing
+    # 2. Download PDFium runtime DLL & bundled OCR runtime if missing
     Write-Host "Ensuring PDFium runtime binary is present..."
     $global:LASTEXITCODE = 0
     & (Join-Path $PSScriptRoot "fetch-pdfium.ps1")
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    Write-Host "Ensuring bundled Vietnamese/English OCR runtime is present..."
+    $global:LASTEXITCODE = 0
+    & (Join-Path $PSScriptRoot "fetch-ocr.ps1")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     # 3. Install frontend dependencies if node_modules is missing

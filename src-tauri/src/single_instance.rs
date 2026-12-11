@@ -271,7 +271,7 @@ pub(crate) mod win32 {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn write_all(handle: isize, data: &[u8]) -> bool {
+    pub fn write_all(handle: isize, data: &[u8]) -> bool {
         let mut offset = 0;
         while offset < data.len() {
             let mut written: u32 = 0;
@@ -296,7 +296,7 @@ pub(crate) mod win32 {
         true
     }
 
-    fn read_line(handle: isize, max_bytes: usize) -> Vec<u8> {
+    pub fn read_line(handle: isize, max_bytes: usize) -> Vec<u8> {
         let mut out = Vec::new();
         let mut chunk = [0u8; 4096];
         while out.len() < max_bytes {
@@ -324,7 +324,7 @@ pub(crate) mod win32 {
         out
     }
 
-    fn try_send_once(pipe_name: &str, payload: &[u8]) -> bool {
+    pub fn try_send_once(pipe_name: &str, payload: &[u8]) -> bool {
         let wname = wide(pipe_name);
         let handle = unsafe {
             CreateFileW(

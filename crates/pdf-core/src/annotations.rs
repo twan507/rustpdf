@@ -411,8 +411,7 @@ pub fn add_page_annotation(
                 return Err(PdfError::Other("Stamp requires image_path or png_bytes".into()));
             };
 
-            let dyn_img = image::load_from_memory(&img_bytes)?;
-            let rgba = dyn_img.to_rgba8();
+            let rgba = crate::image_decode::decode_image_to_rgba(&img_bytes)?;
             let (w, h) = rgba.dimensions();
             let mut bgra = vec![0u8; (w * h * 4) as usize];
             let thr = (*white_threshold).max(30);

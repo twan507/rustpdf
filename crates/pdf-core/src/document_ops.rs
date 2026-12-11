@@ -382,6 +382,68 @@ pub fn build_booklet_pdf(
     out_doc.save_to_bytes()
 }
 
+fn to_roman_upper(n: i32) -> String {
+    if n <= 0 || n >= 4000 {
+        return n.to_string();
+    }
+    const TABLE: &[(i32, &str)] = &[
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ];
+    let mut rem = n;
+    let mut out = String::new();
+    for &(val, sym) in TABLE {
+        while rem >= val {
+            out.push_str(sym);
+            rem -= val;
+        }
+    }
+    out
+}
+
+fn to_alpha_upper(n: i32) -> String {
+    if n <= 0 {
+        return n.to_string();
+    }
+    let mut rem = n;
+    let mut chars = Vec::new();
+    while rem > 0 {
+        rem -= 1;
+        chars.push((b'A' + (rem % 26) as u8) as char);
+        rem /= 26;
+    }
+    chars.into_iter().rev().collect()
+}
+
+pub fn format_page_number(template: &str, num: i32, total: usize) -> String {
+    let roman_upper = to_roman_upper(num);
+    let roman_lower = roman_upper.to_lowercase();
+    let alpha_upper = to_alpha_upper(num);
+    let alpha_lower = alpha_upper.to_lowercase();
+    template
+        .replace("{n:03}", &format!("{:03}", num.max(0)))
+        .replace("{total:03}", &format!("{:03}", total))
+        .replace("{n:02}", &format!("{:02}", num.max(0)))
+        .replace("{total:02}", &format!("{:02}", total))
+        .replace("{ROMAN}", &roman_upper)
+        .replace("{roman}", &roman_lower)
+        .replace("{ALPHA}", &alpha_upper)
+        .replace("{alpha}", &alpha_lower)
+        .replace("{n}", &num.to_string())
+        .replace("{total}", &total.to_string())
+}
+
 pub fn add_page_numbers(
     api: &PdfiumApi,
     doc: &OwnedDoc,
@@ -411,16 +473,13 @@ pub fn add_page_numbers(
         let (disp_w, disp_h) = geom.display_size();
 
         let num = cfg.start_number + (idx_in_sel as i32);
-        let label = cfg
-            .format
-            .replace("{n}", &num.to_string())
-            .replace("{total}", &total.to_string());
+        let label = format_page_number(&cfg.format, num, total);
         let approx_w = (label.chars().count() as f32) * cfg.font_size * 0.5;
 
         let vis_x = match cfg.position.as_str() {
-            "bottom-left" | "top-left" => cfg.margin_pt,
-            "bottom-right" | "top-right" => (disp_w - cfg.margin_pt - approx_w).max(4.0),
-            _ => ((disp_w - approx_w) * 0.5).max(4.0),
+            "top-left" | "bottom-left" => cfg.margin_pt,
+            "top-right" | "bottom-right" => (disp_w - cfg.margin_pt - approx_w).max(4.0),
+            "top-center" | "bottom-center" | _ => ((disp_w - approx_w) * 0.5).max(4.0),
         };
         let vis_y_from_top = if cfg.position.starts_with("top") {
             cfg.margin_pt + cfg.font_size

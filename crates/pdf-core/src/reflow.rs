@@ -108,34 +108,100 @@ pub fn list_page_paragraphs(
                 .partial_cmp(&b.norm_rect.x)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        let first = &spans[0];
-        let mut nr = first.norm_rect;
-        let mut pb = first.pdf_bounds;
-        let mut indices = Vec::with_capacity(spans.len());
-        let mut parts = Vec::with_capacity(spans.len());
-        for s in &spans {
-            nr = union_norm(nr, s.norm_rect);
-            pb = union_bounds(pb, s.pdf_bounds);
-            indices.push(s.index);
-            if let Some(ref t) = s.text {
-                let tr = t.replace('\u{a0}', " ");
-                if !tr.trim().is_empty() {
-                    parts.push(tr.trim().to_string());
+
+        // Split into horizontal segments only when there is a large column/tab gap (> 4x font size),
+        // while joining touching Vietnamese kerning/diacritic shards without spurious spaces.
+        let mut segments: Vec<Vec<PageObjectInfo>> = Vec::new();
+        for sp in spans {
+            if let Some(seg) = segments.last_mut() {
+                let prev = seg.last().unwrap();
+                let avg_fs = ((prev.font_size.unwrap_or(12.0) + sp.font_size.unwrap_or(12.0)) * 0.5)
+                    .max(4.0);
+                let gap_pt = (sp.norm_rect.x - (prev.norm_rect.x + prev.norm_rect.w)) * disp_w;
+                if gap_pt > avg_fs * 4.0 {
+                    segments.push(vec![sp]);
+                    continue;
                 }
+                seg.push(sp);
+            } else {
+                segments.push(vec![sp]);
             }
         }
-        lines.push(VisualLine {
-            obj_indices: indices,
-            norm_rect: nr,
-            pdf_bounds: pb,
-            text: parts.join(" "),
-            font_name: first.font_name.clone().unwrap_or_else(|| "Arial".to_string()),
-            font_size: first.font_size.unwrap_or(12.0).max(4.0),
-            fill_rgba: first.fill_rgba,
-        });
+
+        for seg in segments {
+            let first = &seg[0];
+            let mut nr = first.norm_rect;
+            let mut pb = first.pdf_bounds;
+            let mut indices = Vec::with_capacity(seg.len());
+            let mut joined = String::new();
+            let mut prev_right_norm: Option<f32> = None;
+            let mut prev_ended_ws = false;
+
+            for s in &seg {
+                nr = union_norm(nr, s.norm_rect);
+                pb = union_bounds(pb, s.pdf_bounds);
+                indices.push(s.index);
+                if let Some(ref raw) = s.text {
+                    let clean = raw.replace('\u{a0}', " ");
+                    let trimmed = clean.trim();
+                    if trimmed.is_empty() {
+                        prev_ended_ws = true;
+                        continue;
+                    }
+                    let starts_ws = clean.chars().next().map(|c| c.is_whitespace()).unwrap_or(false);
+                    let ends_ws = clean.chars().last().map(|c| c.is_whitespace()).unwrap_or(false);
+                    if let Some(pr) = prev_right_norm {
+                        let fs = s.font_size.unwrap_or(12.0).max(4.0);
+                        let gap_pt = (s.norm_rect.x - pr) * disp_w;
+                        let need_space = prev_ended_ws || starts_ws || gap_pt > fs * 0.16;
+                        if need_space && !joined.is_empty() && !joined.ends_with(' ') {
+                            joined.push(' ');
+                        }
+                    }
+                    joined.push_str(trimmed);
+                    prev_right_norm = Some(s.norm_rect.x + s.norm_rect.w);
+                    prev_ended_ws = ends_ws;
+                }
+            }
+
+            if !joined.trim().is_empty() {
+                lines.push(VisualLine {
+                    obj_indices: indices,
+                    norm_rect: nr,
+                    pdf_bounds: pb,
+                    text: joined,
+                    font_name: first.font_name.clone().unwrap_or_else(|| "Arial".to_string()),
+                    font_size: first.font_size.unwrap_or(12.0).max(4.0),
+                    fill_rgba: first.fill_rgba,
+                });
+            }
+        }
     }
 
-    // Step 2: Cluster consecutive lines into coherent paragraphs
+    fn starts_list_item(s: &str) -> bool {
+        let t = s.trim_start();
+        if t.starts_with("- ") || t.starts_with("• ") || t.starts_with("– ") || t.starts_with("* ") {
+            return true;
+        }
+        let mut chars = t.chars().peekable();
+        let mut digits = 0usize;
+        while let Some(&c) = chars.peek() {
+            if c.is_ascii_digit() {
+                digits += 1;
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if digits >= 1 && digits <= 3 {
+            if let Some(&sep) = chars.peek() {
+                return sep == '.' || sep == ')' || sep == ' ';
+            }
+        }
+        false
+    }
+
+    // Step 2: Cluster consecutive lines into coherent paragraphs while keeping TOC / list items separate
     let mut clusters: Vec<Vec<VisualLine>> = Vec::new();
     for line in lines {
         if let Some(prev_cluster) = clusters.last_mut() {
@@ -143,7 +209,7 @@ pub fn list_page_paragraphs(
             let avg_fs = (prev.font_size + line.font_size) * 0.5;
             let dy_pt = (line.norm_rect.y - prev.norm_rect.y) * disp_h;
             let fs_similar = (line.font_size - prev.font_size).abs() <= avg_fs * 0.25 + 1.5;
-            let close_vert = dy_pt >= -avg_fs * 0.3 && dy_pt <= avg_fs * 1.75;
+            let close_vert = dy_pt >= -avg_fs * 0.3 && dy_pt <= avg_fs * 1.55;
 
             let left_diff_pt = (line.norm_rect.x - prev.norm_rect.x).abs() * disp_w;
             let horiz_overlap = (line.norm_rect.x + line.norm_rect.w)
@@ -151,7 +217,11 @@ pub fn list_page_paragraphs(
                 - line.norm_rect.x.max(prev.norm_rect.x);
             let same_column = left_diff_pt <= 48.0 || (horiz_overlap > 0.0 && left_diff_pt <= 80.0);
 
-            if fs_similar && close_vert && same_column {
+            let prev_is_toc = prev.text.contains("....");
+            let cur_is_toc = line.text.contains("....");
+            let list_break = starts_list_item(&line.text) && (starts_list_item(&prev.text) || prev.norm_rect.w < 0.65);
+
+            if fs_similar && close_vert && same_column && !prev_is_toc && !cur_is_toc && !list_break {
                 prev_cluster.push(line);
                 continue;
             }

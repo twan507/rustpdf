@@ -3,6 +3,7 @@ pub mod compress;
 pub mod coords;
 pub mod document_ops;
 pub mod fonts;
+pub mod image_decode;
 pub mod objects;
 pub mod ocr;
 pub mod organize;
@@ -11,6 +12,7 @@ pub mod printing;
 pub mod redact;
 pub mod reflow;
 pub mod render;
+pub mod search;
 pub mod security;
 pub mod signing;
 pub mod text_edit;
@@ -22,19 +24,76 @@ mod tests;
 use pdfium_ffi::{evict_cached_doc, with_cached_doc, with_pdfium, OwnedDoc, OwnedPage};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use types::{
     AnnotationInfo, BookmarkNode, CompressPreset, CompressResult, CreateAnnotationReq, DocInfo,
-    FitMode, FontFamilyInfo, MergeInput, NormRect, OcrLangInfo, OcrPagesReq, OcrPagesResult,
-    OrganizeStep, PageDimensionInfo, PageNumberConfig, PageObjectInfo, PageTextMap, ParagraphInfo,
-    PdfError, PdfMetadataInfo, PdfMetadataUpdate, PdfResult, PdfSignatureStatus, PrintConfig,
-    PrinterInfo, ReplaceParagraphReq, SearchMatch, ShapeTextSpec, SignPdfReq, SigningCertInfo,
-    WatermarkConfig,
+    DocSearchResult, FitMode, FontFamilyInfo, MergeInput, NormRect, OcrLangInfo, OcrPagesReq,
+    OcrPagesResult, OrganizeStep, PageDimensionInfo, PageNumberConfig, PageObjectInfo, PageTextMap,
+    ParagraphInfo, PdfError, PdfMetadataInfo, PdfMetadataUpdate, PdfResult, PdfSignatureStatus,
+    PrintConfig, PrinterInfo, ReplaceParagraphReq, SearchMatch, ShapeTextSpec, SignPdfReq,
+    SigningCertInfo, SmartSearchResponse, WatermarkConfig,
 };
 use uuid::Uuid;
 
 const MAX_UNDO_BYTES: usize = 150 * 1024 * 1024;
 const MAX_UNDO_STEPS: usize = 20;
+const MAX_THUMB_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const SEARCH_CHUNK_PAGES: usize = 24;
+const SEARCH_MAX_MATCHES: usize = 5000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ThumbCacheKey {
+    doc_id: String,
+    revision: u64,
+    page_index: usize,
+    max_width: u32,
+}
+
+#[derive(Default)]
+struct ThumbLruCache {
+    entries: Vec<(ThumbCacheKey, Vec<u8>)>,
+    total_bytes: usize,
+}
+
+impl ThumbLruCache {
+    fn get(&mut self, key: &ThumbCacheKey) -> Option<Vec<u8>> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let last = self.entries.len() - 1;
+        if pos != last {
+            let item = self.entries.remove(pos);
+            self.entries.push(item);
+        }
+        Some(self.entries.last().unwrap().1.clone())
+    }
+
+    fn insert(&mut self, key: ThumbCacheKey, bytes: Vec<u8>) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            let (_, old) = self.entries.remove(pos);
+            self.total_bytes = self.total_bytes.saturating_sub(old.len());
+        }
+        let len = bytes.len();
+        if len > MAX_THUMB_CACHE_BYTES {
+            return;
+        }
+        while self.total_bytes + len > MAX_THUMB_CACHE_BYTES && !self.entries.is_empty() {
+            let (_, old) = self.entries.remove(0);
+            self.total_bytes = self.total_bytes.saturating_sub(old.len());
+        }
+        self.total_bytes += len;
+        self.entries.push((key, bytes));
+    }
+
+    fn evict_doc(&mut self, doc_id: &str) {
+        self.entries.retain(|(k, v)| {
+            if k.doc_id == doc_id {
+                self.total_bytes = self.total_bytes.saturating_sub(v.len());
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DetachedSessionSnapshot {
@@ -49,17 +108,17 @@ struct DocSession {
     doc_id: String,
     file_path: Option<String>,
     file_name: String,
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     password: Option<String>,
     cached_pages: Vec<PageDimensionInfo>,
     dirty: bool,
     revision: u64,
-    undo_stack: VecDeque<Vec<u8>>,
-    redo_stack: VecDeque<Vec<u8>>,
+    undo_stack: VecDeque<Arc<Vec<u8>>>,
+    redo_stack: VecDeque<Arc<Vec<u8>>>,
 }
 
 impl DocSession {
-    fn push_undo(&mut self, prev_bytes: Vec<u8>) {
+    fn push_undo(&mut self, prev_bytes: Arc<Vec<u8>>) {
         self.redo_stack.clear();
         self.undo_stack.push_back(prev_bytes);
         while self.undo_stack.len() > 1 {
@@ -75,6 +134,8 @@ impl DocSession {
 
 pub struct DocumentManager {
     sessions: Mutex<HashMap<String, DocSession>>,
+    thumb_cache: Mutex<ThumbLruCache>,
+    ocr_page_cache: Mutex<HashMap<(String, u64, usize), Vec<ocr::OcrWordBox>>>,
 }
 
 impl Default for DocumentManager {
@@ -87,7 +148,24 @@ impl DocumentManager {
     pub fn new() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            thumb_cache: Mutex::new(ThumbLruCache::default()),
+            ocr_page_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn thumb_cache_stats(&self) -> (usize, usize) {
+        let g = self.thumb_cache.lock().unwrap();
+        (g.entries.len(), g.total_bytes)
+    }
+
+    fn invalidate_doc_caches(&self, doc_id: &str) {
+        evict_cached_doc(doc_id);
+        self.thumb_cache.lock().unwrap().evict_doc(doc_id);
+        self.ocr_page_cache
+            .lock()
+            .unwrap()
+            .retain(|(id, _, _), _| id != doc_id);
     }
 
     fn compute_pages(bytes: &[u8], password: Option<&str>) -> PdfResult<Vec<PageDimensionInfo>> {
@@ -136,7 +214,7 @@ impl DocumentManager {
             doc_id: doc_id.clone(),
             file_path: Some(path.to_string()),
             file_name,
-            bytes,
+            bytes: Arc::new(bytes),
             password,
             cached_pages,
             dirty: false,
@@ -156,7 +234,7 @@ impl DocumentManager {
             doc_id: doc_id.clone(),
             file_path: None,
             file_name: file_name.to_string(),
-            bytes,
+            bytes: Arc::new(bytes),
             password: None,
             cached_pages,
             dirty: false,
@@ -178,7 +256,7 @@ impl DocumentManager {
             file_path: s.file_path.clone(),
             file_name: s.file_name.clone(),
             dirty: s.dirty,
-            bytes: s.bytes.clone(),
+            bytes: (*s.bytes).clone(),
             password: s.password.clone(),
         })
     }
@@ -197,7 +275,7 @@ impl DocumentManager {
             doc_id: doc_id.clone(),
             file_path: original_path,
             file_name,
-            bytes,
+            bytes: Arc::new(bytes),
             password,
             cached_pages,
             dirty,
@@ -226,7 +304,7 @@ impl DocumentManager {
 
     pub fn close_doc(&self, doc_id: &str) {
         self.sessions.lock().unwrap().remove(doc_id);
-        evict_cached_doc(doc_id);
+        self.invalidate_doc_caches(doc_id);
     }
 
     pub fn open_summary(&self) -> (usize, bool) {
@@ -253,7 +331,7 @@ impl DocumentManager {
             .map(|p| p.to_string())
             .or_else(|| s.file_path.clone())
             .ok_or_else(|| PdfError::Other("No target file path specified".into()))?;
-        std::fs::write(&path, &s.bytes)?;
+        std::fs::write(&path, s.bytes.as_slice())?;
         s.file_path = Some(path.clone());
         s.file_name = PathBuf::from(&path)
             .file_name()
@@ -283,7 +361,7 @@ impl DocumentManager {
         };
 
         let new_bytes = with_pdfium(|api| {
-            let doc = OwnedDoc::from_bytes(api, bytes.clone(), password.as_deref())?;
+            let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), password.as_deref())?;
             op(api, &doc)?;
             doc.save_to_bytes()
         })?;
@@ -297,15 +375,16 @@ impl DocumentManager {
         let s = guard
             .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-        let old = std::mem::replace(&mut s.bytes, new_bytes);
+        let old = std::mem::replace(&mut s.bytes, Arc::new(new_bytes));
         s.push_undo(old);
         if let Some(pages) = updated_pages {
             s.cached_pages = pages;
         }
         s.dirty = true;
         s.revision += 1;
-        evict_cached_doc(doc_id);
-        Ok(Self::build_info_cached(s))
+        drop(guard);
+        self.invalidate_doc_caches(doc_id);
+        self.get_doc_info(doc_id)
     }
 
     fn replace_doc_bytes<F>(&self, doc_id: &str, op: F) -> PdfResult<DocInfo>
@@ -321,7 +400,7 @@ impl DocumentManager {
         };
 
         let new_bytes = with_pdfium(|api| {
-            let doc = OwnedDoc::from_bytes(api, bytes.clone(), password.as_deref())?;
+            let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), password.as_deref())?;
             op(api, &doc)
         })?;
         let updated_pages = Self::compute_pages(&new_bytes, password.as_deref())?;
@@ -330,13 +409,14 @@ impl DocumentManager {
         let s = guard
             .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-        let old = std::mem::replace(&mut s.bytes, new_bytes);
+        let old = std::mem::replace(&mut s.bytes, Arc::new(new_bytes));
         s.push_undo(old);
         s.cached_pages = updated_pages;
         s.dirty = true;
         s.revision += 1;
-        evict_cached_doc(doc_id);
-        Ok(Self::build_info_cached(s))
+        drop(guard);
+        self.invalidate_doc_caches(doc_id);
+        self.get_doc_info(doc_id)
     }
 
     pub fn undo(&self, doc_id: &str) -> PdfResult<DocInfo> {
@@ -350,7 +430,10 @@ impl DocumentManager {
             s.cached_pages = Self::compute_pages(&s.bytes, s.password.as_deref())?;
             s.dirty = true;
             s.revision += 1;
-            evict_cached_doc(doc_id);
+            let info = Self::build_info_cached(s);
+            drop(guard);
+            self.invalidate_doc_caches(doc_id);
+            return Ok(info);
         }
         Ok(Self::build_info_cached(s))
     }
@@ -366,7 +449,10 @@ impl DocumentManager {
             s.cached_pages = Self::compute_pages(&s.bytes, s.password.as_deref())?;
             s.dirty = true;
             s.revision += 1;
-            evict_cached_doc(doc_id);
+            let info = Self::build_info_cached(s);
+            drop(guard);
+            self.invalidate_doc_caches(doc_id);
+            return Ok(info);
         }
         Ok(Self::build_info_cached(s))
     }
@@ -383,12 +469,27 @@ impl DocumentManager {
         Ok(s.revision)
     }
 
-    fn read_snapshot(&self, doc_id: &str) -> PdfResult<(Vec<u8>, Option<String>)> {
+    fn read_snapshot_arc(&self, doc_id: &str) -> PdfResult<(Arc<Vec<u8>>, Option<String>)> {
         let guard = self.sessions.lock().unwrap();
         let s = guard
             .get(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-        Ok((s.bytes.clone(), s.password.clone()))
+        Ok((Arc::clone(&s.bytes), s.password.clone()))
+    }
+
+    fn read_snapshot(&self, doc_id: &str) -> PdfResult<(Vec<u8>, Option<String>)> {
+        let (arc, pw) = self.read_snapshot_arc(doc_id)?;
+        Ok(((*arc).clone(), pw))
+    }
+
+    pub fn render_page_bmp(&self, doc_id: &str, page_index: usize, scale: f32) -> PdfResult<Vec<u8>> {
+        let rev = self.read_revision(doc_id)?;
+        with_cached_doc(
+            doc_id,
+            rev,
+            || self.read_snapshot_arc(doc_id),
+            |api, doc| render::render_page_bmp(api, doc, page_index, scale, 16384),
+        )
     }
 
     pub fn render_page_png(&self, doc_id: &str, page_index: usize, scale: f32) -> PdfResult<Vec<u8>> {
@@ -396,10 +497,35 @@ impl DocumentManager {
         let (w, h, bgra) = with_cached_doc(
             doc_id,
             rev,
-            || self.read_snapshot(doc_id),
+            || self.read_snapshot_arc(doc_id),
             |api, doc| render::render_page_bgra(api, doc, page_index, scale, 16384),
         )?;
         render::encode_bgra_to_rgb_png(w, h, &bgra)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_page_tile_bmp(
+        &self,
+        doc_id: &str,
+        page_index: usize,
+        virtual_w: u32,
+        virtual_h: u32,
+        tile_x: u32,
+        tile_y: u32,
+        tile_w: u32,
+        tile_h: u32,
+    ) -> PdfResult<Vec<u8>> {
+        let rev = self.read_revision(doc_id)?;
+        with_cached_doc(
+            doc_id,
+            rev,
+            || self.read_snapshot_arc(doc_id),
+            |api, doc| {
+                render::render_page_tile_bmp(
+                    api, doc, page_index, virtual_w, virtual_h, tile_x, tile_y, tile_w, tile_h,
+                )
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -418,7 +544,7 @@ impl DocumentManager {
         let (w, h, bgra) = with_cached_doc(
             doc_id,
             rev,
-            || self.read_snapshot(doc_id),
+            || self.read_snapshot_arc(doc_id),
             |api, doc| {
                 render::render_page_tile_bgra(
                     api, doc, page_index, virtual_w, virtual_h, tile_x, tile_y, tile_w, tile_h,
@@ -438,7 +564,7 @@ impl DocumentManager {
         with_cached_doc(
             doc_id,
             rev,
-            || self.read_snapshot(doc_id),
+            || self.read_snapshot_arc(doc_id),
             |api, doc| render::render_thumbnail_jpeg(api, doc, page_index, max_width),
         )
     }
@@ -450,13 +576,24 @@ impl DocumentManager {
         max_width: u32,
     ) -> PdfResult<Vec<u8>> {
         let rev = self.read_revision(doc_id)?;
+        let key = ThumbCacheKey {
+            doc_id: doc_id.to_string(),
+            revision: rev,
+            page_index,
+            max_width,
+        };
+        if let Some(hit) = self.thumb_cache.lock().unwrap().get(&key) {
+            return Ok(hit);
+        }
         let (w, h, bgra) = with_cached_doc(
             doc_id,
             rev,
-            || self.read_snapshot(doc_id),
+            || self.read_snapshot_arc(doc_id),
             |api, doc| render::render_thumbnail_bgra(api, doc, page_index, max_width),
         )?;
-        render::encode_bgra_to_rgb_png(w, h, &bgra)
+        let png = render::encode_bgra_to_rgb_png(w, h, &bgra)?;
+        self.thumb_cache.lock().unwrap().insert(key, png.clone());
+        Ok(png)
     }
 
     pub fn extract_page_text(&self, doc_id: &str, page_index: usize) -> PdfResult<String> {
@@ -464,19 +601,221 @@ impl DocumentManager {
         with_cached_doc(
             doc_id,
             rev,
-            || self.read_snapshot(doc_id),
+            || self.read_snapshot_arc(doc_id),
             |api, doc| render::extract_page_text(api, doc, page_index),
         )
     }
 
+    pub fn search_documents_smart(
+        &self,
+        doc_ids: &[String],
+        query: &str,
+        enable_ocr: bool,
+    ) -> PdfResult<SmartSearchResponse> {
+        let trimmed = query.trim();
+        let folded_q = search::fold_query(trimmed);
+        if folded_q.is_empty() || doc_ids.is_empty() {
+            return Ok(SmartSearchResponse {
+                query: trimmed.to_string(),
+                docs: Vec::new(),
+                total_matches: 0,
+                total_ocr_pages: 0,
+                suggestions: Vec::new(),
+            });
+        }
+
+        const MAX_NEW_OCR_PAGES_PER_SEARCH: usize = 40;
+        let q_word_count = folded_q
+            .iter()
+            .collect::<String>()
+            .split_whitespace()
+            .count()
+            .clamp(1, 4);
+
+        let mut vocab: HashMap<String, (String, usize)> = HashMap::new();
+        let mut doc_results: Vec<DocSearchResult> = Vec::with_capacity(doc_ids.len());
+        let mut total_matches: usize = 0;
+        let mut total_ocr_pages: usize = 0;
+        let mut new_ocr_budget = MAX_NEW_OCR_PAGES_PER_SEARCH;
+
+        let per_doc_cap = if doc_ids.len() > 1 {
+            (SEARCH_MAX_MATCHES / doc_ids.len()).clamp(500, 1000)
+        } else {
+            SEARCH_MAX_MATCHES
+        };
+
+        for doc_id in doc_ids {
+            let meta = {
+                let guard = self.sessions.lock().unwrap();
+                guard
+                    .get(doc_id)
+                    .map(|s| (s.revision, s.cached_pages.len(), s.file_name.clone()))
+            };
+            let Some((rev, page_count, file_name)) = meta else {
+                continue;
+            };
+
+            let mut doc_matches: Vec<SearchMatch> = Vec::new();
+            let mut doc_ocr_pages: usize = 0;
+            let mut start = 0usize;
+
+            while start < page_count
+                && doc_matches.len() < per_doc_cap
+                && total_matches + doc_matches.len() < SEARCH_MAX_MATCHES
+            {
+                let end = (start + SEARCH_CHUNK_PAGES).min(page_count);
+                let remaining = (per_doc_cap.saturating_sub(doc_matches.len()))
+                    .min(SEARCH_MAX_MATCHES.saturating_sub(total_matches + doc_matches.len()));
+                if remaining == 0 {
+                    break;
+                }
+
+                enum PageOcrPayload {
+                    NotNeeded,
+                    Cached(Vec<ocr::OcrWordBox>),
+                    PendingBgra { w: u32, h: u32, bgra: Vec<u8> },
+                }
+
+                let chunk_data = with_cached_doc(
+                    doc_id,
+                    rev,
+                    || self.read_snapshot_arc(doc_id),
+                    |api, doc| {
+                        let mut pages_out: Vec<(usize, String, Vec<NormRect>, PageOcrPayload)> =
+                            Vec::with_capacity(end - start);
+                        let max_dim = ocr::search_ocr_max_dim();
+                        let scale_150dpi = 150.0f32 / 72.0f32;
+                        for p_idx in start..end {
+                            let tm = render::get_page_text_map(api, doc, p_idx)?;
+                            let native_rects: Vec<NormRect> = tm
+                                .rects
+                                .iter()
+                                .map(|r| NormRect {
+                                    x: r[0],
+                                    y: r[1],
+                                    w: r[2],
+                                    h: r[3],
+                                })
+                                .collect();
+                            let needs_ocr =
+                                enable_ocr && search::page_needs_ocr(api, doc, p_idx, &tm.text);
+                            let payload = if needs_ocr {
+                                let cache_key = (doc_id.clone(), rev, p_idx);
+                                let cached_hit = {
+                                    self.ocr_page_cache.lock().unwrap().get(&cache_key).cloned()
+                                };
+                                if let Some(words) = cached_hit {
+                                    PageOcrPayload::Cached(words)
+                                } else if new_ocr_budget > 0 {
+                                    new_ocr_budget -= 1;
+                                    match render::render_page_bgra(
+                                        api,
+                                        doc,
+                                        p_idx,
+                                        scale_150dpi,
+                                        max_dim,
+                                    ) {
+                                        Ok((w, h, bgra)) => {
+                                            PageOcrPayload::PendingBgra { w, h, bgra }
+                                        }
+                                        Err(_) => PageOcrPayload::NotNeeded,
+                                    }
+                                } else {
+                                    PageOcrPayload::NotNeeded
+                                }
+                            } else {
+                                PageOcrPayload::NotNeeded
+                            };
+                            pages_out.push((p_idx, tm.text, native_rects, payload));
+                        }
+                        Ok(pages_out)
+                    },
+                )?;
+
+                for (p_idx, native_text, native_rects, ocr_payload) in chunk_data {
+                    let ocr_words = match ocr_payload {
+                        PageOcrPayload::NotNeeded => None,
+                        PageOcrPayload::Cached(words) => Some(words),
+                        PageOcrPayload::PendingBgra { w, h, bgra } => {
+                            match ocr::recognize_bgra_words(&bgra, w, h, None) {
+                                Ok(words) => {
+                                    let cache_key = (doc_id.clone(), rev, p_idx);
+                                    self.ocr_page_cache
+                                        .lock()
+                                        .unwrap()
+                                        .insert(cache_key, words.clone());
+                                    doc_ocr_pages += 1;
+                                    Some(words)
+                                }
+                                Err(_) => None,
+                            }
+                        }
+                    };
+                    let doc_cap_limit = per_doc_cap.min(SEARCH_MAX_MATCHES.saturating_sub(total_matches));
+                    if let Some(words) = ocr_words {
+                        let (ocr_text, ocr_rects) = search::ocr_words_to_text_and_rects(&words);
+                        search::search_page_text_and_collect_vocab(
+                            p_idx,
+                            &ocr_text,
+                            &ocr_rects,
+                            true,
+                            &folded_q,
+                            q_word_count,
+                            &mut vocab,
+                            &mut doc_matches,
+                            doc_cap_limit,
+                        );
+                    } else {
+                        search::search_page_text_and_collect_vocab(
+                            p_idx,
+                            &native_text,
+                            &native_rects,
+                            false,
+                            &folded_q,
+                            q_word_count,
+                            &mut vocab,
+                            &mut doc_matches,
+                            doc_cap_limit,
+                        );
+                    }
+                }
+                start = end;
+            }
+
+            total_matches += doc_matches.len();
+            total_ocr_pages += doc_ocr_pages;
+            doc_results.push(DocSearchResult {
+                doc_id: doc_id.clone(),
+                file_name,
+                matches: doc_matches,
+                ocr_pages_scanned: doc_ocr_pages,
+            });
+        }
+
+        let suggestions = search::build_fuzzy_suggestions(&folded_q, &vocab, 6);
+
+        Ok(SmartSearchResponse {
+            query: trimmed.to_string(),
+            docs: doc_results,
+            total_matches,
+            total_ocr_pages,
+            suggestions,
+        })
+    }
+
     pub fn search_doc(&self, doc_id: &str, query: &str) -> PdfResult<Vec<SearchMatch>> {
-        let rev = self.read_revision(doc_id)?;
-        with_cached_doc(
-            doc_id,
-            rev,
-            || self.read_snapshot(doc_id),
-            |api, doc| render::search_document(api, doc, query),
-        )
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        // Validate doc exists so DocNotFound error semantics remain intact
+        let _ = self.read_revision(doc_id)?;
+        let resp = self.search_documents_smart(&[doc_id.to_string()], query, true)?;
+        Ok(resp
+            .docs
+            .into_iter()
+            .next()
+            .map(|d| d.matches)
+            .unwrap_or_default())
     }
 
     pub fn get_bookmarks(&self, doc_id: &str) -> PdfResult<Vec<BookmarkNode>> {
@@ -484,7 +823,7 @@ impl DocumentManager {
         with_cached_doc(
             doc_id,
             rev,
-            || self.read_snapshot(doc_id),
+            || self.read_snapshot_arc(doc_id),
             |api, doc| Ok(render::extract_bookmarks(api, doc)),
         )
     }
@@ -494,7 +833,7 @@ impl DocumentManager {
         with_cached_doc(
             doc_id,
             rev,
-            || self.read_snapshot(doc_id),
+            || self.read_snapshot_arc(doc_id),
             |api, doc| objects::list_page_objects(api, doc, page_index),
         )
     }
@@ -800,6 +1139,84 @@ impl DocumentManager {
         Ok(output_path.to_string())
     }
 
+    fn derived_doc_name(&self, doc_id: &str, suffix: &str) -> String {
+        let guard = self.sessions.lock().unwrap();
+        let raw = guard
+            .get(doc_id)
+            .map(|s| s.file_name.clone())
+            .unwrap_or_else(|| "Document.pdf".to_string());
+        let stem = raw
+            .strip_suffix(".pdf")
+            .or_else(|| raw.strip_suffix(".PDF"))
+            .unwrap_or(&raw);
+        format!("{stem}_{suffix}.pdf")
+    }
+
+    pub fn extract_pages_to_doc(&self, doc_id: &str, pages: &[usize]) -> PdfResult<DocInfo> {
+        let (bytes, pw) = self.read_snapshot(doc_id)?;
+        let out_bytes = with_pdfium(|api| {
+            let doc = OwnedDoc::from_bytes(api, bytes, pw.as_deref())?;
+            document_ops::extract_pages(api, &doc, pages)
+        })?;
+        let new_name = self.derived_doc_name(doc_id, "extracted");
+        self.open_detached_bytes(out_bytes, new_name, None, true, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_nup_to_doc(
+        &self,
+        doc_id: &str,
+        cols: u32,
+        rows: u32,
+        sheet_w_pt: f32,
+        sheet_h_pt: f32,
+        margin_pt: f32,
+        gap_pt: f32,
+        draw_border: bool,
+    ) -> PdfResult<DocInfo> {
+        let (bytes, pw) = self.read_snapshot(doc_id)?;
+        let out_bytes = with_pdfium(|api| {
+            let doc = OwnedDoc::from_bytes(api, bytes, pw.as_deref())?;
+            document_ops::build_nup_pdf(
+                api, &doc, cols, rows, sheet_w_pt, sheet_h_pt, margin_pt, gap_pt, draw_border,
+            )
+        })?;
+        let new_name = self.derived_doc_name(doc_id, &format!("{}up", cols * rows));
+        self.open_detached_bytes(out_bytes, new_name, None, true, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_booklet_to_doc(
+        &self,
+        doc_id: &str,
+        sheet_w_pt: f32,
+        sheet_h_pt: f32,
+        gutter_pt: f32,
+        draw_fold_line: bool,
+        rtl: bool,
+    ) -> PdfResult<DocInfo> {
+        let (bytes, pw) = self.read_snapshot(doc_id)?;
+        let out_bytes = with_pdfium(|api| {
+            let doc = OwnedDoc::from_bytes(api, bytes, pw.as_deref())?;
+            document_ops::build_booklet_pdf(
+                api, &doc, sheet_w_pt, sheet_h_pt, gutter_pt, draw_fold_line, rtl,
+            )
+        })?;
+        let new_name = self.derived_doc_name(doc_id, "booklet");
+        self.open_detached_bytes(out_bytes, new_name, None, true, None)
+    }
+
+    pub fn read_image_thumb_png(&self, path: &str, max_width: u32) -> PdfResult<Vec<u8>> {
+        let rgba = image_decode::decode_image_path_to_rgba(path)?;
+        let img = image::DynamicImage::ImageRgba8(rgba);
+        let mw = max_width.clamp(64, 800);
+        let resized = img.thumbnail(mw, mw * 2);
+        let mut out = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut out);
+        resized.write_to(&mut cursor, image::ImageFormat::Png)?;
+        Ok(out)
+    }
+
     pub fn apply_page_numbers(&self, doc_id: &str, cfg: &PageNumberConfig) -> PdfResult<DocInfo> {
         self.mutate_in_place(doc_id, |api, doc| {
             document_ops::add_page_numbers(api, doc, cfg)
@@ -820,7 +1237,7 @@ impl DocumentManager {
         with_cached_doc(
             doc_id,
             rev,
-            || self.read_snapshot(doc_id),
+            || self.read_snapshot_arc(doc_id),
             |api, doc| render::get_page_text_map(api, doc, page_index),
         )
     }
@@ -835,10 +1252,10 @@ impl DocumentManager {
             let s = guard
                 .get(doc_id)
                 .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-            (s.bytes.clone(), s.password.clone(), s.file_name.clone())
+            (Arc::clone(&s.bytes), s.password.clone(), s.file_name.clone())
         };
         with_pdfium(|api| {
-            let doc = OwnedDoc::from_bytes(api, bytes, pw.as_deref())?;
+            let doc = OwnedDoc::from_arc_bytes(api, bytes, pw.as_deref())?;
             printing::print_document(api, &doc, &file_name, cfg)
         })
     }
@@ -860,10 +1277,10 @@ impl DocumentManager {
                 .file_stem()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "document".to_string());
-            (s.bytes.clone(), s.password.clone(), stem)
+            (Arc::clone(&s.bytes), s.password.clone(), stem)
         };
         with_pdfium(|api| {
-            let doc = OwnedDoc::from_bytes(api, bytes, pw.as_deref())?;
+            let doc = OwnedDoc::from_arc_bytes(api, bytes, pw.as_deref())?;
             document_ops::export_pages_to_images(
                 api, &doc, pages, output_dir, &base_name, format, dpi,
             )
@@ -894,7 +1311,7 @@ impl DocumentManager {
         with_cached_doc(
             doc_id,
             rev,
-            || self.read_snapshot(doc_id),
+            || self.read_snapshot_arc(doc_id),
             |api, doc| Ok(security::get_doc_metadata(api, doc, file_size, is_encrypted)),
         )
     }
@@ -922,12 +1339,14 @@ impl DocumentManager {
         let s = guard
             .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-        let old = std::mem::replace(&mut s.bytes, new_bytes);
+        let old = std::mem::replace(&mut s.bytes, Arc::new(new_bytes));
         s.push_undo(old);
         s.dirty = true;
         s.revision += 1;
-        evict_cached_doc(doc_id);
-        Ok(Self::build_info_cached(s))
+        let info = Self::build_info_cached(s);
+        drop(guard);
+        self.invalidate_doc_caches(doc_id);
+        Ok(info)
     }
 
     pub fn set_doc_password(&self, doc_id: &str, new_password: Option<String>) -> PdfResult<DocInfo> {
@@ -975,13 +1394,15 @@ impl DocumentManager {
         let s = guard
             .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-        let old = std::mem::replace(&mut s.bytes, final_bytes);
+        let old = std::mem::replace(&mut s.bytes, Arc::new(final_bytes));
         s.push_undo(old);
         s.password = target_pw;
         s.dirty = true;
         s.revision += 1;
-        evict_cached_doc(doc_id);
-        Ok(Self::build_info_cached(s))
+        let info = Self::build_info_cached(s);
+        drop(guard);
+        self.invalidate_doc_caches(doc_id);
+        Ok(info)
     }
 
     pub fn list_page_annotations(
@@ -993,7 +1414,7 @@ impl DocumentManager {
         with_cached_doc(
             doc_id,
             rev,
-            || self.read_snapshot(doc_id),
+            || self.read_snapshot_arc(doc_id),
             |api, doc| annotations::list_page_annotations(api, doc, page_index),
         )
     }
@@ -1082,14 +1503,19 @@ impl DocumentManager {
         let s = guard
             .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
+        let mut compressed = false;
         if compressed_bytes < original_bytes {
-            let old = std::mem::replace(&mut s.bytes, final_bytes);
+            let old = std::mem::replace(&mut s.bytes, Arc::new(final_bytes));
             s.push_undo(old);
             s.dirty = true;
             s.revision += 1;
-            evict_cached_doc(doc_id);
+            compressed = true;
         }
         let doc_info = Self::build_info_cached(s);
+        drop(guard);
+        if compressed {
+            self.invalidate_doc_caches(doc_id);
+        }
         Ok(CompressResult {
             doc_info,
             original_bytes,
@@ -1119,20 +1545,22 @@ impl DocumentManager {
         let s = guard
             .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-        let old = std::mem::replace(&mut s.bytes, signed_bytes);
+        let old = std::mem::replace(&mut s.bytes, Arc::new(signed_bytes));
         s.push_undo(old);
         s.password = None;
         s.cached_pages = updated_pages;
         s.dirty = true;
         s.revision += 1;
-        evict_cached_doc(doc_id);
-        Ok(Self::build_info_cached(s))
+        let info = Self::build_info_cached(s);
+        drop(guard);
+        self.invalidate_doc_caches(doc_id);
+        Ok(info)
     }
 
     pub fn verify_pdf_signatures(&self, doc_id: &str) -> PdfResult<Vec<PdfSignatureStatus>> {
         let rev = self.read_revision(doc_id)?;
-        let (bytes, pw) = self.read_snapshot(doc_id)?;
-        let bytes_for_doc = bytes.clone();
+        let (bytes, pw) = self.read_snapshot_arc(doc_id)?;
+        let bytes_for_doc = Arc::clone(&bytes);
         with_cached_doc(
             doc_id,
             rev,
@@ -1270,20 +1698,24 @@ impl DocumentManager {
             Ok((out, new_bytes))
         })?;
 
+        let mut did_modify = false;
         let doc_info = {
             let mut guard = self.sessions.lock().unwrap();
             let s = guard
                 .get_mut(doc_id)
                 .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
             if let Some(new_bytes) = maybe_new_bytes {
-                let old = std::mem::replace(&mut s.bytes, new_bytes);
+                let old = std::mem::replace(&mut s.bytes, Arc::new(new_bytes));
                 s.push_undo(old);
                 s.dirty = true;
                 s.revision += 1;
-                evict_cached_doc(doc_id);
+                did_modify = true;
             }
             Self::build_info_cached(s)
         };
+        if did_modify {
+            self.invalidate_doc_caches(doc_id);
+        }
 
         Ok(OcrPagesResult {
             doc_info,
@@ -1303,7 +1735,7 @@ impl DocumentManager {
         with_cached_doc(
             doc_id,
             rev,
-            || self.read_snapshot(doc_id),
+            || self.read_snapshot_arc(doc_id),
             |api, doc| reflow::list_page_paragraphs(api, doc, page_index),
         )
     }

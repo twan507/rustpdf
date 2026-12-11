@@ -10,6 +10,7 @@ import type {
   DocInfo,
   FitMode,
   FontFamilyInfo,
+  ImportedTabPayload,
   MergeInput,
   NormRect,
   OcrLangInfo,
@@ -23,6 +24,7 @@ import type {
   PdfMetadataInfo,
   PdfMetadataUpdate,
   PdfSignatureStatus,
+  PeerWindowTarget,
   PrintConfig,
   PrinterInfo,
   RecentFileEntry,
@@ -32,9 +34,17 @@ import type {
   ShellPreviewStatus,
   SignPdfReq,
   SigningCertInfo,
+  SmartSearchResponse,
+  TransferTabInput,
   UserPreferences,
   WatermarkConfig,
 } from "../types";
+
+function bytesToImageUrl(buf: ArrayBuffer): string {
+  const u8 = new Uint8Array(buf);
+  const mime = u8.length >= 2 && u8[0] === 0x42 && u8[1] === 0x4d ? "image/bmp" : "image/png";
+  return URL.createObjectURL(new Blob([buf], { type: mime }));
+}
 
 export const pdfApi = {
   getStartupFiles: () => invoke<string[]>("get_startup_files"),
@@ -45,6 +55,15 @@ export const pdfApi = {
       screenX: screenX ?? null,
       screenY: screenY ?? null,
     }),
+  probeTabDropTarget: (tabCount = 1) =>
+    invoke<PeerWindowTarget | null>("probe_tab_drop_target", { tabCount }),
+  clearTabDropPreview: () => invoke<void>("clear_tab_drop_preview"),
+  transferTabsToPeerWindow: (targetPipe: string | null, tabs: TransferTabInput[]) =>
+    invoke<boolean>("transfer_tabs_to_peer_window", {
+      targetPipe,
+      tabs,
+    }),
+  takePendingImportedTabs: () => invoke<ImportedTabPayload[]>("take_pending_imported_tabs"),
   setWindowTheme: (theme: "light" | "dark") => invoke<void>("set_window_theme", { theme }),
   getUserPreferences: () => invoke<UserPreferences | null>("get_user_preferences"),
   setUserPreferences: (prefs: Partial<UserPreferences>) =>
@@ -66,8 +85,7 @@ export const pdfApi = {
 
   renderPageUrl: async (docId: string, pageIndex: number, scale: number): Promise<string> => {
     const buf = await invoke<ArrayBuffer>("render_page", { docId, pageIndex, scale });
-    const blob = new Blob([buf], { type: "image/png" });
-    return URL.createObjectURL(blob);
+    return bytesToImageUrl(buf);
   },
 
   renderPageTileUrl: async (
@@ -90,8 +108,7 @@ export const pdfApi = {
       tileW,
       tileH,
     });
-    const blob = new Blob([buf], { type: "image/png" });
-    return URL.createObjectURL(blob);
+    return bytesToImageUrl(buf);
   },
 
   renderThumbnailUrl: async (
@@ -100,14 +117,15 @@ export const pdfApi = {
     maxWidth = 480
   ): Promise<string> => {
     const buf = await invoke<ArrayBuffer>("render_thumbnail", { docId, pageIndex, maxWidth });
-    const blob = new Blob([buf], { type: "image/png" });
-    return URL.createObjectURL(blob);
+    return bytesToImageUrl(buf);
   },
 
   extractPageText: (docId: string, pageIndex: number) =>
     invoke<string>("extract_page_text", { docId, pageIndex }),
   searchDoc: (docId: string, query: string) =>
     invoke<SearchMatch[]>("search_doc", { docId, query }),
+  searchSmart: (docIds: string[], query: string, enableOcr = true) =>
+    invoke<SmartSearchResponse>("search_smart", { docIds, query, enableOcr }),
   getBookmarks: (docId: string) => invoke<BookmarkNode[]>("get_bookmarks", { docId }),
 
   listPageObjects: (docId: string, pageIndex: number) =>
@@ -260,8 +278,50 @@ export const pdfApi = {
     invoke<string[]>("split_pdf_to_folder", { docId, ranges, outputDir, baseName }),
   extractPagesToFile: (docId: string, pages: number[], outputPath: string) =>
     invoke<string>("extract_pages_to_file", { docId, pages, outputPath }),
+  extractPagesToDoc: (docId: string, pages: number[]) =>
+    invoke<DocInfo>("extract_pages_to_doc", { docId, pages }),
+  readImageThumbUrl: async (path: string, maxWidth = 240): Promise<string> => {
+    const buf = await invoke<ArrayBuffer>("read_image_thumb_png", { path, maxWidth });
+    return bytesToImageUrl(buf);
+  },
   mergeFilesToPdf: (inputs: MergeInput[], flattenDpi: number | null, outputPath: string) =>
     invoke<string>("merge_files_to_pdf", { inputs, flattenDpi, outputPath }),
+  buildNupToDoc: (
+    docId: string,
+    cols: number,
+    rows: number,
+    sheetWPt: number,
+    sheetHPt: number,
+    marginPt: number,
+    gapPt: number,
+    drawBorder: boolean
+  ) =>
+    invoke<DocInfo>("build_nup_to_doc", {
+      docId,
+      cols,
+      rows,
+      sheetWPt,
+      sheetHPt,
+      marginPt,
+      gapPt,
+      drawBorder,
+    }),
+  buildBookletToDoc: (
+    docId: string,
+    sheetWPt: number,
+    sheetHPt: number,
+    gutterPt: number,
+    drawFoldLine: boolean,
+    rtl: boolean
+  ) =>
+    invoke<DocInfo>("build_booklet_to_doc", {
+      docId,
+      sheetWPt,
+      sheetHPt,
+      gutterPt,
+      drawFoldLine,
+      rtl,
+    }),
   buildNupToFile: (
     docId: string,
     cols: number,
@@ -411,12 +471,57 @@ export const pdfApi = {
   pickPdfOrImageFiles: () =>
     open({
       multiple: true,
-      filters: [{ name: "PDF & Images", extensions: ["pdf", "png", "jpg", "jpeg"] }],
+      filters: [
+        {
+          name: "PDF & Images",
+          extensions: [
+            "pdf",
+            "png",
+            "jpg",
+            "jpeg",
+            "jfif",
+            "webp",
+            "avif",
+            "bmp",
+            "gif",
+            "tif",
+            "tiff",
+            "ico",
+            "heic",
+            "heif",
+            "tga",
+            "qoi",
+          ],
+        },
+        { name: "All Files", extensions: ["*"] },
+      ],
     }),
   pickImageFile: () =>
     open({
       multiple: false,
-      filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg"] }],
+      filters: [
+        {
+          name: "Images",
+          extensions: [
+            "png",
+            "jpg",
+            "jpeg",
+            "jfif",
+            "webp",
+            "avif",
+            "bmp",
+            "gif",
+            "tif",
+            "tiff",
+            "ico",
+            "heic",
+            "heif",
+            "tga",
+            "qoi",
+          ],
+        },
+        { name: "All Files", extensions: ["*"] },
+      ],
     }),
   pickSavePdf: (defaultName = "output.pdf") =>
     save({

@@ -290,9 +290,17 @@ pub fn organize_pages(
                 path,
                 width_pt,
                 height_pt,
+                rotate_delta,
             } => {
                 let bytes = std::fs::read(path)?;
                 append_image_page(api, &out_doc, out_idx, &bytes, *width_pt, *height_pt)?;
+                if *rotate_delta != 0 {
+                    let p = OwnedPage::load(api, out_doc.doc, out_idx as usize)?;
+                    let cur = unsafe { (api.fpdf_page_get_rotation)(p.page) };
+                    unsafe {
+                        (api.fpdf_page_set_rotation)(p.page, (cur + rotate_delta).rem_euclid(4));
+                    }
+                }
                 out_idx += 1;
             }
         }
@@ -309,8 +317,7 @@ pub fn append_image_page(
     page_w: f32,
     page_h: f32,
 ) -> PdfResult<()> {
-    let dyn_img = image::load_from_memory(img_bytes)?;
-    let rgba = dyn_img.to_rgba8();
+    let rgba = crate::image_decode::decode_image_to_rgba(img_bytes)?;
     let (iw, ih) = rgba.dimensions();
     let mut bgra = rgba.into_raw();
     for px in bgra.chunks_exact_mut(4) {

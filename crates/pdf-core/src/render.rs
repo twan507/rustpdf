@@ -1,6 +1,6 @@
 use crate::pdfium_ffi::{
     to_utf16_null, FsRectF, OwnedDoc, OwnedPage, PdfiumApi, FPDF_ANNOT, FPDF_BITMAP_BGRA,
-    FPDF_FORCEHALFTONE, FpdfBookmark,
+    FPDF_FORCEHALFTONE, FPDF_LCD_TEXT, FpdfBookmark,
 };
 use crate::types::{BookmarkNode, PageTextMap, PdfError, PdfResult, SearchMatch};
 use image::codecs::jpeg::JpegEncoder;
@@ -8,17 +8,36 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ColorType, ImageEncoder};
 use std::ffi::{c_int, c_void};
 
-pub fn render_page_bgra(
-    api: &PdfiumApi,
-    doc: &OwnedDoc,
-    page_index: usize,
-    scale: f32,
-    max_dim: u32,
-) -> PdfResult<(u32, u32, Vec<u8>)> {
-    let page = OwnedPage::load_with_form(api, doc, page_index)?;
-    let geom = page.geometry();
-    let (disp_w, disp_h) = geom.display_size();
+// 54-byte BMP headers + 2 padding bytes = 56 bytes (8-byte aligned for PDFium SIMD)
+const BMP_HEADER_LEN: usize = 56;
+const FPDF_BITMAP_BGRX: c_int = 3;
 
+/// Writes a 54-byte Windows top-down 32-bit BGRx BMP header (`BI_RGB`, negative `biHeight`,
+/// `bfOffBits = 56` for 8-byte scanline alignment) directly matching PDFium's 4-byte pixel layout.
+pub fn write_top_down_bgra_bmp_header(buf: &mut [u8], w: u32, h: u32) {
+    debug_assert!(buf.len() >= BMP_HEADER_LEN);
+    let img_size = w.saturating_mul(h).saturating_mul(4);
+    let file_size = (BMP_HEADER_LEN as u32).saturating_add(img_size);
+    buf[0..2].copy_from_slice(b"BM");
+    buf[2..6].copy_from_slice(&file_size.to_le_bytes());
+    buf[6..10].copy_from_slice(&0u32.to_le_bytes());
+    buf[10..14].copy_from_slice(&(BMP_HEADER_LEN as u32).to_le_bytes());
+    // BITMAPINFOHEADER (40 bytes)
+    buf[14..18].copy_from_slice(&40u32.to_le_bytes());
+    buf[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+    buf[22..26].copy_from_slice(&(-(h as i32)).to_le_bytes()); // top-down scanline order
+    buf[26..28].copy_from_slice(&1u16.to_le_bytes()); // planes
+    buf[28..30].copy_from_slice(&32u16.to_le_bytes()); // 32 bpp BGRx
+    buf[30..34].copy_from_slice(&0u32.to_le_bytes()); // BI_RGB (uncompressed)
+    buf[34..38].copy_from_slice(&img_size.to_le_bytes());
+    buf[38..42].copy_from_slice(&0i32.to_le_bytes());
+    buf[42..46].copy_from_slice(&0i32.to_le_bytes());
+    buf[46..50].copy_from_slice(&0u32.to_le_bytes());
+    buf[50..54].copy_from_slice(&0u32.to_le_bytes());
+    buf[54..56].copy_from_slice(&[0u8, 0u8]);
+}
+
+fn compute_render_dims(disp_w: f32, disp_h: f32, scale: f32, max_dim: u32) -> (u32, u32) {
     let mut target_w = (disp_w * scale).round().max(1.0) as u32;
     let mut target_h = (disp_h * scale).round().max(1.0) as u32;
 
@@ -36,15 +55,27 @@ pub fn render_page_bgra(
         target_h = ((target_h as f64) * ratio).floor().max(1.0) as u32;
     }
 
-    let stride = (target_w * 4) as usize;
-    let mut bgra = vec![0u8; stride * target_h as usize];
+    (target_w, target_h)
+}
 
+fn render_loaded_page_bgra_into(
+    api: &PdfiumApi,
+    doc: &OwnedDoc,
+    page: &OwnedPage,
+    target_w: u32,
+    target_h: u32,
+    dst: &mut [u8],
+    lcd_text: bool,
+) -> PdfResult<()> {
+    let stride = (target_w * 4) as usize;
+    let flags = FPDF_ANNOT | FPDF_FORCEHALFTONE | if lcd_text { FPDF_LCD_TEXT } else { 0 };
+    let fmt = if lcd_text { FPDF_BITMAP_BGRX } else { FPDF_BITMAP_BGRA };
     unsafe {
         let bmp = (api.fpdf_bitmap_create_ex)(
             target_w as c_int,
             target_h as c_int,
-            FPDF_BITMAP_BGRA,
-            bgra.as_mut_ptr() as *mut c_void,
+            fmt,
+            dst.as_mut_ptr() as *mut c_void,
             stride as c_int,
         );
         if bmp.is_null() {
@@ -66,7 +97,7 @@ pub fn render_page_bgra(
             target_w as c_int,
             target_h as c_int,
             0,
-            FPDF_ANNOT | FPDF_FORCEHALFTONE,
+            flags,
         );
         if !doc.form_handle.is_null() {
             (api.fpdf_ffl_draw)(
@@ -78,13 +109,46 @@ pub fn render_page_bgra(
                 target_w as c_int,
                 target_h as c_int,
                 0,
-                FPDF_ANNOT | FPDF_FORCEHALFTONE,
+                flags,
             );
         }
         (api.fpdf_bitmap_destroy)(bmp);
     }
+    Ok(())
+}
 
+pub fn render_page_bgra(
+    api: &PdfiumApi,
+    doc: &OwnedDoc,
+    page_index: usize,
+    scale: f32,
+    max_dim: u32,
+) -> PdfResult<(u32, u32, Vec<u8>)> {
+    let page = OwnedPage::load_with_form(api, doc, page_index)?;
+    let (disp_w, disp_h) = page.geometry().display_size();
+    let (target_w, target_h) = compute_render_dims(disp_w, disp_h, scale, max_dim);
+    let mut bgra = vec![0u8; (target_w as usize) * (target_h as usize) * 4];
+    render_loaded_page_bgra_into(api, doc, &page, target_w, target_h, &mut bgra, false)?;
     Ok((target_w, target_h, bgra))
+}
+
+/// Zero-copy interactive page render: allocates a single buffer with a 54-byte top-down 32-bit BMP
+/// header and instructs PDFium to rasterize directly into `&mut buf[54..]` with `FPDF_LCD_TEXT`.
+pub fn render_page_bmp(
+    api: &PdfiumApi,
+    doc: &OwnedDoc,
+    page_index: usize,
+    scale: f32,
+    max_dim: u32,
+) -> PdfResult<Vec<u8>> {
+    let page = OwnedPage::load_with_form(api, doc, page_index)?;
+    let (disp_w, disp_h) = page.geometry().display_size();
+    let (target_w, target_h) = compute_render_dims(disp_w, disp_h, scale, max_dim);
+    let pixel_bytes = (target_w as usize) * (target_h as usize) * 4;
+    let mut buf = vec![0u8; BMP_HEADER_LEN + pixel_bytes];
+    write_top_down_bgra_bmp_header(&mut buf, target_w, target_h);
+    render_loaded_page_bgra_into(api, doc, &page, target_w, target_h, &mut buf[BMP_HEADER_LEN..], true)?;
+    Ok(buf)
 }
 
 pub fn encode_bgra_to_rgb_png(w: u32, h: u32, bgra: &[u8]) -> PdfResult<Vec<u8>> {
@@ -200,6 +264,84 @@ pub fn render_page_tile_bgra(
     Ok((tw, th, bgra))
 }
 
+pub fn render_page_tile_bmp(
+    api: &PdfiumApi,
+    doc: &OwnedDoc,
+    page_index: usize,
+    virtual_w: u32,
+    virtual_h: u32,
+    tile_x: u32,
+    tile_y: u32,
+    tile_w: u32,
+    tile_h: u32,
+) -> PdfResult<Vec<u8>> {
+    let page = OwnedPage::load_with_form(api, doc, page_index)?;
+
+    let mut svw = virtual_w.max(1);
+    let mut svh = virtual_h.max(1);
+    let mut sx = tile_x.min(svw - 1);
+    let mut sy = tile_y.min(svh - 1);
+    let mut tw = tile_w.max(1).min(svw - sx);
+    let mut th = tile_h.max(1).min(svh - sy);
+
+    const MAX_TILE_PIXELS: u64 = 6_000_000;
+    let total_px = (tw as u64) * (th as u64);
+    if total_px > MAX_TILE_PIXELS {
+        let ratio = ((MAX_TILE_PIXELS as f64) / (total_px as f64)).sqrt();
+        svw = ((svw as f64) * ratio).round().max(1.0) as u32;
+        svh = ((svh as f64) * ratio).round().max(1.0) as u32;
+        sx = (((sx as f64) * ratio).floor().max(0.0) as u32).min(svw - 1);
+        sy = (((sy as f64) * ratio).floor().max(0.0) as u32).min(svh - 1);
+        tw = (((tw as f64) * ratio).floor().max(1.0) as u32).min(svw - sx);
+        th = (((th as f64) * ratio).floor().max(1.0) as u32).min(svh - sy);
+    }
+
+    let stride = (tw * 4) as usize;
+    let mut buf = vec![0u8; BMP_HEADER_LEN + stride * th as usize];
+    write_top_down_bgra_bmp_header(&mut buf, tw, th);
+    let flags = FPDF_ANNOT | FPDF_LCD_TEXT | FPDF_FORCEHALFTONE;
+
+    unsafe {
+        let bmp = (api.fpdf_bitmap_create_ex)(
+            tw as c_int,
+            th as c_int,
+            FPDF_BITMAP_BGRX,
+            buf[BMP_HEADER_LEN..].as_mut_ptr() as *mut c_void,
+            stride as c_int,
+        );
+        if bmp.is_null() {
+            return Err(PdfError::Other("FPDFBitmap_CreateEx (tile bmp) returned null".into()));
+        }
+        (api.fpdf_bitmap_fill_rect)(bmp, 0, 0, tw as c_int, th as c_int, 0xFFFF_FFFF);
+        (api.fpdf_render_page_bitmap)(
+            bmp,
+            page.page,
+            -(sx as c_int),
+            -(sy as c_int),
+            svw as c_int,
+            svh as c_int,
+            0,
+            flags,
+        );
+        if !doc.form_handle.is_null() {
+            (api.fpdf_ffl_draw)(
+                doc.form_handle,
+                bmp,
+                page.page,
+                -(sx as c_int),
+                -(sy as c_int),
+                svw as c_int,
+                svh as c_int,
+                0,
+                flags,
+            );
+        }
+        (api.fpdf_bitmap_destroy)(bmp);
+    }
+
+    Ok(buf)
+}
+
 pub fn render_page_tile_png(
     api: &PdfiumApi,
     doc: &OwnedDoc,
@@ -223,22 +365,13 @@ pub fn render_thumbnail_jpeg(
     page_index: usize,
     max_width: u32,
 ) -> PdfResult<Vec<u8>> {
-    let page = OwnedPage::load(api, doc.doc, page_index)?;
-    let (disp_w, _) = page.geometry().display_size();
-    drop(page);
+    let page = OwnedPage::load_with_form(api, doc, page_index)?;
+    let (disp_w, disp_h) = page.geometry().display_size();
     let scale = (max_width as f32 / disp_w.max(1.0)).clamp(0.05, 2.0);
-    let (w, h, bgra) = render_page_bgra(api, doc, page_index, scale, max_width * 2)?;
-
-    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-    for px in bgra.chunks_exact(4) {
-        rgb.push(px[2]);
-        rgb.push(px[1]);
-        rgb.push(px[0]);
-    }
-    let mut out = Vec::with_capacity(16 * 1024);
-    let mut enc = JpegEncoder::new_with_quality(&mut out, 82);
-    enc.encode(&rgb, w, h, ColorType::Rgb8.into())?;
-    Ok(out)
+    let (w, h) = compute_render_dims(disp_w, disp_h, scale, max_width * 2);
+    let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+    render_loaded_page_bgra_into(api, doc, &page, w, h, &mut bgra, false)?;
+    encode_bgra_to_jpeg(w, h, &bgra, 82)
 }
 
 pub fn render_thumbnail_bgra(
@@ -247,11 +380,13 @@ pub fn render_thumbnail_bgra(
     page_index: usize,
     max_width: u32,
 ) -> PdfResult<(u32, u32, Vec<u8>)> {
-    let page = OwnedPage::load(api, doc.doc, page_index)?;
-    let (disp_w, _) = page.geometry().display_size();
-    drop(page);
+    let page = OwnedPage::load_with_form(api, doc, page_index)?;
+    let (disp_w, disp_h) = page.geometry().display_size();
     let scale = (max_width as f32 / disp_w.max(1.0)).clamp(0.05, 8.0);
-    render_page_bgra(api, doc, page_index, scale, (max_width * 4).max(1200))
+    let (w, h) = compute_render_dims(disp_w, disp_h, scale, (max_width * 4).max(1200));
+    let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+    render_loaded_page_bgra_into(api, doc, &page, w, h, &mut bgra, false)?;
+    Ok((w, h, bgra))
 }
 
 pub fn render_thumbnail_png(
@@ -284,20 +419,27 @@ pub fn extract_page_text(api: &PdfiumApi, doc: &OwnedDoc, page_index: usize) -> 
     Ok(String::from_utf16_lossy(&units))
 }
 
-pub fn search_document(
+pub fn search_document_range(
     api: &PdfiumApi,
     doc: &OwnedDoc,
     query: &str,
+    start_page: usize,
+    end_page: usize,
+    max_results: usize,
 ) -> PdfResult<Vec<SearchMatch>> {
     let q = query.trim();
-    if q.is_empty() {
+    if q.is_empty() || max_results == 0 {
         return Ok(Vec::new());
     }
     let q_utf16 = to_utf16_null(q);
     let page_count = doc.page_count();
+    let end = end_page.min(page_count);
     let mut results = Vec::new();
 
-    for p_idx in 0..page_count {
+    for p_idx in start_page..end {
+        if results.len() >= max_results {
+            break;
+        }
         let page = OwnedPage::load(api, doc.doc, p_idx)?;
         let geom = page.geometry();
         let text_page = unsafe { (api.fpdf_text_load_page)(page.page) };
@@ -305,9 +447,10 @@ pub fn search_document(
             continue;
         }
 
+        let total_chars = unsafe { (api.fpdf_text_count_chars)(text_page) }.max(0);
         let sch = unsafe { (api.fpdf_text_find_start)(text_page, q_utf16.as_ptr(), 0, 0) };
         if !sch.is_null() {
-            while unsafe { (api.fpdf_text_find_next)(sch) } != 0 {
+            while results.len() < max_results && unsafe { (api.fpdf_text_find_next)(sch) } != 0 {
                 let start = unsafe { (api.fpdf_text_get_sch_result_index)(sch) };
                 let count = unsafe { (api.fpdf_text_get_sch_count)(sch) };
                 if start >= 0 && count > 0 {
@@ -328,10 +471,9 @@ pub fn search_document(
                         }
                     }
 
-                    let total_chars = unsafe { (api.fpdf_text_count_chars)(text_page) }.max(0);
                     let snip_start = (start - 20).max(0);
                     let snip_end = (start + count + 30).min(total_chars);
-                    let mut snip_u16 = Vec::new();
+                    let mut snip_u16 = Vec::with_capacity((snip_end - snip_start).max(0) as usize);
                     for ci in snip_start..snip_end {
                         let u = unsafe { (api.fpdf_text_get_unicode)(text_page, ci) };
                         if u != 0 && u <= 0xFFFF {
@@ -347,6 +489,7 @@ pub fn search_document(
                             page_index: p_idx,
                             snippet,
                             rects,
+                            from_ocr: false,
                         });
                     }
                 }
@@ -357,6 +500,14 @@ pub fn search_document(
     }
 
     Ok(results)
+}
+
+pub fn search_document(
+    api: &PdfiumApi,
+    doc: &OwnedDoc,
+    query: &str,
+) -> PdfResult<Vec<SearchMatch>> {
+    search_document_range(api, doc, query, 0, doc.page_count(), 5000)
 }
 
 pub fn extract_bookmarks(api: &PdfiumApi, doc: &OwnedDoc) -> Vec<BookmarkNode> {

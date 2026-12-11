@@ -9,11 +9,13 @@ RustPDF incorporates or dynamically links against the following open-source soft
 | Component | Purpose | License | Project / Distribution |
 | :--- | :--- | :--- | :--- |
 | **Google PDFium** (`pdfium.dll`) | Native PDF parsing, rendering, editing, annotations, and serialization | Apache-2.0 / BSD-3-Clause | [pdfium.googlesource.com](https://pdfium.googlesource.com/pdfium/) · Prebuilt binaries via [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) |
+| **Tesseract OCR 5.5 & Leptonica** (`tesseract55.dll`, `leptonica-1.87.0.dll`, `tessdata_fast`) | Bundled offline Vietnamese & English OCR text recognition | Apache-2.0 / BSD-2-Clause | [github.com/tesseract-ocr/tesseract](https://github.com/tesseract-ocr/tesseract) · [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast) |
+| **`av1oxide`** | Pure-Rust AVIF / AV1 image decoder (`#avif`, grid, alpha, 8/10/12-bit, zero NASM) | BSD-2-Clause | [github.com/hakantr/av1oxide](https://github.com/hakantr/av1oxide) |
 | **Tauri v2** (`tauri`, `@tauri-apps/api`, `tauri-plugin-dialog`) | Lightweight native desktop shell, WebView2 integration, binary IPC, and NSIS bundling | MIT / Apache-2.0 | [tauri.app](https://tauri.app) |
 | **`lopdf`** | Pure-Rust PDF object-tree structural compression, metadata, AES-128 encryption, and PKCS#7 signature container assembly | MIT | [github.com/J-F-Liu/lopdf](https://github.com/J-F-Liu/lopdf) |
-| **Microsoft `windows-rs`** (`windows`, `windows-core`, `windows-implement`) | Win32 GDI/Winspool printing, DWM titlebar theming, WinRT `Windows.Media.Ocr`, and Windows Explorer COM Shell Extensions | MIT / Apache-2.0 | [github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
-| **`libloading`** | Safe runtime dynamic library loading (`pdfium.dll` FFI bindings) | ISC | [github.com/nagisa/rust_libloading](https://github.com/nagisa/rust_libloading) |
-| **`image`** | Fast RGB8 PNG and JPEG encoding/decoding for raster page transfer, thumbnails, and image downsampling | MIT / Apache-2.0 | [github.com/image-rs/image](https://github.com/image-rs/image) |
+| **Microsoft `windows-rs`** (`windows`, `windows-core`, `windows-implement`) | Win32 GDI/Winspool printing, DWM titlebar theming, WinRT `Windows.Media.Ocr` & WIC, and Windows Explorer COM Shell Extensions | MIT / Apache-2.0 | [github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
+| **`libloading`** | Safe runtime dynamic library loading (`pdfium.dll` and `tesseract55.dll` FFI bindings) | ISC | [github.com/nagisa/rust_libloading](https://github.com/nagisa/rust_libloading) |
+| **`image`** | Fast PNG, JPEG, WebP, BMP, GIF, TIFF, ICO, TGA, PNM, and QOI decoding/encoding | MIT / Apache-2.0 | [github.com/image-rs/image](https://github.com/image-rs/image) |
 | **React** (`react`, `react-dom`) | Declarative desktop UI component layer | MIT | [react.dev](https://react.dev) |
 | **Vite** (`vite`, `@vitejs/plugin-react`) | Frontend build toolchain and dev server | MIT | [vite.dev](https://vite.dev) |
 | **TypeScript** (`typescript`) | Static type system for the frontend UI and IPC bindings | Apache-2.0 | [typescriptlang.org](https://www.typescriptlang.org) |
@@ -30,6 +32,16 @@ Additional Rust ecosystem crates (`serde`, `serde_json`, `thiserror`, `uuid`, `r
 - **Upstream Engine:** Google PDFium — licensed under the **Apache License 2.0** and **BSD-3-Clause License** (with bundled sub-components such as FreeType, OpenJPEG, Little CMS, and Agg governed by their own permissive licenses).
 - **Binary Distribution:** Windows x64 `pdfium.dll` is fetched at build time from [https://github.com/bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) (`Copyright 2014-2025 Benoit Blanchon`, packaging scripts under the MIT License).
 - **Local License File:** After running `pwsh scripts/fetch-pdfium.ps1`, the bundled archive license notice is placed at `resources/bin/PDFIUM_LICENSE` alongside `resources/bin/pdfium.dll`.
+
+### Tesseract OCR 5.5, Leptonica & `tessdata_fast`
+
+- **Tesseract OCR:** Licensed under the **Apache License, Version 2.0**.
+- **Leptonica:** Licensed under the **BSD-2-Clause License**.
+- **Language Models (`vie.traineddata`, `eng.traineddata`):** Fetched from [https://github.com/tesseract-ocr/tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast), licensed under the **Apache License, Version 2.0**.
+
+### `av1oxide`
+
+- Pure-Rust AV1 & AVIF decoder licensed under the **BSD-2-Clause License**.
 
 ### Tauri v2
 

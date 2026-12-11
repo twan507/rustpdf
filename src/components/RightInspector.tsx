@@ -8,6 +8,8 @@ import {
   ArrowUp,
   ArrowUpToLine,
   Ban,
+  ChevronDown,
+  ChevronRight,
   Compass,
   Copy,
   Crop,
@@ -19,7 +21,9 @@ import {
   MousePointerClick,
   PenTool,
   Ruler,
+  ScanText,
   Search,
+  Sparkles,
   Stamp,
   Trash2,
   Type,
@@ -30,6 +34,7 @@ import type {
   AnnotTool,
   AnnotationInfo,
   DocInfo,
+  DocSearchResult,
   FontFamilyInfo,
   InteractionMode,
   MeasureTool,
@@ -40,6 +45,8 @@ import type {
   PageObjectInfo,
   PdfSignatureStatus,
   SearchMatch,
+  SearchScope,
+  SearchSuggestion,
   ShapeTextSpec,
   TextHAlign,
   TextVAlign,
@@ -65,6 +72,16 @@ interface RightInspectorProps {
   onSetShapeText?: (spec: ShapeTextSpec) => Promise<void> | void;
   searchMatches: SearchMatch[];
   onJumpToPage: (idx: number) => void;
+  searchScope?: SearchScope;
+  onChangeSearchScope?: (scope: SearchScope) => void;
+  searchAllResults?: DocSearchResult[];
+  searchSuggestions?: SearchSuggestion[];
+  searchOcrPages?: number;
+  searchBusy?: boolean;
+  searchQueryActive?: string;
+  openTabCount?: number;
+  onApplySuggestion?: (term: string) => void;
+  onJumpToDocMatch?: (docId: string, pageIndex: number) => void;
   // Annotations
   annotTool: AnnotTool;
   setAnnotTool: (t: AnnotTool) => void;
@@ -156,6 +173,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((p) => {
 
   const t = strings[lang];
   const [cropScope, setCropScope] = useState<"current" | "all">("current");
+  const [collapsedSearchDocs, setCollapsedSearchDocs] = useState<Record<string, boolean>>({});
   const [draftFill, setDraftFill] = useState("#ffffff");
   const [draftNoFill, setDraftNoFill] = useState(false);
   const [draftStroke, setDraftStroke] = useState("#d94a27");
@@ -277,6 +295,20 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((p) => {
   const pageMeta = doc.pages[currentPage] ?? { width_pt: 595.28, height_pt: 841.89 };
   const ptToMm = 25.4 / 72;
 
+  const searchScope = p.searchScope ?? "current";
+  const searchAllResults = p.searchAllResults ?? [];
+  const searchSuggestions = p.searchSuggestions ?? [];
+  const searchOcrPages = p.searchOcrPages ?? 0;
+  const searchBusy = !!p.searchBusy;
+  const openTabCount = p.openTabCount ?? 1;
+  const allScopeTotalMatches = searchAllResults.reduce((acc, d) => acc + d.matches.length, 0);
+  const allScopeDocsWithMatches = searchAllResults.filter((d) => d.matches.length > 0);
+  const hasSearchPanelContent =
+    searchBusy ||
+    (searchScope === "all" ? allScopeTotalMatches > 0 : searchMatches.length > 0) ||
+    searchSuggestions.length > 0 ||
+    searchOcrPages > 0;
+
   const headerTitle =
     mode === "crop"
       ? t.cropHeader
@@ -288,7 +320,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((p) => {
       ? t.measureHeader
       : selectedAnnot
       ? t.selectedAnnotHeader
-      : searchMatches.length > 0 && !selectedObj
+      : hasSearchPanelContent && !selectedObj
       ? t.searchResultsHeader
       : t.inspector;
 
@@ -332,6 +364,8 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((p) => {
         ? t.inspectorHandHint
         : mode === "view"
         ? t.inspectorViewHint
+        : mode === "edit_all"
+        ? t.inspectorEditAllHint
         : mode === "edit_text"
         ? (p.editableTextCount ?? 1) === 0
           ? t.scannedPageNoTextBanner
@@ -1318,30 +1352,177 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((p) => {
         </>
       )}
 
-      {searchMatches.length > 0 && (
-        <div className="inspector-card">
+      {hasSearchPanelContent && (
+        <div className="inspector-card search-results-card" data-tool="search-results-card">
           <div className="inspector-card-title">
             <Search size={14} />
             <span>
-              {t.searchResultsHeader} ({searchMatches.length})
+              {t.searchResultsHeader} (
+              {searchScope === "all" ? allScopeTotalMatches : searchMatches.length})
             </span>
           </div>
-          <div className="inspector-list">
-            {searchMatches.map((m, idx) => (
-              <div
-                key={idx}
-                className="inspector-list-item clickable"
-                onClick={() => onJumpToPage(m.page_index)}
+
+          {p.onChangeSearchScope && (
+            <div className="search-scope-bar" data-tool="inspector-search-scope">
+              <button
+                type="button"
+                className={`search-scope-pill ${searchScope === "current" ? "active" : ""}`}
+                data-tool="scope-current"
+                onClick={() => p.onChangeSearchScope?.("current")}
               >
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ fontWeight: 700, color: "var(--accent)", fontSize: 11 }}>
-                    {t.pageWord} {m.page_index + 1}
-                  </div>
-                  <div style={{ fontSize: 12 }}>{m.snippet}</div>
-                </div>
+                {t.searchScopeCurrent}
+              </button>
+              <button
+                type="button"
+                className={`search-scope-pill ${searchScope === "all" ? "active" : ""}`}
+                data-tool="scope-all"
+                onClick={() => p.onChangeSearchScope?.("all")}
+              >
+                {t.searchScopeAll} ({openTabCount})
+              </button>
+            </div>
+          )}
+
+          {searchScope === "all" && allScopeDocsWithMatches.length >= 2 && (
+            <div className="search-collapse-all-row">
+              <button
+                type="button"
+                className="search-collapse-all-btn"
+                onClick={() => {
+                  const allCollapsed = allScopeDocsWithMatches.every(
+                    (d) => collapsedSearchDocs[d.doc_id]
+                  );
+                  const next: Record<string, boolean> = {};
+                  for (const d of allScopeDocsWithMatches) {
+                    next[d.doc_id] = !allCollapsed;
+                  }
+                  setCollapsedSearchDocs(next);
+                }}
+              >
+                {allScopeDocsWithMatches.every((d) => collapsedSearchDocs[d.doc_id])
+                  ? t.expandAllBtn
+                  : t.collapseAllBtn}
+              </button>
+            </div>
+          )}
+
+          {searchBusy && <div className="search-busy-row">{t.searchSearching}</div>}
+
+          {searchOcrPages > 0 && (
+            <div className="search-ocr-badge" data-tool="search-ocr-badge">
+              <ScanText size={13} />
+              <span>{t.searchOcrScannedBadge(searchOcrPages)}</span>
+            </div>
+          )}
+
+          {searchSuggestions.length > 0 && (
+            <div className="search-suggestions" data-tool="search-suggestions">
+              <div className="search-suggestions-label">
+                <Sparkles size={12} />
+                <span>{t.searchSuggestionsLabel}</span>
               </div>
-            ))}
-          </div>
+              <div className="search-suggestions-chips">
+                {searchSuggestions.map((s) => (
+                  <button
+                    key={s.term}
+                    type="button"
+                    className="search-suggestion-chip"
+                    data-tool="search-suggestion-chip"
+                    onClick={() => p.onApplySuggestion?.(s.term)}
+                  >
+                    <span>{s.term}</span>
+                    <span className="search-suggestion-count">{s.count}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {searchScope === "all" ? (
+            allScopeDocsWithMatches.length > 0 ? (
+              <div className="inspector-list">
+                {allScopeDocsWithMatches.map((dr) => {
+                  const isCollapsed = !!collapsedSearchDocs[dr.doc_id];
+                  return (
+                    <div key={dr.doc_id} className="search-doc-group" data-tool="search-doc-group">
+                      <button
+                        type="button"
+                        className="search-doc-group-head"
+                        data-tool="search-doc-group-toggle"
+                        data-doc-id={dr.doc_id}
+                        aria-expanded={!isCollapsed}
+                        onClick={() =>
+                          setCollapsedSearchDocs((prev) => ({
+                            ...prev,
+                            [dr.doc_id]: !prev[dr.doc_id],
+                          }))
+                        }
+                      >
+                        <span className="search-doc-group-left">
+                          {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                          <span className="search-doc-group-name" title={dr.file_name}>
+                            {dr.file_name}
+                          </span>
+                        </span>
+                        <span className="search-doc-group-count">{dr.matches.length}</span>
+                      </button>
+                      {!isCollapsed &&
+                        dr.matches.map((m, idx) => (
+                          <div
+                            key={`${dr.doc_id}-${idx}`}
+                            className="inspector-list-item clickable"
+                            data-tool="search-match-item"
+                            data-doc-id={dr.doc_id}
+                            onClick={() =>
+                              p.onJumpToDocMatch
+                                ? p.onJumpToDocMatch(dr.doc_id, m.page_index)
+                                : onJumpToPage(m.page_index)
+                            }
+                          >
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div className="search-match-meta">
+                                <span>
+                                  {t.pageWord} {m.page_index + 1}
+                                </span>
+                                {m.from_ocr && (
+                                  <span className="search-ocr-tag">{t.searchOcrTag}</span>
+                                )}
+                              </div>
+                              <div style={{ fontSize: 12 }}>{m.snippet}</div>
+                            </div>
+                          </div>
+                        ))}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : !searchBusy ? (
+              <div className="search-empty-note">{t.searchNoDirectMatches}</div>
+            ) : null
+          ) : searchMatches.length > 0 ? (
+            <div className="inspector-list">
+              {searchMatches.map((m, idx) => (
+                <div
+                  key={idx}
+                  className="inspector-list-item clickable"
+                  data-tool="search-match-item"
+                  onClick={() => onJumpToPage(m.page_index)}
+                >
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div className="search-match-meta">
+                      <span>
+                        {t.pageWord} {m.page_index + 1}
+                      </span>
+                      {m.from_ocr && <span className="search-ocr-tag">{t.searchOcrTag}</span>}
+                    </div>
+                    <div style={{ fontSize: 12 }}>{m.snippet}</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : !searchBusy ? (
+            <div className="search-empty-note">{t.searchNoDirectMatches}</div>
+          ) : null}
         </div>
       )}
 
@@ -1351,7 +1532,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((p) => {
         mode !== "measure" &&
         !selectedObj &&
         !selectedAnnot &&
-        searchMatches.length === 0 &&
+        !hasSearchPanelContent &&
         renderEmptyState()}
     </aside>
   );

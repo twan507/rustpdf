@@ -400,6 +400,7 @@ export const FileBackstage: React.FC<FileBackstageProps> = ({
                     <div
                       key={rf.path}
                       className="recent-file-row"
+                      title={rf.path}
                       onClick={() => {
                         onClose();
                         void onOpenPath(rf.path);

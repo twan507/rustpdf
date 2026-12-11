@@ -4,9 +4,12 @@ use pdf_core::types::{
     OcrPagesReq, OcrPagesResult, OrganizeStep, PageNumberConfig, PageObjectInfo, PageTextMap,
     ParagraphInfo, PdfMetadataInfo, PdfMetadataUpdate, PdfSignatureStatus, PrintConfig,
     PrinterInfo, ReplaceParagraphReq, SearchMatch, ShapeTextSpec, ShellPreviewStatus, SignPdfReq,
-    SigningCertInfo, WatermarkConfig,
+    SigningCertInfo, SmartSearchResponse, WatermarkConfig,
 };
 use crate::single_instance::{ForwardState, InstanceMutexGuard};
+use crate::window_ipc::{
+    self, ImportedTabPayload, PeerWindowTarget, TransferredTabSpec, WindowIpcState,
+};
 use pdf_core::DocumentManager;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -175,6 +178,7 @@ pub struct AppState {
     pub manager: Arc<DocumentManager>,
     pub startup_files: Arc<Mutex<Vec<String>>>,
     pub forward_state: Arc<Mutex<ForwardState>>,
+    pub window_ipc: Arc<WindowIpcState>,
     pub detached_manifest: Mutex<Option<String>>,
     pub _instance_guard: Option<InstanceMutexGuard>,
 }
@@ -323,6 +327,109 @@ pub async fn get_detached_startup_doc(
     .await
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferTabInput {
+    pub doc_id: String,
+    pub current_page: usize,
+    pub zoom: f64,
+}
+
+fn build_transferred_tab_spec(
+    mgr: &DocumentManager,
+    input: &TransferTabInput,
+) -> Result<TransferredTabSpec, String> {
+    let snapshot = mgr.export_session_snapshot(&input.doc_id).map_err(err_str)?;
+    if !snapshot.dirty && snapshot.file_path.is_some() && snapshot.password.is_none() {
+        Ok(TransferredTabSpec {
+            temp_pdf: None,
+            file_path: snapshot.file_path,
+            file_name: snapshot.file_name,
+            dirty: false,
+            password: None,
+            current_page: input.current_page,
+            zoom: input.zoom,
+        })
+    } else {
+        let id = next_detach_id();
+        let temp_pdf = std::env::temp_dir().join(format!("rustpdf-transfer-{id}.pdf"));
+        std::fs::write(&temp_pdf, &snapshot.bytes)
+            .map_err(|e| format!("Failed to write transfer PDF temp file: {e}"))?;
+        Ok(TransferredTabSpec {
+            temp_pdf: Some(temp_pdf.to_string_lossy().to_string()),
+            file_path: snapshot.file_path,
+            file_name: snapshot.file_name,
+            dirty: snapshot.dirty,
+            password: snapshot.password,
+            current_page: input.current_page,
+            zoom: input.zoom,
+        })
+    }
+}
+
+#[tauri::command]
+pub fn probe_tab_drop_target(
+    state: State<'_, AppState>,
+    tab_count: Option<usize>,
+) -> Result<Option<PeerWindowTarget>, String> {
+    let count = tab_count.unwrap_or(1).max(1);
+    let peer = window_ipc::find_peer_at_cursor(&state.window_ipc, false);
+    window_ipc::update_dock_preview(
+        &state.window_ipc,
+        peer.as_ref().map(|p| p.pipe_name.as_str()),
+        count,
+    );
+    Ok(peer)
+}
+
+#[tauri::command]
+pub fn clear_tab_drop_preview(state: State<'_, AppState>) -> Result<(), String> {
+    window_ipc::clear_active_dock_preview(&state.window_ipc);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn transfer_tabs_to_peer_window(
+    state: State<'_, AppState>,
+    target_pipe: Option<String>,
+    tabs: Vec<TransferTabInput>,
+) -> Result<bool, String> {
+    if tabs.is_empty() {
+        window_ipc::clear_active_dock_preview(&state.window_ipc);
+        return Ok(false);
+    }
+    let resolved_pipe = match target_pipe {
+        Some(p) if !p.trim().is_empty() => Some(p),
+        _ => window_ipc::find_peer_at_cursor(&state.window_ipc, false).map(|t| t.pipe_name),
+    };
+    window_ipc::clear_active_dock_preview(&state.window_ipc);
+    let Some(pipe_name) = resolved_pipe else {
+        return Ok(false);
+    };
+
+    run_blocking(&state, move |mgr| {
+        let mut specs = Vec::with_capacity(tabs.len());
+        for tab in &tabs {
+            specs.push(build_transferred_tab_spec(&mgr, tab)?);
+        }
+        if let Err(err) = window_ipc::send_import_tabs(&pipe_name, &specs) {
+            for s in &specs {
+                if let Some(ref tmp) = s.temp_pdf {
+                    let _ = std::fs::remove_file(tmp);
+                }
+            }
+            return Err(err);
+        }
+        Ok(true)
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn take_pending_imported_tabs(state: State<'_, AppState>) -> Vec<ImportedTabPayload> {
+    let mut guard = state.window_ipc.pending_imports.lock().unwrap();
+    std::mem::take(&mut *guard)
+}
+
 #[tauri::command]
 pub async fn open_pdf(
     state: State<'_, AppState>,
@@ -407,7 +514,7 @@ pub async fn render_page(
     scale: f32,
 ) -> Result<Response, String> {
     let bytes = run_blocking(&state, move |mgr| {
-        mgr.render_page_png(&doc_id, page_index, scale)
+        mgr.render_page_bmp(&doc_id, page_index, scale)
             .map_err(err_str)
     })
     .await?;
@@ -428,7 +535,7 @@ pub async fn render_page_tile(
     tile_h: u32,
 ) -> Result<Response, String> {
     let bytes = run_blocking(&state, move |mgr| {
-        mgr.render_page_tile_png(
+        mgr.render_page_tile_bmp(
             &doc_id, page_index, virtual_w, virtual_h, tile_x, tile_y, tile_w, tile_h,
         )
         .map_err(err_str)
@@ -459,12 +566,16 @@ pub fn apply_win32_titlebar_theme(window: &tauri::WebviewWindow, is_dark: bool) 
         if let Ok(hwnd) = window.hwnd() {
             let raw = hwnd.0 as *mut std::ffi::c_void;
             let dark_val: i32 = if is_dark { 1 } else { 0 };
-            // Win11 COLORREF (0x00BBGGRR) matching unified --surface & --text
+            // Win11 COLORREF (0x00BBGGRR) matching unified --surface, --text & --border
             let caption_color: u32 = if is_dark { 0x002B_221E } else { 0x00FF_FFFF };
             let text_color: u32 = if is_dark { 0x00F4_F0EE } else { 0x0027_1F1B };
+            let corner_pref: u32 = 2; // DWMWCP_ROUND
+            let border_color: u32 = if is_dark { 0x003D_3430 } else { 0x00D1_D3D6 };
             unsafe {
                 let _ = DwmSetWindowAttribute(raw, 20, &dark_val as *const _ as *const _, 4);
                 let _ = DwmSetWindowAttribute(raw, 19, &dark_val as *const _ as *const _, 4);
+                let _ = DwmSetWindowAttribute(raw, 33, &corner_pref as *const _ as *const _, 4);
+                let _ = DwmSetWindowAttribute(raw, 34, &border_color as *const _ as *const _, 4);
                 let _ = DwmSetWindowAttribute(raw, 35, &caption_color as *const _ as *const _, 4);
                 let _ = DwmSetWindowAttribute(raw, 36, &text_color as *const _ as *const _, 4);
             }
@@ -542,6 +653,21 @@ pub async fn search_doc(
 ) -> Result<Vec<SearchMatch>, String> {
     run_blocking(&state, move |mgr| {
         mgr.search_doc(&doc_id, &query).map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn search_smart(
+    state: State<'_, AppState>,
+    doc_ids: Vec<String>,
+    query: String,
+    enable_ocr: Option<bool>,
+) -> Result<SmartSearchResponse, String> {
+    let ocr = enable_ocr.unwrap_or(true);
+    run_blocking(&state, move |mgr| {
+        mgr.search_documents_smart(&doc_ids, &query, ocr)
+            .map_err(err_str)
     })
     .await
 }
@@ -940,6 +1066,86 @@ pub async fn build_booklet_to_file(
         .map_err(err_str)
     })
     .await
+}
+
+#[tauri::command]
+pub async fn extract_pages_to_doc(
+    state: State<'_, AppState>,
+    doc_id: String,
+    pages: Vec<usize>,
+) -> Result<DocInfo, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.extract_pages_to_doc(&doc_id, &pages).map_err(err_str)
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn build_nup_to_doc(
+    state: State<'_, AppState>,
+    doc_id: String,
+    cols: u32,
+    rows: u32,
+    sheet_w_pt: f32,
+    sheet_h_pt: f32,
+    margin_pt: f32,
+    gap_pt: f32,
+    draw_border: bool,
+) -> Result<DocInfo, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.build_nup_to_doc(
+            &doc_id,
+            cols,
+            rows,
+            sheet_w_pt,
+            sheet_h_pt,
+            margin_pt,
+            gap_pt,
+            draw_border,
+        )
+        .map_err(err_str)
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn build_booklet_to_doc(
+    state: State<'_, AppState>,
+    doc_id: String,
+    sheet_w_pt: f32,
+    sheet_h_pt: f32,
+    gutter_pt: f32,
+    draw_fold_line: bool,
+    rtl: bool,
+) -> Result<DocInfo, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.build_booklet_to_doc(
+            &doc_id,
+            sheet_w_pt,
+            sheet_h_pt,
+            gutter_pt,
+            draw_fold_line,
+            rtl,
+        )
+        .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn read_image_thumb_png(
+    state: State<'_, AppState>,
+    path: String,
+    max_width: Option<u32>,
+) -> Result<Response, String> {
+    let mw = max_width.unwrap_or(240);
+    let bytes = run_blocking(&state, move |mgr| {
+        mgr.read_image_thumb_png(&path, mw).map_err(err_str)
+    })
+    .await?;
+    Ok(Response::new(bytes))
 }
 
 #[tauri::command]

@@ -34,6 +34,47 @@ export interface SearchMatch {
   page_index: number;
   snippet: string;
   rects: NormRect[];
+  from_ocr?: boolean;
+}
+
+export type SearchScope = "current" | "all";
+
+export interface DocSearchResult {
+  doc_id: string;
+  file_name: string;
+  matches: SearchMatch[];
+  ocr_pages_scanned: number;
+}
+
+export interface SearchSuggestion {
+  term: string;
+  count: number;
+  similarity: number;
+}
+
+export interface SmartSearchResponse {
+  query: string;
+  docs: DocSearchResult[];
+  total_matches: number;
+  total_ocr_pages: number;
+  suggestions: SearchSuggestion[];
+}
+
+export interface PeerWindowTarget {
+  pid: number;
+  pipe_name: string;
+}
+
+export interface TransferTabInput {
+  doc_id: string;
+  current_page: number;
+  zoom: number;
+}
+
+export interface ImportedTabPayload {
+  doc: DocInfo;
+  current_page: number;
+  zoom: number;
 }
 
 export type TextHAlign = "left" | "center" | "right";
@@ -75,7 +116,13 @@ export type OrganizeStep =
   | { kind: "existing_page"; page_index: number; rotate_delta: number }
   | { kind: "blank_page"; width_pt: number; height_pt: number }
   | { kind: "external_pdf_page"; path: string; page_index: number; rotate_delta: number }
-  | { kind: "external_image_page"; path: string; width_pt: number; height_pt: number };
+  | {
+      kind: "external_image_page";
+      path: string;
+      width_pt: number;
+      height_pt: number;
+      rotate_delta?: number;
+    };
 
 export type MergeInput =
   | { kind: "pdf"; path: string }
@@ -106,6 +153,7 @@ export interface WatermarkConfig {
 export type InteractionMode =
   | "hand"
   | "view"
+  | "edit_all"
   | "edit_object"
   | "edit_text"
   | "edit_paragraph"

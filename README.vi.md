@@ -8,9 +8,9 @@
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?logo=windows&logoColor=white" alt="Nền tảng: Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Core-Rust%20%2B%20PDFium-EA580C?logo=rust&logoColor=white" alt="Lõi: Rust + PDFium" />
     <img src="https://img.shields.io/badge/Framework-Tauri%20v2-24C8DB?logo=tauri&logoColor=white" alt="Khung ứng dụng: Tauri v2" />
-    <a href="https://github.com/twan507/rustpdf/releases/latest"><img src="https://img.shields.io/badge/Download-v0.1.0%20Setup-16A34A?logo=github&logoColor=white" alt="Tải về v0.1.0" /></a>
-    <img src="https://img.shields.io/badge/Installer-~6.2%20MB-16A34A" alt="Bộ cài: ~6.2 MB" />
-    <img src="https://img.shields.io/badge/Tests-34%20Rust%20%C2%B7%2026%20E2E-10B981" alt="Kiểm thử: 34 Rust · 26 E2E" />
+    <a href="https://github.com/twan507/rustpdf/releases/latest"><img src="https://img.shields.io/badge/Download-v0.2.0%20Setup-16A34A?logo=github&logoColor=white" alt="Tải về v0.2.0" /></a>
+    <img src="https://img.shields.io/badge/Installer-~14.4%20MB-16A34A" alt="Bộ cài: ~14.4 MB" />
+    <img src="https://img.shields.io/badge/Tests-49%20Rust%20%C2%B7%2028%20E2E-10B981" alt="Kiểm thử: 49 Rust · 28 E2E" />
   </p>
 
   <p>
@@ -63,10 +63,10 @@ Phần lớn công cụ PDF trên desktop hiện nay hoặc quá nặng nề do 
 
 | Ưu điểm cốt lõi | Giá trị mang lại |
 | :--- | :--- |
-| **Bộ cài độc lập chỉ ~6.2 MB** | Một tệp cài đặt NSIS duy nhất (`RustPDF_0.1.0_x64-setup.exe`) chứa đầy đủ nhân Rust, `pdfium.dll` và tiện ích xem trước Explorer — hoàn toàn không cần Electron, `PDF.js`, Python hay .NET. |
-| **100% Rust thuần + PDFium FFI** | Kết nối trực tiếp Google PDFium qua `libloading` FFI, tuần tự hóa an toàn bằng `PDFIUM_LOCK`, bộ nhớ đệm LRU `OwnedDoc`, xử lý bất đồng bộ `spawn_blocking` và truyền ảnh nhị phân không qua Base64. |
+| **Bộ cài độc lập chỉ ~14.4 MB** | Một tệp cài đặt NSIS duy nhất (`RustPDF_0.2.0_x64-setup.exe`) chứa đầy đủ nhân Rust, `pdfium.dll`, bộ OCR Tesseract 5.5 Tiếng Việt + Tiếng Anh tích hợp sẵn và tiện ích xem trước Explorer — hoàn toàn không cần Electron, `PDF.js`, Python hay .NET. |
+| **100% Rust thuần + PDFium FFI** | Kết nối trực tiếp Google PDFium qua `libloading` FFI, tuần tự hóa an toàn bằng `PDFIUM_LOCK`, bộ nhớ đệm LRU `OwnedDoc`, xử lý bất đồng bộ `spawn_blocking`, giải mã ảnh đa định dạng thuần Rust (gồm cả **AVIF** qua `av1oxide`) và truyền ảnh nhị phân không qua Base64. |
 | **Lõi chỉnh sửa & bảo mật thật** | Chỉnh sửa đối tượng chữ thật hỗ trợ tiếng Việt Unicode bằng phông CID TrueType (không vẽ hộp trắng che chữ), xóa mật phá hủy hoàn toàn văn bản & điểm ảnh, ký số chuẩn PKCS#7 / X.509. |
-| **OCR ngoại tuyến WinRT** | Tận dụng trực tiếp bộ nhận dạng `Windows.Media.Ocr` có sẵn của Windows — nhận dạng tiếng Việt ngay trên máy không cần tải tệp lên đám mây. |
+| **OCR Tiếng Việt & Tiếng Anh tích hợp sẵn** | Đóng gói sẵn **Tesseract 5.5** (`vie.traineddata` + `eng.traineddata`) chạy 100% ngoại tuyến ngay khi cài xong (kèm tự động dự phòng `Windows.Media.Ocr`) — không cần cài thêm gói ngôn ngữ Windows. |
 | **In vector GDI bản địa** | Gửi lệnh in vector thẳng xuống HDC máy in Windows kèm cấu hình phần cứng `DEVMODEW` (in 2 mặt lật cạnh dài/ngắn, N-Up, thang độ xám) sắc nét tối đa. |
 | **Tích hợp Windows Explorer** | Đi kèm COM DLL viết bằng Rust thuần (`rustpdf_shell_preview.dll`) cung cấp ảnh thu nhỏ và khung xem trước trực tiếp trong File Explorer, tự động cài toàn máy vào `C:\Program Files\RustPDF` qua bộ cài NSIS và hỗ trợ quản lý HKCU ngay trong ứng dụng. |
 
@@ -75,33 +75,35 @@ Phần lớn công cụ PDF trên desktop hiện nay hoặc quá nặng nề do 
 ## Tính năng toàn diện
 
 ### 1. Xem tài liệu, Điều hướng & Bảo vệ Đa thẻ
-- **Giao diện Desktop Ribbon & Backstage đa khung:** Cấu trúc 4 tầng trực quan gồm Thanh truy cập nhanh (Quick Access Toolbar), 6 tab Ribbon (*Trang chủ*, *Chỉnh sửa*, *Đánh dấu*, *Trang*, *Dàn trang*, *Bảo mật & Ký số*), nhóm điều khiển **Kéo trang / Chọn chữ** luôn ghim trên mọi tab, giao diện **Tệp** Backstage đa khung và màn hình Bắt đầu tích hợp Công cụ thường dùng cùng danh sách Tệp mở gần đây.
+- **Thanh tiêu đề Windows 11 hợp nhất & Giao diện Ribbon hiện đại:** Thiết kế cửa sổ không viền đồng bộ Windows 11 gộp logo 3D RustPDF, thanh truy cập nhanh, tên tệp + ô tìm kiếm ở giữa, nút chuyển Sáng/Tối & Anh/Việt cùng cụm nút điều khiển cửa sổ; 6 tab Ribbon (*Trang chủ*, *Chỉnh sửa*, *Đánh dấu*, *Trang*, *Dàn trang*, *Bảo mật & Ký số*) có thể thu gọn/mở rộng, nhóm **Kéo trang / Chọn chữ** ghim cố định mọi tab, Backstage đa khung và màn hình Bắt đầu với danh sách Tệp mở gần đây cắt gọn `...` sạch đẹp.
 - **Hai chế độ cuộn linh hoạt:** Chuyển đổi tức thì giữa **Cuộn liên tục** (khung chỉ báo thumbnail trượt mượt giữa các trang) và **Từng trang** căn giữa với thao tác lăn chuột chuyển trang mượt mà.
 - **Hiển thị siêu nét >200% bằng kỹ thuật chia ô (Viewport Tiling):** Giữ lớp nền toàn trang ở mức tối ưu 12 MP để chạm cache tức thì, đồng thời render lớp chi tiết vùng nhìn thấy (tối đa 6 MP/tile) khi phóng đại sâu kết hợp giải mã ảnh ngoài DOM (`Image().decode()`) loại bỏ hoàn toàn hiện tượng nhấp nháy.
 - **Kéo giãn khung làm việc 60fps:** Bảng điều hướng (Trang thu nhỏ & Mục lục) và Bảng thuộc tính co giãn mượt qua biến CSS mà không gây re-render giao diện.
-- **Đọc cuộn chữ (Reflow), Mục lục & Tìm kiếm toàn văn:** Chế độ đọc **Reflow Reader** tối ưu đọc văn bản dài, duyệt cây Mục lục (Bookmarks) và tìm kiếm toàn tài liệu có nhảy nhanh tới từng kết quả.
-- **Song ngữ 100% & Đồng bộ giao diện Windows 11:** Chuyển đổi mượt mà giữa **Tiếng Anh / Tiếng Việt** (`src/i18n/vi.ts`) cùng hai chế độ **Sáng / Tối** (mặc định **Sáng + Tiếng Anh**, tự lưu lựa chọn cuối vào `%APPDATA%\RustPDF\preferences.json` và `localStorage`), đồng bộ màu thanh tiêu đề cửa sổ Windows 11 qua Win32 DWM ngay từ khung hình đầu tiên.
-- **An toàn đa thẻ chuyên nghiệp:** Tự động cắt gọn tên tệp dài bằng `...` kèm tooltip đường dẫn đầy đủ, menu chuột phải trên thẻ (*Đóng thẻ này*, *Đóng các thẻ khác*, *Đóng các thẻ bên phải*, *Đóng tất cả*), chống mở trùng tệp (tự chuyển thẻ hoặc hỏi tải lại khi có sửa đổi), cảnh báo lưu thay đổi chưa lưu và xác nhận khi đóng cửa sổ đang mở nhiều thẻ.
+- **Tìm kiếm thông minh song ngữ, tự động OCR & Mục lục:** Tìm kiếm không phân biệt hoa/thường & có dấu/không dấu tiếng Việt, gợi ý từ gần đúng (*Damerau-Levenshtein + Jaro-Winkler*), tự động chạy OCR trên trang ảnh scan, chuyển đổi **Tệp này ↔ Tất cả thẻ** với nhóm kết quả thu gọn/mở rộng theo từng thẻ, chế độ **Đọc cuộn chữ (Reflow Reader)** và cây Mục lục phân cấp.
+- **Song ngữ 100% & Đồng bộ giao diện Windows 11:** Chuyển đổi mượt mà giữa **Tiếng Anh / Tiếng Việt** (`src/i18n/vi.ts`) cùng hai chế độ **Sáng / Tối** (mặc định **Sáng + Tiếng Anh**, tự lưu lựa chọn cuối vào `%APPDATA%\RustPDF\preferences.json` và `localStorage`), đồng bộ bo góc & viền cửa sổ Windows 11 qua Win32 DWM ngay từ khung hình đầu tiên.
+- **Kéo thả thẻ xuyên cửa sổ & An toàn đa thẻ:** Kéo thả sắp xếp lại thứ tự thẻ, kéo tách ra cửa sổ mới, kéo thẻ sang cửa sổ RustPDF khác để nhập thẻ, hoặc **kéo cả cửa sổ thả vào thanh thẻ của cửa sổ kia** để gộp toàn bộ thẻ không mất dữ liệu qua Named Pipe IPC; tự thêm thẻ khi mở từ Explorer (single-instance), menu chuột phải trên thẻ, chống mở trùng và cảnh báo chưa lưu đầy đủ.
 
 ### 2. Chỉnh sửa nội dung PDF thật
-- **Tách biệt rạch ròi «Sửa văn bản» và «Sửa đối tượng»:** Chế độ *Sửa văn bản* chỉ chọn và sửa khối chữ (tránh kéo nhầm hình nền), còn *Sửa đối tượng* chuyên xử lý hình ảnh và đối tượng đồ họa vector.
+- **3 chế độ «Sửa tất cả», «Sửa đối tượng», «Sửa văn bản» & Con trỏ thông minh:** Linh hoạt chuyển đổi giữa **Sửa tất cả** (chỉnh cả chữ lẫn hình vẽ/ảnh cùng lúc), **Sửa đối tượng**, **Sửa văn bản** (nhận diện liền mạch theo dòng/đoạn tiếng Việt) và **Sửa đoạn văn** — con trỏ tự biến đổi đúng ngữ cảnh khi di chuột (mũi tên `default` trên nền trắng, I-beam `text` trên chữ, `pointer` trên hình vẽ, `grab` trên ảnh, `move`/`grabbing` khi chọn & kéo, mũi tên kéo giãn chéo tại 4 góc).
 - **Sửa chữ tiếng Việt Unicode thật & Đổi màu chữ không phình tệp:** Xóa hoàn toàn đối tượng văn bản cũ và tạo đối tượng Unicode mới từ phông `.ttf` hệ thống (hỗ trợ đầy đủ dấu tiếng Việt, xuống dòng nhiều dòng `\n`, xóa sạch khi bỏ trống — **tuyệt đối không dùng hộp chữ nhật trắng che chữ cũ**); khi chỉ đổi màu chữ sẽ cập nhật trực tiếp tại chỗ với **0 KB phình phông chữ**.
-- **Tự động dàn đoạn văn (Paragraph Reflow):** Gom nhóm các dòng thành đoạn văn hoàn chỉnh, tự xuống dòng theo bề rộng cột khi chỉnh sửa và tùy chọn tự đẩy nội dung phía dưới xuống (`push_below`) khi đoạn văn dài ra.
+- **Tự động dàn đoạn văn (Paragraph Reflow):** Tự ghép liền các mảnh âm tiết tiếng Việt sát nhau không chèn khoảng trắng thừa, gom nhóm thành đoạn văn hoàn chỉnh, tự xuống dòng theo bề rộng cột khi chỉnh sửa và tùy chọn tự đẩy nội dung phía dưới xuống (`push_below`) khi đoạn văn dài ra.
 - **Nhận diện trang ảnh quét (Scan) thông minh:** Tự động lọc bỏ lớp chữ OCR ẩn (`3 Tr`) hoặc chữ bị ảnh che khỏi chế độ *Sửa văn bản* (kèm thanh thông báo trực quan) trong khi vẫn cho phép bôi đen, sao chép và tìm kiếm bình thường.
 - **Tô & Viền «Không màu» (Trong suốt):** Bật/tắt chế độ *Không màu* độc lập cho Màu tô và Màu viền — hỗ trợ tạo khung văn bản hoàn toàn trong suốt không viền và bảo toàn nguyên vẹn khi lưu/mở lại tệp.
 - **Ghi chữ Unicode vào hình & Căn 2 chiều:** Nhập văn bản nhiều dòng trực tiếp bên trong hình khối với **9 vị trí căn lề 2 chiều** (`Trái / Giữa / Phải` × `Trên / Giữa / Dưới`), lưu bền vững trong luồng PDF Marked Content (`/RustPDFShape` & `/RustPDFShapeText`). Chữ tự dàn lại khi kéo/co giãn hình, đi theo khi đổi lớp, tự xóa sạch khi xóa hình và có thể **nhấp đúp trực tiếp trên trang** hoặc chỉnh tức thì tại Bảng thuộc tính.
-- **Chèn hình, quản lý lớp & Hoàn tác:** Chèn ảnh, vẽ khung hình chữ nhật, di chuyển/co giãn 4 góc, đổi thứ tự lớp (*Lên trên / Xuống dưới*) cùng lịch sử **Hoàn tác / Làm lại 20 bước (150 MB)**.
+- **Hỗ trợ mọi định dạng ảnh & Hoàn tác:** Chèn ảnh hỗ trợ đầy đủ **PNG, JPEG/JFIF, WebP, AVIF** (thuần Rust qua `av1oxide`), **BMP, GIF, TIFF, ICO, TGA, PNM, QOI** cùng **HEIC/HEIF** qua Windows WIC; vẽ hình chữ nhật, di chuyển/co giãn 4 góc, đổi thứ tự lớp (*Lên trên / Xuống dưới*) cùng lịch sử **Hoàn tác / Làm lại 20 bước (150 MB)**.
 
 ### 3. Đánh dấu, Con dấu & Đo đạc bản vẽ CAD
-- **Chú thích chuẩn PDF (`FPDFAnnot_*`):** Tô sáng (Highlight), Gạch chân (Underline), Ghi chú dán (Sticky Note), Mũi tên chỉ dẫn, Ký tay tự do (Ink), **Bảng ký tay điện tử** chuyên dụng và **Đóng dấu ảnh** tích hợp tính năng tự động tách nền trắng có thanh trượt ngưỡng.
+- **Chú thích chuẩn PDF (`FPDFAnnot_*`):** Tô sáng (Highlight), Gạch chân (Underline), Ghi chú dán (Sticky Note), Mũi tên chỉ dẫn, Ký tay tự do (Ink), **Bảng ký tay điện tử** chuyên dụng và **Đóng dấu ảnh** (mọi định dạng ảnh gồm AVIF/WebP) tích hợp tự động tách nền trắng có thanh trượt ngưỡng.
 - **Tương tác trực tiếp & Gộp phẳng:** Nhấp chọn chú thích ngay trên trang để di chuyển, co giãn 4 góc, đổi màu, sửa nội dung ghi chú, nhấn `Delete` để xóa hoặc **Gộp phẳng (Flatten)** vĩnh viễn vào nội dung trang (từng trang hoặc toàn tài liệu).
-- **Bộ công cụ đo đạc bản vẽ CAD:** Đo **Khoảng cách**, **Chu vi** và **Diện tích** trên bản vẽ kỹ thuật với tỷ lệ chuẩn (`1:1` đến `1:1000`), **hiệu chuẩn tỷ lệ 2 điểm** trực quan, nhãn kết quả sắc nét, sao chép nhanh và **Ghi cố định lên PDF**.
+- **Bộ công cụ đo đạc bản vẽ CAD:** Đo **Khoảng cách**, **Chu vi** và **Diện tích** trên bản vẽ kỹ thuật với tỷ lệ chuẩn (`1:1` đến `1:1000`), **hiệu chuẩn tỷ lệ 2 điểm** trực quan, chốt đa giác Diện tích/Chu vi linh hoạt bằng **4 cách** (`Enter`, nhấp lại đỉnh đầu, nhấp đúp hoặc nút `✓ Chốt (Enter)`; `Backspace` lùi 1 đỉnh, `Esc` hủy), nhãn kết quả sắc nét, sao chép nhanh và **Ghi cố định lên PDF**.
 
 ### 4. Tổ chức trang, Dàn trang in ấn, Nén & Chuyển đổi
-- **Xưởng tổ chức trang (Organize Studio):** Giao diện lưới trực quan cho phép kéo thả sắp xếp lại thứ tự trang, xoay (`±90°`), chèn trang trắng A4/A3 hoặc chèn thêm tệp PDF/ảnh, trích xuất và xóa hàng loạt trang.
+- **Xưởng tổ chức trang (Organize Studio):** Giao diện lưới trực quan với **thanh công cụ icon đồng bộ Ribbon** (hover hiện tên đầy đủ), chọn trang chuẩn (**nhấp thường chọn 1 trang, giữ `Ctrl` chọn nhiều trang, giữ `Shift` chọn dải trang**), kéo thả đổi vị trí kèm **bóng đổ nổi & đường kẻ chèn dọc sắc nét**, **popover chèn trang trắng A4/A3 trước hoặc sau trang đang chọn**, hiển thị ảnh thu nhỏ thật cho tệp PDF/ảnh chèn vào (gồm cả AVIF/WebP), **Xoay tự động** ngay trong xưởng và **Trích xuất trang mở trực tiếp thành thẻ mới chưa lưu**.
 - **Cắt xén, Chia trang & Đổi khổ giấy:** Cắt lề trực quan (`CropBox`) cho một hoặc toàn bộ trang, **Chia lưới vector** (`A3 → 2×A4`, cắt đôi dọc, chia `2×2`), **Đổi khổ giấy** (`A4`, `A3`, `US Letter` theo chế độ Vừa khít / Phủ kín / Kéo giãn) và **Xoay tự động thông minh** theo chiều văn bản.
-- **Tách, Gộp & Trích xuất:** Tách tệp PDF theo số trang cố định, trích xuất vùng trang và gộp nhiều tệp PDF/ảnh theo chế độ giữ nguyên vector gốc hoặc gộp dạng ảnh 200 DPI (bảo toàn chữ ký số trực quan).
-- **Dàn trang in ấn chuyên nghiệp:** In **Nhiều trang / tờ (N-Up)** (`2 / 4 / 6 / 9` trang/tờ kèm tùy chọn viền mảnh), **Đóng sách gấp đôi (Booklet)** (lề gáy giữa, đường nét đứt gấp đôi, hỗ trợ RTL), tự động **Đánh số trang** và chèn **Hình mờ (Watermark)** nghiêng tùy chỉnh góc/cỡ chữ.
+- **Tách, Gộp & Trích xuất:** Tách tệp PDF theo số trang cố định, trích xuất vùng trang ra thẻ mới và gộp nhiều tệp PDF/ảnh (đủ mọi định dạng gồm AVIF/WebP) theo chế độ giữ nguyên vector gốc hoặc gộp dạng ảnh 200 DPI (bảo toàn chữ ký số trực quan).
+- **Dàn trang in ấn có xem trước trực tiếp & Đánh số trang phong phú:**
+  - **Nhiều trang/tờ (N-Up `2 / 4 / 6 / 9`) & Đóng sách gấp đôi (Booklet):** Hộp thoại 2 cột tràn hết chiều cao có **xem trước trực tiếp toàn bộ tờ in** (nạp đầy đủ thumbnail cả trang đầu lẫn trang cuối ở chế độ Đóng sách), thẻ chọn bố cục trực quan, chọn khổ giấy (`A4 / A3 / Letter`), chỉnh lề/khe trang, thanh trượt lề gáy, đường gấp nét đứt và chiều đóng gáy Trái→Phải / Phải→Trái — tạo thẳng ra thẻ mới.
+  - **Đánh số trang tự động:** **14 định dạng phổ biến có ví dụ hiển thị ngay** (`1`, `1/N`, `Trang 1/N`, `Trang 1 của N`, `- 1 -`, `— 1 —`, `[1]`, `01 / N`, số La Mã `i`/`I`, chữ cái `A`) + mẫu tùy chỉnh hỗ trợ chèn nhanh token (`{n}`, `{total}`, `{n:02}`, `{n:03}`, `{roman}`, `{ROMAN}`, `{alpha}`, `{ALPHA}`), **đủ 6 vị trí** (`Trên/Dưới × Trái/Giữa/Phải`) kèm **trang minh họa tương tác 6 điểm**, chỉnh cỡ chữ, cách mép và màu chữ; cùng công cụ **Hình mờ (Watermark)** nghiêng tùy chỉnh.
 - **Nén PDF 2 tầng:** Kết hợp giảm độ phân giải ảnh bằng PDFium và nén cấu trúc đối tượng bằng `lopdf` theo 3 mức (*Chất lượng cao 220 DPI*, *Cân bằng 150 DPI*, *Nén tối đa 100 DPI*).
 - **Xuất tệp & Lưu thành 4 biến thể:** Xuất từng trang sang ảnh **PNG**, **JPEG** hoặc trích xuất văn bản **UTF-8 TXT**; lưu tài liệu qua menu Backstage dưới 4 dạng: **PDF Tiêu chuẩn**, **PDF Đã gộp phẳng**, **PDF Đã nén dung lượng** và **PDF Bảo vệ bằng mật khẩu**.
 
@@ -110,7 +112,7 @@ Phần lớn công cụ PDF trên desktop hiện nay hoặc quá nặng nề do 
 - **Bảo mật AES-128 & Thông tin tệp:** Xem/sửa siêu dữ liệu (*Tiêu đề*, *Tác giả*, *Chủ đề*, *Từ khóa*) và đặt hoặc gỡ mật khẩu mở tệp mã hóa **AES-128**.
 - **Ký số PKI đa chuẩn, Chuỗi tin cậy CA & Khôi phục bản gốc lúc ký:** Hiển thị và in đầy đủ mọi dấu chữ ký số `/Subtype /Widget` (`/FT /Sig`) và trường AcroForm qua PDFium `FPDF_FFLDraw`; ký số chuẩn ISO 32000 `/SubFilter /adbe.pkcs7.detached` (**Windows Certificate Store / USB Token**, tệp **`.pfx` / `.p12`** hoặc **Tự ký X.509**); xác minh **5 chuẩn chữ ký số** (`adbe.pkcs7.detached`, `ETSI.CAdES.detached`, `adbe.pkcs7.sha1`, dấu thời gian `ETSI.RFC3161`, `adbe.x509.rsa_sha1`) kèm kiểm tra chuỗi tin cậy **Windows Trusted Root CA**, thanh trạng thái chữ ký trên trang, tab **Chữ ký** bên trái, nhấp trực tiếp vào khung chữ ký trên trang, tự động lưu tăng dần (`FPDF_INCREMENTAL`) với PDF đã ký và nút **Khôi phục bản gốc lúc ký**.
 - **Xóa mật vĩnh viễn (Permanent Redaction):** Khoanh vùng che đen hoặc che trắng để xóa vĩnh viễn các đối tượng chữ/vector chồng lấp và tẩy trực tiếp điểm ảnh trong hình ảnh bên dưới.
-- **OCR ngoại tuyến Windows WinRT:** Nhận dạng chữ từ trang scan ngay trên máy (ưu tiên tiếng Việt nếu hệ thống đã cài gói ngôn ngữ Windows) và tùy chọn nhúng lớp văn bản tìm kiếm ẩn (`Searchable PDF`).
+- **OCR Tiếng Việt & Tiếng Anh tích hợp sẵn:** Tích hợp sẵn **Tesseract 5.5** (`vie.traineddata` + `eng.traineddata`, chạy ngoại tuyến hoàn toàn không cần cài gói ngôn ngữ Windows) kèm tự động dự phòng `Windows.Media.Ocr` — nhận dạng chữ từ trang scan, tùy chọn nhúng lớp văn bản tìm kiếm ẩn (`Searchable PDF`) và tự động chạy khi tìm kiếm thông minh.
 - **Tự động đặt trình mở PDF mặc định & Xem trước Windows Explorer:** Bộ cài NSIS chế độ toàn máy (`perMachine`, `src-tauri/nsis/hooks.nsh`) cài vào `C:\Program Files\RustPDF` và tự động đăng ký `RustPDF.Document`, `RegisteredApplications` + `Capabilities` chuẩn Windows 10/11, biểu tượng tệp `.pdf` riêng cùng COM DLL xem trước Explorer (`rustpdf_shell_preview.dll`) trên `HKLM` cho mọi tài khoản Windows (tự mở thẳng mục RustPDF trong Windows Default Apps nếu `UserChoice` đang bị khóa bởi ứng dụng khác), kèm nút quản lý 1 chạm ngay trong **Tệp → Xem trước Explorer** và màn hình Bắt đầu.
 
 ---
@@ -123,13 +125,15 @@ flowchart LR
     IPC["Vỏ ứng dụng Tauri v2\n(Lệnh bất đồng bộ spawn_blocking + Binary IPC)"]
     CORE["crates/pdf-core\n(Lõi PDF Rust thuần & DocumentManager)"]
     PDFIUM["Google PDFium\n(pdfium.dll qua libloading FFI)"]
+    TESS["Tesseract 5.5 + av1oxide\n(OCR vie/eng tích hợp · AVIF thuần Rust)"]
     LOPDF["lopdf\n(Nén cấu trúc · AES-128 · PKCS#7)"]
-    WIN["API Windows bản địa\n(Win32 GDI/Winspool · Crypt32 · WinRT OCR · DWM)"]
+    WIN["API Windows bản địa\n(Win32 GDI/Winspool · Crypt32 · WinRT OCR/WIC · DWM)"]
     SHELL["crates/shell-preview\n(COM DLL Explorer IThumbnailProvider & IPreviewHandler)"]
 
     UI <-->|"Lệnh JSON & Ảnh PNG/JPEG nhị phân"| IPC
     IPC --> CORE
     CORE --> PDFIUM
+    CORE --> TESS
     CORE --> LOPDF
     CORE --> WIN
     SHELL --> PDFIUM
@@ -141,18 +145,19 @@ flowchart LR
 ```text
 rustpdf/
 ├── crates/
-│   ├── pdf-core/            # Lõi xử lý PDF thuần Rust (FFI, tọa độ, render, sửa chữ/đối tượng,
-│   │                        # reflow, chú thích, tổ chức trang, dàn trang, in, bảo mật, nén, ký số, xóa mật, OCR)
+│   ├── pdf-core/            # Lõi xử lý PDF thuần Rust (FFI, tọa độ, render, image_decode, search,
+│   │                        # sửa chữ/đối tượng, reflow, chú thích, tổ chức trang, dàn trang,
+│   │                        # in, bảo mật, nén, ký số, xóa mật, OCR)
 │   └── shell-preview/       # Tiện ích COM DLL cho Windows Explorer (IThumbnailProvider & IPreviewHandler)
-├── src-tauri/               # Vỏ ứng dụng Tauri v2, cầu nối lệnh bất đồng bộ, đồng bộ DWM, cấu hình đóng gói NSIS
+├── src-tauri/               # Vỏ Tauri v2, IPC bất đồng bộ, Named Pipe window_ipc, DWM, cấu hình NSIS
 ├── src/                     # Giao diện React 18 + TypeScript + Vite
-│   ├── api/pdfApi.ts        # Giao tiếp Tauri IPC định kiểu & tải ảnh nhị phân Blob
+│   ├── api/                 # pdfApi.ts (Tauri IPC) & renderCache.ts (bộ đệm Blob LRU xuyên thẻ)
 │   ├── components/          # Ribbon, FileBackstage, PageCanvas, LeftSidebar, RightInspector,
 │   │                        # OrganizeStudio, PrintModal, SignSecurityModal, ToolModals
 │   ├── i18n/vi.ts           # Từ điển song ngữ hoàn chỉnh (Việt / Anh)
 │   └── styles/app.css       # Giao diện Sáng/Tối & bố cục co giãn 60fps bằng biến CSS
-├── scripts/                 # fetch-pdfium.ps1, build-release.ps1, register-pdf-assoc.ps1, e2e-full.mjs
-├── resources/               # Thư viện pdfium.dll (tải tự động), Shell Preview DLL & biểu tượng tệp .pdf
+├── scripts/                 # fetch-pdfium.ps1, fetch-ocr.ps1, build-release.ps1, e2e-full.mjs
+├── resources/               # Thư viện pdfium.dll & Tesseract 5.5 + tessdata (tải tự động), Shell DLL, icon
 ├── docs/
 │   ├── ARCHITECTURE.md      # Tài liệu kiến trúc kỹ thuật chi tiết
 │   └── screenshots/         # Ảnh chụp màn hình độ phân giải cao
@@ -175,8 +180,9 @@ Xem chi tiết kỹ thuật về cơ chế khóa `PDFIUM_LOCK`, toán học tọ
 ### Khởi chạy phát triển
 
 ```powershell
-# 1. Tải thư viện Google PDFium cho Windows x64 (resources/bin/pdfium.dll)
+# 1. Tải thư viện Google PDFium & bộ OCR Tesseract 5.5 Tiếng Việt/Tiếng Anh
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-pdfium.ps1
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-ocr.ps1
 
 # 2. Cài đặt các gói giao diện
 pnpm install
@@ -187,7 +193,7 @@ pnpm tauri dev
 
 ### Đóng gói bản phát hành (Một lệnh duy nhất)
 
-Tự động biên dịch `rustpdf_shell_preview.dll`, đóng gói giao diện, biên dịch `rustpdf.exe` tối ưu và tạo bộ cài đặt NSIS độc lập (`target/release/bundle/nsis/RustPDF_0.1.0_x64-setup.exe`):
+Tự động biên dịch `rustpdf_shell_preview.dll`, tải PDFium + Tesseract OCR nếu chưa có, đóng gói giao diện, biên dịch `rustpdf.exe` tối ưu và tạo bộ cài đặt NSIS độc lập (`target/release/bundle/nsis/RustPDF_0.2.0_x64-setup.exe`):
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1
@@ -199,11 +205,11 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1
 # Kiểm tra kiểu TypeScript & đóng gói giao diện
 pnpm exec tsc --noEmit && pnpm run build
 
-# Chạy toàn bộ kiểm thử Rust trên cả 3 crate (34 bài kiểm thử: 30 pdf-core + 3 rustpdf_lib + 1 shell-preview)
+# Chạy toàn bộ kiểm thử Rust trên cả 3 crate (49 bài kiểm thử: 41 pdf-core + 7 rustpdf_lib + 1 shell-preview)
 # Lưu ý: chạy trong VS 2022 x64 Native Tools Command Prompt hoặc nạp vcvars64.bat trước
 cargo test --workspace -- --nocapture
 
-# Chạy bộ kiểm thử E2E toàn diện qua Edge CDP không giao diện (26 bộ kiểm thử, 0 lỗi JS)
+# Chạy bộ kiểm thử E2E toàn diện qua Edge CDP không giao diện (28 bộ kiểm thử, 0 lỗi JS)
 pnpm run test:e2e
 ```
 
@@ -225,6 +231,8 @@ pnpm run test:e2e
 | `Page Up` / `Page Down` | Chuyển tới trang trước / trang sau |
 | `Phím mũi tên` (`Shift + Mũi tên`) | Dịch chuyển nhẹ đối tượng đang chọn (bước mịn khi giữ `Shift`) |
 | `Delete` | Xóa đối tượng hoặc chú thích đang chọn |
+| `Enter` / `Backspace` | Chốt hình đo Diện tích/Chu vi CAD / lùi 1 đỉnh khi đang vẽ |
+| `Ctrl + Nhấp` / `Shift + Nhấp` | Chọn nhiều trang / chọn dải trang trong Tổ chức trang |
 | `Nhấp đúp` | Mở trình sửa chữ nhanh trên khối chữ hoặc trên hình khối |
 | `Ctrl + Enter` | Áp dụng nhanh nội dung trong khung nhập văn bản / chữ trong hình |
 
@@ -247,4 +255,4 @@ Mọi đóng góp mã nguồn, báo lỗi hoặc đề xuất tính năng đều
 ## Giấy phép & Bản quyền bên thứ ba
 
 - **RustPDF** được phát hành theo **[Giấy phép MIT](LICENSE)** (`Copyright (c) 2026 RustPDF Contributors`).
-- Chi tiết ghi nhận bản quyền cho Google PDFium, Tauri v2, `lopdf`, `windows-rs`, `libloading`, `image`, React, Vite, TypeScript và Lucide Icons xem tại **[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)**.
+- Chi tiết ghi nhận bản quyền cho Google PDFium, Tesseract OCR / Leptonica, `av1oxide`, Tauri v2, `lopdf`, `windows-rs`, `libloading`, `image`, React, Vite, TypeScript và Lucide Icons xem tại **[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)**.

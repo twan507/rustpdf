@@ -1075,8 +1075,7 @@ pub fn insert_image_object(
     img_bytes: &[u8],
     norm_rect: NormRect,
 ) -> PdfResult<()> {
-    let dyn_img = image::load_from_memory(img_bytes)?;
-    let rgba = dyn_img.to_rgba8();
+    let rgba = crate::image_decode::decode_image_to_rgba(img_bytes)?;
     let (iw, ih) = rgba.dimensions();
     let mut bgra = rgba.into_raw();
     for px in bgra.chunks_exact_mut(4) {

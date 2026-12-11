@@ -68,6 +68,32 @@ pub struct SearchMatch {
     pub page_index: usize,
     pub snippet: String,
     pub rects: Vec<NormRect>,
+    #[serde(default)]
+    pub from_ocr: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocSearchResult {
+    pub doc_id: String,
+    pub file_name: String,
+    pub matches: Vec<SearchMatch>,
+    pub ocr_pages_scanned: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchSuggestion {
+    pub term: String,
+    pub count: usize,
+    pub similarity: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmartSearchResponse {
+    pub query: String,
+    pub docs: Vec<DocSearchResult>,
+    pub total_matches: usize,
+    pub total_ocr_pages: usize,
+    pub suggestions: Vec<SearchSuggestion>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -128,6 +154,8 @@ pub enum OrganizeStep {
         path: String,
         width_pt: f32,
         height_pt: f32,
+        #[serde(default)]
+        rotate_delta: i32,
     },
 }
 

@@ -1548,8 +1548,7 @@ fn draw_visual_signature_stamp(
     // 2. Optional signature image in left 34% of box
     let mut text_x_offset_frac = 0.04f32;
     if let Some(png) = stamp_png_bytes {
-        if let Ok(dyn_img) = image::load_from_memory(png) {
-            let rgba = dyn_img.to_rgba8();
+        if let Ok(rgba) = crate::image_decode::decode_image_to_rgba(png) {
             let (iw, ih) = rgba.dimensions();
             if iw > 0 && ih > 0 {
                 let mut bgra = vec![0u8; (iw * ih * 4) as usize];

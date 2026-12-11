@@ -857,7 +857,6 @@ fn test_export_images_and_text_files() {
     assert!(txt.contains("ExportCheck123"));
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 #[test]
 fn test_metadata_and_password_encrypt_decrypt_roundtrip() {
     let mgr = DocumentManager::new();
@@ -915,7 +914,6 @@ fn test_metadata_and_password_encrypt_decrypt_roundtrip() {
     assert!(!mgr.get_doc_metadata(&reopened_free.doc_id).unwrap().is_encrypted);
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 #[test]
 fn test_annotations_all_6_types_delete_and_flatten() {
     let mgr = DocumentManager::new();
@@ -1073,7 +1071,6 @@ fn test_compress_pdf_reduces_high_res_image_pdf_size() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 #[test]
 fn test_list_printers_enumerates_without_panic() {
     let mgr = DocumentManager::new();
@@ -1203,7 +1200,6 @@ fn test_ocr_invisible_and_occluded_text_excluded_from_editable_objects() {
     assert!(extracted.contains("Invisible 3Tr OCR"));
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 #[test]
 fn test_render_page_tile_subregion_pixels() {
     let mgr = DocumentManager::new();
@@ -1534,7 +1530,6 @@ fn test_apply_redactions_removes_text_and_scrubs_image() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 #[test]
 fn test_save_doc_variant_flatten_compress_and_encrypt() {
     let mgr = DocumentManager::new();
@@ -1586,7 +1581,6 @@ fn test_save_doc_variant_flatten_compress_and_encrypt() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 #[test]
 fn test_ocr_languages_and_searchable_layer_on_rasterized_pdf() {
     let mgr = DocumentManager::new();
@@ -1674,7 +1668,6 @@ fn test_ocr_languages_and_searchable_layer_on_rasterized_pdf() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 #[test]
 fn test_paragraph_clustering_reflow_wrap_and_push_below() {
     let mgr = DocumentManager::new();
@@ -2316,4 +2309,603 @@ fn test_inplace_text_color_edit_no_font_bloat_and_preserves_signed_revision() {
     let restored_bytes = std::fs::read(&tmp_out).expect("read restored");
     assert_eq!(restored_bytes, signed_bytes);
     let _ = std::fs::remove_file(&tmp_out);
+}
+
+#[test]
+fn test_render_page_bmp_and_tile_bmp_header_and_pixels() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(200.0, 300.0).expect("blank pdf");
+    mgr.insert_rect_object(
+        &info.doc_id,
+        0,
+        NormRect {
+            x: 0.1,
+            y: 0.1,
+            w: 0.5,
+            h: 0.5,
+        },
+        [200, 40, 20, 255],
+        [0, 0, 0, 255],
+        2.0,
+    )
+    .expect("insert rect");
+
+    let bmp = mgr.render_page_bmp(&info.doc_id, 0, 1.0).expect("render_page_bmp");
+    assert!(bmp.len() > 56);
+    assert_eq!(&bmp[0..2], b"BM");
+    let off_bits = u32::from_le_bytes(bmp[10..14].try_into().unwrap()) as usize;
+    assert_eq!(off_bits, 56, "BMP pixel offset must be 8-byte aligned (56)");
+    let w = i32::from_le_bytes(bmp[18..22].try_into().unwrap());
+    let h = i32::from_le_bytes(bmp[22..26].try_into().unwrap());
+    let bpp = u16::from_le_bytes(bmp[28..30].try_into().unwrap());
+    assert_eq!(w, 200);
+    assert_eq!(h, -300, "BMP must be top-down (negative biHeight)");
+    assert_eq!(bpp, 32);
+    assert_eq!(bmp.len(), 56 + (200 * 300 * 4));
+    // Verify rendered red-ish pixel inside the inserted rectangle (x=40, y=60)
+    let off = 56 + ((60 * 200 + 40) * 4);
+    let (b, g, r) = (bmp[off], bmp[off + 1], bmp[off + 2]);
+    assert!(r > 150 && g < 100 && b < 100, "Expected red pixel, got RGB=({r},{g},{b})");
+
+    let tile = mgr
+        .render_page_tile_bmp(&info.doc_id, 0, 400, 600, 40, 60, 120, 120)
+        .expect("render_page_tile_bmp");
+    assert_eq!(&tile[0..2], b"BM");
+    let tw = i32::from_le_bytes(tile[18..22].try_into().unwrap());
+    let th = i32::from_le_bytes(tile[22..26].try_into().unwrap());
+    assert_eq!(tw, 120);
+    assert_eq!(th, -120);
+    assert_eq!(tile.len(), 56 + (120 * 120 * 4));
+}
+
+#[test]
+fn test_thumb_cache_hits_invalidation_and_close_purge() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(200.0, 300.0).expect("blank pdf");
+    let t1 = mgr.render_thumbnail_png(&info.doc_id, 0, 240).expect("thumb 1");
+    assert!(t1.starts_with(b"\x89PNG"));
+    let (cnt1, bytes1) = mgr.thumb_cache_stats();
+    assert_eq!(cnt1, 1);
+    assert_eq!(bytes1, t1.len());
+
+    // Second call hits cache identically without growing entry count
+    let t2 = mgr.render_thumbnail_png(&info.doc_id, 0, 240).expect("thumb 2");
+    assert_eq!(t1, t2);
+    assert_eq!(mgr.thumb_cache_stats().0, 1);
+
+    // Mutation bumps revision and invalidates cached thumbnails for this doc
+    mgr.rotate_pages(&info.doc_id, &[0], 1).expect("rotate");
+    assert_eq!(mgr.thumb_cache_stats().0, 0);
+
+    let _t3 = mgr.render_thumbnail_png(&info.doc_id, 0, 240).expect("thumb 3");
+    assert_eq!(mgr.thumb_cache_stats().0, 1);
+
+    // Closing document purges all cached thumbnails
+    mgr.close_doc(&info.doc_id);
+    assert_eq!(mgr.thumb_cache_stats(), (0, 0));
+}
+
+#[test]
+fn test_chunked_search_across_page_chunks() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(400.0, 600.0).expect("blank pdf");
+    let mut steps = vec![OrganizeStep::ExistingPage {
+        page_index: 0,
+        rotate_delta: 0,
+    }];
+    for _ in 1..30 {
+        steps.push(OrganizeStep::BlankPage {
+            width_pt: 400.0,
+            height_pt: 600.0,
+        });
+    }
+    let expanded = mgr.organize_pages(&info.doc_id, &steps).expect("30 pages");
+    assert_eq!(expanded.page_count, 30);
+
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "RustPDFChunkAlpha",
+        0.1,
+        0.2,
+        "Arial",
+        false,
+        false,
+        14.0,
+        [0, 0, 0, 255],
+    )
+    .expect("text p0");
+    mgr.add_text_object(
+        &info.doc_id,
+        28,
+        "RustPDFChunkAlpha",
+        0.1,
+        0.2,
+        "Arial",
+        false,
+        false,
+        14.0,
+        [0, 0, 0, 255],
+    )
+    .expect("text p28");
+
+    let matches = mgr
+        .search_doc(&info.doc_id, "RustPDFChunkAlpha")
+        .expect("chunked search");
+    assert_eq!(matches.len(), 2, "Must find matches across the 24-page chunk boundary");
+    assert_eq!(matches[0].page_index, 0);
+    assert_eq!(matches[1].page_index, 28);
+}
+
+#[test]
+fn test_vietnamese_english_smart_search_diacritics_and_fuzzy_suggestions() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank A4");
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "Đề nghị thanh toán tạm ứng hợp đồng xây dựng",
+        0.08,
+        0.15,
+        "Arial",
+        false,
+        false,
+        14.0,
+        [0, 0, 0, 255],
+    )
+    .expect("vi text");
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "Invoice construction engineering summary report",
+        0.08,
+        0.30,
+        "Arial",
+        false,
+        false,
+        14.0,
+        [0, 0, 0, 255],
+    )
+    .expect("en text");
+
+    // 1. Diacritic-insensitive + case-insensitive Vietnamese search
+    let r1 = mgr
+        .search_documents_smart(&[info.doc_id.clone()], "de nghi thanh toan", false)
+        .expect("vi search");
+    assert_eq!(r1.total_matches, 1, "Must match accented Vietnamese with unaccented query");
+    assert!(!r1.docs[0].matches[0].rects.is_empty());
+
+    let r2 = mgr
+        .search_documents_smart(&[info.doc_id.clone()], "HOP DONG XAY DUNG", false)
+        .expect("vi upper search");
+    assert_eq!(r2.total_matches, 1, "Must match uppercase unaccented Vietnamese");
+
+    // 2. Transposition typo in Vietnamese -> 0 direct matches, fuzzy suggestion offered instead!
+    let r_typo_vi = mgr
+        .search_documents_smart(&[info.doc_id.clone()], "thanh taon", false)
+        .expect("vi typo search");
+    assert_eq!(
+        r_typo_vi.total_matches, 0,
+        "Fuzzy typo must NOT pollute direct search matches"
+    );
+    assert!(
+        r_typo_vi
+            .suggestions
+            .iter()
+            .any(|s| s.term.to_lowercase().contains("thanh")),
+        "Expected 'thanh toán' suggestion, got {:?}",
+        r_typo_vi.suggestions
+    );
+
+    // 3. Transposition typo in English -> 0 direct matches, 'construction' suggested!
+    let r_typo_en = mgr
+        .search_documents_smart(&[info.doc_id.clone()], "constrcution", false)
+        .expect("en typo search");
+    assert_eq!(r_typo_en.total_matches, 0);
+    assert!(
+        r_typo_en
+            .suggestions
+            .iter()
+            .any(|s| s.term.eq_ignore_ascii_case("construction")),
+        "Expected 'construction' suggestion, got {:?}",
+        r_typo_en.suggestions
+    );
+}
+
+#[test]
+fn test_smart_search_auto_ocr_on_scanned_image_page() {
+    let mgr = DocumentManager::new();
+    // Create a clean high-contrast PDF, render it to PNG, and embed as an image-only PDF
+    let src = mgr.create_blank_pdf(595.28, 841.89).expect("src");
+    mgr.add_text_object(
+        &src.doc_id,
+        0,
+        "INVOICE 2026 RUSTPDF",
+        0.12,
+        0.25,
+        "Arial",
+        true,
+        false,
+        36.0,
+        [0, 0, 0, 255],
+    )
+    .expect("add big text");
+    let png = mgr.render_page_png(&src.doc_id, 0, 2.0).expect("render png");
+    let tmp_img = std::env::temp_dir().join(format!(
+        "rustpdf-ocr-search-{}.png",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_img, &png).expect("write png");
+
+    let scan = mgr.create_blank_pdf(595.28, 841.89).expect("scan blank");
+    mgr.insert_image_object(
+        &scan.doc_id,
+        0,
+        &tmp_img.to_string_lossy(),
+        NormRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        },
+    )
+    .expect("insert scan image");
+    let _ = std::fs::remove_file(&tmp_img);
+
+    let first = mgr
+        .search_documents_smart(&[scan.doc_id.clone()], "INVOICE", true)
+        .expect("ocr search 1");
+    let langs = mgr.list_ocr_languages().unwrap_or_default();
+    if !langs.is_empty() {
+        assert_eq!(
+            first.total_ocr_pages, 1,
+            "First search on scanned page must run OCR once"
+        );
+        // Second search must hit RAM OCR cache (0 new OCR pages scanned)
+        let second = mgr
+            .search_documents_smart(&[scan.doc_id.clone()], "RUSTPDF", true)
+            .expect("ocr search 2");
+        assert_eq!(
+            second.total_ocr_pages, 0,
+            "Second search must reuse cached OCR words from RAM"
+        );
+    }
+}
+
+#[test]
+fn test_smart_search_multi_doc_scope_aggregation() {
+    let mgr = DocumentManager::new();
+    let d1 = mgr.create_blank_pdf(595.28, 841.89).expect("d1");
+    let d2 = mgr.create_blank_pdf(595.28, 841.89).expect("d2");
+    mgr.add_text_object(
+        &d1.doc_id,
+        0,
+        "Dự toán xây lắp công trình",
+        0.1,
+        0.2,
+        "Arial",
+        false,
+        false,
+        14.0,
+        [0, 0, 0, 255],
+    )
+    .expect("d1 text");
+    mgr.add_text_object(
+        &d2.doc_id,
+        0,
+        "Tổng hợp dự toán thiết bị",
+        0.1,
+        0.2,
+        "Arial",
+        false,
+        false,
+        14.0,
+        [0, 0, 0, 255],
+    )
+    .expect("d2 text");
+
+    let res = mgr
+        .search_documents_smart(&[d1.doc_id.clone(), d2.doc_id.clone()], "du toan", false)
+        .expect("multi doc search");
+    assert_eq!(res.docs.len(), 2);
+    assert_eq!(res.docs[0].matches.len(), 1);
+    assert_eq!(res.docs[1].matches.len(), 1);
+    assert_eq!(res.total_matches, 2);
+}
+
+#[test]
+fn test_bundled_tesseract_vietnamese_ocr_offline() {
+    let mgr = DocumentManager::new();
+    let langs = mgr.list_ocr_languages().expect("list_ocr_languages");
+    assert!(
+        langs.iter().any(|l| l.tag == "vie+eng" && l.is_vietnamese),
+        "Bundled Tesseract vie+eng must be available offline, got {:?}",
+        langs
+    );
+
+    // Rasterize crisp Vietnamese + English text to PNG and embed as image-only PDF
+    let src = mgr.create_blank_pdf(560.0, 220.0).expect("src");
+    mgr.add_text_object(
+        &src.doc_id,
+        0,
+        "RUSTPDF 2026",
+        0.12,
+        0.30,
+        "Arial",
+        true,
+        false,
+        48.0,
+        [0, 0, 0, 255],
+    )
+    .expect("text");
+    let png = mgr.render_page_png(&src.doc_id, 0, 2.0).expect("render");
+    let tmp = std::env::temp_dir().join(format!("rustpdf-tess-test-{}.png", std::process::id()));
+    std::fs::write(&tmp, &png).expect("write png");
+
+    let scan = mgr.create_blank_pdf(560.0, 220.0).expect("scan");
+    mgr.insert_image_object(
+        &scan.doc_id,
+        0,
+        &tmp.to_string_lossy(),
+        NormRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        },
+    )
+    .expect("insert image");
+    let _ = std::fs::remove_file(&tmp);
+
+    let out = mgr
+        .ocr_pages(
+            &scan.doc_id,
+            &crate::types::OcrPagesReq {
+                pages: vec![0],
+                lang_tag: Some("vie+eng".to_string()),
+                embed_searchable_layer: true,
+            },
+        )
+        .expect("bundled tesseract ocr");
+    assert_eq!(out.used_lang, "vie+eng");
+    assert!(
+        out.recognized_text.to_ascii_uppercase().contains("RUSTPDF")
+            || out.recognized_text.contains("2026"),
+        "Bundled Tesseract must recognize text, got {:?}",
+        out.recognized_text
+    );
+}
+
+#[test]
+fn test_extract_nup_and_booklet_open_as_new_unsaved_docs() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+    let mut steps = Vec::new();
+    for i in 0..4 {
+        if i == 0 {
+            steps.push(OrganizeStep::ExistingPage {
+                page_index: 0,
+                rotate_delta: 0,
+            });
+        } else {
+            steps.push(OrganizeStep::BlankPage {
+                width_pt: 595.28,
+                height_pt: 841.89,
+            });
+        }
+    }
+    let four = mgr.organize_pages(&info.doc_id, &steps).expect("4 pages");
+    assert_eq!(four.page_count, 4);
+
+    let extracted = mgr
+        .extract_pages_to_doc(&info.doc_id, &[0, 2])
+        .expect("extract to doc");
+    assert_eq!(extracted.page_count, 2);
+    assert!(extracted.dirty);
+    assert!(extracted.file_path.is_none());
+
+    let nup = mgr
+        .build_nup_to_doc(&info.doc_id, 2, 1, 841.89, 595.28, 18.0, 8.0, true)
+        .expect("nup to doc");
+    assert_eq!(nup.page_count, 2);
+    assert!(nup.dirty);
+    assert!(nup.file_path.is_none());
+
+    let bk = mgr
+        .build_booklet_to_doc(&info.doc_id, 841.89, 595.28, 12.0, true, false)
+        .expect("booklet to doc");
+    assert_eq!(bk.page_count, 2);
+    assert!(bk.dirty);
+    assert!(bk.file_path.is_none());
+}
+
+#[test]
+fn test_reflow_merges_fragmented_vietnamese_syllables_without_spurious_spaces() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+    // Place touching shards on the exact same baseline as Word-exported PDFs do
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "Ph",
+        0.100,
+        0.20,
+        "Arial",
+        false,
+        false,
+        14.0,
+        [0, 0, 0, 255],
+    )
+    .expect("p1");
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "ạm",
+        0.128,
+        0.20,
+        "Arial",
+        false,
+        false,
+        14.0,
+        [0, 0, 0, 255],
+    )
+    .expect("p2");
+
+    let paras = mgr.list_page_paragraphs(&info.doc_id, 0).expect("paras");
+    assert_eq!(paras.len(), 1, "Touching fragments must merge into 1 line");
+    assert_eq!(
+        paras[0].text, "Phạm",
+        "Must NOT insert space between touching Vietnamese fragments, got {:?}",
+        paras[0].text
+    );
+    assert_eq!(paras[0].obj_indices.len(), 2);
+}
+
+#[test]
+fn test_universal_image_decode_formats_and_thumb() {
+    let mut src = image::RgbaImage::new(24, 16);
+    for (x, y, px) in src.enumerate_pixels_mut() {
+        *px = image::Rgba([(x * 10) as u8, (y * 14) as u8, 180, 255]);
+    }
+    let dyn_img = image::DynamicImage::ImageRgba8(src);
+
+    // 1. Verify PNG, JPEG, WebP, BMP, GIF, TIFF, QOI all decode cleanly via universal decoder
+    let formats = [
+        ("png", image::ImageFormat::Png),
+        ("jpeg", image::ImageFormat::Jpeg),
+        ("webp", image::ImageFormat::WebP),
+        ("bmp", image::ImageFormat::Bmp),
+        ("gif", image::ImageFormat::Gif),
+        ("tiff", image::ImageFormat::Tiff),
+        ("qoi", image::ImageFormat::Qoi),
+    ];
+    let mut webp_bytes = Vec::new();
+    for (name, fmt) in formats {
+        let mut buf = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut buf);
+        if fmt == image::ImageFormat::Jpeg {
+            image::DynamicImage::ImageRgb8(dyn_img.to_rgb8())
+                .write_to(&mut cursor, fmt)
+                .unwrap_or_else(|e| panic!("encode {name}: {e}"));
+        } else {
+            dyn_img
+                .write_to(&mut cursor, fmt)
+                .unwrap_or_else(|e| panic!("encode {name}: {e}"));
+        }
+        let decoded = crate::image_decode::decode_image_to_rgba(&buf)
+            .unwrap_or_else(|e| panic!("decode {name}: {e}"));
+        assert_eq!(decoded.dimensions(), (24, 16), "format {name} dimensions");
+        if name == "webp" {
+            webp_bytes = buf;
+        }
+    }
+
+    // 2. Verify non-PNG/JPEG (WebP) embeds into PDF via append_image_page & thumbnails via read_image_thumb_png
+    let dir = std::env::temp_dir().join(format!("rustpdf_imgfmt_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let webp_path = dir.join("sample.webp");
+    std::fs::write(&webp_path, &webp_bytes).unwrap();
+
+    let mgr = DocumentManager::new();
+    let thumb_png = mgr
+        .read_image_thumb_png(&webp_path.to_string_lossy(), 120)
+        .expect("read_image_thumb_png webp");
+    assert!(thumb_png.starts_with(&[0x89, b'P', b'N', b'G']));
+
+    let doc_info = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+    let updated = mgr
+        .organize_pages(
+            &doc_info.doc_id,
+            &[
+                crate::types::OrganizeStep::ExistingPage {
+                    page_index: 0,
+                    rotate_delta: 0,
+                },
+                crate::types::OrganizeStep::ExternalImagePage {
+                    path: webp_path.to_string_lossy().to_string(),
+                    width_pt: 595.28,
+                    height_pt: 841.89,
+                    rotate_delta: 0,
+                },
+            ],
+        )
+        .expect("append webp image page");
+    assert_eq!(updated.page_count, 2);
+
+    // 3. Garbage bytes must fail cleanly with informative error (no panic)
+    let err = crate::image_decode::decode_image_to_rgba(b"not-an-image-at-all").unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("AVIF") && msg.contains("WebP"),
+        "Expected informative image format error, got: {msg}"
+    );
+    assert!(!av1oxide::avif::probe(b"not-an-image-at-all"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_page_number_formats_and_six_positions() {
+    use crate::document_ops::format_page_number;
+
+    assert_eq!(format_page_number("{n}", 4, 12), "4");
+    assert_eq!(format_page_number("{n}/{total}", 4, 12), "4/12");
+    assert_eq!(format_page_number("{n:02} / {total:02}", 4, 12), "04 / 12");
+    assert_eq!(format_page_number("{n:03}-{total:03}", 4, 12), "004-012");
+    assert_eq!(format_page_number("{roman}", 4, 12), "iv");
+    assert_eq!(format_page_number("{ROMAN}", 14, 20), "XIV");
+    assert_eq!(format_page_number("{alpha}", 1, 10), "a");
+    assert_eq!(format_page_number("{ALPHA}", 27, 30), "AA");
+    assert_eq!(
+        format_page_number("Trang {n} của {total}", 2, 50),
+        "Trang 2 của 50"
+    );
+
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+    let mut steps = vec![crate::types::OrganizeStep::ExistingPage {
+        page_index: 0,
+        rotate_delta: 0,
+    }];
+    for _ in 0..5 {
+        steps.push(crate::types::OrganizeStep::BlankPage {
+            width_pt: 595.28,
+            height_pt: 841.89,
+        });
+    }
+    let six = mgr.organize_pages(&info.doc_id, &steps).expect("6 pages");
+    assert_eq!(six.page_count, 6);
+
+    let cases = [
+        (0usize, "top-left", "{ROMAN}", "I"),
+        (1, "top-center", "{n:02} / {total:02}", "02 / 06"),
+        (2, "top-right", "- {n} -", "- 3 -"),
+        (3, "bottom-left", "[{ALPHA}]", "[D]"),
+        (4, "bottom-center", "Page {n} of {total}", "Page 5 of 6"),
+        (5, "bottom-right", "{roman}", "vi"),
+    ];
+    for (p_idx, pos, fmt, expected) in cases {
+        mgr.apply_page_numbers(
+            &info.doc_id,
+            &crate::types::PageNumberConfig {
+                pages: vec![p_idx],
+                position: pos.to_string(),
+                start_number: (p_idx + 1) as i32,
+                format: fmt.to_string(),
+                font_family: "Arial".to_string(),
+                font_size: 11.0,
+                color_rgba: [30, 30, 30, 255],
+                margin_pt: 20.0,
+            },
+        )
+        .unwrap_or_else(|e| panic!("apply_page_numbers {pos}: {e}"));
+        let txt = mgr
+            .extract_page_text(&info.doc_id, p_idx)
+            .expect("extract")
+            .replace('\u{00ad}', "-");
+        assert!(
+            txt.contains(expected),
+            "Page {p_idx} ({pos}) expected '{expected}' in '{txt}'"
+        );
+    }
 }

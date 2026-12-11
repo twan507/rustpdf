@@ -8,9 +8,9 @@
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?logo=windows&logoColor=white" alt="Platform: Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Core-Rust%20%2B%20PDFium-EA580C?logo=rust&logoColor=white" alt="Core: Rust + PDFium" />
     <img src="https://img.shields.io/badge/Framework-Tauri%20v2-24C8DB?logo=tauri&logoColor=white" alt="Framework: Tauri v2" />
-    <a href="https://github.com/twan507/rustpdf/releases/latest"><img src="https://img.shields.io/badge/Download-v0.1.0%20Setup-16A34A?logo=github&logoColor=white" alt="Download v0.1.0" /></a>
-    <img src="https://img.shields.io/badge/Installer-~6.2%20MB-16A34A" alt="Installer: ~6.2 MB" />
-    <img src="https://img.shields.io/badge/Tests-34%20Rust%20%C2%B7%2026%20E2E-10B981" alt="Tests: 34 Rust · 26 E2E" />
+    <a href="https://github.com/twan507/rustpdf/releases/latest"><img src="https://img.shields.io/badge/Download-v0.2.0%20Setup-16A34A?logo=github&logoColor=white" alt="Download v0.2.0" /></a>
+    <img src="https://img.shields.io/badge/Installer-~14.4%20MB-16A34A" alt="Installer: ~14.4 MB" />
+    <img src="https://img.shields.io/badge/Tests-49%20Rust%20%C2%B7%2028%20E2E-10B981" alt="Tests: 49 Rust · 28 E2E" />
   </p>
 
   <p>
@@ -63,10 +63,10 @@ Most desktop PDF tools either bundle hundreds of megabytes of Electron and JavaS
 
 | Pillar | What RustPDF Delivers |
 | :--- | :--- |
-| **~6.2 MB Standalone Installer** | Ships as a single lightweight NSIS installer (`RustPDF_0.1.0_x64-setup.exe`) bundling native Rust binaries, `pdfium.dll`, and the Explorer shell extension—no Electron, `PDF.js`, Python, or .NET runtime bloat. |
-| **100% Pure Rust + PDFium FFI** | Direct `libloading` FFI to Google PDFium with thread-safe `PDFIUM_LOCK` serialization, LRU `OwnedDoc` caching, async `spawn_blocking`, and zero-Base64 binary PNG/JPEG IPC. |
+| **~14.4 MB Standalone Installer** | Ships as a single lightweight NSIS installer (`RustPDF_0.2.0_x64-setup.exe`) bundling native Rust binaries, `pdfium.dll`, bundled Tesseract 5.5 Vietnamese/English OCR, and the Explorer shell extension—no Electron, `PDF.js`, Python, or .NET runtime bloat. |
+| **100% Pure Rust + PDFium FFI** | Direct `libloading` FFI to Google PDFium with thread-safe `PDFIUM_LOCK` serialization, LRU `OwnedDoc` caching, async `spawn_blocking`, universal pure-Rust image decoding (including **AVIF** via `av1oxide`), and zero-Base64 binary PNG/JPEG IPC. |
 | **True PDF Content Engine** | Edits real `FPDF_PAGEOBJ_TEXT` objects with full Unicode CID TrueType fonts (never whiteout patches), burns true object/pixel redactions, and signs ISO 32000 PKCS#7 detached envelopes. |
-| **Offline WinRT OCR** | Uses Windows' native `Windows.Media.Ocr` engine completely offline to extract Vietnamese/multilingual text and embed invisible searchable PDF layers. |
+| **Bundled Offline Vietnamese & English OCR** | Ships with **Tesseract 5.5** (`vie.traineddata` + `eng.traineddata`) dynamically loaded via C API (with automatic Windows `Windows.Media.Ocr` fallback) — zero extra OS language packs required, 100% offline. |
 | **Native Win32 GDI Vector Printing** | Prints directly to Windows printer HDCs with hardware `DEVMODEW` duplexing (`DMDUP_VERTICAL` / `DMDUP_HORIZONTAL`), N-Up, and zero temporary rasterization. |
 | **Native Explorer Integration** | Includes a pure-Rust COM DLL (`rustpdf_shell_preview.dll`) implementing `IThumbnailProvider` and `IPreviewHandler`, installed system-wide in `C:\Program Files\RustPDF` by the NSIS installer with per-user HKCU fallback inside the app. |
 
@@ -75,33 +75,35 @@ Most desktop PDF tools either bundle hundreds of megabytes of Electron and JavaS
 ## Features
 
 ### 1. Viewing, Navigation & Multi-Tab Safety
-- **Desktop Ribbon & Multi-Pane Backstage UI:** Clean 4-row desktop chrome featuring a Quick Access Toolbar, 6 focused Ribbon tabs (*Home*, *Edit*, *Comment*, *Pages*, *Layout*, *Protect & Sign*), persistent **Hand / Select** navigation controls on every tab, a multi-pane **File** Backstage, and a Start screen with Quick Tools and Recent Files.
+- **Unified Frameless Windows 11 Titlebar & Desktop Ribbon:** Seamless borderless Windows 11 chrome merging the 3D RustPDF logo, Quick Access Toolbar, centered document title & inline search bar, theme/language switchers, and native Win11 caption controls; 6 focused Ribbon tabs (*Home*, *Edit*, *Comment*, *Pages*, *Layout*, *Protect & Sign*) with collapsible Ribbon toggle, persistent **Hand / Select** controls on every tab, a multi-pane **File** Backstage, and a Start screen with Quick Tools and clean ellipsis-truncated Recent Files.
 - **Continuous & Single-Page Modes:** Switch effortlessly between Continuous scrolling (with smooth cross-page thumbnail tracking) and centered Single-Page viewing with mouse-wheel page stepping.
 - **Ultra-Sharp >200% Viewport Tile Rendering:** Caps base full-page bitmaps at 12 MP for instant LRU hits while dynamically rendering crisp high-DPI viewport tiles (up to 6 MP/tile) at deep zoom levels with off-DOM `Image().decode()` pre-decoding for zero flicker.
 - **60fps Resizable Workspace:** Smooth CSS-variable resizing for both the Navigation Pane (Thumbnails & Bookmarks) and Properties Inspector without triggering React re-renders.
-- **Reflow Reader, Search & Bookmarks:** Dedicated **Reflow Reader** view for comfortable reading, hierarchical document bookmarks, and instant full-text search with result jumping.
-- **Bilingual & Theme-Synced:** 100% **English / Vietnamese** instant switching (`src/i18n/vi.ts`) and Light / Dark modes (defaulting to **Light + English**, persisted in `%APPDATA%\RustPDF\preferences.json` and `localStorage`) synchronized directly with the native Windows 11 DWM titlebar from the very first frame.
-- **Multi-Tab Guardrails:** Long-filename ellipsis truncation with full-path tooltips, right-click tab context menu (*Close*, *Close Others*, *Close to Right*, *Close All*), duplicate-open detection (auto-focus or reload prompt when dirty), unsaved-changes confirmation, and multi-tab window close prompts.
+- **Smart Bilingual Search, Auto-OCR & Bookmarks:** Vietnamese diacritic-insensitive + English full-text search with hybrid **Damerau-Levenshtein + Jaro-Winkler** *"Did you mean"* suggestion chips, automatic offline OCR scanning on image-only pages, **Current File ↔ All Open Tabs** toggle with collapsible per-tab result groups, dedicated **Reflow Reader** view, and hierarchical document bookmarks.
+- **Bilingual & Theme-Synced:** 100% **English / Vietnamese** instant switching (`src/i18n/vi.ts`) and Light / Dark modes (defaulting to **Light + English**, persisted in `%APPDATA%\RustPDF\preferences.json` and `localStorage`) synchronized directly with Windows 11 DWM rounded corners and borders from the very first frame.
+- **Cross-Window Tabs & Multi-Tab Guardrails:** Drag tabs to reorder, tear off into a new window, drag a tab onto another RustPDF window to merge, or **dock an entire window onto another window's tab bar** to merge all tabs losslessly via Named Pipe IPC; plus single-instance Explorer file-open appending, ellipsis tab truncation, right-click tab context menu, duplicate-open detection, and unsaved-changes prompts.
 
 ### 2. True Content Editing
-- **Strict Mode Separation:** **Edit Text** exclusively targets native text blocks (no accidental vector drags), while **Edit Objects** exclusively manipulates shapes, images, and graphic paths.
+- **Edit All, Edit Objects & Edit Text with Smart Hover Cursors:** Work seamlessly in **Edit All** (edit both text and graphics together), **Edit Objects** (images & vector shapes only), **Edit Text** (coherent Vietnamese syllable-merged lines & paragraphs), or **Edit Paragraphs** — with **context-sensitive hover cursors** across every mode (`default` on blank page, `text` I-beam over text, `pointer` over shapes, `grab` over images, `move`/`grabbing` when selected/dragging, and diagonal resize cursors on corner handles).
 - **True Unicode Vietnamese CID Text Editing & Zero-Bloat Color Updates:** Permanently replaces existing text objects using Windows TrueType fonts loaded as CID fonts (`cid=1`)—supporting full Vietnamese diacritics, multi-line `\n` edits, clean deletion with **zero whiteout rectangles**, and an in-place fast path when changing text color only (0 KB extra font bloat).
-- **Paragraph Reflow Engine:** Groups related lines into editable paragraphs, automatically word-wrapping edits to column width and optionally shifting content below (`push_below`) when paragraphs expand.
+- **Paragraph Reflow Engine:** Groups related lines (merging touching Vietnamese syllable shards without spurious spaces) into editable paragraphs, automatically word-wrapping edits to column width and optionally shifting content below (`push_below`) when paragraphs expand.
 - **Scanned-Page OCR Guard:** Automatically filters invisible (`3 Tr`), clipped, or image-occluded OCR text out of Edit Text mode (with a clear banner) while keeping text selection, copy, and search intact.
 - **No-Color Transparent Fill & Stroke:** Toggle **No Color** independently for Fill and Stroke—including borderless transparent text frames preserved across save and reload.
 - **2D-Aligned Shape Text:** Write multi-line Unicode text directly inside shapes with **9-point 2D alignment** (`Left / Center / Right` × `Top / Middle / Bottom`), persisted inside standard PDF Marked Content (`/RustPDFShape` & `/RustPDFShapeText`). Automatically re-wraps on drag/resize, follows z-order changes, cleans up on shape deletion, and opens via **double-click** on the canvas or live in the Properties Inspector.
-- **Objects & Undo History:** Insert images and shapes, drag/resize with 4 corner handles, reorder z-index (*Bring Front / Send Back*), and step through a **20-step / 150 MB** Undo/Redo history.
+- **Universal Image Formats & Undo History:** Insert and embed virtually any image format — **PNG, JPEG/JFIF, WebP, AVIF** (pure-Rust `av1oxide`), **BMP, GIF, TIFF, ICO, TGA, PNM, QOI**, plus **HEIC/HEIF** via Windows WIC fallback — drag/resize with 4 corner handles, reorder z-index (*Bring Front / Send Back*), and step through a **20-step / 150 MB** Undo/Redo history.
 
 ### 3. Markup, Stamps & CAD Drawing Measurement
-- **Native PDF Annotations (`FPDFAnnot_*`):** Highlight, Underline, Sticky Note, Callout Arrow, Freehand Ink, dedicated **Electronic Signature Pad**, and **Image Stamp** with automatic white-background removal (configurable threshold).
+- **Native PDF Annotations (`FPDFAnnot_*`):** Highlight, Underline, Sticky Note, Callout Arrow, Freehand Ink, dedicated **Electronic Signature Pad**, and **Image Stamp** (all image formats including AVIF/WebP) with automatic white-background removal (configurable threshold).
 - **Direct Manipulation & Flatten:** Click any annotation on the canvas to select, drag to reposition, resize via 4 corner handles, recolor, edit note text, press `Delete` to remove, or **Flatten** annotations permanently into the page content stream (current page or entire document).
-- **CAD Drawing Measurement:** Measure **Distance**, **Perimeter**, and **Area** directly on engineering drawings with standard architectural scales (`1:1` through `1:1000`), visual **2-point scale calibration**, high-contrast HUD badges, one-click value copy, and **Burn to PDF** permanence.
+- **CAD Drawing Measurement:** Measure **Distance**, **Perimeter**, and **Area** directly on engineering drawings with standard architectural scales (`1:1` through `1:1000`), visual **2-point scale calibration**, high-contrast HUD badges, 4-way Area/Perimeter completion (`Enter`, click first vertex, double-click, or inline `✓ Finish (Enter)` button; `Backspace` undo vertex; `Esc` cancel), one-click value copy, and **Burn to PDF** permanence.
 
 ### 4. Page Organization, Imposition, Compression & Conversion
-- **Organize Studio:** Visual multi-page thumbnail workspace to drag-reorder, rotate (`±90°`), insert blank A4/A3 sheets or external PDFs/images, extract selected pages, and delete pages in batch.
+- **Organize Studio:** Visual multi-page thumbnail workspace featuring a Ribbon-style **icon toolbar with hover tooltips**, standard **single-click / `Ctrl+Click` / `Shift+Click`** selection, smooth **drag-and-drop reordering** with floating ghost shadow & vertical insertion beam, **Before / After popover** for blank A4/A3 insertion (single-selection only), real thumbnails for inserted external PDFs & images (including AVIF/WebP), in-studio **Auto-Rotate**, batch rotate (`±90°`) & delete, and **Extract Selected** opening directly in a new unsaved tab.
 - **Crop, Split Grid & Paper Resize:** Interactive visual `CropBox` cropping (current page or all pages), lossless vector **Split Grid** (`A3 → 2×A4`, vertical split, `2×2`), **Resize Paper** (`A4`, `A3`, `US Letter` with Fit / Fill / Stretch), and **Smart Auto-Rotate** based on text orientation.
-- **Split, Merge & Extract:** Split documents every *N* pages, extract page ranges, and merge multiple PDFs and images either losslessly (vector) or flattened at 200 DPI (preserving visual signatures).
-- **Print Imposition & Finishing:** **N-Up** sheet layout (`2 / 4 / 6 / 9` pages/sheet with optional borders), **Saddle-Stitch Booklet** (configurable gutter, center fold line, RTL binding option), automatic **Page Numbers**, and angled **Diagonal Watermarks**.
+- **Split, Merge & Extract:** Split documents every *N* pages, extract page ranges directly to a new tab, and merge multiple PDFs and images (all formats including AVIF/WebP) either losslessly (vector) or flattened at 200 DPI (preserving visual signatures).
+- **Imposition Live Previews & Rich Page Numbers:**
+  - **N-Up (`2 / 4 / 6 / 9`) & Saddle-Stitch Booklet:** Full-height 2-column live sheet previews (preloading front & back page thumbnails), visual layout preset cards, paper size (`A4 / A3 / Letter`), margin/gap, gutter slider, center fold line, and LTR/RTL binding controls — generating directly into a new unsaved tab.
+  - **Automatic Page Numbers:** **14 popular numbering presets with live examples** (`1`, `1/N`, `Page 1 of N`, `- 1 -`, `— 1 —`, `[1]`, `01 / N`, Roman `i`/`I`, Alphabetical `A`) + custom token builder (`{n}`, `{total}`, `{n:02}`, `{n:03}`, `{roman}`, `{ROMAN}`, `{alpha}`, `{ALPHA}`), **all 6 positions** (`Top/Bottom × Left/Center/Right`) with an interactive 6-zone miniature page preview, font size, margin & color swatches, plus angled **Diagonal Watermarks**.
 - **2-Stage PDF Compression:** Combines PDFium embedded image downsampling with `lopdf` structural stream compression across 3 presets (*High 220 DPI*, *Balanced 150 DPI*, *Strong 100 DPI*).
 - **Export & 4-Variant Save As:** Export pages to crisp **PNG**, lightweight **JPEG**, or **UTF-8 TXT**; save documents via File Backstage as **Standard PDF**, **Flattened PDF**, **Compressed PDF**, or **Password-Encrypted PDF**.
 
@@ -110,7 +112,7 @@ Most desktop PDF tools either bundle hundreds of megabytes of Electron and JavaS
 - **AES-128 Encryption & Metadata:** View and edit PDF metadata (*Title*, *Author*, *Subject*, *Keywords*) and apply or remove **AES-128** open-file password protection.
 - **Universal Digital Signatures, CA Trust & Restore Signed Version:** Renders and prints all `/Subtype /Widget` (`/FT /Sig`) visual signature stamps and AcroForm fields via PDFium `FPDF_FFLDraw`; signs with ISO 32000 `/SubFilter /adbe.pkcs7.detached` (**Windows Certificate Store / USB Tokens**, **`.pfx` / `.p12`**, or **Self-Signed X.509**); verifies **5 signature standards** (`adbe.pkcs7.detached`, `ETSI.CAdES.detached`, `adbe.pkcs7.sha1`, `ETSI.RFC3161` timestamps, and `adbe.x509.rsa_sha1`) with **Windows Trusted Root CA** chain evaluation, interactive top Signature Banner, Signatures sidebar tab, clickable on-page hotspots, automatic `FPDF_INCREMENTAL` saving on signed PDFs, and 1-click **Restore Signed Version** for incremental updates.
 - **True Permanent Redaction:** Draw redaction regions (Blackout or Whiteout) that permanently strip overlapping text/vector objects and scrub raw pixels inside intersecting images.
-- **Offline WinRT OCR:** Extract text from scanned pages using Windows' built-in OCR engine (prioritizing Vietnamese when installed) and optionally inject an invisible searchable PDF text layer.
+- **Bundled Offline Vietnamese & English OCR:** Powered out-of-the-box by bundled **Tesseract 5.5** (`vie.traineddata` + `eng.traineddata`, loaded via C API with zero external installs) plus automatic fallback to Windows `Windows.Media.Ocr` — extract text from scanned pages and optionally embed an invisible searchable PDF text layer (`Searchable PDF`), or run automatically during smart search.
 - **Windows Default PDF App & Explorer Shell Preview:** The `perMachine` NSIS installer (`src-tauri/nsis/hooks.nsh`) installs to `C:\Program Files\RustPDF` and automatically registers `RustPDF.Document`, Windows 10/11 `RegisteredApplications` + `Capabilities`, custom `.pdf` document icons, and the pure-Rust Explorer COM DLL (`rustpdf_shell_preview.dll`) system-wide in `HKLM` (opening Windows Default Apps directly to RustPDF when Windows 10/11 `UserChoice` is locked to another app), backed by 1-click in-app management in **File → Explorer Preview** and the Start screen.
 
 ---
@@ -123,13 +125,15 @@ flowchart LR
     IPC["Tauri v2 Shell\n(Async spawn_blocking + Binary IPC)"]
     CORE["crates/pdf-core\n(Pure-Rust Engine & DocumentManager)"]
     PDFIUM["Google PDFium\n(pdfium.dll via libloading FFI)"]
+    TESS["Tesseract 5.5 + av1oxide\n(Bundled vie/eng OCR · Pure-Rust AVIF)"]
     LOPDF["lopdf\n(Compression · AES-128 · PKCS#7)"]
-    WIN["Windows Native APIs\n(Win32 GDI/Winspool · Crypt32 · WinRT OCR · DWM)"]
+    WIN["Windows Native APIs\n(Win32 GDI/Winspool · Crypt32 · WinRT OCR/WIC · DWM)"]
     SHELL["crates/shell-preview\n(Explorer IThumbnailProvider & IPreviewHandler COM DLL)"]
 
     UI <-->|"Commands & Raw PNG/JPEG"| IPC
     IPC --> CORE
     CORE --> PDFIUM
+    CORE --> TESS
     CORE --> LOPDF
     CORE --> WIN
     SHELL --> PDFIUM
@@ -141,19 +145,19 @@ flowchart LR
 ```text
 rustpdf/
 ├── crates/
-│   ├── pdf-core/            # Pure-Rust PDF engine (FFI, coords, render, text_edit, objects,
-│   │                        # reflow, annotations, organize, document_ops, printing, security,
-│   │                        # compress, signing, redact, ocr)
+│   ├── pdf-core/            # Pure-Rust PDF engine (FFI, coords, render, image_decode, search,
+│   │                        # text_edit, objects, reflow, annotations, organize, document_ops,
+│   │                        # printing, security, compress, signing, redact, ocr)
 │   └── shell-preview/       # Pure-Rust Windows Explorer COM DLL (IThumbnailProvider + IPreviewHandler)
-├── src-tauri/               # Tauri v2 desktop app shell, async command bridge, DWM theme sync, NSIS bundle
+├── src-tauri/               # Tauri v2 desktop shell, async IPC, Named Pipe window_ipc, DWM sync, NSIS
 ├── src/                     # React 18 + TypeScript + Vite frontend
-│   ├── api/pdfApi.ts        # Typed Tauri IPC client & binary Blob fetcher
+│   ├── api/                 # pdfApi.ts (typed IPC) & renderCache.ts (cross-tab LRU Blob cache)
 │   ├── components/          # Ribbon, FileBackstage, PageCanvas, LeftSidebar, RightInspector,
 │   │                        # OrganizeStudio, PrintModal, SignSecurityModal, ToolModals
 │   ├── i18n/vi.ts           # Complete bilingual (VI / EN) string dictionary
 │   └── styles/app.css       # Light/Dark themes & 60fps CSS-variable layout
-├── scripts/                 # fetch-pdfium.ps1, build-release.ps1, register-pdf-assoc.ps1, e2e-full.mjs
-├── resources/               # Bundled PDFium binary (fetched), Shell Preview DLL, and .pdf document icon
+├── scripts/                 # fetch-pdfium.ps1, fetch-ocr.ps1, build-release.ps1, e2e-full.mjs
+├── resources/               # Bundled PDFium & Tesseract 5.5 binaries + tessdata (fetched), Shell DLL, icons
 ├── docs/
 │   ├── ARCHITECTURE.md      # Deep-dive engineering architecture document
 │   └── screenshots/         # Retina UI screenshots
@@ -176,8 +180,9 @@ For a deep dive into `PDFIUM_LOCK` concurrency, `/Rotate` & `CropBox` transforms
 ### Quick Start
 
 ```powershell
-# 1. Fetch Google PDFium Windows x64 runtime (resources/bin/pdfium.dll)
+# 1. Fetch Google PDFium & bundled Tesseract 5.5 Vietnamese/English OCR runtimes
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-pdfium.ps1
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-ocr.ps1
 
 # 2. Install frontend packages
 pnpm install
@@ -188,7 +193,7 @@ pnpm tauri dev
 
 ### Production Release Build (One Command)
 
-Builds `rustpdf_shell_preview.dll`, bundles the frontend, compiles `rustpdf.exe`, and packages the standalone NSIS installer (`target/release/bundle/nsis/RustPDF_0.1.0_x64-setup.exe`):
+Builds `rustpdf_shell_preview.dll`, fetches PDFium + Tesseract OCR if missing, bundles the frontend, compiles `rustpdf.exe`, and packages the standalone NSIS installer (`target/release/bundle/nsis/RustPDF_0.2.0_x64-setup.exe`):
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1
@@ -200,11 +205,11 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1
 # Frontend type-check & production bundle
 pnpm exec tsc --noEmit && pnpm run build
 
-# Rust workspace tests across all 3 crates (34 tests: 30 pdf-core + 3 rustpdf_lib + 1 shell-preview)
+# Rust workspace tests across all 3 crates (49 tests: 41 pdf-core + 7 rustpdf_lib + 1 shell-preview)
 # Note: run from VS 2022 x64 Native Tools prompt or load vcvars64.bat first
 cargo test --workspace -- --nocapture
 
-# Full headless Microsoft Edge CDP end-to-end suite (26 suites, 0 uncaught JS errors)
+# Full headless Microsoft Edge CDP end-to-end suite (28 suites, 0 uncaught JS errors)
 pnpm run test:e2e
 ```
 
@@ -226,7 +231,9 @@ pnpm run test:e2e
 | `Page Up` / `Page Down` | Jump to previous / next page |
 | `Arrow Keys` (`Shift + Arrow`) | Nudge selected object (fine step with `Shift`) |
 | `Delete` | Remove selected object or annotation |
-| `Double-Click` | Edit text block (Edit Text) or shape caption (Edit Objects) inline |
+| `Enter` / `Backspace` | Finish CAD Area/Perimeter polygon / undo last vertex while drawing |
+| `Ctrl + Click` / `Shift + Click` | Multi-select / range-select pages in Organize Studio |
+| `Double-Click` | Edit text block (Edit Text / Edit All) or shape caption (Edit Objects / Edit All) inline |
 | `Ctrl + Enter` | Apply text inside inline text / shape-text editors |
 
 ---
@@ -248,4 +255,4 @@ Contributions, bug reports, and feature ideas are warmly welcome! Please review 
 ## License & Third-Party Notices
 
 - **RustPDF** is licensed under the **[MIT License](LICENSE)** (`Copyright (c) 2026 RustPDF Contributors`).
-- Attributions for Google PDFium, Tauri v2, `lopdf`, `windows-rs`, `libloading`, `image`, React, Vite, TypeScript, and Lucide Icons are documented in **[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)**.
+- Attributions for Google PDFium, Tesseract OCR / Leptonica, `av1oxide`, Tauri v2, `lopdf`, `windows-rs`, `libloading`, `image`, React, Vite, TypeScript, and Lucide Icons are documented in **[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)**.

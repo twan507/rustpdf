@@ -12,6 +12,13 @@ import {
   X,
 } from "lucide-react";
 import { pdfApi } from "../api/pdfApi";
+import {
+  computePageRenderScale,
+  fetchCachedPageUrl,
+  fetchCachedTileUrl,
+  getCachedPageUrl,
+  type RenderPriority,
+} from "../api/renderCache";
 import { strings, type Lang } from "../i18n/vi";
 import type {
   AnnotationInfo,
@@ -476,6 +483,8 @@ interface PageSlotProps {
   calibratedMmPerPt: number | null;
   pageMeasurements: MeasurementItem[];
   measureDraft: MeasureDraftState | null;
+  measureFinishLabel: string;
+  onCommitMeasureDraft?: () => void;
   pagePendingRedactions: { item: { pageIndex: number; rect: NormRect }; globalIdx: number }[];
   redactDraft: RedactDraftState | null;
   paragraphs: ParagraphInfo[];
@@ -486,7 +495,13 @@ interface PageSlotProps {
   highlightLabel: string;
   underlineLabel: string;
   deleteLabel: string;
-  fetchPageUrl: (pageIdx: number, pageRev: number, renderScale: number) => Promise<string>;
+  fetchPageUrl: (
+    pageIdx: number,
+    pageRev: number,
+    renderScale: number,
+    priority?: RenderPriority,
+    isCancelled?: () => boolean
+  ) => Promise<string>;
   fetchTileUrl: (
     pageIdx: number,
     pageRev: number,
@@ -495,7 +510,8 @@ interface PageSlotProps {
     tileX: number,
     tileY: number,
     tileW: number,
-    tileH: number
+    tileH: number,
+    isCancelled?: () => boolean
   ) => Promise<string>;
   tileSeq: number;
   onPageRendered: (pageIdx: number, pageRev: number) => void;
@@ -549,6 +565,8 @@ const PageSlot: React.FC<PageSlotProps> = memo(
     calibratedMmPerPt,
     pageMeasurements,
     measureDraft,
+    measureFinishLabel,
+    onCommitMeasureDraft,
     pagePendingRedactions,
     redactDraft,
     paragraphs,
@@ -584,7 +602,15 @@ const PageSlot: React.FC<PageSlotProps> = memo(
     const localRef = useRef<HTMLDivElement | null>(null);
     const prevZoomSlotRef = useRef<number>(zoom);
     const [inView, setInView] = useState(() => nearActive);
-    const [imgUrl, setImgUrl] = useState<string | null>(null);
+    const [imgUrl, setImgUrl] = useState<string | null>(() => {
+      if (typeof window === "undefined") return null;
+      return getCachedPageUrl(
+        docId,
+        pageRev,
+        pageMeta.index,
+        computePageRenderScale(zoom, window.devicePixelRatio || 1)
+      );
+    });
     const [hiTile, setHiTile] = useState<{
       url: string;
       leftPct: number;
@@ -636,13 +662,21 @@ const PageSlot: React.FC<PageSlotProps> = memo(
 
       let active = true;
       const dpr = window.devicePixelRatio || 1;
-      const baseDensity = zoom <= 1.5 ? Math.max(2.2, dpr * 1.75) : Math.max(1.4, dpr);
-      const renderScale = Math.min(3.8, zoom * (96 / 72) * baseDensity);
+      const renderScale = computePageRenderScale(zoom, dpr);
+      const cachedSync = getCachedPageUrl(docId, pageRev, pageMeta.index, renderScale);
+      if (cachedSync) {
+        setImgUrl(cachedSync);
+        onPageRendered(pageMeta.index, pageRev);
+        prevZoomSlotRef.current = zoom;
+        return () => {
+          active = false;
+        };
+      }
       const zoomOnlyChange = prevZoomSlotRef.current !== zoom && imgUrl !== null;
       prevZoomSlotRef.current = zoom;
 
       const runFetch = () => {
-        fetchPageUrl(pageMeta.index, pageRev, renderScale)
+        fetchPageUrl(pageMeta.index, pageRev, renderScale, 0, () => !active)
           .then(async (url) => {
             if (!active) return;
             const pre = new Image();
@@ -717,7 +751,7 @@ const PageSlot: React.FC<PageSlotProps> = memo(
           tileH = Math.max(1, Math.min(virtualH - y0, Math.floor(tileH * ratio)));
         }
 
-        fetchTileUrl(pageMeta.index, pageRev, virtualW, virtualH, x0, y0, tileW, tileH)
+        fetchTileUrl(pageMeta.index, pageRev, virtualW, virtualH, x0, y0, tileW, tileH, () => !active)
           .then(async (url) => {
             if (!active) return;
             const pre = new Image();
@@ -775,6 +809,7 @@ const PageSlot: React.FC<PageSlotProps> = memo(
         });
       } else {
         setTextEditor(null);
+        setParaEditor(null);
       }
     };
 
@@ -1019,6 +1054,17 @@ const PageSlot: React.FC<PageSlotProps> = memo(
                       strokeDasharray={calibratingScale ? "5 3" : undefined}
                     />
                   )}
+                  {measureTool === "area" && !calibratingScale && measureDraft.points.length >= 3 && (
+                    <circle
+                      cx={measureDraft.points[0][0] * svgW}
+                      cy={measureDraft.points[0][1] * svgH}
+                      r={6.5}
+                      fill="rgba(26, 115, 232, 0.16)"
+                      stroke="#1a73e8"
+                      strokeWidth={1.2}
+                      strokeDasharray="2 2"
+                    />
+                  )}
                   {pts.map(([px, py], idx) => (
                     <circle
                       key={idx}
@@ -1059,6 +1105,7 @@ const PageSlot: React.FC<PageSlotProps> = memo(
                 left: `${lx * 100}%`,
                 top: `${ly * 100}%`,
                 transform: "translate(-50%, -50%)",
+                pointerEvents: measureDraft ? "none" : "auto",
               }}
               onMouseDown={(e) => e.stopPropagation()}
               onClick={(e) => e.stopPropagation()}
@@ -1099,9 +1146,25 @@ const PageSlot: React.FC<PageSlotProps> = memo(
               calibratedMmPerPt,
               measureUnit
             );
-            const tip = pts[pts.length - 1];
-            const lx = Math.max(0.08, Math.min(0.92, tip[0]));
-            const ly = Math.max(0.04, Math.min(0.96, tip[1] - 0.03));
+            const minPts = measureTool === "area" ? 3 : 2;
+            const canFinish =
+              (measureTool === "area" || measureTool === "perimeter") &&
+              measureDraft.points.length >= minPts;
+            let lx: number;
+            let ly: number;
+            if (canFinish) {
+              lx =
+                measureDraft.points.reduce((acc, p) => acc + p[0], 0) /
+                measureDraft.points.length;
+              const minY = Math.min(...measureDraft.points.map((p) => p[1]));
+              ly = Math.max(0.04, minY - 0.035);
+            } else {
+              const tip = pts[pts.length - 1];
+              lx = tip[0];
+              ly = tip[1] - 0.03;
+            }
+            lx = Math.max(0.08, Math.min(0.92, lx));
+            ly = Math.max(0.04, Math.min(0.96, ly));
             return (
               <div
                 className="measure-badge"
@@ -1109,10 +1172,27 @@ const PageSlot: React.FC<PageSlotProps> = memo(
                   left: `${lx * 100}%`,
                   top: `${ly * 100}%`,
                   transform: "translate(-50%, -50%)",
-                  pointerEvents: "none",
+                  pointerEvents: canFinish ? "auto" : "none",
                 }}
               >
                 <span className="measure-label-text">{preview.label}</span>
+                {canFinish && onCommitMeasureDraft && (
+                  <button
+                    type="button"
+                    className="measure-finish-btn"
+                    data-tool="measure-finish-btn"
+                    onMouseDown={(ev) => {
+                      ev.stopPropagation();
+                      ev.preventDefault();
+                    }}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      onCommitMeasureDraft();
+                    }}
+                  >
+                    ✓ {measureFinishLabel}
+                  </button>
+                )}
               </div>
             );
           })()}
@@ -1311,14 +1391,84 @@ const PageSlot: React.FC<PageSlotProps> = memo(
             />
           ))}
 
-        {/* Real PDF Object & Text Overlays (strictly separated) */}
+        {/* Coherent Line & Paragraph Text Overlays in Edit Text & Edit All modes */}
         {isActive &&
-          (mode === "edit_object" || mode === "edit_text") &&
+          (mode === "edit_text" || mode === "edit_all") &&
+          paragraphs.length > 0 &&
+          objects.some((o) => o.obj_type === "text") &&
+          paragraphs.map((para) => (
+            <div
+              key={`edit-para-${para.id}`}
+              className="obj-box type-text mode-edit-text"
+              style={{
+                left: `${para.norm_rect.x * 100}%`,
+                top: `${para.norm_rect.y * 100}%`,
+                width: `${Math.max(0.015, para.norm_rect.w) * 100}%`,
+                height: `${Math.max(0.012, para.norm_rect.h) * 100}%`,
+                zIndex: Math.max(400, 620 - Math.round(para.norm_rect.w * para.norm_rect.h * 200)),
+              }}
+              title={para.text}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectObj(null);
+                if (para.obj_indices.length === 1) {
+                  const singleObj = objects.find((o) => o.index === para.obj_indices[0]);
+                  if (singleObj) {
+                    setTextEditor({
+                      pageIdx: pageMeta.index,
+                      isNew: false,
+                      objIdx: singleObj.index,
+                      nx: singleObj.norm_rect.x,
+                      ny: singleObj.norm_rect.y,
+                      text: singleObj.text ?? para.text,
+                      font: matchFontFamily(singleObj.font_name ?? para.font_name, fonts),
+                      bold:
+                        (singleObj.font_name ?? "").toLowerCase().includes("bold") || para.bold,
+                      italic:
+                        (singleObj.font_name ?? "").toLowerCase().includes("italic") ||
+                        para.italic,
+                      size: Math.round((singleObj.font_size ?? para.font_size ?? 12) * 10) / 10,
+                      color: rgbaToHex(singleObj.fill_rgba ?? para.fill_rgba),
+                    });
+                    return;
+                  }
+                }
+                setParaEditor({
+                  pageIdx: pageMeta.index,
+                  objIndices: para.obj_indices,
+                  columnWidthPt: para.column_width_pt,
+                  origNormRect: para.norm_rect,
+                  text: para.text,
+                  font: matchFontFamily(para.font_name, fonts),
+                  bold: para.bold,
+                  italic: para.italic,
+                  size: Math.round((para.font_size || 12) * 10) / 10,
+                  color: rgbaToHex(para.fill_rgba),
+                  pushBelow: para.line_count > 1,
+                });
+              }}
+            />
+          ))}
+
+        {/* Real PDF Object & Fallback Text Overlays (Edit Text, Edit Objects, Edit All) */}
+        {isActive &&
+          (mode === "edit_object" ||
+            mode === "edit_all" ||
+            (mode === "edit_text" && paragraphs.length === 0)) &&
           objects
-            .filter((o) => (mode === "edit_text" ? o.obj_type === "text" : o.obj_type !== "text"))
+            .filter((o) => {
+              if (mode === "edit_text") return o.obj_type === "text";
+              if (mode === "edit_object") return o.obj_type !== "text";
+              // edit_all: show all non-text objects + fallback text objects when paragraphs unavailable
+              return paragraphs.length > 0 ? o.obj_type !== "text" : true;
+            })
             .map((obj) => {
-              const isSel = selectedObjIndex === obj.index;
-              const isDraggingThis = dragState?.objIdx === obj.index;
+              const isTextObj = obj.obj_type === "text";
+              const canEditObj = mode === "edit_object" || mode === "edit_all";
+              const canEditTxt = mode === "edit_text" || mode === "edit_all";
+              const isSel = !isTextObj && selectedObjIndex === obj.index;
+              const isDraggingThis = !isTextObj && dragState?.objIdx === obj.index;
               const liveRect =
                 isDraggingThis && dragState
                   ? computePreviewRect(
@@ -1330,15 +1480,17 @@ const PageSlot: React.FC<PageSlotProps> = memo(
                   : obj.norm_rect;
 
               const zIdx = isSel
-                ? 600
-                : Math.max(1, 500 - Math.round(obj.norm_rect.w * obj.norm_rect.h * 450));
+                ? 700
+                : isTextObj
+                  ? Math.max(400, 620 - Math.round(obj.norm_rect.w * obj.norm_rect.h * 200))
+                  : Math.max(1, 350 - Math.round(obj.norm_rect.w * obj.norm_rect.h * 300));
 
               return (
                 <div
                   key={obj.index}
                   className={`obj-box type-${obj.obj_type} ${
-                    mode === "edit_text" ? "mode-edit-text" : "mode-edit-object"
-                  } ${isSel ? "selected" : ""}`}
+                    isTextObj ? "mode-edit-text" : "mode-edit-object"
+                  } ${isSel ? "selected" : ""} ${isDraggingThis ? "is-dragging" : ""}`}
                   style={{
                     left: `${liveRect.x * 100}%`,
                     top: `${liveRect.y * 100}%`,
@@ -1347,13 +1499,15 @@ const PageSlot: React.FC<PageSlotProps> = memo(
                     zIndex: zIdx,
                   }}
                   title={
-                    obj.obj_type === "text"
+                    isTextObj
                       ? obj.text ?? "Text"
                       : `${obj.obj_type} #${obj.index}`
                   }
                   onMouseDown={(e) => {
                     e.stopPropagation();
-                    if (mode === "edit_object") {
+                    if (canEditObj && !isTextObj) {
+                      setTextEditor(null);
+                      setParaEditor(null);
                       onSelectObj(obj.index);
                       setDragState({
                         kind: "move_obj",
@@ -1370,7 +1524,8 @@ const PageSlot: React.FC<PageSlotProps> = memo(
                   }}
                   onClick={(e) => {
                     e.stopPropagation();
-                    if (mode === "edit_text" && obj.obj_type === "text") {
+                    if (canEditTxt && isTextObj) {
+                      onSelectObj(null);
                       setTextEditor({
                         pageIdx: pageMeta.index,
                         isNew: false,
@@ -1387,7 +1542,7 @@ const PageSlot: React.FC<PageSlotProps> = memo(
                     }
                   }}
                   onDoubleClick={(e) => {
-                    if (mode === "edit_object" && obj.obj_type === "path") {
+                    if (canEditObj && obj.obj_type === "path") {
                       e.stopPropagation();
                       onSelectObj(obj.index);
                       const existing = obj.shape_text;
@@ -1410,7 +1565,7 @@ const PageSlot: React.FC<PageSlotProps> = memo(
                     }
                   }}
                 >
-                  {isSel && mode === "edit_object" && (
+                  {isSel && canEditObj && !isTextObj && (
                     <>
                       {(["nw", "ne", "sw", "se"] as const).map((corner) => (
                         <div
@@ -1566,11 +1721,12 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
   zoomRef.current = zoom;
   const resizeRafRef = useRef<number | null>(null);
 
-  // In-memory LRU PNG cache (max 28 entries) with deferred URL revocation
-  const imgCacheRef = useRef<Map<string, string>>(new Map());
-  const inflightRef = useRef<Map<string, Promise<string>>>(new Map());
-  const tileCacheRef = useRef<Map<string, string>>(new Map());
-  const tileInflightRef = useRef<Map<string, Promise<string>>>(new Map());
+  const prevPageIndexRef = useRef<number>(pageIndex);
+  const scrollDirRef = useRef<1 | -1>(1);
+  if (pageIndex !== prevPageIndexRef.current) {
+    scrollDirRef.current = pageIndex > prevPageIndexRef.current ? 1 : -1;
+    prevPageIndexRef.current = pageIndex;
+  }
   const tileDebounceRef = useRef<number | null>(null);
   const [tileSeq, setTileSeq] = useState(0);
   const textMapCacheRef = useRef<Map<string, PageTextMap>>(new Map());
@@ -1687,16 +1843,102 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
     [doc.doc_id, globalRenderRev, pageRevisions]
   );
 
-  // Ctrl+C / Cmd+C copies active text selection
+  // Preload current page text map in view / text-markup modes so first drag selects immediately
+  useEffect(() => {
+    if (
+      mode === "view" ||
+      (mode === "annotate" && (annotTool === "highlight" || annotTool === "underline"))
+    ) {
+      void ensureTextMap(pageIndex);
+    }
+  }, [mode, annotTool, pageIndex, ensureTextMap]);
+
+  const commitMeasureDraft = useCallback(() => {
+    if (
+      mode !== "measure" ||
+      calibratingScale ||
+      (measureTool !== "perimeter" && measureTool !== "area") ||
+      !measureDraft
+    ) {
+      return false;
+    }
+    const minPts = measureTool === "area" ? 3 : 2;
+    if (measureDraft.points.length < minPts) return false;
+    const pIdx = measureDraft.pageIdx;
+    const pMeta = doc.pages[pIdx];
+    if (!pMeta) return false;
+    const pts = measureDraft.points;
+    const res = computeMeasureResult(
+      pts,
+      measureTool,
+      pMeta.width_pt,
+      pMeta.height_pt,
+      measureScaleRatio,
+      calibratedMmPerPt,
+      measureUnit
+    );
+    setMeasureDraft(null);
+    onAddMeasurement?.({
+      pageIndex: pIdx,
+      kind: measureTool,
+      points: pts,
+      label: res.label,
+      value: res.value,
+      unit: res.unit,
+    });
+    return true;
+  }, [
+    mode,
+    calibratingScale,
+    measureTool,
+    measureDraft,
+    doc.pages,
+    measureScaleRatio,
+    calibratedMmPerPt,
+    measureUnit,
+    onAddMeasurement,
+  ]);
+
+  // Keyboard shortcuts: Ctrl+C copy, Enter commit CAD polygon, Backspace undo vertex, Escape cancel
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const el = document.activeElement as HTMLElement | null;
+      const activeTag = (el?.tagName ?? "").toLowerCase();
+      const isTextInput =
+        activeTag === "input" ||
+        activeTag === "textarea" ||
+        activeTag === "select" ||
+        !!el?.isContentEditable;
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
-        const activeTag = (document.activeElement?.tagName ?? "").toLowerCase();
-        if (activeTag === "input" || activeTag === "textarea") return;
+        if (isTextInput) return;
         if (textSelection && textSelection.text) {
           e.preventDefault();
           navigator.clipboard?.writeText(textSelection.text).catch(() => {});
           onCopyText?.(textSelection.text);
+        }
+      } else if (e.key === "Enter") {
+        if (isTextInput) return;
+        if (
+          mode === "measure" &&
+          !calibratingScale &&
+          (measureTool === "area" || measureTool === "perimeter") &&
+          measureDraft
+        ) {
+          if (commitMeasureDraft()) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
+        }
+      } else if (e.key === "Backspace") {
+        if (isTextInput) return;
+        if (mode === "measure" && measureDraft && measureDraft.points.length > 0) {
+          e.preventDefault();
+          setMeasureDraft((prev) =>
+            !prev || prev.points.length <= 1
+              ? null
+              : { ...prev, points: prev.points.slice(0, -1) }
+          );
         }
       } else if (e.key === "Escape") {
         if (calibratingScale) {
@@ -1710,9 +1952,18 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
         }
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [textSelection, onCopyText, calibratingScale, measureDraft, onCancelCalibrate]);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [
+    mode,
+    measureTool,
+    textSelection,
+    onCopyText,
+    calibratingScale,
+    measureDraft,
+    onCancelCalibrate,
+    commitMeasureDraft,
+  ]);
 
   const handleCopySelection = useCallback(() => {
     if (!textSelection || !textSelection.text) return;
@@ -1790,6 +2041,10 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
 
       if (mode === "measure") {
         e.stopPropagation();
+        const activeEl = document.activeElement as HTMLElement | null;
+        if (activeEl && activeEl.tagName === "BUTTON") {
+          activeEl.blur();
+        }
         if (calibratingScale) {
           if (!measureDraft || measureDraft.pageIdx !== pIdx || measureDraft.points.length === 0) {
             setMeasureDraft({ pageIdx: pIdx, points: [[nx, ny]], cursor: [nx, ny] });
@@ -1842,7 +2097,17 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
             }
           }
         } else {
-          // perimeter or area polygon: click adds vertex, double-click finishes
+          // perimeter or area polygon: click adds vertex; clicking near vertex #0 closes Area polygon
+          if (
+            measureTool === "area" &&
+            measureDraft &&
+            measureDraft.pageIdx === pIdx &&
+            measureDraft.points.length >= 3 &&
+            Math.hypot(measureDraft.points[0][0] - nx, measureDraft.points[0][1] - ny) < 0.016
+          ) {
+            commitMeasureDraft();
+            return;
+          }
           setMeasureDraft((prev) => {
             if (!prev || prev.pageIdx !== pIdx) {
               return { pageIdx: pIdx, points: [[nx, ny]], cursor: [nx, ny] };
@@ -1870,6 +2135,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
       calibratedMmPerPt,
       measureUnit,
       onAddMeasurement,
+      commitMeasureDraft,
     ]
   );
 
@@ -1931,7 +2197,19 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
       }
 
       if (mode === "view" && selDragRef.current?.active) {
-        selDragRef.current.active = false;
+        const drag = selDragRef.current;
+        drag.active = false;
+        if (drag.pageIdx === pIdx && Math.hypot(nx - drag.startNx, ny - drag.startNy) >= 0.005) {
+          const tm = await ensureTextMap(pIdx);
+          if (tm && tm.rects.length > 0) {
+            const i1 = findNearestCharIndex(tm, drag.startNx, drag.startNy);
+            const i2 = findNearestCharIndex(tm, nx, ny);
+            if (i1 >= 0 && i2 >= 0) {
+              const { rects, text } = buildTextSelection(tm, i1, i2);
+              setTextSelection({ pageIdx: pIdx, startIdx: i1, endIdx: i2, rects, text });
+            }
+          }
+        }
         return;
       }
 
@@ -2017,111 +2295,51 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
         measureDraft &&
         measureDraft.pageIdx === pIdx
       ) {
-        const minPts = measureTool === "area" ? 3 : 2;
-        if (measureDraft.points.length >= minPts) {
-          const pts = measureDraft.points;
-          const pMeta = doc.pages[pIdx];
-          const res = computeMeasureResult(
-            pts,
-            measureTool,
-            pMeta.width_pt,
-            pMeta.height_pt,
-            measureScaleRatio,
-            calibratedMmPerPt,
-            measureUnit
-          );
-          setMeasureDraft(null);
-          onAddMeasurement?.({
-            pageIndex: pIdx,
-            kind: measureTool,
-            points: pts,
-            label: res.label,
-            value: res.value,
-            unit: res.unit,
-          });
-        }
+        commitMeasureDraft();
       }
     },
-    [
-      mode,
-      ensureTextMap,
-      calibratingScale,
-      measureTool,
-      measureDraft,
-      doc.pages,
-      measureScaleRatio,
-      calibratedMmPerPt,
-      measureUnit,
-      onAddMeasurement,
-    ]
+    [mode, ensureTextMap, calibratingScale, measureTool, measureDraft, commitMeasureDraft]
   );
 
   const fetchPageUrl = useCallback(
-    (pIdx: number, pageRev: number, renderScale: number): Promise<string> => {
-      const key = `${doc.doc_id}:${pageRev}:${pIdx}:${Math.round(renderScale * 100)}`;
-      const cached = imgCacheRef.current.get(key);
-      if (cached) {
-        imgCacheRef.current.delete(key);
-        imgCacheRef.current.set(key, cached);
-        return Promise.resolve(cached);
-      }
-      const existing = inflightRef.current.get(key);
-      if (existing) return existing;
-
-      const p = pdfApi
-        .renderPageUrl(doc.doc_id, pIdx, renderScale)
-        .then((url) => {
-          inflightRef.current.delete(key);
-          imgCacheRef.current.set(key, url);
-          while (imgCacheRef.current.size > 28) {
-            const oldestKey = imgCacheRef.current.keys().next().value;
-            if (!oldestKey) break;
-            const oldestUrl = imgCacheRef.current.get(oldestKey);
-            imgCacheRef.current.delete(oldestKey);
-            if (oldestUrl) {
-              window.setTimeout(() => URL.revokeObjectURL(oldestUrl), 8000);
-            }
-          }
-          return url;
-        })
-        .catch((err) => {
-          inflightRef.current.delete(key);
-          throw err;
-        });
-      inflightRef.current.set(key, p);
-      return p;
+    (
+      pIdx: number,
+      pageRev: number,
+      renderScale: number,
+      priority: RenderPriority = 0,
+      isCancelled?: () => boolean
+    ): Promise<string> => {
+      return fetchCachedPageUrl(doc.doc_id, pageRev, pIdx, renderScale, priority, isCancelled);
     },
     [doc.doc_id]
   );
 
-  // Clear LRU cache and reset scroll anchor when doc changes or unmounts
+  // Reset scroll anchor when switching tabs (cross-tab renderCache preserves rendered pages!)
   useEffect(() => {
     scrollAnchorRef.current = { page: 0, relY: 0 };
-    const cache = imgCacheRef.current;
-    const inflight = inflightRef.current;
-    return () => {
-      cache.forEach((u) => URL.revokeObjectURL(u));
-      cache.clear();
-      inflight.clear();
-    };
   }, [doc.doc_id]);
 
-  // Prefetch adjacent pages in single-page mode for instant zero-flash flips
+  // Directional neighbor prefetch for BOTH continuous and single-page modes using aligned scale
   useEffect(() => {
-    if (scrollMode !== "single") return;
+    if (zoom > 2.2 || doc.page_count <= 1) return;
+    let active = true;
     const dpr = window.devicePixelRatio || 1;
-    const effectiveDensity = Math.max(2.5, dpr * 2.0);
-    const renderScale = zoom * (96 / 72) * effectiveDensity;
-    const neighbors = [pageIndex + 1, pageIndex - 1].filter(
+    const renderScale = computePageRenderScale(zoom, dpr);
+    const dir = scrollDirRef.current;
+    const candidates = [pageIndex + dir, pageIndex - dir, pageIndex + 2 * dir].filter(
       (idx) => idx >= 0 && idx < doc.page_count
     );
     const timer = window.setTimeout(() => {
-      for (const idx of neighbors) {
+      if (!active) return;
+      for (const idx of candidates) {
         const pRev = globalRenderRev * 100000 + (pageRevisions[idx] ?? 0);
-        void fetchPageUrl(idx, pRev, renderScale).catch(() => {});
+        void fetchPageUrl(idx, pRev, renderScale, 1, () => !active).catch(() => {});
       }
-    }, 160);
-    return () => window.clearTimeout(timer);
+    }, 140);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
   }, [
     scrollMode,
     pageIndex,
@@ -2338,41 +2556,21 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
       tileX: number,
       tileY: number,
       tileW: number,
-      tileH: number
+      tileH: number,
+      isCancelled?: () => boolean
     ): Promise<string> => {
-      const key = `${doc.doc_id}:${pageRev}:${pIdx}:${virtualW}x${virtualH}:${tileX},${tileY},${tileW},${tileH}`;
-      const cached = tileCacheRef.current.get(key);
-      if (cached) {
-        tileCacheRef.current.delete(key);
-        tileCacheRef.current.set(key, cached);
-        return Promise.resolve(cached);
-      }
-      const existing = tileInflightRef.current.get(key);
-      if (existing) return existing;
-
-      const p = pdfApi
-        .renderPageTileUrl(doc.doc_id, pIdx, virtualW, virtualH, tileX, tileY, tileW, tileH)
-        .then((url) => {
-          tileInflightRef.current.delete(key);
-          tileCacheRef.current.set(key, url);
-          while (tileCacheRef.current.size > 16) {
-            const oldestKey = tileCacheRef.current.keys().next().value;
-            if (!oldestKey) break;
-            const oldestUrl = tileCacheRef.current.get(oldestKey);
-            tileCacheRef.current.delete(oldestKey);
-            if (oldestUrl) {
-              window.setTimeout(() => URL.revokeObjectURL(oldestUrl), 8000);
-            }
-          }
-          return url;
-        })
-        .catch((err) => {
-          tileInflightRef.current.delete(key);
-          throw err;
-        });
-
-      tileInflightRef.current.set(key, p);
-      return p;
+      return fetchCachedTileUrl(
+        doc.doc_id,
+        pageRev,
+        pIdx,
+        virtualW,
+        virtualH,
+        tileX,
+        tileY,
+        tileW,
+        tileH,
+        isCancelled
+      );
     },
     [doc.doc_id]
   );
@@ -2861,6 +3059,8 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
               calibratedMmPerPt={calibratedMmPerPt}
               pageMeasurements={measurements.filter((m) => m.pageIndex === p.index)}
               measureDraft={measureDraft}
+              measureFinishLabel={t.measureFinishBtn}
+              onCommitMeasureDraft={commitMeasureDraft}
               pagePendingRedactions={pendingRedactions
                 .map((item, globalIdx) => ({ item, globalIdx }))
                 .filter(({ item }) => item.pageIndex === p.index)}

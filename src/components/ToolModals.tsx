@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { pdfApi } from "../api/pdfApi";
+import { fetchCachedThumbUrl, getCachedThumbUrl } from "../api/renderCache";
 import { strings, type Lang } from "../i18n/vi";
 import type {
   CompressPreset,
@@ -18,6 +19,7 @@ interface ToolModalsProps {
   currentPage: number;
   onClose: () => void;
   onDocUpdated: (info: DocInfo, msg: string) => void;
+  onOpenGeneratedDoc?: (info: DocInfo, msg: string) => void;
   onNotify: (msg: string) => void;
   onPlaceSignature?: (pngBytes: number[]) => void;
 }
@@ -30,6 +32,80 @@ const PAPER_SIZES: Record<string, [number, number]> = {
   LETTER_P: [612.0, 792.0],
 };
 
+const SHEET_BASE_PT: Record<"A4" | "A3" | "LETTER", [number, number]> = {
+  A4: [595.28, 841.89],
+  A3: [841.89, 1190.55],
+  LETTER: [612.0, 792.0],
+};
+
+const PN_COLOR_SWATCHES = ["#282828", "#000000", "#64748b", "#1e3a8a"] as const;
+
+function hexToRgba(hex: string): [number, number, number, number] {
+  const clean = hex.replace("#", "");
+  const r = parseInt(clean.slice(0, 2), 16) || 40;
+  const g = parseInt(clean.slice(2, 4), 16) || 40;
+  const b = parseInt(clean.slice(4, 6), 16) || 40;
+  return [r, g, b, 255];
+}
+
+function toRomanUpper(n: number): string {
+  if (!Number.isFinite(n) || n <= 0 || n >= 4000) return String(n);
+  const table: [number, string][] = [
+    [1000, "M"],
+    [900, "CM"],
+    [500, "D"],
+    [400, "CD"],
+    [100, "C"],
+    [90, "XC"],
+    [50, "L"],
+    [40, "XL"],
+    [10, "X"],
+    [9, "IX"],
+    [5, "V"],
+    [4, "IV"],
+    [1, "I"],
+  ];
+  let rem = Math.floor(n);
+  let out = "";
+  for (const [val, sym] of table) {
+    while (rem >= val) {
+      out += sym;
+      rem -= val;
+    }
+  }
+  return out;
+}
+
+function toAlphaUpper(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return String(n);
+  let rem = Math.floor(n);
+  let out = "";
+  while (rem > 0) {
+    rem -= 1;
+    out = String.fromCharCode(65 + (rem % 26)) + out;
+    rem = Math.floor(rem / 26);
+  }
+  return out;
+}
+
+function formatPageNumberPreview(template: string, num: number, total: number): string {
+  const safeNum = Math.max(0, Math.floor(num));
+  const safeTotal = Math.max(1, Math.floor(total));
+  const romanUpper = toRomanUpper(num);
+  const alphaUpper = toAlphaUpper(num);
+  return template
+    .replace(/\{n:03\}/g, String(safeNum).padStart(3, "0"))
+    .replace(/\{total:03\}/g, String(safeTotal).padStart(3, "0"))
+    .replace(/\{n:02\}/g, String(safeNum).padStart(2, "0"))
+    .replace(/\{total:02\}/g, String(safeTotal).padStart(2, "0"))
+    .replace(/\{ROMAN\}/g, romanUpper)
+    .replace(/\{roman\}/g, romanUpper.toLowerCase())
+    .replace(/\{ALPHA\}/g, alphaUpper)
+    .replace(/\{alpha\}/g, alphaUpper.toLowerCase())
+    .replace(/\{n\}/g, String(num))
+    .replace(/\{total\}/g, String(safeTotal));
+}
+
 export const ToolModals: React.FC<ToolModalsProps> = ({
   lang,
   modal,
@@ -37,6 +113,7 @@ export const ToolModals: React.FC<ToolModalsProps> = ({
   currentPage,
   onClose,
   onDocUpdated,
+  onOpenGeneratedDoc,
   onNotify,
   onPlaceSignature,
 }) => {
@@ -54,15 +131,24 @@ export const ToolModals: React.FC<ToolModalsProps> = ({
   const [flattenDpi, setFlattenDpi] = useState<number>(0);
 
   const [nupMode, setNupMode] = useState<"2" | "4" | "6" | "9">("2");
+  const [nupPaper, setNupPaper] = useState<"A4" | "A3" | "LETTER">("A4");
+  const [nupMargin, setNupMargin] = useState(18);
+  const [nupGap, setNupGap] = useState(8);
   const [nupBorder, setNupBorder] = useState(true);
 
+  const [bkPaper, setBkPaper] = useState<"A4" | "A3" | "LETTER">("A4");
   const [bkGutter, setBkGutter] = useState(12);
   const [bkFold, setBkFold] = useState(true);
   const [bkRtl, setBkRtl] = useState(false);
+  const [previewThumbs, setPreviewThumbs] = useState<Record<number, string>>({});
 
   const [pnFormat, setPnFormat] = useState<string>(t.pageNumFormatDefault);
+  const [pnIsCustom, setPnIsCustom] = useState(false);
   const [pnPos, setPnPos] = useState("bottom-center");
   const [pnStart, setPnStart] = useState(1);
+  const [pnFontSize, setPnFontSize] = useState(10);
+  const [pnMargin, setPnMargin] = useState(20);
+  const [pnColor, setPnColor] = useState<string>("#282828");
 
   const [wmText, setWmText] = useState<string>(t.watermarkDefault);
   const [wmAngle, setWmAngle] = useState(45);
@@ -153,12 +239,147 @@ export const ToolModals: React.FC<ToolModalsProps> = ({
     };
   }, [modal, docId]);
 
+  const docRevision = doc?.revision ?? 0;
+  const docPageCount = doc?.page_count ?? 0;
+
+  useEffect(() => {
+    if ((modal !== "nup" && modal !== "booklet") || !docId || docPageCount === 0) {
+      return;
+    }
+    let alive = true;
+    const visibleSet = new Set<number>();
+    const ordered: number[] = [];
+    const pushPage = (idx: number) => {
+      if (idx >= 0 && idx < docPageCount && !visibleSet.has(idx)) {
+        visibleSet.add(idx);
+        ordered.push(idx);
+      }
+    };
+
+    if (modal === "nup") {
+      const perSheet = { "2": 2, "4": 4, "6": 6, "9": 9 }[nupMode];
+      const maxSheets = Math.min(Math.max(1, Math.ceil(docPageCount / perSheet)), 12);
+      for (let i = 0; i < maxSheets * perSheet && i < docPageCount; i++) {
+        pushPage(i);
+      }
+    } else {
+      const padded = Math.max(4, Math.ceil(docPageCount / 4) * 4);
+      const maxSheets = Math.min(padded / 4, 8);
+      for (let s = 0; s < maxSheets; s++) {
+        const fl = padded - 1 - 2 * s;
+        const fr = 2 * s;
+        const bl = 2 * s + 1;
+        const br = padded - 2 - 2 * s;
+        for (const p of bkRtl ? [fr, fl, br, bl] : [fl, fr, bl, br]) {
+          pushPage(p);
+        }
+      }
+    }
+
+    const initial: Record<number, string> = {};
+    const missing: number[] = [];
+    for (const pIdx of ordered) {
+      const hit = getCachedThumbUrl(docId, docRevision, pIdx, 240);
+      if (hit) initial[pIdx] = hit;
+      else missing.push(pIdx);
+    }
+    setPreviewThumbs((prev) => ({ ...prev, ...initial }));
+
+    let cursor = 0;
+    const pump = async () => {
+      while (alive && cursor < missing.length) {
+        const pIdx = missing[cursor++];
+        try {
+          const url = await fetchCachedThumbUrl(docId, docRevision, pIdx, 240, () => !alive);
+          if (alive) {
+            setPreviewThumbs((prev) => ({ ...prev, [pIdx]: url }));
+          }
+        } catch {}
+      }
+    };
+    void Promise.all([pump(), pump(), pump()]);
+    return () => {
+      alive = false;
+    };
+  }, [modal, docId, docRevision, docPageCount, nupMode, bkRtl]);
+
   if (!modal || modal === "print" || modal === "digital_sign" || modal === "verify_sig") return null;
   const allPages = doc ? Array.from({ length: doc.page_count }, (_, i) => i) : [];
+  const isWidePreviewModal = modal === "nup" || modal === "booklet";
+  const isPnModal = modal === "page_numbers";
+
+  const nupGridSpec = {
+    "2": { cols: 2, rows: 1, landscape: true },
+    "4": { cols: 2, rows: 2, landscape: false },
+    "6": { cols: 3, rows: 2, landscape: true },
+    "9": { cols: 3, rows: 3, landscape: false },
+  }[nupMode];
+
+  const nupPerSheet = nupGridSpec.cols * nupGridSpec.rows;
+  const nupTotalSheets = doc ? Math.max(1, Math.ceil(doc.page_count / nupPerSheet)) : 0;
+  const nupSheets: (number | null)[][] = [];
+  if (modal === "nup" && doc) {
+    const maxPreviewSheets = Math.min(nupTotalSheets, 12);
+    for (let s = 0; s < maxPreviewSheets; s++) {
+      const slots: (number | null)[] = [];
+      for (let k = 0; k < nupPerSheet; k++) {
+        const pIdx = s * nupPerSheet + k;
+        slots.push(pIdx < doc.page_count ? pIdx : null);
+      }
+      nupSheets.push(slots);
+    }
+  }
+
+  const bkPadded = doc ? Math.max(4, Math.ceil(doc.page_count / 4) * 4) : 4;
+  const bkTotalPhysicalSheets = bkPadded / 4;
+  const bkTotalSides = bkTotalPhysicalSheets * 2;
+  const bookletSpreads: { sheetNum: number; isFront: boolean; left: number | null; right: number | null }[] = [];
+  if (modal === "booklet" && doc) {
+    const maxSheets = Math.min(bkTotalPhysicalSheets, 8);
+    const pageOrNull = (idx: number) => (idx >= 0 && idx < doc.page_count ? idx : null);
+    for (let s = 0; s < maxSheets; s++) {
+      const fl = bkPadded - 1 - 2 * s;
+      const fr = 2 * s;
+      const bl = 2 * s + 1;
+      const br = bkPadded - 2 - 2 * s;
+      bookletSpreads.push({
+        sheetNum: s + 1,
+        isFront: true,
+        left: pageOrNull(bkRtl ? fr : fl),
+        right: pageOrNull(bkRtl ? fl : fr),
+      });
+      bookletSpreads.push({
+        sheetNum: s + 1,
+        isFront: false,
+        left: pageOrNull(bkRtl ? br : bl),
+        right: pageOrNull(bkRtl ? bl : br),
+      });
+    }
+  }
+
+  const pnPresets: { template: string; label: string }[] = [
+    { template: "{n}", label: t.pnStylePlain },
+    { template: "{n}/{total}", label: t.pnStyleSlash },
+    { template: "{n} / {total}", label: t.pnStyleSlashSpaced },
+    { template: t.pnTplPageSlash, label: t.pnStylePageSlash },
+    { template: t.pnTplPageSlashSpaced, label: t.pnStylePageSlashSpaced },
+    { template: t.pnTplPageOf, label: t.pnStylePageOf },
+    { template: t.pnTplPageOnly, label: t.pnStylePageOnly },
+    { template: "- {n} -", label: t.pnStyleDash },
+    { template: "— {n} —", label: t.pnStyleEmDash },
+    { template: "[{n}]", label: t.pnStyleBracket },
+    { template: "{n:02} / {total:02}", label: t.pnStylePadded },
+    { template: "{roman}", label: t.pnStyleRomanLower },
+    { template: "{ROMAN}", label: t.pnStyleRomanUpper },
+    { template: "{ALPHA}", label: t.pnStyleAlphaUpper },
+  ];
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+      <div
+        className={`modal-card${isWidePreviewModal ? " wide" : ""}${isPnModal ? " pn-modal" : ""}`}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-head">
           <span>
             {modal === "split_page" && t.modalSplitPageTitle}
@@ -180,7 +401,7 @@ export const ToolModals: React.FC<ToolModalsProps> = ({
           </button>
         </div>
 
-        <div className="modal-body">
+        <div className={`modal-body${isWidePreviewModal ? " impose-body" : ""}`}>
           {modal === "split_page" && doc && (
             <>
               <div className="floating-row">
@@ -351,93 +572,523 @@ export const ToolModals: React.FC<ToolModalsProps> = ({
             </>
           )}
 
-          {modal === "nup" && (
-            <>
-              <div className="field-row">
-                <label>{t.nupPagesPerSheet}</label>
-                <select
-                  value={nupMode}
-                  onChange={(e) => setNupMode(e.target.value as "2" | "4" | "6" | "9")}
-                >
-                  <option value="2">{t.nup2}</option>
-                  <option value="4">{t.nup4}</option>
-                  <option value="6">{t.nup6}</option>
-                  <option value="9">{t.nup9}</option>
-                </select>
+          {modal === "nup" && doc && (
+            <div className="impose-split">
+              <div className="impose-controls">
+                <div className="field-row">
+                  <label>{t.nupPagesPerSheet}</label>
+                  <div className="nup-preset-grid">
+                    {(
+                      [
+                        { id: "2", cols: 2, rows: 1, title: t.nupPreset2Title, sub: t.nupPreset2Sub },
+                        { id: "4", cols: 2, rows: 2, title: t.nupPreset4Title, sub: t.nupPreset4Sub },
+                        { id: "6", cols: 3, rows: 2, title: t.nupPreset6Title, sub: t.nupPreset6Sub },
+                        { id: "9", cols: 3, rows: 3, title: t.nupPreset9Title, sub: t.nupPreset9Sub },
+                      ] as const
+                    ).map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        data-tool={`nup-preset-${preset.id}`}
+                        className={`nup-preset-card${nupMode === preset.id ? " active" : ""}`}
+                        onClick={() => setNupMode(preset.id)}
+                      >
+                        <div
+                          className={`nup-mini-sheet ${preset.cols > preset.rows ? "landscape" : "portrait"}`}
+                          style={{
+                            gridTemplateColumns: `repeat(${preset.cols}, 1fr)`,
+                            gridTemplateRows: `repeat(${preset.rows}, 1fr)`,
+                          }}
+                        >
+                          {Array.from({ length: preset.cols * preset.rows }).map((_, i) => (
+                            <span key={i} className="nup-mini-cell" />
+                          ))}
+                        </div>
+                        <span className="nup-preset-title">{preset.title}</span>
+                        <span className="nup-preset-sub">{preset.sub}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="field-row">
+                  <label>{t.imposePaperLabel}</label>
+                  <select
+                    value={nupPaper}
+                    onChange={(e) => setNupPaper(e.target.value as "A4" | "A3" | "LETTER")}
+                  >
+                    <option value="A4">{t.imposePaperA4}</option>
+                    <option value="A3">{t.imposePaperA3}</option>
+                    <option value="LETTER">{t.imposePaperLetter}</option>
+                  </select>
+                </div>
+
+                <div className="impose-two-col">
+                  <div className="field-row">
+                    <label>{t.imposeMarginLabel}</label>
+                    <input
+                      type="number"
+                      className="input"
+                      min={0}
+                      max={72}
+                      value={nupMargin}
+                      onChange={(e) =>
+                        setNupMargin(Math.max(0, Math.min(72, Number(e.target.value) || 0)))
+                      }
+                    />
+                  </div>
+                  <div className="field-row">
+                    <label>{t.imposeGapLabel}</label>
+                    <input
+                      type="number"
+                      className="input"
+                      min={0}
+                      max={40}
+                      value={nupGap}
+                      onChange={(e) =>
+                        setNupGap(Math.max(0, Math.min(40, Number(e.target.value) || 0)))
+                      }
+                    />
+                  </div>
+                </div>
+
+                <label className="impose-toggle-card">
+                  <input
+                    type="checkbox"
+                    checked={nupBorder}
+                    onChange={(e) => setNupBorder(e.target.checked)}
+                  />
+                  <span>{t.nupDrawBorder}</span>
+                </label>
+
+                <div className="impose-summary-card">
+                  <div className="impose-summary-title">{t.imposeSummaryTitle}</div>
+                  <div className="impose-summary-row">
+                    <span>{t.imposeSourcePages}</span>
+                    <strong>{doc.page_count}</strong>
+                  </div>
+                  <div className="impose-summary-row">
+                    <span>{t.imposeOutputSheets}</span>
+                    <strong>{nupTotalSheets}</strong>
+                  </div>
+                  <div className="impose-summary-row">
+                    <span>{t.imposePaperLabel}</span>
+                    <strong>
+                      {nupPaper} · {nupGridSpec.cols}×{nupGridSpec.rows}
+                    </strong>
+                  </div>
+                </div>
               </div>
-              <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                <input
-                  type="checkbox"
-                  checked={nupBorder}
-                  onChange={(e) => setNupBorder(e.target.checked)}
-                />
-                {t.nupDrawBorder}
-              </label>
-            </>
+
+              <div className="impose-preview-pane">
+                <div className="impose-preview-head">
+                  <span>{t.previewSheetsTitle(nupTotalSheets)}</span>
+                  {nupTotalSheets > nupSheets.length && (
+                    <span className="impose-more-pill">
+                      {t.imposeMoreSheets(nupTotalSheets - nupSheets.length)}
+                    </span>
+                  )}
+                </div>
+                <div className="impose-preview-grid" data-tool="impose-preview-grid">
+                  {nupSheets.map((slots, sIdx) => (
+                    <div key={sIdx} className="impose-preview-sheet" data-tool="impose-preview-sheet">
+                      <div
+                        className={`impose-sheet-paper ${nupGridSpec.landscape ? "landscape" : "portrait"}`}
+                        style={{
+                          gridTemplateColumns: `repeat(${nupGridSpec.cols}, 1fr)`,
+                          gridTemplateRows: `repeat(${nupGridSpec.rows}, 1fr)`,
+                          gap: `${Math.max(2, Math.min(10, Math.round(nupGap * 0.4)))}px`,
+                          padding: `${Math.max(4, Math.min(14, Math.round(nupMargin * 0.35)))}px`,
+                        }}
+                      >
+                        {slots.map((pIdx, k) => (
+                          <div
+                            key={k}
+                            className={`impose-cell${nupBorder ? " bordered" : ""}${
+                              pIdx === null ? " empty" : ""
+                            }`}
+                          >
+                            {pIdx !== null ? (
+                              previewThumbs[pIdx] ? (
+                                <img src={previewThumbs[pIdx]} alt="" draggable={false} />
+                              ) : (
+                                <span className="impose-cell-num">{pIdx + 1}</span>
+                              )
+                            ) : (
+                              <span className="impose-cell-empty">{t.blankSlotLabel}</span>
+                            )}
+                            {pIdx !== null && <span className="impose-cell-badge">{pIdx + 1}</span>}
+                          </div>
+                        ))}
+                      </div>
+                      <div className="impose-sheet-caption">{t.sheetLabel(sIdx + 1)}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
           )}
 
-          {modal === "booklet" && (
-            <>
-              <div className="field-row">
-                <label>{t.bookletGutter}</label>
-                <input
-                  type="number"
-                  className="input"
-                  min={0}
-                  max={72}
-                  value={bkGutter}
-                  onChange={(e) => setBkGutter(Number(e.target.value) || 0)}
-                />
+          {modal === "booklet" && doc && (
+            <div className="impose-split">
+              <div className="impose-controls">
+                <div className="field-row">
+                  <label>{t.imposePaperLabel}</label>
+                  <select
+                    value={bkPaper}
+                    onChange={(e) => setBkPaper(e.target.value as "A4" | "A3" | "LETTER")}
+                  >
+                    <option value="A4">{t.imposePaperA4}</option>
+                    <option value="A3">{t.imposePaperA3}</option>
+                    <option value="LETTER">{t.imposePaperLetter}</option>
+                  </select>
+                </div>
+
+                <div className="field-row">
+                  <label>{t.imposeBindingDir}</label>
+                  <div className="impose-seg">
+                    <button
+                      type="button"
+                      data-tool="booklet-ltr"
+                      className={`impose-seg-btn${!bkRtl ? " active" : ""}`}
+                      onClick={() => setBkRtl(false)}
+                    >
+                      {t.imposeBindLtr}
+                    </button>
+                    <button
+                      type="button"
+                      data-tool="booklet-rtl"
+                      className={`impose-seg-btn${bkRtl ? " active" : ""}`}
+                      onClick={() => setBkRtl(true)}
+                    >
+                      {t.imposeBindRtl}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="field-row">
+                  <div className="impose-range-head">
+                    <label>{t.bookletGutter}</label>
+                    <span className="impose-range-val">{bkGutter} pt</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={48}
+                    step={2}
+                    value={bkGutter}
+                    onChange={(e) => setBkGutter(Number(e.target.value) || 0)}
+                  />
+                </div>
+
+                <label className="impose-toggle-card">
+                  <input
+                    type="checkbox"
+                    checked={bkFold}
+                    onChange={(e) => setBkFold(e.target.checked)}
+                  />
+                  <span>{t.bookletFoldLine}</span>
+                </label>
+
+                <div className="impose-summary-card">
+                  <div className="impose-summary-title">{t.imposeSummaryTitle}</div>
+                  <div className="impose-summary-row">
+                    <span>{t.imposeSourcePages}</span>
+                    <strong>{doc.page_count}</strong>
+                  </div>
+                  <div className="impose-summary-row">
+                    <span>{t.imposeBlankPadding}</span>
+                    <strong>+{Math.max(0, bkPadded - doc.page_count)}</strong>
+                  </div>
+                  <div className="impose-summary-row">
+                    <span>{t.imposeOutputSheets}</span>
+                    <strong>
+                      {bkTotalPhysicalSheets} ({bkTotalSides} {t.imposeOutputSides.toLowerCase()})
+                    </strong>
+                  </div>
+                </div>
+
+                <div className="impose-tip">{t.imposeDuplexTip}</div>
               </div>
-              <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                <input
-                  type="checkbox"
-                  checked={bkFold}
-                  onChange={(e) => setBkFold(e.target.checked)}
-                />
-                {t.bookletFoldLine}
-              </label>
-              <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                <input
-                  type="checkbox"
-                  checked={bkRtl}
-                  onChange={(e) => setBkRtl(e.target.checked)}
-                />
-                {t.bookletRtl}
-              </label>
-            </>
+
+              <div className="impose-preview-pane">
+                <div className="impose-preview-head">
+                  <span>{t.previewSheetsTitle(bkTotalSides)}</span>
+                  {bkTotalSides > bookletSpreads.length && (
+                    <span className="impose-more-pill">
+                      {t.imposeMoreSheets(bkTotalSides - bookletSpreads.length)}
+                    </span>
+                  )}
+                </div>
+                <div className="impose-preview-grid" data-tool="impose-preview-grid">
+                  {bookletSpreads.map((sp, idx) => (
+                    <div key={idx} className="impose-preview-sheet" data-tool="impose-preview-sheet">
+                      <div
+                        className="impose-sheet-paper landscape booklet"
+                        style={{
+                          gridTemplateColumns: "1fr 1fr",
+                          gap: `${Math.max(4, Math.min(20, Math.round(bkGutter * 0.5)))}px`,
+                        }}
+                      >
+                        {bkFold && <div className="impose-fold-line" aria-hidden="true" />}
+                        {[sp.left, sp.right].map((pIdx, side) => (
+                          <div
+                            key={side}
+                            className={`impose-cell bordered${pIdx === null ? " empty" : ""}`}
+                          >
+                            {pIdx !== null ? (
+                              previewThumbs[pIdx] ? (
+                                <img src={previewThumbs[pIdx]} alt="" draggable={false} />
+                              ) : (
+                                <span className="impose-cell-num">{pIdx + 1}</span>
+                              )
+                            ) : (
+                              <span className="impose-cell-empty">{t.blankSlotLabel}</span>
+                            )}
+                            {pIdx !== null && <span className="impose-cell-badge">{pIdx + 1}</span>}
+                          </div>
+                        ))}
+                      </div>
+                      <div className={`impose-sheet-caption${sp.isFront ? " is-front" : ""}`}>
+                        {sp.isFront ? t.sheetFrontLabel(sp.sheetNum) : t.sheetBackLabel(sp.sheetNum)}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
           )}
 
-          {modal === "page_numbers" && (
-            <>
-              <div className="field-row">
-                <label>{t.pageNumFormat}</label>
-                <input
-                  className="input"
-                  value={pnFormat}
-                  onChange={(e) => setPnFormat(e.target.value)}
-                />
+          {modal === "page_numbers" && doc && (
+            <div className="pn-split">
+              <div className="pn-controls">
+                <div className="field-row">
+                  <label>{t.pnFormatPresetsLabel}</label>
+                  <div className="pn-preset-grid" data-tool="pn-preset-grid">
+                    {pnPresets.map((preset) => {
+                      const active = !pnIsCustom && pnFormat === preset.template;
+                      const example = formatPageNumberPreview(
+                        preset.template,
+                        pnStart,
+                        doc.page_count
+                      );
+                      return (
+                        <button
+                          key={preset.template}
+                          type="button"
+                          data-tool="pn-preset-btn"
+                          data-format={preset.template}
+                          className={`pn-preset-card${active ? " active" : ""}`}
+                          onClick={() => {
+                            setPnIsCustom(false);
+                            setPnFormat(preset.template);
+                          }}
+                        >
+                          <span className="pn-preset-example">{example}</span>
+                          <span className="pn-preset-label">{preset.label}</span>
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      data-tool="pn-preset-custom"
+                      className={`pn-preset-card custom${pnIsCustom ? " active" : ""}`}
+                      onClick={() => setPnIsCustom(true)}
+                    >
+                      <span className="pn-preset-example">{t.pnPresetCustom}</span>
+                      <span className="pn-preset-label">{"{n} / {total}"}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {pnIsCustom && (
+                  <div className="field-row">
+                    <label>{t.pnCustomTemplateLabel}</label>
+                    <input
+                      className="input"
+                      data-tool="pn-custom-input"
+                      value={pnFormat}
+                      onChange={(e) => setPnFormat(e.target.value)}
+                    />
+                    <div className="pn-token-row">
+                      <span className="pn-token-hint">{t.pnInsertTokenHint}</span>
+                      {["{n}", "{total}", "{n:02}", "{roman}", "{ROMAN}", "{ALPHA}"].map((tok) => (
+                        <button
+                          key={tok}
+                          type="button"
+                          className="pn-token-chip"
+                          onClick={() => setPnFormat((prev) => `${prev}${tok}`)}
+                        >
+                          {tok}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="field-row">
+                  <label>{t.pageNumPosition}</label>
+                  <select
+                    data-tool="pn-position-select"
+                    value={pnPos}
+                    onChange={(e) => setPnPos(e.target.value)}
+                  >
+                    <option value="top-left">{t.posTopLeft}</option>
+                    <option value="top-center">{t.posTopCenter}</option>
+                    <option value="top-right">{t.posTopRight}</option>
+                    <option value="bottom-left">{t.posBottomLeft}</option>
+                    <option value="bottom-center">{t.posBottomCenter}</option>
+                    <option value="bottom-right">{t.posBottomRight}</option>
+                  </select>
+                </div>
+
+                <div className="pn-settings-row">
+                  <div className="field-row">
+                    <label>{t.pageNumStart}</label>
+                    <input
+                      type="number"
+                      className="input"
+                      min={1}
+                      value={pnStart}
+                      onChange={(e) => setPnStart(Math.max(1, Number(e.target.value) || 1))}
+                    />
+                  </div>
+                  <div className="field-row">
+                    <label>{t.pnFontSizeLabel}</label>
+                    <input
+                      type="number"
+                      className="input"
+                      min={7}
+                      max={24}
+                      value={pnFontSize}
+                      onChange={(e) =>
+                        setPnFontSize(Math.max(7, Math.min(24, Number(e.target.value) || 10)))
+                      }
+                    />
+                  </div>
+                  <div className="field-row">
+                    <label>{t.pnMarginLabel}</label>
+                    <input
+                      type="number"
+                      className="input"
+                      min={8}
+                      max={72}
+                      value={pnMargin}
+                      onChange={(e) =>
+                        setPnMargin(Math.max(8, Math.min(72, Number(e.target.value) || 20)))
+                      }
+                    />
+                  </div>
+                </div>
+
+                <div className="pn-color-row">
+                  <span className="pn-color-label">{t.pnColorLabel}</span>
+                  <div className="swatch-row">
+                    {PN_COLOR_SWATCHES.map((hex) => (
+                      <button
+                        key={hex}
+                        type="button"
+                        className={`swatch-dot${pnColor === hex ? " active" : ""}`}
+                        style={{ backgroundColor: hex }}
+                        aria-label={hex}
+                        onClick={() => setPnColor(hex)}
+                      />
+                    ))}
+                  </div>
+                </div>
               </div>
-              <div className="field-row">
-                <label>{t.pageNumPosition}</label>
-                <select value={pnPos} onChange={(e) => setPnPos(e.target.value)}>
-                  <option value="bottom-center">{t.posBottomCenter}</option>
-                  <option value="bottom-right">{t.posBottomRight}</option>
-                  <option value="bottom-left">{t.posBottomLeft}</option>
-                  <option value="top-center">{t.posTopCenter}</option>
-                  <option value="top-right">{t.posTopRight}</option>
-                </select>
+
+              <div className="pn-preview-col">
+                <div className="pn-preview-title">{t.pnPreviewTitle}</div>
+                <div className="pn-preview-page">
+                  <div className="pn-anchor-row top">
+                    {(["top-left", "top-center", "top-right"] as const).map((posId) => {
+                      const active = pnPos === posId;
+                      return (
+                        <button
+                          key={posId}
+                          type="button"
+                          data-tool={`pn-pos-${posId}`}
+                          className={`pn-anchor-btn ${posId.split("-")[1]}${active ? " active" : ""}`}
+                          onClick={() => setPnPos(posId)}
+                        >
+                          {active ? (
+                            <span
+                              className="pn-live-badge"
+                              data-tool="pn-live-badge"
+                              style={{
+                                color: pnColor,
+                                fontSize: `${Math.max(9, Math.min(15, pnFontSize))}px`,
+                              }}
+                            >
+                              {formatPageNumberPreview(pnFormat, pnStart, doc.page_count)}
+                            </span>
+                          ) : (
+                            <span className="pn-anchor-dot" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="pn-skeleton-lines" aria-hidden="true">
+                    <span className="sk-title" />
+                    <span className="sk-line" />
+                    <span className="sk-line short" />
+                    <span className="sk-gap" />
+                    <span className="sk-line" />
+                    <span className="sk-line" />
+                    <span className="sk-line med" />
+                    <span className="sk-gap" />
+                    <span className="sk-line" />
+                    <span className="sk-line short" />
+                  </div>
+
+                  <div className="pn-anchor-row bottom">
+                    {(["bottom-left", "bottom-center", "bottom-right"] as const).map((posId) => {
+                      const active = pnPos === posId;
+                      return (
+                        <button
+                          key={posId}
+                          type="button"
+                          data-tool={`pn-pos-${posId}`}
+                          className={`pn-anchor-btn ${posId.split("-")[1]}${active ? " active" : ""}`}
+                          onClick={() => setPnPos(posId)}
+                        >
+                          {active ? (
+                            <span
+                              className="pn-live-badge"
+                              data-tool="pn-live-badge"
+                              style={{
+                                color: pnColor,
+                                fontSize: `${Math.max(9, Math.min(15, pnFontSize))}px`,
+                              }}
+                            >
+                              {formatPageNumberPreview(pnFormat, pnStart, doc.page_count)}
+                            </span>
+                          ) : (
+                            <span className="pn-anchor-dot" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="pn-preview-hint">{t.pnPreviewHint}</div>
+                <div className="pn-seq-bar">
+                  <span className="pn-seq-label">{t.pnSequenceLabel}</span>
+                  <span className="pn-seq-items">
+                    {[0, 1, 2]
+                      .filter((offset) => offset < Math.max(1, doc.page_count))
+                      .map((offset) =>
+                        formatPageNumberPreview(pnFormat, pnStart + offset, doc.page_count)
+                      )
+                      .join("  →  ")}
+                  </span>
+                </div>
               </div>
-              <div className="field-row">
-                <label>{t.pageNumStart}</label>
-                <input
-                  type="number"
-                  className="input"
-                  value={pnStart}
-                  onChange={(e) => setPnStart(Number(e.target.value) || 1)}
-                />
-              </div>
-            </>
+            </div>
           )}
 
           {modal === "watermark" && (
@@ -816,40 +1467,39 @@ export const ToolModals: React.FC<ToolModalsProps> = ({
                   await pdfApi.mergeFilesToPdf(mergeList, flattenDpi || null, out);
                   onNotify(t.toastMerged(out));
                 } else if (modal === "nup" && doc) {
-                  const out = await pdfApi.pickSavePdf("nup.pdf");
-                  if (!out) return;
-                  const map = {
-                    "2": [2, 1, 841.89, 595.28],
-                    "4": [2, 2, 595.28, 841.89],
-                    "6": [3, 2, 841.89, 595.28],
-                    "9": [3, 3, 595.28, 841.89],
-                  } as const;
-                  const [nc, nr, sw, sh] = map[nupMode];
-                  await pdfApi.buildNupToFile(
+                  const [bw, bh] = SHEET_BASE_PT[nupPaper];
+                  const sw = nupGridSpec.landscape ? bh : bw;
+                  const sh = nupGridSpec.landscape ? bw : bh;
+                  const created = await pdfApi.buildNupToDoc(
                     doc.doc_id,
-                    nc,
-                    nr,
+                    nupGridSpec.cols,
+                    nupGridSpec.rows,
                     sw,
                     sh,
-                    18,
-                    8,
-                    nupBorder,
-                    out
+                    nupMargin,
+                    nupGap,
+                    nupBorder
                   );
-                  onNotify(t.toastNupExported(out));
+                  if (onOpenGeneratedDoc) {
+                    onOpenGeneratedDoc(created, t.toastNupTabCreated(created.page_count));
+                  } else {
+                    onNotify(t.toastNupTabCreated(created.page_count));
+                  }
                 } else if (modal === "booklet" && doc) {
-                  const out = await pdfApi.pickSavePdf("booklet.pdf");
-                  if (!out) return;
-                  await pdfApi.buildBookletToFile(
+                  const [bw, bh] = SHEET_BASE_PT[bkPaper];
+                  const created = await pdfApi.buildBookletToDoc(
                     doc.doc_id,
-                    841.89,
-                    595.28,
+                    bh,
+                    bw,
                     bkGutter,
                     bkFold,
-                    bkRtl,
-                    out
+                    bkRtl
                   );
-                  onNotify(t.toastBookletExported(out));
+                  if (onOpenGeneratedDoc) {
+                    onOpenGeneratedDoc(created, t.toastBookletTabCreated(created.page_count));
+                  } else {
+                    onNotify(t.toastBookletTabCreated(created.page_count));
+                  }
                 } else if (modal === "page_numbers" && doc) {
                   const updated = await pdfApi.applyPageNumbers(doc.doc_id, {
                     pages: allPages,
@@ -857,9 +1507,9 @@ export const ToolModals: React.FC<ToolModalsProps> = ({
                     start_number: pnStart,
                     format: pnFormat,
                     font_family: "Arial",
-                    font_size: 10,
-                    color_rgba: [40, 40, 40, 255],
-                    margin_pt: 20,
+                    font_size: pnFontSize,
+                    color_rgba: hexToRgba(pnColor),
+                    margin_pt: pnMargin,
                   });
                   onDocUpdated(updated, t.toastPageNumbersApplied);
                 } else if (modal === "watermark" && doc) {
@@ -948,7 +1598,9 @@ export const ToolModals: React.FC<ToolModalsProps> = ({
               }
             }}
           >
-            {modal === "export"
+            {modal === "nup" || modal === "booklet"
+              ? t.createNewTabBtn
+              : modal === "export"
               ? t.exportNowBtn
               : modal === "doc_info"
               ? t.metaSaveBtn

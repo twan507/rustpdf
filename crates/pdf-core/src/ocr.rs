@@ -5,8 +5,11 @@ use crate::pdfium_ffi::{
 };
 use crate::render::render_page_bgra;
 use crate::types::{NormRect, OcrLangInfo, PdfError, PdfResult};
-use std::ffi::c_uint;
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
+#[derive(Debug, Clone)]
 pub struct OcrWordBox {
     pub text: String,
     pub norm_rect: NormRect,
@@ -18,6 +21,349 @@ pub struct OcrRunOutput {
     pub words_recognized: usize,
     pub used_lang: String,
     pub modified_doc: bool,
+}
+
+/// Bundled offline Tesseract 5.5 C API backend (loaded dynamically from `bin/tesseract55.dll`
+/// + `bin/leptonica-1.87.0.dll` with `tessdata/vie.traineddata` and `eng.traineddata`).
+#[cfg(windows)]
+mod tess_ocr {
+    use super::*;
+    use libloading::{Library, Symbol};
+
+    const PSM_AUTO: c_int = 3;
+    const RIL_WORD: c_int = 3;
+
+    type FnCreate = unsafe extern "C" fn() -> *mut c_void;
+    type FnDelete = unsafe extern "C" fn(*mut c_void);
+    type FnInit3 = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
+    type FnSetImage =
+        unsafe extern "C" fn(*mut c_void, *const u8, c_int, c_int, c_int, c_int);
+    type FnSetPageSegMode = unsafe extern "C" fn(*mut c_void, c_int);
+    type FnSetSourceResolution = unsafe extern "C" fn(*mut c_void, c_int);
+    type FnRecognize = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+    type FnGetIterator = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+    type FnIterGetText = unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_char;
+    type FnIterBbox =
+        unsafe extern "C" fn(*mut c_void, c_int, *mut c_int, *mut c_int, *mut c_int, *mut c_int) -> c_int;
+    type FnIterNext = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+    type FnDeleteText = unsafe extern "C" fn(*mut c_char);
+    type FnIterDelete = unsafe extern "C" fn(*mut c_void);
+
+    struct CachedHandle {
+        lang: String,
+        handle: *mut c_void,
+    }
+    unsafe impl Send for CachedHandle {}
+
+    struct TessRuntime {
+        _lept: Library,
+        _tess: Library,
+        tessdata_dir: PathBuf,
+        create: FnCreate,
+        delete: FnDelete,
+        init3: FnInit3,
+        set_image: FnSetImage,
+        set_psm: FnSetPageSegMode,
+        set_dpi: FnSetSourceResolution,
+        recognize: FnRecognize,
+        get_iter: FnGetIterator,
+        iter_text: FnIterGetText,
+        iter_bbox: FnIterBbox,
+        iter_next: FnIterNext,
+        delete_text: FnDeleteText,
+        iter_delete: FnIterDelete,
+        cached: Mutex<Option<CachedHandle>>,
+    }
+
+    unsafe impl Send for TessRuntime {}
+    unsafe impl Sync for TessRuntime {}
+
+    fn candidate_resource_roots() -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                roots.push(dir.to_path_buf());
+                roots.push(dir.join("resources"));
+            }
+        }
+        let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("resources");
+        roots.push(manifest_root);
+        if let Ok(cwd) = std::env::current_dir() {
+            roots.push(cwd.join("resources"));
+        }
+        roots
+    }
+
+    fn locate_bundle() -> Option<(PathBuf, PathBuf, PathBuf)> {
+        for root in candidate_resource_roots() {
+            let bin = root.join("bin");
+            let lept = bin.join("leptonica-1.87.0.dll");
+            let tess = bin.join("tesseract55.dll");
+            let data = root.join("tessdata");
+            if lept.is_file() && tess.is_file() && data.is_dir() {
+                return Some((lept, tess, data));
+            }
+        }
+        None
+    }
+
+    fn runtime() -> Option<&'static TessRuntime> {
+        static RT: OnceLock<Option<TessRuntime>> = OnceLock::new();
+        RT.get_or_init(|| {
+            let (lept_path, tess_path, tessdata_dir) = locate_bundle()?;
+            unsafe {
+                let lept = Library::new(&lept_path).ok()?;
+                let tess = Library::new(&tess_path).ok()?;
+
+                let create: Symbol<FnCreate> = tess.get(b"TessBaseAPICreate\0").ok()?;
+                let delete: Symbol<FnDelete> = tess.get(b"TessBaseAPIDelete\0").ok()?;
+                let init3: Symbol<FnInit3> = tess.get(b"TessBaseAPIInit3\0").ok()?;
+                let set_image: Symbol<FnSetImage> = tess.get(b"TessBaseAPISetImage\0").ok()?;
+                let set_psm: Symbol<FnSetPageSegMode> =
+                    tess.get(b"TessBaseAPISetPageSegMode\0").ok()?;
+                let set_dpi: Symbol<FnSetSourceResolution> =
+                    tess.get(b"TessBaseAPISetSourceResolution\0").ok()?;
+                let recognize: Symbol<FnRecognize> = tess.get(b"TessBaseAPIRecognize\0").ok()?;
+                let get_iter: Symbol<FnGetIterator> = tess.get(b"TessBaseAPIGetIterator\0").ok()?;
+                let iter_text: Symbol<FnIterGetText> =
+                    tess.get(b"TessResultIteratorGetUTF8Text\0").ok()?;
+                let iter_bbox: Symbol<FnIterBbox> =
+                    tess.get(b"TessPageIteratorBoundingBox\0").ok()?;
+                let iter_next: Symbol<FnIterNext> = tess.get(b"TessPageIteratorNext\0").ok()?;
+                let delete_text: Symbol<FnDeleteText> = tess.get(b"TessDeleteText\0").ok()?;
+                let iter_delete: Symbol<FnIterDelete> =
+                    tess.get(b"TessResultIteratorDelete\0").ok()?;
+
+                let rt = TessRuntime {
+                    create: *create,
+                    delete: *delete,
+                    init3: *init3,
+                    set_image: *set_image,
+                    set_psm: *set_psm,
+                    set_dpi: *set_dpi,
+                    recognize: *recognize,
+                    get_iter: *get_iter,
+                    iter_text: *iter_text,
+                    iter_bbox: *iter_bbox,
+                    iter_next: *iter_next,
+                    delete_text: *delete_text,
+                    iter_delete: *iter_delete,
+                    tessdata_dir,
+                    _lept: lept,
+                    _tess: tess,
+                    cached: Mutex::new(None),
+                };
+                Some(rt)
+            }
+        })
+        .as_ref()
+    }
+
+    pub fn list_bundled_languages() -> Vec<OcrLangInfo> {
+        let Some(rt) = runtime() else {
+            return Vec::new();
+        };
+        let has_vie = rt.tessdata_dir.join("vie.traineddata").is_file();
+        let has_eng = rt.tessdata_dir.join("eng.traineddata").is_file();
+        let mut out = Vec::new();
+        if has_vie && has_eng {
+            out.push(OcrLangInfo {
+                tag: "vie+eng".to_string(),
+                display_name: "Vietnamese + English (Built-in)".to_string(),
+                is_vietnamese: true,
+            });
+        }
+        if has_vie {
+            out.push(OcrLangInfo {
+                tag: "vie".to_string(),
+                display_name: "Vietnamese (Built-in)".to_string(),
+                is_vietnamese: true,
+            });
+        }
+        if has_eng {
+            out.push(OcrLangInfo {
+                tag: "eng".to_string(),
+                display_name: "English (Built-in)".to_string(),
+                is_vietnamese: false,
+            });
+        }
+        out
+    }
+
+    pub fn is_bundled_tag(tag: &str) -> bool {
+        matches!(tag, "vie+eng" | "vie" | "eng")
+    }
+
+    pub fn default_bundled_tag() -> Option<&'static str> {
+        let rt = runtime()?;
+        let has_vie = rt.tessdata_dir.join("vie.traineddata").is_file();
+        let has_eng = rt.tessdata_dir.join("eng.traineddata").is_file();
+        if has_vie && has_eng {
+            Some("vie+eng")
+        } else if has_vie {
+            Some("vie")
+        } else if has_eng {
+            Some("eng")
+        } else {
+            None
+        }
+    }
+
+    pub fn recognize_bgra(
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        lang_tag: &str,
+    ) -> PdfResult<(String, Vec<OcrWordBox>, String)> {
+        let rt = runtime().ok_or_else(|| {
+            PdfError::Other("Bundled Tesseract OCR runtime is not available".into())
+        })?;
+
+        let px_count = (width as usize).saturating_mul(height as usize);
+        if px_count == 0 || bgra.len() < px_count * 4 {
+            return Ok((String::new(), Vec::new(), lang_tag.to_string()));
+        }
+        let mut rgb = Vec::with_capacity(px_count * 3);
+        for px in bgra[..px_count * 4].chunks_exact(4) {
+            rgb.push(px[2]);
+            rgb.push(px[1]);
+            rgb.push(px[0]);
+        }
+
+        let mut guard = rt.cached.lock().unwrap();
+        let need_reinit = match guard.as_ref() {
+            Some(c) => c.lang != lang_tag || c.handle.is_null(),
+            None => true,
+        };
+        if need_reinit {
+            if let Some(old) = guard.take() {
+                if !old.handle.is_null() {
+                    unsafe { (rt.delete)(old.handle) };
+                }
+            }
+            let handle = unsafe { (rt.create)() };
+            if handle.is_null() {
+                return Err(PdfError::Other("TessBaseAPICreate returned null".into()));
+            }
+            let data_c = CString::new(rt.tessdata_dir.to_string_lossy().as_bytes())
+                .map_err(|_| PdfError::Other("Invalid tessdata path".into()))?;
+            let lang_c = CString::new(lang_tag)
+                .map_err(|_| PdfError::Other("Invalid OCR language tag".into()))?;
+            let rc = unsafe { (rt.init3)(handle, data_c.as_ptr(), lang_c.as_ptr()) };
+            if rc != 0 {
+                unsafe { (rt.delete)(handle) };
+                return Err(PdfError::Other(format!(
+                    "TessBaseAPIInit3 failed for language '{lang_tag}' (rc={rc})"
+                )));
+            }
+            unsafe { (rt.set_psm)(handle, PSM_AUTO) };
+            *guard = Some(CachedHandle {
+                lang: lang_tag.to_string(),
+                handle,
+            });
+        }
+
+        let handle = guard.as_ref().unwrap().handle;
+        unsafe {
+            (rt.set_image)(
+                handle,
+                rgb.as_ptr(),
+                width as c_int,
+                height as c_int,
+                3,
+                (width * 3) as c_int,
+            );
+            (rt.set_dpi)(handle, 200);
+            let rec_rc = (rt.recognize)(handle, std::ptr::null_mut());
+            if rec_rc != 0 {
+                return Err(PdfError::Other(format!("TessBaseAPIRecognize failed ({rec_rc})")));
+            }
+        }
+
+        let fw = width.max(1) as f32;
+        let fh = height.max(1) as f32;
+        let mut words_out: Vec<OcrWordBox> = Vec::new();
+        let mut lines: Vec<(f32, Vec<String>)> = Vec::new();
+
+        unsafe {
+            let iter = (rt.get_iter)(handle);
+            if !iter.is_null() {
+                loop {
+                    let raw_ptr = (rt.iter_text)(iter, RIL_WORD);
+                    if !raw_ptr.is_null() {
+                        let txt = CStr::from_ptr(raw_ptr).to_string_lossy().trim().to_string();
+                        (rt.delete_text)(raw_ptr);
+                        if !txt.is_empty() {
+                            let (mut x1, mut y1, mut x2, mut y2) = (0, 0, 0, 0);
+                            if (rt.iter_bbox)(iter, RIL_WORD, &mut x1, &mut y1, &mut x2, &mut y2) != 0
+                            {
+                                let nx = (x1 as f32 / fw).clamp(0.0, 1.0);
+                                let ny = (y1 as f32 / fh).clamp(0.0, 1.0);
+                                let nw = (((x2 - x1).max(1)) as f32 / fw).clamp(0.002, 1.0);
+                                let nh = (((y2 - y1).max(1)) as f32 / fh).clamp(0.002, 1.0);
+                                let cy = ny + nh * 0.5;
+                                if let Some(last) = lines.last_mut() {
+                                    if (cy - last.0).abs() <= nh.max(0.012) * 0.75 {
+                                        last.1.push(txt.clone());
+                                    } else {
+                                        lines.push((cy, vec![txt.clone()]));
+                                    }
+                                } else {
+                                    lines.push((cy, vec![txt.clone()]));
+                                }
+                                words_out.push(OcrWordBox {
+                                    text: txt,
+                                    norm_rect: NormRect {
+                                        x: nx,
+                                        y: ny,
+                                        w: nw,
+                                        h: nh,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    if (rt.iter_next)(iter, RIL_WORD) == 0 {
+                        break;
+                    }
+                }
+                (rt.iter_delete)(iter);
+            }
+        }
+
+        let full_text = lines
+            .into_iter()
+            .map(|(_, ws)| ws.join(" "))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        Ok((full_text, words_out, lang_tag.to_string()))
+    }
+}
+
+#[cfg(not(windows))]
+mod tess_ocr {
+    use super::*;
+    pub fn list_bundled_languages() -> Vec<OcrLangInfo> {
+        Vec::new()
+    }
+    pub fn is_bundled_tag(_tag: &str) -> bool {
+        false
+    }
+    pub fn default_bundled_tag() -> Option<&'static str> {
+        None
+    }
+    pub fn recognize_bgra(
+        _bgra: &[u8],
+        _width: u32,
+        _height: u32,
+        _lang_tag: &str,
+    ) -> PdfResult<(String, Vec<OcrWordBox>, String)> {
+        Err(PdfError::Other("Bundled OCR is only supported on Windows".into()))
+    }
 }
 
 #[cfg(windows)]
@@ -222,7 +568,80 @@ mod win_ocr {
 }
 
 pub fn list_ocr_languages() -> PdfResult<Vec<OcrLangInfo>> {
-    win_ocr::list_ocr_languages()
+    let mut out = tess_ocr::list_bundled_languages();
+    if let Ok(win_langs) = win_ocr::list_ocr_languages() {
+        for wl in win_langs {
+            if !out.iter().any(|x| x.tag.eq_ignore_ascii_case(&wl.tag)) {
+                out.push(wl);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn default_search_ocr_lang() -> Option<&'static str> {
+    if let Some(bundled) = tess_ocr::default_bundled_tag() {
+        return Some(bundled);
+    }
+    static CACHED: OnceLock<Option<String>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            win_ocr::list_ocr_languages()
+                .ok()
+                .and_then(|langs| langs.into_iter().find(|l| l.is_vietnamese).map(|l| l.tag))
+        })
+        .as_deref()
+}
+
+pub fn search_ocr_max_dim() -> u32 {
+    win_ocr::max_image_dimension().min(2200)
+}
+
+fn recognize_bgra_dispatch(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    lang_tag: Option<&str>,
+) -> PdfResult<(String, Vec<OcrWordBox>, String)> {
+    let trimmed = lang_tag.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(tag) = trimmed {
+        if tess_ocr::is_bundled_tag(tag) {
+            if let Ok(res) = tess_ocr::recognize_bgra(bgra, width, height, tag) {
+                return Ok(res);
+            }
+        }
+    } else if let Some(default_tag) = tess_ocr::default_bundled_tag() {
+        if let Ok(res) = tess_ocr::recognize_bgra(bgra, width, height, default_tag) {
+            return Ok(res);
+        }
+    }
+    win_ocr::recognize_bgra(bgra, width, height, trimmed)
+}
+
+pub fn recognize_bgra_words(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    lang_tag: Option<&str>,
+) -> PdfResult<Vec<OcrWordBox>> {
+    let chosen_lang: Option<&str> = match lang_tag {
+        Some(t) => Some(t),
+        None => default_search_ocr_lang(),
+    };
+    let (_text, words, _used) = recognize_bgra_dispatch(bgra, width, height, chosen_lang)?;
+    Ok(words)
+}
+
+pub fn recognize_page_words(
+    api: &PdfiumApi,
+    doc: &OwnedDoc,
+    page_index: usize,
+    lang_tag: Option<&str>,
+) -> PdfResult<Vec<OcrWordBox>> {
+    let max_dim = search_ocr_max_dim();
+    let scale_150dpi = 150.0f32 / 72.0f32;
+    let (w, h, bgra) = render_page_bgra(api, doc, page_index, scale_150dpi, max_dim)?;
+    recognize_bgra_words(&bgra, w, h, lang_tag)
 }
 
 pub fn ocr_pages(
@@ -258,7 +677,7 @@ pub fn ocr_pages(
     for &p_idx in &target_pages {
         let (w, h, bgra) = render_page_bgra(api, doc, p_idx, scale_200dpi, max_dim)?;
         let (page_text, words, lang_used) =
-            win_ocr::recognize_bgra(&bgra, w, h, lang_tag)?;
+            recognize_bgra_dispatch(&bgra, w, h, lang_tag)?;
         if used_lang.is_empty() {
             used_lang = lang_used;
         }

@@ -1,6 +1,6 @@
 import React, { memo, useCallback, useEffect, useRef, useState } from "react";
 import { CheckCircle2, ShieldAlert, X, XCircle } from "lucide-react";
-import { pdfApi } from "../api/pdfApi";
+import { fetchCachedThumbUrl, getCachedThumbUrl } from "../api/renderCache";
 import type {
   BookmarkNode,
   DocInfo,
@@ -36,8 +36,9 @@ const ThumbItem: React.FC<{
   onSelectPage: (idx: number) => void;
   registerBoxRef: (idx: number, el: HTMLDivElement | null) => void;
 }> = memo(({ docId, revision, pageMeta, thumbMaxWidth, active, onSelectPage, registerBoxRef }) => {
-  const [url, setUrl] = useState<string | null>(null);
-  const urlRef = useRef<string | null>(null);
+  const [url, setUrl] = useState<string | null>(() =>
+    getCachedThumbUrl(docId, revision, pageMeta.index, thumbMaxWidth)
+  );
   const [visible, setVisible] = useState(pageMeta.index < 8);
   const cardRef = useRef<HTMLDivElement>(null);
 
@@ -69,34 +70,22 @@ const ThumbItem: React.FC<{
   }, [visible]);
 
   useEffect(() => {
+    const syncHit = getCachedThumbUrl(docId, revision, pageMeta.index, thumbMaxWidth);
+    if (syncHit) {
+      setUrl(syncHit);
+      return;
+    }
     if (!visible) return;
     let mounted = true;
-    pdfApi
-      .renderThumbnailUrl(docId, pageMeta.index, thumbMaxWidth)
+    fetchCachedThumbUrl(docId, revision, pageMeta.index, thumbMaxWidth, () => !mounted)
       .then((u) => {
-        if (!mounted) {
-          URL.revokeObjectURL(u);
-          return;
-        }
-        const prev = urlRef.current;
-        urlRef.current = u;
-        setUrl(u);
-        if (prev) URL.revokeObjectURL(prev);
+        if (mounted) setUrl(u);
       })
       .catch(() => {});
     return () => {
       mounted = false;
     };
   }, [docId, revision, pageMeta.index, thumbMaxWidth, visible]);
-
-  useEffect(() => {
-    return () => {
-      if (urlRef.current) {
-        URL.revokeObjectURL(urlRef.current);
-        urlRef.current = null;
-      }
-    };
-  }, []);
 
   return (
     <div
@@ -202,8 +191,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = memo(({
   const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
   const thumbMaxWidth =
     width <= 300
-      ? Math.min(720, Math.round(280 * Math.max(2.0, dpr * 1.5)))
-      : Math.min(1080, Math.round(440 * Math.max(2.0, dpr * 1.5)));
+      ? Math.min(480, Math.round(240 * Math.max(1.5, dpr)))
+      : Math.min(720, Math.round(360 * Math.max(1.5, dpr)));
 
   const positionIndicator = useCallback((slice: ViewportSlice) => {
     const listEl = listRef.current;

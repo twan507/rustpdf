@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   FileOutput,
   FilePlus2,
   FileText,
@@ -32,6 +35,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { pdfApi } from "./api/pdfApi";
+import { evictDocRenderCache } from "./api/renderCache";
 import { FileBackstage } from "./components/FileBackstage";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { OrganizeStudio } from "./components/OrganizeStudio";
@@ -49,7 +53,9 @@ import type {
   CreateAnnotationReq,
   DefaultPdfAppStatus,
   DocInfo,
+  DocSearchResult,
   FontFamilyInfo,
+  ImportedTabPayload,
   InteractionMode,
   MeasurementItem,
   MeasureTool,
@@ -59,11 +65,14 @@ import type {
   PageObjectInfo,
   ParagraphInfo,
   PdfSignatureStatus,
+  PeerWindowTarget,
   RecentFileEntry,
   ReplaceParagraphReq,
   RibbonTab,
   ScrollMode,
   SearchMatch,
+  SearchScope,
+  SearchSuggestion,
   ShapeTextSpec,
   ViewportSlice,
   ViewportTracker,
@@ -101,6 +110,8 @@ export const App: React.FC = () => {
   const [tabs, setTabs] = useState<TabState[]>([]);
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
   const [ribbonTab, setRibbonTab] = useState<RibbonTab>("home");
+  const [ribbonCollapsed, setRibbonCollapsed] = useState(false);
+  const [isMaximized, setIsMaximized] = useState(false);
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
   const [mode, setMode] = useState<InteractionMode>("view");
   const [modal, setModal] = useState<ModalKind>(null);
@@ -246,7 +257,21 @@ export const App: React.FC = () => {
     clientX: number;
     clientY: number;
     isDetaching: boolean;
+    mergeTarget: PeerWindowTarget | null;
   } | null>(null);
+  const [dockPreview, setDockPreview] = useState<{ active: boolean; tabCount: number } | null>(null);
+  const [windowMergeHover, setWindowMergeHover] = useState<{
+    active: boolean;
+    tabCount: number;
+  } | null>(null);
+
+  // Smart Bilingual Search (Current Document vs All Open Tabs, OCR & Fuzzy Suggestions)
+  const [searchScope, setSearchScope] = useState<SearchScope>("current");
+  const [globalSearchQuery, setGlobalSearchQuery] = useState<string>("");
+  const [searchBusy, setSearchBusy] = useState(false);
+  const [searchSuggestions, setSearchSuggestions] = useState<SearchSuggestion[]>([]);
+  const [searchOcrPages, setSearchOcrPages] = useState<number>(0);
+  const [searchAllResults, setSearchAllResults] = useState<DocSearchResult[]>([]);
 
   const t = strings[lang];
   const tRef = useRef(t);
@@ -257,10 +282,22 @@ export const App: React.FC = () => {
   const activeTab = tabs.find((x) => x.doc.doc_id === activeDocId) ?? null;
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
-  const activeSearchQuery = activeTab?.searchQuery ?? "";
+  const activeSearchQuery =
+    searchScope === "all" ? globalSearchQuery : activeTab?.searchQuery ?? "";
   const activeSearchMatches = activeTab?.searchMatches ?? [];
+  const searchScopeRef = useRef<SearchScope>(searchScope);
+  searchScopeRef.current = searchScope;
   const alwaysCloseAllRef = useRef(alwaysCloseAll);
   alwaysCloseAllRef.current = alwaysCloseAll;
+
+  // Keep per-tab search state cleanly isolated when switching tabs in Current File scope
+  useEffect(() => {
+    if (searchScope !== "current") return;
+    if (!activeTab?.searchQuery?.trim()) {
+      setSearchSuggestions([]);
+      setSearchOcrPages(0);
+    }
+  }, [activeDocId, searchScope, activeTab?.searchQuery]);
 
   useEffect(() => {
     try {
@@ -427,6 +464,7 @@ export const App: React.FC = () => {
   const executeCloseTabs = useCallback((targetDocIds: string[], isAppExit = false) => {
     const idSet = new Set(targetDocIds);
     for (const id of idSet) {
+      evictDocRenderCache(id);
       void pdfApi.closeDoc(id).catch(() => {});
     }
     setTabs((prev) => {
@@ -463,11 +501,16 @@ export const App: React.FC = () => {
       const docId = tb.doc.doc_id;
       const fileName = tb.doc.file_name;
       const dirty = tb.doc.dirty;
+      const currentPage = tb.currentPage;
+      const zoom = tb.zoom;
       const startX = e.clientX;
       const startY = e.clientY;
       let started = false;
       let currentTargetIndex = sourceIndex;
-      let currentIsDetaching = false;
+      let currentOutsideBar = false;
+      let currentMergeTarget: PeerWindowTarget | null = null;
+      let lastProbeAt = 0;
+      let probeSeq = 0;
       const prevUserSelect = document.body.style.userSelect;
 
       const onMove = (ev: MouseEvent) => {
@@ -488,8 +531,30 @@ export const App: React.FC = () => {
             ev.clientY > barRect.bottom + 52 ||
             ev.clientX < barRect.left - 60 ||
             ev.clientX > barRect.right + 60);
-        const isDetaching = outsideBar && tabsRef.current.length >= 2;
-        currentIsDetaching = isDetaching;
+        const wasOutside = currentOutsideBar;
+        currentOutsideBar = outsideBar;
+
+        if (outsideBar) {
+          const now = Date.now();
+          if (!wasOutside || now - lastProbeAt >= 70) {
+            lastProbeAt = now;
+            const mySeq = ++probeSeq;
+            void pdfApi
+              .probeTabDropTarget(1)
+              .then((peer) => {
+                if (mySeq !== probeSeq || !currentOutsideBar) return;
+                currentMergeTarget = peer;
+                setTabDrag((prev) => (prev ? { ...prev, mergeTarget: peer } : null));
+              })
+              .catch(() => {});
+          }
+        } else if (wasOutside) {
+          probeSeq++;
+          currentMergeTarget = null;
+          void pdfApi.clearTabDropPreview().catch(() => {});
+        }
+
+        const isDetaching = outsideBar;
 
         let targetIndex = sourceIndex;
         if (!isDetaching && docTabsRef.current) {
@@ -518,6 +583,7 @@ export const App: React.FC = () => {
           clientX: ev.clientX,
           clientY: ev.clientY,
           isDetaching,
+          mergeTarget: currentMergeTarget,
         });
       };
 
@@ -525,14 +591,37 @@ export const App: React.FC = () => {
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
         document.body.style.userSelect = prevUserSelect;
+        probeSeq++;
         setTabDrag(null);
+        void pdfApi.clearTabDropPreview().catch(() => {});
 
         if (started) {
           setTimeout(() => {
             suppressNextClickRef.current = false;
           }, 0);
-          if (currentIsDetaching) {
-            void handleDetachTab(docId, Math.round(ev.screenX), Math.round(ev.screenY));
+          if (currentOutsideBar) {
+            const targetPipe = currentMergeTarget?.pipe_name ?? null;
+            const sx = Math.round(ev.screenX);
+            const sy = Math.round(ev.screenY);
+            void (async () => {
+              try {
+                const merged = await pdfApi.transferTabsToPeerWindow(targetPipe, [
+                  { doc_id: docId, current_page: currentPage, zoom },
+                ]);
+                if (merged) {
+                  executeCloseTabs([docId], tabsRef.current.length <= 1);
+                  return;
+                }
+              } catch (err) {
+                if (targetPipe) {
+                  notify(tRef.current.errMergeTabs(String(err)));
+                  return;
+                }
+              }
+              if (tabsRef.current.length >= 2) {
+                await handleDetachTab(docId, sx, sy);
+              }
+            })();
           } else if (currentTargetIndex !== sourceIndex) {
             setTabs((prev) => {
               const fromIdx = prev.findIndex((x) => x.doc.doc_id === docId);
@@ -551,7 +640,7 @@ export const App: React.FC = () => {
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
     },
-    [handleDetachTab]
+    [executeCloseTabs, handleDetachTab, notify]
   );
 
   const requestCloseTabs = useCallback(
@@ -637,6 +726,166 @@ export const App: React.FC = () => {
       if (unlisten) unlisten();
     };
   }, [requestCloseTabs]);
+
+  // Cross-window tab merge & whole-window dock-to-merge listeners (Tauri events + browser E2E events)
+  useEffect(() => {
+    const normPath = (p: string) => p.replace(/\\/g, "/").toLowerCase();
+
+    const applyImportedTabs = async (incoming: ImportedTabPayload[]) => {
+      if (!Array.isArray(incoming) || incoming.length === 0) return;
+      let lastTargetDocId: string | null = null;
+      let lastTargetPage = 0;
+      const toAppend: TabState[] = [];
+      const dupIdsToClose: string[] = [];
+
+      for (const item of incoming) {
+        const fp = item.doc.file_path;
+        if (!item.doc.dirty && fp) {
+          const existing = tabsRef.current.find(
+            (tb) => tb.doc.file_path && normPath(tb.doc.file_path) === normPath(fp)
+          );
+          if (existing) {
+            dupIdsToClose.push(item.doc.doc_id);
+            lastTargetDocId = existing.doc.doc_id;
+            lastTargetPage = Math.max(
+              0,
+              Math.min(existing.doc.page_count - 1, item.current_page || 0)
+            );
+            continue;
+          }
+        }
+        const bookmarks = await pdfApi.getBookmarks(item.doc.doc_id).catch(() => []);
+        const safePage = Math.max(0, Math.min(item.doc.page_count - 1, item.current_page || 0));
+        const safeZoom = Number.isFinite(item.zoom) && item.zoom >= 0.25 ? item.zoom : 1.0;
+        toAppend.push({
+          doc: item.doc,
+          currentPage: safePage,
+          zoom: safeZoom,
+          bookmarks,
+          signatures: [],
+          pageRevisions: {},
+          globalRenderRev: 1,
+          searchQuery: "",
+          searchMatches: [],
+        });
+        lastTargetDocId = item.doc.doc_id;
+        lastTargetPage = safePage;
+      }
+
+      for (const dupId of dupIdsToClose) {
+        void pdfApi.closeDoc(dupId).catch(() => {});
+      }
+      if (toAppend.length > 0) {
+        setTabs((prev) => [...prev, ...toAppend]);
+        for (const tb of toAppend) {
+          refreshTabSignatures(tb.doc.doc_id);
+        }
+      }
+      if (lastTargetDocId) {
+        setActiveDocId(lastTargetDocId);
+        if (lastTargetPage > 0) {
+          setScrollRequest((sr) => ({ page: lastTargetPage, seq: (sr?.seq ?? 0) + 1 }));
+        }
+      }
+      notify(tRef.current.toastMergedTabsIn(incoming.length));
+    };
+
+    const handleMergeAllRequest = async (targetPipe: string) => {
+      const currentTabs = tabsRef.current;
+      if (!targetPipe || currentTabs.length === 0) return;
+      try {
+        const specs = currentTabs.map((tb) => ({
+          doc_id: tb.doc.doc_id,
+          current_page: tb.currentPage,
+          zoom: tb.zoom,
+        }));
+        const ok = await pdfApi.transferTabsToPeerWindow(targetPipe, specs);
+        if (ok) {
+          executeCloseTabs(
+            currentTabs.map((tb) => tb.doc.doc_id),
+            true
+          );
+        }
+      } catch (err) {
+        notify(tRef.current.errMergeTabs(String(err)));
+      }
+    };
+
+    const onDockCustom = (ev: Event) => {
+      const d = (ev as CustomEvent<{ active: boolean; tabCount?: number; tab_count?: number }>)
+        .detail;
+      if (!d || !d.active) setDockPreview(null);
+      else setDockPreview({ active: true, tabCount: d.tabCount ?? d.tab_count ?? 1 });
+    };
+    const onHoverCustom = (ev: Event) => {
+      const d = (ev as CustomEvent<{ active: boolean; tabCount?: number; tab_count?: number }>)
+        .detail;
+      if (!d || !d.active) setWindowMergeHover(null);
+      else setWindowMergeHover({ active: true, tabCount: d.tabCount ?? d.tab_count ?? 1 });
+    };
+    const onImportCustom = (ev: Event) => {
+      const d = (ev as CustomEvent<ImportedTabPayload[]>).detail;
+      void applyImportedTabs(d);
+    };
+    const onMergeAllCustom = (ev: Event) => {
+      const d = (ev as CustomEvent<{ targetPipe?: string; target_pipe?: string }>).detail;
+      const pipe = d?.targetPipe || d?.target_pipe || "";
+      if (pipe) void handleMergeAllRequest(pipe);
+    };
+
+    window.addEventListener("rustpdf:dock-preview", onDockCustom);
+    window.addEventListener("rustpdf:window-merge-hover", onHoverCustom);
+    window.addEventListener("rustpdf:import-transferred-tabs", onImportCustom);
+    window.addEventListener("rustpdf:window-merge-all-request", onMergeAllCustom);
+
+    const unlisteners: (() => void)[] = [];
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      void pdfApi
+        .takePendingImportedTabs()
+        .then((pending) => {
+          if (pending && pending.length > 0) void applyImportedTabs(pending);
+        })
+        .catch(() => {});
+
+      void listen<{ active: boolean; tab_count: number }>("dock-preview", (e) => {
+        if (!e.payload.active) setDockPreview(null);
+        else setDockPreview({ active: true, tabCount: e.payload.tab_count || 1 });
+      })
+        .then((fn) => unlisteners.push(fn))
+        .catch(() => {});
+
+      void listen<{ active: boolean; tab_count: number }>("window-merge-hover", (e) => {
+        if (!e.payload.active) setWindowMergeHover(null);
+        else setWindowMergeHover({ active: true, tabCount: e.payload.tab_count || 1 });
+      })
+        .then((fn) => unlisteners.push(fn))
+        .catch(() => {});
+
+      void listen<ImportedTabPayload[]>("import-transferred-tabs", (e) => {
+        void applyImportedTabs(e.payload);
+      })
+        .then((fn) => unlisteners.push(fn))
+        .catch(() => {});
+
+      void listen<{ target_pipe: string }>("window-merge-all-request", (e) => {
+        if (e.payload?.target_pipe) void handleMergeAllRequest(e.payload.target_pipe);
+      })
+        .then((fn) => unlisteners.push(fn))
+        .catch(() => {});
+    }
+
+    return () => {
+      window.removeEventListener("rustpdf:dock-preview", onDockCustom);
+      window.removeEventListener("rustpdf:window-merge-hover", onHoverCustom);
+      window.removeEventListener("rustpdf:import-transferred-tabs", onImportCustom);
+      window.removeEventListener("rustpdf:window-merge-all-request", onMergeAllCustom);
+      for (const u of unlisteners) {
+        try {
+          Promise.resolve(u()).catch(() => {});
+        } catch {}
+      }
+    };
+  }, [executeCloseTabs, notify, refreshTabSignatures]);
 
   const openPath = useCallback(
     async (path: string, password?: string, forceReload = false) => {
@@ -853,6 +1102,7 @@ export const App: React.FC = () => {
       selectedObjIndex !== null ||
       selectedAnnotIndex !== null ||
       mode === "edit_object" ||
+      mode === "edit_all" ||
       mode === "crop" ||
       mode === "annotate" ||
       mode === "measure" ||
@@ -953,7 +1203,7 @@ export const App: React.FC = () => {
       setObjects([]);
       return;
     }
-    if (mode === "edit_object" || mode === "edit_text") {
+    if (mode === "edit_object" || mode === "edit_text" || mode === "edit_all") {
       pdfApi
         .listPageObjects(activeDocId, activeCurrentPage)
         .then((list) => {
@@ -992,7 +1242,7 @@ export const App: React.FC = () => {
       setParagraphs([]);
       return;
     }
-    if (mode === "edit_paragraph" || reflowView) {
+    if (mode === "edit_text" || mode === "edit_all" || mode === "edit_paragraph" || reflowView) {
       pdfApi
         .listPageParagraphs(activeDocId, activeCurrentPage)
         .then((list) => {
@@ -1141,7 +1391,7 @@ export const App: React.FC = () => {
           .catch((err) => notify(tRef.current.errAnnot(String(err))));
       } else if (
         e.key === "Delete" &&
-        mode === "edit_object" &&
+        (mode === "edit_object" || mode === "edit_all") &&
         selectedObjIndex !== null &&
         activeTab
       ) {
@@ -1154,7 +1404,7 @@ export const App: React.FC = () => {
           })
           .catch((err) => notify(tRef.current.errDeleteObj(String(err))));
       } else if (
-        mode === "edit_object" &&
+        (mode === "edit_object" || mode === "edit_all") &&
         selectedObjIndex !== null &&
         activeTab &&
         (e.key === "ArrowLeft" ||
@@ -1366,6 +1616,7 @@ export const App: React.FC = () => {
         : [activeTab.currentPage];
       try {
         const updated = await pdfApi.flattenPageAnnotations(activeTab.doc.doc_id, pages);
+        setSelectedAnnotIndex(null);
         updateActiveDoc(
           updated,
           tRef.current.toastFlattened,
@@ -1643,39 +1894,220 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleSearch = async () => {
+  const handleSearch = async (overrideQuery?: string, overrideScope?: SearchScope) => {
+    const scope = overrideScope ?? searchScopeRef.current;
     const tb = activeTabRef.current;
-    if (!tb) return;
-    const targetDocId = tb.doc.doc_id;
-    const q = tb.searchQuery;
-    if (!q.trim()) {
-      setTabs((prev) =>
-        prev.map((x) => (x.doc.doc_id === targetDocId ? { ...x, searchMatches: [] } : x))
-      );
+    const allTabs = tabsRef.current;
+    if (scope === "current" && !tb) return;
+    if (scope === "all" && allTabs.length === 0) return;
+
+    const rawQ =
+      overrideQuery !== undefined
+        ? overrideQuery
+        : scope === "all"
+        ? globalSearchQuery
+        : tb?.searchQuery ?? "";
+    const q = rawQ.trim();
+
+    if (overrideQuery !== undefined) {
+      if (scope === "all") {
+        setGlobalSearchQuery(overrideQuery);
+      } else if (tb) {
+        const tid = tb.doc.doc_id;
+        setTabs((prev) =>
+          prev.map((x) => (x.doc.doc_id === tid ? { ...x, searchQuery: overrideQuery } : x))
+        );
+      }
+    }
+
+    if (!q) {
+      setSearchSuggestions([]);
+      setSearchOcrPages(0);
+      setSearchAllResults([]);
+      if (scope === "all") {
+        setTabs((prev) => prev.map((x) => ({ ...x, searchMatches: [] })));
+      } else if (tb) {
+        const targetDocId = tb.doc.doc_id;
+        setTabs((prev) =>
+          prev.map((x) => (x.doc.doc_id === targetDocId ? { ...x, searchMatches: [] } : x))
+        );
+      }
       return;
     }
+
+    const docIds =
+      scope === "all" ? allTabs.map((x) => x.doc.doc_id) : [tb!.doc.doc_id];
+
+    setSearchBusy(true);
     try {
-      const res = await pdfApi.searchDoc(targetDocId, q);
-      setTabs((prev) =>
-        prev.map((x) => (x.doc.doc_id === targetDocId ? { ...x, searchMatches: res } : x))
-      );
-      if (res.length > 0) {
-        if (activeTabRef.current?.doc.doc_id === targetDocId) {
+      const resp = await pdfApi.searchSmart(docIds, q, true);
+      setSearchSuggestions(resp.suggestions ?? []);
+      setSearchOcrPages(resp.total_ocr_pages ?? 0);
+
+      if (scope === "all") {
+        setSearchAllResults(resp.docs ?? []);
+        const byDoc = new Map((resp.docs ?? []).map((d) => [d.doc_id, d.matches]));
+        setTabs((prev) =>
+          prev.map((x) => ({
+            ...x,
+            searchMatches: byDoc.get(x.doc.doc_id) ?? [],
+          }))
+        );
+        const firstDocWithHit = (resp.docs ?? []).find((d) => d.matches.length > 0);
+        if (firstDocWithHit) {
           setRightOpen(true);
-          jumpToPage(res[0].page_index);
+          if (activeTabRef.current?.doc.doc_id !== firstDocWithHit.doc_id) {
+            setActiveDocId(firstDocWithHit.doc_id);
+          }
+          const firstPage = firstDocWithHit.matches[0].page_index;
+          setScrollRequest((sr) => ({ page: firstPage, seq: (sr?.seq ?? 0) + 1 }));
+        } else if ((resp.suggestions ?? []).length > 0 || (resp.total_ocr_pages ?? 0) > 0) {
+          setRightOpen(true);
+        } else {
+          notify(tRef.current.toastSearchEmpty);
         }
       } else {
-        notify(tRef.current.toastSearchEmpty);
+        const targetDocId = tb!.doc.doc_id;
+        const matches =
+          (resp.docs ?? []).find((d) => d.doc_id === targetDocId)?.matches ?? [];
+        setSearchAllResults([]);
+        setTabs((prev) =>
+          prev.map((x) => (x.doc.doc_id === targetDocId ? { ...x, searchMatches: matches } : x))
+        );
+        if (matches.length > 0) {
+          if (activeTabRef.current?.doc.doc_id === targetDocId) {
+            setRightOpen(true);
+            jumpToPage(matches[0].page_index);
+          }
+        } else if ((resp.suggestions ?? []).length > 0 || (resp.total_ocr_pages ?? 0) > 0) {
+          setRightOpen(true);
+        } else {
+          notify(tRef.current.toastSearchEmpty);
+        }
       }
     } catch (err) {
       notify(tRef.current.errSearch(String(err)));
+    } finally {
+      setSearchBusy(false);
     }
   };
 
+  const handleToggleSearchScope = (nextScope?: SearchScope) => {
+    const resolved: SearchScope =
+      nextScope ?? (searchScope === "current" ? "all" : "current");
+    if (resolved === searchScope) return;
+    if (resolved === "all" && !globalSearchQuery && activeTab?.searchQuery) {
+      setGlobalSearchQuery(activeTab.searchQuery);
+    }
+    setSearchScope(resolved);
+    searchScopeRef.current = resolved;
+    const q = resolved === "all" ? globalSearchQuery || activeTab?.searchQuery || "" : activeTab?.searchQuery || "";
+    if (q.trim()) {
+      void handleSearch(q, resolved);
+    } else {
+      setSearchAllResults([]);
+      setSearchSuggestions([]);
+      setSearchOcrPages(0);
+    }
+  };
+
+  const handleJumpToDocMatch = useCallback((docId: string, pageIndex: number) => {
+    if (activeTabRef.current?.doc.doc_id !== docId) {
+      setActiveDocId(docId);
+    }
+    setScrollRequest((sr) => ({ page: pageIndex, seq: (sr?.seq ?? 0) + 1 }));
+    setTabs((prev) =>
+      prev.map((tb) => (tb.doc.doc_id === docId ? { ...tb, currentPage: pageIndex } : tb))
+    );
+  }, []);
+
+  // Sync maximized state for unified Windows 11 frameless titlebar controls
+  const hasRealTauriWindow = () =>
+    typeof window !== "undefined" &&
+    Boolean(
+      (window as unknown as { __TAURI_INTERNALS__?: { metadata?: unknown } }).__TAURI_INTERNALS__
+        ?.metadata
+    );
+
+  useEffect(() => {
+    if (!hasRealTauriWindow()) return;
+    let disposed = false;
+    let unlistenResize: (() => void) | null = null;
+    try {
+      const win = getCurrentWindow();
+      const syncMax = () => {
+        void win
+          .isMaximized()
+          .then((m) => {
+            if (!disposed) setIsMaximized(m);
+          })
+          .catch(() => {});
+      };
+      syncMax();
+      void win
+        .onResized(() => {
+          syncMax();
+        })
+        .then((fn) => {
+          if (disposed) {
+            try {
+              Promise.resolve(fn()).catch(() => {});
+            } catch {}
+          } else {
+            unlistenResize = fn;
+          }
+        })
+        .catch(() => {});
+    } catch {
+      // Ignore in browser/mock environments
+    }
+    return () => {
+      disposed = true;
+      if (unlistenResize) {
+        try {
+          Promise.resolve(unlistenResize()).catch(() => {});
+        } catch {}
+      }
+    };
+  }, []);
+
+  const handleWinMinimize = useCallback(() => {
+    if (hasRealTauriWindow()) {
+      void getCurrentWindow().minimize().catch(() => {});
+    }
+  }, []);
+
+  const handleWinToggleMaximize = useCallback(() => {
+    if (hasRealTauriWindow()) {
+      void getCurrentWindow()
+        .toggleMaximize()
+        .then(() => getCurrentWindow().isMaximized())
+        .then((m) => setIsMaximized(m))
+        .catch(() => {});
+    } else {
+      setIsMaximized((v) => !v);
+    }
+  }, []);
+
+  const handleWinClose = useCallback(() => {
+    if (hasRealTauriWindow()) {
+      void getCurrentWindow().close().catch(() => {});
+    } else {
+      window.dispatchEvent(new CustomEvent("rustpdf:close-requested"));
+    }
+  }, []);
+
   return (
     <div className="app-shell">
-      <div className="qat-bar">
-        <div className="qat-left">
+      <div className="qat-bar" data-tauri-drag-region>
+        <div className="qat-left" data-tauri-drag-region>
+          <img
+            src="/logo.png"
+            alt="RustPDF"
+            className="titlebar-brand-icon"
+            draggable={false}
+            data-tauri-drag-region
+          />
           <button
             type="button"
             data-tool="qat-open"
@@ -1747,27 +2179,44 @@ export const App: React.FC = () => {
           >
             <Redo2 size={15} />
           </button>
-
-          <span className="qat-sep" />
-
-          <span className="qat-doc-label">
-            {activeTab
-              ? `${activeTab.doc.file_name}${activeTab.doc.dirty ? " *" : ""}`
-              : t.startTab}
-          </span>
         </div>
 
-        <div className="qat-right">
+        <div className="qat-center" data-tauri-drag-region>
+          <span
+            className="qat-doc-label"
+            data-tauri-drag-region
+            title={activeTab ? activeTab.doc.file_path || activeTab.doc.file_name : t.appTitle}
+          >
+            {activeTab
+              ? `${activeTab.doc.file_name}${activeTab.doc.dirty ? " *" : ""}`
+              : t.appTitle}
+          </span>
           <div className="qat-search">
-            <Search size={14} />
+            <Search size={13} />
             <input
               type="text"
-              placeholder={t.searchPlaceholder}
-              disabled={!activeTab}
+              placeholder={
+                searchScope === "all" ? t.searchPlaceholderAll : t.searchPlaceholder
+              }
+              disabled={tabs.length === 0}
               value={activeSearchQuery}
               onChange={(e) => {
-                if (!activeDocId) return;
                 const val = e.target.value;
+                if (searchScope === "all") {
+                  setGlobalSearchQuery(val);
+                  if (!val.trim()) {
+                    setSearchAllResults([]);
+                    setSearchSuggestions([]);
+                    setSearchOcrPages(0);
+                    setTabs((prev) => prev.map((tb) => ({ ...tb, searchMatches: [] })));
+                  }
+                  return;
+                }
+                if (!activeDocId) return;
+                if (!val.trim()) {
+                  setSearchSuggestions([]);
+                  setSearchOcrPages(0);
+                }
                 setTabs((prev) =>
                   prev.map((tb) =>
                     tb.doc.doc_id === activeDocId
@@ -1784,15 +2233,28 @@ export const App: React.FC = () => {
             />
             <button
               type="button"
+              className={`qat-scope-btn ${searchScope === "all" ? "active" : ""}`}
+              data-tool="search-scope-toggle"
+              disabled={tabs.length === 0}
+              title={searchScope === "all" ? t.searchScopeAllTip : t.searchScopeCurrentTip}
+              onClick={() => handleToggleSearchScope()}
+            >
+              {searchScope === "all" ? <Files size={12} /> : <FileText size={12} />}
+              <span>{searchScope === "all" ? t.searchScopeAll : t.searchScopeCurrent}</span>
+            </button>
+            <button
+              type="button"
               className="qat-search-btn"
               title={t.searchBtn}
-              disabled={!activeTab}
+              disabled={tabs.length === 0 || searchBusy}
               onClick={() => void handleSearch()}
             >
               <Search size={13} />
             </button>
           </div>
+        </div>
 
+        <div className="qat-right">
           <div className="header-actions">
             <button
               type="button"
@@ -1827,6 +2289,69 @@ export const App: React.FC = () => {
               {theme === "light" ? <Moon size={14} /> : <Sun size={14} />}
             </button>
           </div>
+
+          <div className="win-controls">
+            <button
+              type="button"
+              className="win-btn"
+              data-tool="win-minimize"
+              title={t.winMinimize}
+              aria-label={t.winMinimize}
+              onClick={handleWinMinimize}
+            >
+              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                <path d="M1 5.5H9" stroke="currentColor" strokeWidth="1" fill="none" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="win-btn"
+              data-tool="win-maximize"
+              title={isMaximized ? t.winRestore : t.winMaximize}
+              aria-label={isMaximized ? t.winRestore : t.winMaximize}
+              onClick={handleWinToggleMaximize}
+            >
+              {isMaximized ? (
+                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                  <path
+                    d="M3 3V1.5H8.5V7H7M1.5 3H7V8.5H1.5Z"
+                    stroke="currentColor"
+                    strokeWidth="1"
+                    fill="none"
+                  />
+                </svg>
+              ) : (
+                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                  <rect
+                    x="1.5"
+                    y="1.5"
+                    width="7"
+                    height="7"
+                    stroke="currentColor"
+                    strokeWidth="1"
+                    fill="none"
+                  />
+                </svg>
+              )}
+            </button>
+            <button
+              type="button"
+              className="win-btn win-btn-close"
+              data-tool="win-close"
+              title={t.winClose}
+              aria-label={t.winClose}
+              onClick={handleWinClose}
+            >
+              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                <path
+                  d="M1.5 1.5L8.5 8.5M8.5 1.5L1.5 8.5"
+                  stroke="currentColor"
+                  strokeWidth="1.1"
+                  fill="none"
+                />
+              </svg>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -1834,8 +2359,10 @@ export const App: React.FC = () => {
         lang={lang}
         doc={activeTab?.doc ?? null}
         activeTab={ribbonTab}
+        collapsed={ribbonCollapsed}
         setActiveTab={(tab) => {
           setFileMenuOpen(false);
+          setRibbonCollapsed(false);
           setRibbonTab(tab);
         }}
         fileMenuOpen={fileMenuOpen}
@@ -1977,7 +2504,16 @@ export const App: React.FC = () => {
         onToggleReflowView={() => setReflowView((v) => !v)}
       />
 
-      <div ref={docTabsBarRef} className="doc-tabs-bar">
+      <div
+        ref={docTabsBarRef}
+        className={`doc-tabs-bar${dockPreview?.active ? " dock-target" : ""}`}
+      >
+        {dockPreview?.active && (
+          <div className="dock-drop-banner" data-tool="dock-drop-banner">
+            <Files size={13} />
+            <span>{t.dockDropBanner(dockPreview.tabCount)}</span>
+          </div>
+        )}
         <button
           type="button"
           className={`start-tab-btn ${activeDocId === null ? "active" : ""}`}
@@ -2053,6 +2589,17 @@ export const App: React.FC = () => {
           onClick={() => void handleOpenFiles()}
         >
           <Plus size={14} />
+        </button>
+
+        <button
+          type="button"
+          className="doc-tab-collapse"
+          data-tool="toggle-ribbon-collapse"
+          title={ribbonCollapsed ? t.expandRibbon : t.collapseRibbon}
+          aria-label={ribbonCollapsed ? t.expandRibbon : t.collapseRibbon}
+          onClick={() => setRibbonCollapsed((v) => !v)}
+        >
+          {ribbonCollapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
         </button>
       </div>
 
@@ -2309,6 +2856,16 @@ export const App: React.FC = () => {
                 }}
                 searchMatches={activeSearchMatches}
                 onJumpToPage={jumpToPage}
+                searchScope={searchScope}
+                onChangeSearchScope={(sc) => handleToggleSearchScope(sc)}
+                searchAllResults={searchAllResults}
+                searchSuggestions={searchSuggestions}
+                searchOcrPages={searchOcrPages}
+                searchBusy={searchBusy}
+                searchQueryActive={activeSearchQuery}
+                openTabCount={tabs.length}
+                onApplySuggestion={(term) => void handleSearch(term)}
+                onJumpToDocMatch={handleJumpToDocMatch}
                 onClose={handleCloseRight}
                 annotTool={annotTool}
                 setAnnotTool={setAnnotTool}
@@ -2361,7 +2918,7 @@ export const App: React.FC = () => {
       ) : (
         <div className="welcome-screen">
           <div className="welcome-hero">
-            <img src="/logo.svg" alt="RustPDF" />
+            <img src="/logo.png" alt="RustPDF" />
             <h2 style={{ margin: 0 }}>{t.dropTitle}</h2>
             <p style={{ maxWidth: 520, color: "var(--text-muted)", margin: 0 }}>{t.dropDesc}</p>
             <div className="welcome-actions">
@@ -2561,6 +3118,7 @@ export const App: React.FC = () => {
                   <div
                     key={rf.path}
                     className="recent-file-row"
+                    title={rf.path}
                     onClick={() => void openPath(rf.path)}
                   >
                     <div className="recent-file-main">
@@ -2772,6 +3330,7 @@ export const App: React.FC = () => {
         <OrganizeStudio
           lang={lang}
           doc={activeTab.doc}
+          initialPage={activeTab.currentPage}
           onClose={() => setModal(null)}
           onNotify={notify}
           onApply={async (steps) => {
@@ -2779,10 +3338,24 @@ export const App: React.FC = () => {
             updateActiveDoc(updated, t.toastOrganized);
           }}
           onExtractSelected={async (pages) => {
-            const out = await pdfApi.pickSavePdf("extracted.pdf");
-            if (!out) return;
-            await pdfApi.extractPagesToFile(activeTab.doc.doc_id, pages, out);
-            notify(t.toastExtracted(pages.length, out));
+            const created = await pdfApi.extractPagesToDoc(activeTab.doc.doc_id, pages);
+            const bookmarks = await pdfApi.getBookmarks(created.doc_id).catch(() => []);
+            setTabs((prev) => [
+              ...prev,
+              {
+                doc: created,
+                currentPage: 0,
+                zoom: 1.0,
+                bookmarks,
+                signatures: [],
+                pageRevisions: {},
+                globalRenderRev: 1,
+                searchQuery: "",
+                searchMatches: [],
+              },
+            ]);
+            setActiveDocId(created.doc_id);
+            notify(t.toastExtractedTab(created.page_count));
           }}
         />
       )}
@@ -2798,6 +3371,29 @@ export const App: React.FC = () => {
             currentPage={activeTab?.currentPage ?? 0}
             onClose={() => setModal(null)}
             onDocUpdated={updateActiveDoc}
+            onOpenGeneratedDoc={(created, msg) => {
+              void pdfApi
+                .getBookmarks(created.doc_id)
+                .catch(() => [])
+                .then((bookmarks) => {
+                  setTabs((prev) => [
+                    ...prev,
+                    {
+                      doc: created,
+                      currentPage: 0,
+                      zoom: 1.0,
+                      bookmarks,
+                      signatures: [],
+                      pageRevisions: {},
+                      globalRenderRev: 1,
+                      searchQuery: "",
+                      searchMatches: [],
+                    },
+                  ]);
+                  setActiveDocId(created.doc_id);
+                  notify(msg);
+                });
+            }}
             onNotify={notify}
             onPlaceSignature={handlePlaceSignature}
           />
@@ -3111,16 +3707,29 @@ export const App: React.FC = () => {
 
       {tabDrag?.isDetaching && (
         <div
-          className="tab-detach-ghost"
+          className={`tab-detach-ghost${tabDrag.mergeTarget ? " merge-mode" : ""}`}
           data-tool="tab-detach-ghost"
           style={{ left: tabDrag.clientX + 14, top: tabDrag.clientY + 14 }}
         >
-          <FileText size={14} />
+          {tabDrag.mergeTarget ? <Files size={14} /> : <FileText size={14} />}
           <span className="tab-detach-ghost-name">
             {tabDrag.fileName}
             {tabDrag.dirty ? " *" : ""}
           </span>
-          <span className="tab-detach-ghost-hint">{t.tabDetachHint}</span>
+          <span className="tab-detach-ghost-hint">
+            {tabDrag.mergeTarget
+              ? t.tabMergeTargetHint
+              : tabs.length >= 2
+              ? t.tabDetachHint
+              : t.tabDragSingleHint}
+          </span>
+        </div>
+      )}
+
+      {windowMergeHover?.active && (
+        <div className="window-merge-banner" data-tool="window-merge-banner">
+          <Files size={15} />
+          <span>{t.windowMergeHoverBanner(windowMergeHover.tabCount)}</span>
         </div>
       )}
 
