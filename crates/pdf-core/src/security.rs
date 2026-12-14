@@ -1,7 +1,9 @@
 use crate::pdfium_ffi::{OwnedDoc, PdfiumApi};
+use crate::render;
+use crate::search;
 use crate::types::{PdfError, PdfMetadataInfo, PdfMetadataUpdate, PdfResult};
 use lopdf::encryption::crypt_filters::{Aes128CryptFilter, CryptFilter};
-use lopdf::{Dictionary, Document, EncryptionState, EncryptionVersion, Object, Permissions, StringFormat};
+use lopdf::{Dictionary, Document, EncryptionState, EncryptionVersion, Object, ObjectId, Permissions, StringFormat};
 use rand::RngExt as _;
 use std::collections::BTreeMap;
 use std::ffi::{c_ulong, c_void, CString};
@@ -160,6 +162,237 @@ pub fn encrypt_pdf_bytes(
         .map_err(|e| PdfError::Other(format!("lopdf encrypt error: {e}")))?;
 
     let mut out = Vec::with_capacity(clean_pdf_bytes.len() + 1024);
+    doc.save_to(&mut out)
+        .map_err(|e| PdfError::Other(format!("lopdf save_to failed: {e}")))?;
+    Ok(out)
+}
+
+struct OutlineBuildNode {
+    title: String,
+    page_idx: usize,
+    children: Vec<usize>,
+}
+
+fn populate_outline_dicts(
+    doc: &mut Document,
+    nodes: &[OutlineBuildNode],
+    node_ids: &[ObjectId],
+    parent_id: ObjectId,
+    siblings: &[usize],
+    page_ids: &[ObjectId],
+) -> usize {
+    let mut visible_count = 0usize;
+    for (pos, &idx) in siblings.iter().enumerate() {
+        let mut dict = Dictionary::new();
+        dict.set(
+            b"Title",
+            Object::String(encode_pdf_utf16be(&nodes[idx].title), StringFormat::Literal),
+        );
+        dict.set(b"Parent", Object::Reference(parent_id));
+        if pos > 0 {
+            dict.set(b"Prev", Object::Reference(node_ids[siblings[pos - 1]]));
+        }
+        if pos + 1 < siblings.len() {
+            dict.set(b"Next", Object::Reference(node_ids[siblings[pos + 1]]));
+        }
+        let pid = page_ids[nodes[idx].page_idx.min(page_ids.len() - 1)];
+        dict.set(
+            b"Dest",
+            Object::Array(vec![Object::Reference(pid), Object::Name(b"Fit".to_vec())]),
+        );
+
+        let child_vis = if !nodes[idx].children.is_empty() {
+            let first_child = node_ids[nodes[idx].children[0]];
+            let last_child = node_ids[*nodes[idx].children.last().unwrap()];
+            let sub = populate_outline_dicts(
+                doc,
+                nodes,
+                node_ids,
+                node_ids[idx],
+                &nodes[idx].children,
+                page_ids,
+            );
+            dict.set(b"First", Object::Reference(first_child));
+            dict.set(b"Last", Object::Reference(last_child));
+            dict.set(b"Count", Object::Integer(sub as i64));
+            sub
+        } else {
+            0
+        };
+
+        doc.objects.insert(node_ids[idx], Object::Dictionary(dict));
+        visible_count += 1 + child_vis;
+    }
+    visible_count
+}
+
+fn fold_string_for_match(s: &str) -> String {
+    search::fold_query(s).into_iter().collect()
+}
+
+pub fn enrich_pdf_metadata_and_outlines(
+    pdf_bytes: &[u8],
+    title: &str,
+    author: &str,
+    creator: &str,
+    headings: &[(String, u8)],
+) -> PdfResult<Vec<u8>> {
+    // 1. Extract folded per-page text with PDFium when headings are provided
+    let page_texts: Vec<String> = if headings.is_empty() {
+        Vec::new()
+    } else {
+        crate::pdfium_ffi::with_pdfium(|api| {
+            let owned = OwnedDoc::from_bytes(api, pdf_bytes.to_vec(), None)?;
+            let count = owned.page_count();
+            let mut texts = Vec::with_capacity(count);
+            for p in 0..count {
+                let raw = render::extract_page_text(api, &owned, p).unwrap_or_default();
+                texts.push(fold_string_for_match(&raw));
+            }
+            Ok(texts)
+        })?
+    };
+
+    let mut doc = Document::load_mem(pdf_bytes)
+        .map_err(|e| PdfError::Other(format!("lopdf load_mem failed: {e}")))?;
+
+    // 2. Write /Info metadata dictionary
+    let info_id = match doc.trailer.get(b"Info") {
+        Ok(Object::Reference(id)) => *id,
+        _ => {
+            let id = doc.add_object(Dictionary::new());
+            doc.trailer.set(b"Info", Object::Reference(id));
+            id
+        }
+    };
+    if let Ok(info_dict) = doc.get_dictionary_mut(info_id) {
+        if !title.trim().is_empty() {
+            info_dict.set(
+                b"Title",
+                Object::String(encode_pdf_utf16be(title.trim()), StringFormat::Literal),
+            );
+        }
+        if !author.trim().is_empty() {
+            info_dict.set(
+                b"Author",
+                Object::String(encode_pdf_utf16be(author.trim()), StringFormat::Literal),
+            );
+        }
+        if !creator.trim().is_empty() {
+            info_dict.set(
+                b"Creator",
+                Object::String(encode_pdf_utf16be(creator.trim()), StringFormat::Literal),
+            );
+        }
+        info_dict.set(
+            b"Producer",
+            Object::String(encode_pdf_utf16be("RustPDF"), StringFormat::Literal),
+        );
+    }
+
+    // 3. Build hierarchical PDF /Outlines tree
+    let page_ids: Vec<ObjectId> = doc.get_pages().into_values().collect();
+    if !headings.is_empty() && !page_ids.is_empty() {
+        // Detect if page 0 is likely a Table of Contents containing almost all heading titles
+        let mut cursor_page = 0usize;
+        if page_texts.len() > 1 && headings.len() >= 3 {
+            let p0_hits = headings
+                .iter()
+                .filter(|(t, _)| {
+                    let needle = fold_string_for_match(t);
+                    !needle.is_empty() && page_texts[0].contains(&needle)
+                })
+                .count();
+            let later_hits = headings
+                .iter()
+                .filter(|(t, _)| {
+                    let needle = fold_string_for_match(t);
+                    !needle.is_empty() && page_texts[1..].iter().any(|pt| pt.contains(&needle))
+                })
+                .count();
+            if p0_hits * 3 >= headings.len() * 2 && later_hits >= 2 {
+                cursor_page = 1;
+            }
+        }
+
+        let mut nodes: Vec<OutlineBuildNode> = Vec::with_capacity(headings.len());
+        let mut root_children: Vec<usize> = Vec::new();
+        let mut stack: Vec<(usize, u8)> = Vec::new();
+
+        for (raw_title, raw_lvl) in headings {
+            let clean_title = raw_title.trim();
+            if clean_title.is_empty() {
+                continue;
+            }
+            let level = (*raw_lvl).clamp(1, 6);
+            let needle = fold_string_for_match(clean_title);
+            let matched_page = if !needle.is_empty() && !page_texts.is_empty() {
+                let start = cursor_page.min(page_texts.len() - 1);
+                if let Some(rel) = page_texts[start..].iter().position(|pt| pt.contains(&needle)) {
+                    let found = start + rel;
+                    cursor_page = found;
+                    found
+                } else {
+                    cursor_page.min(page_ids.len() - 1)
+                }
+            } else {
+                0
+            };
+
+            let node_idx = nodes.len();
+            nodes.push(OutlineBuildNode {
+                title: clean_title.to_string(),
+                page_idx: matched_page.min(page_ids.len() - 1),
+                children: Vec::new(),
+            });
+
+            while let Some(&(_, top_lvl)) = stack.last() {
+                if top_lvl >= level {
+                    stack.pop();
+                } else {
+                    break;
+                }
+            }
+            if let Some(&(parent_idx, _)) = stack.last() {
+                nodes[parent_idx].children.push(node_idx);
+            } else {
+                root_children.push(node_idx);
+            }
+            stack.push((node_idx, level));
+        }
+
+        if !root_children.is_empty() {
+            let outlines_root_id = doc.new_object_id();
+            let node_ids: Vec<ObjectId> = (0..nodes.len()).map(|_| doc.new_object_id()).collect();
+            let total_vis = populate_outline_dicts(
+                &mut doc,
+                &nodes,
+                &node_ids,
+                outlines_root_id,
+                &root_children,
+                &page_ids,
+            );
+
+            let mut root_dict = Dictionary::new();
+            root_dict.set(b"Type", Object::Name(b"Outlines".to_vec()));
+            root_dict.set(b"First", Object::Reference(node_ids[root_children[0]]));
+            root_dict.set(
+                b"Last",
+                Object::Reference(node_ids[*root_children.last().unwrap()]),
+            );
+            root_dict.set(b"Count", Object::Integer(total_vis as i64));
+            doc.objects
+                .insert(outlines_root_id, Object::Dictionary(root_dict));
+
+            if let Ok(Object::Reference(catalog_id)) = doc.trailer.get(b"Root").cloned() {
+                if let Ok(catalog) = doc.get_dictionary_mut(catalog_id) {
+                    catalog.set(b"Outlines", Object::Reference(outlines_root_id));
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(pdf_bytes.len() + 2048);
     doc.save_to(&mut out)
         .map_err(|e| PdfError::Other(format!("lopdf save_to failed: {e}")))?;
     Ok(out)

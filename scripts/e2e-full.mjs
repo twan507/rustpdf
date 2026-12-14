@@ -881,14 +881,14 @@ async function main() {
         logoLoaded: !!(logo && logo.complete && logo.naturalWidth > 0),
         desc,
         btnCount: btns.length,
-        hDiff: r[0] && r[1] ? Math.abs(r[0].height - r[1].height) : 999,
-        wDiff: r[0] && r[1] ? Math.abs(r[0].width - r[1].width) : 999,
-        cyDiff: r[0] && r[1] ? Math.abs((r[0].top + r[0].height/2) - (r[1].top + r[1].height/2)) : 999,
+        hDiff: r.length >= 2 ? Math.max(...r.map(x => x.height)) - Math.min(...r.map(x => x.height)) : 999,
+        wDiff: r.length >= 2 ? Math.max(...r.map(x => x.width)) - Math.min(...r.map(x => x.width)) : 999,
+        cyDiff: r.length >= 2 ? Math.max(...r.map(x => x.top + x.height/2)) - Math.min(...r.map(x => x.top + x.height/2)) : 999,
       };
     })()`);
     assert(s1.logoLoaded, "Suite 1: Brand logo not loaded");
     assert(!s1.desc.includes("Unicode") && !s1.desc.includes("PDFium") && s1.desc.length < 80, `Suite 1: dropDesc too technical: ${s1.desc}`);
-    assert(s1.btnCount === 2 && s1.hDiff <= 0.5 && s1.wDiff <= 1.0 && s1.cyDiff <= 0.5, `Suite 1: welcome buttons unbalanced: ${JSON.stringify(s1)}`);
+    assert(s1.btnCount === 3 && s1.hDiff <= 0.5 && s1.wDiff <= 1.0 && s1.cyDiff <= 0.5, `Suite 1: welcome buttons unbalanced: ${JSON.stringify(s1)}`);
 
     // Create Doc 1 (20 pages) & Doc 2 (2 pages), verify tab switching & closing
     await evalJs(`document.querySelector('.welcome-actions .secondary-btn').click()`);
@@ -2611,12 +2611,24 @@ async function main() {
       "Suite 25: Theme/Lang not saved to localStorage"
     );
 
+    const reloadAndWaitReady = async () => {
+      await evalJs(`window.__E2E_PRE_RELOAD__ = true`);
+      await send("Page.reload", { ignoreCache: true });
+      let ready = false;
+      for (let i = 0; i < 120; i++) {
+        await sleep(120);
+        try {
+          ready = await evalJs(`!window.__E2E_PRE_RELOAD__ && !!document.querySelector('[data-tool="toggle-lang"]')`);
+          if (ready) break;
+        } catch {
+          // Ignore transient execution context destruction during reload
+        }
+      }
+      assert(ready, "Suite 25: Page did not finish reloading");
+    };
+
     // Reload #1: verify Dark + Vietnamese persist across full app restart
-    await send("Page.reload", { ignoreCache: true });
-    for (let i = 0; i < 40; i++) {
-      if (await evalJs(`!!document.querySelector('[data-tool="toggle-lang"]')`)) break;
-      await sleep(120);
-    }
+    await reloadAndWaitReady();
     await sleep(180);
     assert(
       await evalJs(`document.documentElement.getAttribute('data-theme') === 'dark' && document.documentElement.lang === 'vi' && document.querySelector('[data-tool="toggle-lang"]')?.textContent?.trim() === 'VI'`),
@@ -2625,26 +2637,29 @@ async function main() {
 
     // Reload #2: simulate cleared WebView2 localStorage while backend preferences.json still holds Dark + VI
     await evalJs(`localStorage.removeItem('rustpdf_theme'); localStorage.removeItem('rustpdf_lang');`);
-    await send("Page.reload", { ignoreCache: true });
-    for (let i = 0; i < 40; i++) {
-      if (await evalJs(`!!document.querySelector('[data-tool="toggle-lang"]')`)) break;
-      await sleep(120);
+    await reloadAndWaitReady();
+    let hydrated = null;
+    for (let i = 0; i < 30; i++) {
+      hydrated = await evalJs(`({
+        theme: document.documentElement.getAttribute('data-theme'),
+        lang: document.documentElement.lang,
+        lsTheme: localStorage.getItem('rustpdf_theme'),
+        lsLang: localStorage.getItem('rustpdf_lang'),
+        backend: localStorage.getItem('__e2e_backend_prefs__'),
+      })`);
+      if (hydrated.theme === 'dark' && hydrated.lang === 'vi' && hydrated.lsTheme === 'dark' && hydrated.lsLang === 'vi') break;
+      await sleep(100);
     }
-    await sleep(220);
     assert(
-      await evalJs(`document.documentElement.getAttribute('data-theme') === 'dark' && document.documentElement.lang === 'vi' && localStorage.getItem('rustpdf_theme') === 'dark' && localStorage.getItem('rustpdf_lang') === 'vi'`),
-      "Suite 25: Backend get_user_preferences hydration failed to restore Dark + VI after localStorage wipe"
+      hydrated && hydrated.theme === 'dark' && hydrated.lang === 'vi' && hydrated.lsTheme === 'dark' && hydrated.lsLang === 'vi',
+      `Suite 25: Backend get_user_preferences hydration failed to restore Dark + VI after localStorage wipe: ${JSON.stringify(hydrated)}`
     );
 
     // Toggle back to Light + English and verify persistence on Reload #3
     await evalJs(`document.querySelector('[data-tool="toggle-theme"]').click()`);
     await evalJs(`document.querySelector('[data-tool="toggle-lang"]').click()`);
     await sleep(120);
-    await send("Page.reload", { ignoreCache: true });
-    for (let i = 0; i < 40; i++) {
-      if (await evalJs(`!!document.querySelector('[data-tool="toggle-lang"]')`)) break;
-      await sleep(120);
-    }
+    await reloadAndWaitReady();
     await sleep(180);
     assert(
       await evalJs(`document.documentElement.getAttribute('data-theme') === 'light' && document.documentElement.lang === 'en' && document.querySelector('[data-tool="toggle-lang"]')?.textContent?.trim() === 'EN'`),

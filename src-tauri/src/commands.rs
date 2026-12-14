@@ -6,6 +6,8 @@ use pdf_core::types::{
     PrinterInfo, ReplaceParagraphReq, SearchMatch, ShapeTextSpec, ShellPreviewStatus, SignPdfReq,
     SigningCertInfo, SmartSearchResponse, WatermarkConfig,
 };
+use crate::markdown::{MarkdownManager, MdDiskChangeInfo, MdDocInfo};
+use crate::md_export::{self, MdPdfExportConfig};
 use crate::single_instance::{ForwardState, InstanceMutexGuard};
 use crate::window_ipc::{
     self, ImportedTabPayload, PeerWindowTarget, TransferredTabSpec, WindowIpcState,
@@ -176,6 +178,8 @@ fn record_recent_file(file_path: &str) {
 
 pub struct AppState {
     pub manager: Arc<DocumentManager>,
+    pub md_manager: Arc<MarkdownManager>,
+    pub md_export_lock: Arc<tokio::sync::Mutex<()>>,
     pub startup_files: Arc<Mutex<Vec<String>>>,
     pub forward_state: Arc<Mutex<ForwardState>>,
     pub window_ipc: Arc<WindowIpcState>,
@@ -665,9 +669,32 @@ pub async fn search_smart(
     enable_ocr: Option<bool>,
 ) -> Result<SmartSearchResponse, String> {
     let ocr = enable_ocr.unwrap_or(true);
+    let md_mgr = Arc::clone(&state.md_manager);
     run_blocking(&state, move |mgr| {
-        mgr.search_documents_smart(&doc_ids, &query, ocr)
-            .map_err(err_str)
+        let (md_ids, pdf_ids): (Vec<String>, Vec<String>) =
+            doc_ids.into_iter().partition(|id| id.starts_with("md-"));
+
+        let mut resp = if pdf_ids.is_empty() {
+            SmartSearchResponse {
+                query: query.trim().to_string(),
+                docs: Vec::new(),
+                total_matches: 0,
+                total_ocr_pages: 0,
+                suggestions: Vec::new(),
+            }
+        } else {
+            mgr.search_documents_smart(&pdf_ids, &query, ocr)
+                .map_err(err_str)?
+        };
+
+        if !md_ids.is_empty() {
+            let md_docs = md_mgr.search_docs(&md_ids, &query);
+            for d in md_docs {
+                resp.total_matches += d.matches.len();
+                resp.docs.push(d);
+            }
+        }
+        Ok(resp)
     })
     .await
 }
@@ -1553,27 +1580,35 @@ fn find_shell_preview_dll() -> PathBuf {
         })
 }
 
-fn find_doc_icon() -> PathBuf {
+fn find_named_icon(icon_name: &str) -> PathBuf {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("icons").join("rustpdf-doc.ico"));
-            candidates.push(dir.join("resources").join("icons").join("rustpdf-doc.ico"));
+            candidates.push(dir.join("icons").join(icon_name));
+            candidates.push(dir.join("resources").join("icons").join(icon_name));
             if let Some(p1) = dir.parent() {
                 if let Some(p2) = p1.parent() {
-                    candidates.push(p2.join("resources").join("icons").join("rustpdf-doc.ico"));
+                    candidates.push(p2.join("resources").join("icons").join(icon_name));
                 }
             }
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("resources").join("icons").join("rustpdf-doc.ico"));
-        candidates.push(cwd.join("..").join("resources").join("icons").join("rustpdf-doc.ico"));
+        candidates.push(cwd.join("resources").join("icons").join(icon_name));
+        candidates.push(cwd.join("..").join("resources").join("icons").join(icon_name));
     }
     candidates
         .into_iter()
         .find(|p| p.is_file())
         .unwrap_or_else(|| std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rustpdf.exe")))
+}
+
+fn find_doc_icon() -> PathBuf {
+    find_named_icon("rustpdf-doc.ico")
+}
+
+fn find_md_icon() -> PathBuf {
+    find_named_icon("rustpdf-md.ico")
 }
 
 #[cfg(windows)]
@@ -1592,6 +1627,7 @@ mod shell_reg {
     const SW_SHOWNORMAL: i32 = 1;
 
     const PROG_ID: &str = "RustPDF.Document";
+    const MD_PROG_ID: &str = "RustPDF.Markdown";
     const CLSID: &str = "{D94A2701-5255-5354-5044-465052455631}";
     const APP_ID: &str = "{6d2b5079-2f0b-48dd-ab7f-97cec514d30b}";
     const THUMB_GUID: &str = "{e357fccd-a995-4576-b01f-234630154e96}";
@@ -1936,6 +1972,9 @@ mod shell_reg {
             .unwrap_or_else(|| "rustpdf.exe".to_string());
         let icon_str = find_doc_icon().to_string_lossy().to_string();
         let icon_spec = format!("\"{}\",0", icon_str);
+        let md_icon_str = find_md_icon().to_string_lossy().to_string();
+        let md_icon_spec = format!("\"{}\",0", md_icon_str);
+        let app_icon_spec = format!("\"{}\",0", exe_str);
         let open_cmd = format!("\"{}\" \"%1\"", exe_str);
 
         let prog_cmd_key = format!("Software\\Classes\\{}\\shell\\open\\command", PROG_ID);
@@ -1972,18 +2011,54 @@ mod shell_reg {
                 &open_cmd,
             )?;
 
-            // 2. Applications\<exe_name>
+            // 1b. Markdown ProgID with separate blue Markdown icon
+            let md_prog_root = format!("Software\\Classes\\{}", MD_PROG_ID);
+            set_sz(&md_prog_root, None, "Markdown Document (RustPDF)")?;
+            set_sz(
+                &md_prog_root,
+                Some("FriendlyTypeName"),
+                "Markdown Document (RustPDF)",
+            )?;
+            set_sz(
+                &format!("{}\\DefaultIcon", md_prog_root),
+                None,
+                &md_icon_spec,
+            )?;
+            set_sz(&format!("{}\\shell", md_prog_root), None, "open")?;
+            set_sz(
+                &format!("{}\\shell\\open", md_prog_root),
+                None,
+                "Open with RustPDF",
+            )?;
+            set_sz(
+                &format!("{}\\shell\\open", md_prog_root),
+                Some("FriendlyAppName"),
+                "RustPDF",
+            )?;
+            set_sz(
+                &format!("{}\\shell\\open\\command", md_prog_root),
+                None,
+                &open_cmd,
+            )?;
+
+            // 2. Applications\<exe_name> (use main app icon so non-PDF formats do not inherit PDF doc icon)
             let app_root = format!("Software\\Classes\\Applications\\{}", exe_name);
             set_sz(&app_root, Some("FriendlyAppName"), "RustPDF")?;
-            set_sz(&format!("{}\\DefaultIcon", app_root), None, &icon_spec)?;
+            set_sz(&format!("{}\\DefaultIcon", app_root), None, &app_icon_spec)?;
             set_sz(&format!("{}\\SupportedTypes", app_root), Some(".pdf"), "")?;
+            set_sz(&format!("{}\\SupportedTypes", app_root), Some(".md"), "")?;
+            set_sz(
+                &format!("{}\\SupportedTypes", app_root),
+                Some(".markdown"),
+                "",
+            )?;
             set_sz(
                 &format!("{}\\shell\\open\\command", app_root),
                 None,
                 &open_cmd,
             )?;
 
-            // 3. .pdf extension & OpenWithProgids
+            // 3. .pdf & .md/.markdown OpenWithProgids
             set_sz("Software\\Classes\\.pdf", None, PROG_ID)?;
             set_sz(
                 "Software\\Classes\\.pdf",
@@ -1996,6 +2071,16 @@ mod shell_reg {
                 Some(PROG_ID),
                 "",
             )?;
+            set_sz(
+                "Software\\Classes\\.md\\OpenWithProgids",
+                Some(MD_PROG_ID),
+                "",
+            )?;
+            set_sz(
+                "Software\\Classes\\.markdown\\OpenWithProgids",
+                Some(MD_PROG_ID),
+                "",
+            )?;
 
             // 4. Windows 10/11 Capabilities & RegisteredApplications
             set_sz(
@@ -2006,17 +2091,27 @@ mod shell_reg {
             set_sz(
                 "Software\\RustPDF\\Capabilities",
                 Some("ApplicationDescription"),
-                "RustPDF — Native PDF Viewer, Editor & CAD Markup Suite",
+                "RustPDF — Native PDF & Markdown Viewer, Editor & CAD Markup Suite",
             )?;
             set_sz(
                 "Software\\RustPDF\\Capabilities",
                 Some("ApplicationIcon"),
-                &format!("\"{}\",0", exe_str),
+                &app_icon_spec,
             )?;
             set_sz(
                 "Software\\RustPDF\\Capabilities\\FileAssociations",
                 Some(".pdf"),
                 PROG_ID,
+            )?;
+            set_sz(
+                "Software\\RustPDF\\Capabilities\\FileAssociations",
+                Some(".md"),
+                MD_PROG_ID,
+            )?;
+            set_sz(
+                "Software\\RustPDF\\Capabilities\\FileAssociations",
+                Some(".markdown"),
+                MD_PROG_ID,
             )?;
             set_sz(
                 "Software\\RegisteredApplications",
@@ -2118,4 +2213,192 @@ pub async fn set_default_pdf_app(
 ) -> Result<DefaultPdfAppStatus, String> {
     let open_ui = open_settings_if_needed.unwrap_or(true);
     run_blocking(&state, move |_| shell_reg::set_default_pdf_app(open_ui)).await
+}
+
+// =============================================================================
+// Native Markdown Commands & WebView2 PDF Export
+// =============================================================================
+
+#[tauri::command]
+pub async fn open_markdown(state: State<'_, AppState>, path: String) -> Result<MdDocInfo, String> {
+    let md_mgr = Arc::clone(&state.md_manager);
+    tauri::async_runtime::spawn_blocking(move || {
+        let info = md_mgr.open_markdown(&path)?;
+        if let Some(ref fp) = info.file_path {
+            record_recent_file(fp);
+        }
+        Ok(info)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+pub fn create_blank_markdown(state: State<'_, AppState>) -> MdDocInfo {
+    state.md_manager.create_blank_markdown()
+}
+
+#[tauri::command]
+pub fn update_markdown_content(
+    state: State<'_, AppState>,
+    doc_id: String,
+    content: String,
+    dirty: bool,
+) -> Result<(), String> {
+    state.md_manager.update_content(&doc_id, content, dirty)
+}
+
+#[tauri::command]
+pub async fn save_markdown(
+    state: State<'_, AppState>,
+    doc_id: String,
+    content: String,
+    target_path: Option<String>,
+) -> Result<MdDocInfo, String> {
+    let md_mgr = Arc::clone(&state.md_manager);
+    tauri::async_runtime::spawn_blocking(move || {
+        let info = md_mgr.save_markdown(&doc_id, content, target_path.as_deref())?;
+        if let Some(ref fp) = info.file_path {
+            record_recent_file(fp);
+        }
+        Ok(info)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn check_markdown_disk_changed(
+    state: State<'_, AppState>,
+    doc_id: String,
+) -> Result<MdDiskChangeInfo, String> {
+    let md_mgr = Arc::clone(&state.md_manager);
+    tauri::async_runtime::spawn_blocking(move || md_mgr.check_disk_changed(&doc_id))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn reload_markdown(
+    state: State<'_, AppState>,
+    doc_id: String,
+) -> Result<MdDocInfo, String> {
+    let md_mgr = Arc::clone(&state.md_manager);
+    tauri::async_runtime::spawn_blocking(move || md_mgr.reload_markdown(&doc_id))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+pub fn close_markdown(state: State<'_, AppState>, doc_id: String) {
+    state.md_manager.close_markdown(&doc_id);
+}
+
+#[tauri::command]
+pub async fn resolve_relative_doc_path(
+    state: State<'_, AppState>,
+    doc_id: String,
+    rel_path: String,
+) -> Result<String, String> {
+    let md_mgr = Arc::clone(&state.md_manager);
+    tauri::async_runtime::spawn_blocking(move || md_mgr.resolve_relative_path(&doc_id, &rel_path))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("mailto:"))
+    {
+        return Err("Only http://, https://, and mailto: URLs are allowed".to_string());
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+        let ret = unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        if ret <= 32 {
+            return Err(format!("Failed to launch URL (code {ret})"));
+        }
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        Err("External URL opening is only implemented on Windows".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn export_markdown_to_html(html: String, output_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::write(&output_path, html.as_bytes())
+            .map_err(|e| format!("Failed to write HTML file: {e}"))?;
+        Ok(output_path)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn export_markdown_to_pdf(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    html: String,
+    config: MdPdfExportConfig,
+    output_path: String,
+) -> Result<String, String> {
+    let md_mgr = Arc::clone(&state.md_manager);
+    let lock = Arc::clone(&state.md_export_lock);
+    let pdf_bytes = md_export::render_html_to_pdf_bytes(&app, &md_mgr, &lock, html, config).await?;
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        std::fs::write(&output_path, &pdf_bytes)
+            .map_err(|e| format!("Failed to save exported PDF: {e}"))?;
+        record_recent_file(&output_path);
+        Ok::<String, String>(output_path)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))??;
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn convert_markdown_to_pdf_tab(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    html: String,
+    config: MdPdfExportConfig,
+    suggested_name: String,
+) -> Result<DocInfo, String> {
+    let md_mgr = Arc::clone(&state.md_manager);
+    let lock = Arc::clone(&state.md_export_lock);
+    let pdf_bytes = md_export::render_html_to_pdf_bytes(&app, &md_mgr, &lock, html, config).await?;
+    run_blocking(&state, move |mgr| {
+        mgr.open_detached_bytes(pdf_bytes, suggested_name, None, true, None)
+            .map_err(err_str)
+    })
+    .await
 }

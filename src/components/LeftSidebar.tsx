@@ -4,6 +4,7 @@ import { fetchCachedThumbUrl, getCachedThumbUrl } from "../api/renderCache";
 import type {
   BookmarkNode,
   DocInfo,
+  MdHeadingItem,
   PageDimensionInfo,
   PdfSignatureStatus,
   ScrollMode,
@@ -26,6 +27,9 @@ interface LeftSidebarProps {
   onInspectSignature?: (sig: PdfSignatureStatus, idx: number) => void;
   viewportTracker: ViewportTracker;
   scrollMode?: ScrollMode;
+  mdHeadings?: MdHeadingItem[];
+  activeMdHeadingId?: string | null;
+  onSelectMdHeading?: (id: string) => void;
   onClose: () => void;
 }
 
@@ -161,6 +165,9 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = memo(({
   onInspectSignature,
   viewportTracker,
   scrollMode = "continuous",
+  mdHeadings,
+  activeMdHeadingId = null,
+  onSelectMdHeading,
   onClose,
 }) => {
   const t = strings[lang];
@@ -437,6 +444,46 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = memo(({
       if (rafId !== null) cancelAnimationFrame(rafId);
     };
   }, [tab, viewportTracker, positionIndicator, doc.doc_id, doc.revision, doc.page_count]);
+
+  if (mdHeadings !== undefined) {
+    return (
+      <aside className="sidebar-left">
+        <div className="sidebar-tabs">
+          <button type="button" className="sidebar-tab active">
+            {t.mdOutlineTab} ({mdHeadings.length})
+          </button>
+          <button
+            type="button"
+            className="sidebar-close-btn"
+            title={t.closeLeftPanel}
+            onClick={onClose}
+          >
+            <X size={13} />
+          </button>
+        </div>
+        <div className="thumb-list">
+          {mdHeadings.length === 0 ? (
+            <div style={{ color: "var(--text-muted)", fontSize: 12, padding: 8 }}>
+              {t.mdNoHeadings}
+            </div>
+          ) : (
+            mdHeadings.map((h) => (
+              <button
+                key={h.id}
+                type="button"
+                className={`md-outline-item ${activeMdHeadingId === h.id ? "active" : ""}`}
+                style={{ paddingLeft: 10 + (h.level - 1) * 12 }}
+                title={h.text}
+                onClick={() => onSelectMdHeading?.(h.id)}
+              >
+                {h.text}
+              </button>
+            ))
+          )}
+        </div>
+      </aside>
+    );
+  }
 
   return (
     <aside className="sidebar-left">

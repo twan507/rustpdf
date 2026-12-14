@@ -178,6 +178,50 @@ export interface MeasurementItem {
 }
 
 export type ScrollMode = "continuous" | "single";
+export type DocKind = "pdf" | "markdown";
+export type MdViewMode = "reader" | "split" | "source";
+export type MdPdfTemplate = "report" | "github" | "academic" | "dark";
+
+export interface MdDocInfo {
+  doc_id: string;
+  file_path: string | null;
+  file_name: string;
+  content: string;
+  dirty: boolean;
+  revision: number;
+  disk_mtime_ms: number | null;
+  size_bytes: number;
+}
+
+export interface MdHeadingItem {
+  id: string;
+  level: number;
+  text: string;
+  line: number;
+}
+
+export interface MdDiskChangeInfo {
+  changed: boolean;
+  disk_mtime_ms: number | null;
+}
+
+export interface MdPdfExportConfig {
+  page_size: string;
+  orientation: string;
+  margin_top_mm: number;
+  margin_bottom_mm: number;
+  margin_left_mm: number;
+  margin_right_mm: number;
+  scale: number;
+  print_backgrounds: boolean;
+  show_header_footer: boolean;
+  header_title: string;
+  footer_text: string;
+  embed_bookmarks: boolean;
+  pdf_title: string;
+  pdf_author: string;
+  headings: [string, number][];
+}
 export interface ViewportSlice {
   startPage: number;
   startFrac: number;
@@ -210,7 +254,8 @@ export type ModalKind =
   | "signature_pad"
   | "digital_sign"
   | "verify_sig"
-  | "ocr";
+  | "ocr"
+  | "md_export";
 
 export interface RecentFileEntry {
   path: string;

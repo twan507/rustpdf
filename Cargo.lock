@@ -2915,12 +2915,17 @@ dependencies = [
 name = "rustpdf"
 version = "0.2.1"
 dependencies = [
+ "http",
  "pdf-core",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "tokio",
+ "uuid",
+ "webview2-com",
+ "windows-core",
 ]
 
 [[package]]

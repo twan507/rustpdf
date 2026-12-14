@@ -2909,3 +2909,97 @@ fn test_page_number_formats_and_six_positions() {
         );
     }
 }
+
+#[test]
+fn test_enrich_pdf_metadata_and_outlines_roundtrip() {
+    let mgr = DocumentManager::new();
+    let d1 = mgr.create_blank_pdf(595.28, 841.89).expect("create blank");
+    let two = mgr
+        .organize_pages(
+            &d1.doc_id,
+            &[
+                crate::types::OrganizeStep::ExistingPage {
+                    page_index: 0,
+                    rotate_delta: 0,
+                },
+                crate::types::OrganizeStep::BlankPage {
+                    width_pt: 595.28,
+                    height_pt: 841.89,
+                },
+            ],
+        )
+        .expect("2 pages");
+
+    mgr.add_text_object(
+        &two.doc_id,
+        0,
+        "Chương 1 Tổng quan",
+        0.1,
+        0.15,
+        "Arial",
+        true,
+        false,
+        18.0,
+        [0, 0, 0, 255],
+    )
+    .expect("p0 heading");
+    mgr.add_text_object(
+        &two.doc_id,
+        1,
+        "Mục 1.1 Chi tiết kỹ thuật",
+        0.1,
+        0.15,
+        "Arial",
+        true,
+        false,
+        14.0,
+        [0, 0, 0, 255],
+    )
+    .expect("p1 subheading");
+    mgr.add_text_object(
+        &two.doc_id,
+        1,
+        "Chương 2 Kết luận",
+        0.1,
+        0.45,
+        "Arial",
+        true,
+        false,
+        18.0,
+        [0, 0, 0, 255],
+    )
+    .expect("p1 heading");
+
+    let snap = mgr.export_session_snapshot(&two.doc_id).expect("snapshot");
+    let headings = vec![
+        ("Chương 1 Tổng quan".to_string(), 1u8),
+        ("Mục 1.1 Chi tiết kỹ thuật".to_string(), 2u8),
+        ("Chương 2 Kết luận".to_string(), 1u8),
+    ];
+    let enriched = crate::enrich_pdf_metadata_and_outlines(
+        &snap.bytes,
+        "Tài liệu Markdown",
+        "RustPDF User",
+        "RustPDF Markdown",
+        &headings,
+    )
+    .expect("enrich");
+
+    let opened = mgr
+        .open_detached_bytes(enriched, "enriched.pdf".to_string(), None, false, None)
+        .expect("reopen enriched");
+    let meta = mgr.get_doc_metadata(&opened.doc_id).expect("metadata");
+    assert_eq!(meta.title, "Tài liệu Markdown");
+    assert_eq!(meta.author, "RustPDF User");
+    assert_eq!(meta.creator, "RustPDF Markdown");
+
+    let bms = mgr.get_bookmarks(&opened.doc_id).expect("bookmarks");
+    assert_eq!(bms.len(), 2, "Expected 2 top-level bookmarks: {bms:?}");
+    assert_eq!(bms[0].title, "Chương 1 Tổng quan");
+    assert_eq!(bms[0].page_index, Some(0));
+    assert_eq!(bms[0].children.len(), 1);
+    assert_eq!(bms[0].children[0].title, "Mục 1.1 Chi tiết kỹ thuật");
+    assert_eq!(bms[0].children[0].page_index, Some(1));
+    assert_eq!(bms[1].title, "Chương 2 Kết luận");
+    assert_eq!(bms[1].page_index, Some(1));
+}

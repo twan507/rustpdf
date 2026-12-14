@@ -1,13 +1,50 @@
 mod commands;
+mod markdown;
+mod md_export;
 mod single_instance;
 mod window_ipc;
 
 use commands::AppState;
+use markdown::MarkdownManager;
 use pdf_core::DocumentManager;
 use single_instance::{ForwardState, SingleInstanceOutcome};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
 use window_ipc::WindowIpcState;
+
+fn url_decode_component(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn build_mdlocal_response(status: u16, content_type: &str, body: Vec<u8>) -> http::Response<Vec<u8>> {
+    http::Response::builder()
+        .status(status)
+        .header("Content-Type", content_type)
+        .header("Access-Control-Allow-Origin", "*")
+        .header("Cache-Control", "no-store")
+        .body(body)
+        .unwrap_or_else(|_| http::Response::new(Vec::new()))
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -26,12 +63,16 @@ pub fn run() {
     let window_pos = cli.window_pos;
     let forward_state_for_setup = Arc::clone(&forward_state);
     let manager = Arc::new(DocumentManager::new());
+    let md_manager = Arc::new(MarkdownManager::new());
+    let md_export_lock = Arc::new(tokio::sync::Mutex::new(()));
     let window_ipc = Arc::new(WindowIpcState::new());
     let manager_for_setup = Arc::clone(&manager);
     let window_ipc_for_setup = Arc::clone(&window_ipc);
 
     let state = AppState {
         manager,
+        md_manager,
+        md_export_lock,
         startup_files,
         forward_state,
         window_ipc,
@@ -41,6 +82,41 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .register_uri_scheme_protocol("mdlocal", |ctx, req| {
+            let state = ctx.app_handle().state::<AppState>();
+            let uri = req.uri();
+            let path = uri.path();
+            if let Some(job_id) = path.strip_prefix("/print/") {
+                let job_id = job_id.trim_matches('/');
+                if let Some(html) = state.md_manager.get_print_job(job_id) {
+                    return build_mdlocal_response(200, "text/html; charset=utf-8", html.into_bytes());
+                }
+                return build_mdlocal_response(404, "text/plain; charset=utf-8", b"Print job not found".to_vec());
+            }
+            if path == "/asset" {
+                let mut doc_id = String::new();
+                let mut rel_path = String::new();
+                if let Some(query) = uri.query() {
+                    for pair in query.split('&') {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            let val = url_decode_component(v);
+                            if k == "doc" {
+                                doc_id = val;
+                            } else if k == "path" {
+                                rel_path = val;
+                            }
+                        }
+                    }
+                }
+                if !doc_id.is_empty() && !rel_path.is_empty() {
+                    if let Ok((bytes, mime)) = state.md_manager.resolve_asset_bytes(&doc_id, &rel_path) {
+                        return build_mdlocal_response(200, mime, bytes);
+                    }
+                }
+                return build_mdlocal_response(404, "text/plain; charset=utf-8", b"Asset not found".to_vec());
+            }
+            build_mdlocal_response(404, "text/plain; charset=utf-8", b"Not found".to_vec())
+        })
         .manage(state)
         .setup(move |app| {
             {
@@ -67,11 +143,14 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
-                let state = window.state::<AppState>();
-                let (count, any_dirty) = state.manager.open_summary();
-                if any_dirty || count >= 2 {
-                    api.prevent_close();
-                    let _ = window.emit("app-close-requested", ());
+                if window.label() == "main" {
+                    let state = window.state::<AppState>();
+                    let (pdf_count, pdf_dirty) = state.manager.open_summary();
+                    let (md_count, md_dirty) = state.md_manager.open_summary();
+                    if (pdf_dirty || md_dirty) || (pdf_count + md_count) >= 2 {
+                        api.prevent_close();
+                        let _ = window.emit("app-close-requested", ());
+                    }
                 }
             }
             tauri::WindowEvent::Moved(_) => {
@@ -164,6 +243,18 @@ pub fn run() {
             commands::set_shell_preview_registered,
             commands::get_default_pdf_status,
             commands::set_default_pdf_app,
+            commands::open_markdown,
+            commands::create_blank_markdown,
+            commands::update_markdown_content,
+            commands::save_markdown,
+            commands::check_markdown_disk_changed,
+            commands::reload_markdown,
+            commands::close_markdown,
+            commands::resolve_relative_doc_path,
+            commands::open_external_url,
+            commands::export_markdown_to_html,
+            commands::export_markdown_to_pdf,
+            commands::convert_markdown_to_pdf_tab,
         ])
         .build(tauri::generate_context!())
         .expect("error while building RustPDF");
@@ -293,22 +384,35 @@ mod tests {
 
         let pdf1 = dir.join("alpha.pdf");
         let pdf2 = dir.join("BETA.PDF");
+        let md1 = dir.join("readme.md");
+        let md2 = dir.join("NOTES.MARKDOWN");
         let txt = dir.join("notes.txt");
         std::fs::write(&pdf1, b"%PDF-1.4\n").expect("write pdf1");
         std::fs::write(&pdf2, b"%PDF-1.4\n").expect("write pdf2");
+        std::fs::write(&md1, b"# Hi\n").expect("write md1");
+        std::fs::write(&md2, b"# Notes\n").expect("write md2");
         std::fs::write(&txt, b"hello").expect("write txt");
 
         let p1 = pdf1.to_string_lossy().to_string();
         let p2 = pdf2.to_string_lossy().to_string();
+        let pm1 = md1.to_string_lossy().to_string();
+        let pm2 = md2.to_string_lossy().to_string();
         let pt = txt.to_string_lossy().to_string();
         let missing = dir.join("missing.pdf").to_string_lossy().to_string();
 
-        // Normal PDFs (non-pdf and non-existent files are ignored)
-        let normal = parse_cli_args(&[p1.clone(), pt, missing, p2.clone()]);
+        // Supported files (.pdf, .md, .markdown) are kept; non-supported (.txt) and missing are ignored
+        let normal = parse_cli_args(&[
+            p1.clone(),
+            pt,
+            missing,
+            pm1.clone(),
+            p2.clone(),
+            pm2.clone(),
+        ]);
         assert!(!normal.new_window);
         assert_eq!(normal.window_pos, None);
         assert_eq!(normal.detach_manifest, None);
-        assert_eq!(normal.files, vec![p1.clone(), p2.clone()]);
+        assert_eq!(normal.files, vec![p1.clone(), pm1, p2.clone(), pm2]);
 
         // --new-window --window-pos 300,200
         let torn = parse_cli_args(&[

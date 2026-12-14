@@ -56,7 +56,8 @@
       "../resources/bin/leptonica-1.87.0.dll": "bin/leptonica-1.87.0.dll",
       "../resources/tessdata/vie.traineddata": "tessdata/vie.traineddata",
       "../resources/tessdata/eng.traineddata": "tessdata/eng.traineddata",
-      "../resources/icons/rustpdf-doc.ico": "icons/rustpdf-doc.ico"
+      "../resources/icons/rustpdf-doc.ico": "icons/rustpdf-doc.ico",
+      "../resources/icons/rustpdf-md.ico": "icons/rustpdf-md.ico"
     },
     "fileAssociations": [
       {
@@ -64,6 +65,13 @@
         "name": "RustPDF.Document",
         "description": "PDF Document (RustPDF)",
         "mimeType": "application/pdf",
+        "role": "Editor"
+      },
+      {
+        "ext": ["md", "markdown"],
+        "name": "RustPDF.Markdown",
+        "description": "Markdown Document (RustPDF)",
+        "mimeType": "text/markdown",
         "role": "Editor"
       }
     ]

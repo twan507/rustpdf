@@ -38,6 +38,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { pdfApi } from "./api/pdfApi";
+import { isMarkdownPath, isSupportedDocPath, mdApi } from "./api/mdApi";
 import { evictDocRenderCache } from "./api/renderCache";
 import { FileBackstage } from "./components/FileBackstage";
 import { LeftSidebar } from "./components/LeftSidebar";
@@ -49,6 +50,13 @@ import { RightInspector } from "./components/RightInspector";
 import { SignSecurityModal } from "./components/SignSecurityModal";
 import { ToolModals } from "./components/ToolModals";
 import { strings, type Lang } from "./i18n/vi";
+import type { MarkdownEditorHandle, MdFormatKind } from "./markdown/MarkdownEditor";
+import { MarkdownExportModal } from "./markdown/MarkdownExportModal";
+import type { MdDocStats } from "./markdown/mdParser";
+import { buildPrintHtml } from "./markdown/mdPrintTemplate";
+import { MarkdownRibbon } from "./markdown/MarkdownRibbon";
+import { MarkdownWorkspace } from "./markdown/MarkdownWorkspace";
+import "./markdown/markdown.css";
 import type {
   AnnotationInfo,
   AnnotTool,
@@ -56,10 +64,14 @@ import type {
   CreateAnnotationReq,
   DefaultPdfAppStatus,
   DocInfo,
+  DocKind,
   DocSearchResult,
   FontFamilyInfo,
   ImportedTabPayload,
   InteractionMode,
+  MdDocInfo,
+  MdHeadingItem,
+  MdViewMode,
   MeasurementItem,
   MeasureTool,
   MeasureUnit,
@@ -82,6 +94,7 @@ import type {
 } from "./types";
 
 interface TabState {
+  kind: DocKind;
   doc: DocInfo;
   currentPage: number;
   zoom: number;
@@ -92,6 +105,27 @@ interface TabState {
   globalRenderRev: number;
   searchQuery: string;
   searchMatches: SearchMatch[];
+  md?: MdDocInfo;
+  mdViewMode?: MdViewMode;
+  mdHeadings?: MdHeadingItem[];
+  mdStats?: MdDocStats;
+  mdMeta?: Record<string, string>;
+  mdDiskChanged?: boolean;
+  mdActiveHeadingId?: string | null;
+}
+
+function mdInfoToDocShim(info: MdDocInfo, prev?: DocInfo): DocInfo {
+  return {
+    doc_id: info.doc_id,
+    file_path: info.file_path,
+    file_name: info.file_name,
+    page_count: 1,
+    pages: prev?.pages ?? [{ index: 0, width_pt: 595.28, height_pt: 841.89, rotation: 0 }],
+    dirty: info.dirty,
+    can_undo: false,
+    can_redo: false,
+    revision: info.revision,
+  };
 }
 
 export const App: React.FC = () => {
@@ -195,6 +229,12 @@ export const App: React.FC = () => {
   const [rightWidth, setRightWidth] = useState(312);
   const [pageInput, setPageInput] = useState("1");
   const workspaceRef = useRef<HTMLDivElement | null>(null);
+  const mdEditorRef = useRef<MarkdownEditorHandle | null>(null);
+  const mdJumpSeqRef = useRef(0);
+  const [mdJumpHeading, setMdJumpHeading] = useState<{ id: string; seq: number } | null>(null);
+  const [mdJumpLine, setMdJumpLine] = useState<{ line: number; seq: number } | null>(null);
+  const [mdConvertingPdf, setMdConvertingPdf] = useState(false);
+  const mdSyncTimersRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
     const el = workspaceRef.current;
@@ -366,6 +406,11 @@ export const App: React.FC = () => {
   const jumpToPage = useCallback(
     (idx: number) => {
       if (!activeDocId) return;
+      const cur = activeTabRef.current;
+      if (cur?.kind === "markdown") {
+        setMdJumpLine({ line: Math.max(1, idx + 1), seq: ++mdJumpSeqRef.current });
+        return;
+      }
       let clampedTarget = idx;
       setTabs((prev) =>
         prev.map((tb) => {
@@ -638,8 +683,17 @@ export const App: React.FC = () => {
   const executeCloseTabs = useCallback((targetDocIds: string[], isAppExit = false) => {
     const idSet = new Set(targetDocIds);
     for (const id of idSet) {
-      evictDocRenderCache(id);
-      void pdfApi.closeDoc(id).catch(() => {});
+      if (id.startsWith("md-")) {
+        const tmr = mdSyncTimersRef.current.get(id);
+        if (tmr !== undefined) {
+          window.clearTimeout(tmr);
+          mdSyncTimersRef.current.delete(id);
+        }
+        void mdApi.closeMarkdown(id).catch(() => {});
+      } else {
+        evictDocRenderCache(id);
+        void pdfApi.closeDoc(id).catch(() => {});
+      }
     }
     setTabs((prev) => {
       const next = prev.filter((x) => !idSet.has(x.doc.doc_id));
@@ -673,6 +727,7 @@ export const App: React.FC = () => {
       if (target?.closest(".doc-tab-close")) return;
 
       const docId = tb.doc.doc_id;
+      const isMdTab = tb.kind === "markdown";
       const fileName = tb.doc.file_name;
       const dirty = tb.doc.dirty;
       const currentPage = tb.currentPage;
@@ -700,6 +755,7 @@ export const App: React.FC = () => {
 
         const barRect = docTabsBarRef.current?.getBoundingClientRect();
         const outsideBar =
+          !isMdTab &&
           !!barRect &&
           (ev.clientY < barRect.top - 48 ||
             ev.clientY > barRect.bottom + 52 ||
@@ -860,15 +916,32 @@ export const App: React.FC = () => {
     const dirtyTargets = targets.filter((tb) => tb.doc.dirty);
     try {
       for (const tb of dirtyTargets) {
-        let outPath = tb.doc.file_path;
-        if (!outPath) {
-          outPath = await pdfApi.pickSavePdf(tb.doc.file_name);
-          if (!outPath) return; // user cancelled save dialog -> keep tabs open
+        if (tb.kind === "markdown") {
+          let outPath = tb.doc.file_path;
+          if (!outPath) {
+            outPath = await mdApi.pickSaveMd(tb.doc.file_name);
+            if (!outPath) return;
+          }
+          const savedMd = await mdApi.saveMarkdown(tb.doc.doc_id, tb.md?.content ?? "", outPath);
+          const shim = mdInfoToDocShim(savedMd, tb.doc);
+          setTabs((prev) =>
+            prev.map((x) =>
+              x.doc.doc_id === savedMd.doc_id
+                ? { ...x, doc: shim, md: savedMd, mdDiskChanged: false }
+                : x
+            )
+          );
+        } else {
+          let outPath = tb.doc.file_path;
+          if (!outPath) {
+            outPath = await pdfApi.pickSavePdf(tb.doc.file_name);
+            if (!outPath) return; // user cancelled save dialog -> keep tabs open
+          }
+          const saved = await pdfApi.saveDoc(tb.doc.doc_id, outPath);
+          setTabs((prev) =>
+            prev.map((x) => (x.doc.doc_id === saved.doc_id ? { ...x, doc: saved } : x))
+          );
         }
-        const saved = await pdfApi.saveDoc(tb.doc.doc_id, outPath);
-        setTabs((prev) =>
-          prev.map((x) => (x.doc.doc_id === saved.doc_id ? { ...x, doc: saved } : x))
-        );
       }
       executeCloseTabs(closePrompt.targetDocIds, closePrompt.isAppExit);
     } catch (err) {
@@ -932,6 +1005,7 @@ export const App: React.FC = () => {
         const safePage = Math.max(0, Math.min(item.doc.page_count - 1, item.current_page || 0));
         const safeZoom = Number.isFinite(item.zoom) && item.zoom >= 0.25 ? item.zoom : 1.0;
         toAppend.push({
+          kind: "pdf",
           doc: item.doc,
           currentPage: safePage,
           zoom: safeZoom,
@@ -1083,11 +1157,57 @@ export const App: React.FC = () => {
         }
       }
       try {
+        if (isMarkdownPath(path)) {
+          const mdInfo = await mdApi.openMarkdown(path);
+          const shim = mdInfoToDocShim(mdInfo);
+          setTabs((prev) => [
+            ...prev,
+            {
+              kind: "markdown",
+              doc: shim,
+              currentPage: 0,
+              zoom: 1.0,
+              bookmarks: [],
+              signatures: [],
+              pageRevisions: {},
+              globalRenderRev: 1,
+              searchQuery: "",
+              searchMatches: [],
+              md: mdInfo,
+              mdViewMode: "reader",
+              mdHeadings: [],
+              mdDiskChanged: false,
+              mdActiveHeadingId: null,
+            },
+          ]);
+          setActiveDocId(mdInfo.doc_id);
+          const entry: RecentFileEntry = {
+            path: mdInfo.file_path || path,
+            name: mdInfo.file_name,
+            opened_at_ms: Date.now(),
+            size_bytes: mdInfo.size_bytes,
+          };
+          setRecentFiles((prev) => {
+            const next = [entry, ...prev.filter((r) => r.path !== entry.path)].slice(0, 10);
+            try {
+              localStorage.setItem("rustpdf_recent_files", JSON.stringify(next));
+            } catch {}
+            return next;
+          });
+          pdfApi
+            .getRecentFiles()
+            .then((list) => {
+              if (list.length > 0) setRecentFiles(list);
+            })
+            .catch(() => {});
+          return;
+        }
         const info = await pdfApi.openPdf(path, password);
         const bookmarks = await pdfApi.getBookmarks(info.doc_id).catch(() => []);
         setTabs((prev) => [
           ...prev,
           {
+            kind: "pdf",
             doc: info,
             currentPage: 0,
             zoom: 1.0,
@@ -1171,6 +1291,7 @@ export const App: React.FC = () => {
           return [
             ...prev,
             {
+              kind: "pdf",
               doc: info,
               currentPage: 0,
               zoom: 1.0,
@@ -1241,12 +1362,12 @@ export const App: React.FC = () => {
           setIsDraggingFile(false);
         } else if (payload.type === "drop") {
           setIsDraggingFile(false);
-          const pdfs = payload.paths.filter((p) => p.toLowerCase().endsWith(".pdf"));
-          if (pdfs.length === 0) {
+          const supported = payload.paths.filter((p) => isSupportedDocPath(p));
+          if (supported.length === 0) {
             notify(tRef.current.toastOnlyPdfDrop);
             return;
           }
-          for (const p of pdfs) {
+          for (const p of supported) {
             void openPath(p);
           }
         }
@@ -1270,8 +1391,9 @@ export const App: React.FC = () => {
     if (!activeDocId) setReflowView(false);
   }, [activeDocId]);
 
-  // Persistent RightInspector: auto-open on relevant context, NEVER auto-close
+  // Persistent RightInspector: auto-open on relevant PDF context, NEVER auto-close
   useEffect(() => {
+    if (activeTab?.kind === "markdown") return;
     const shouldOpen =
       selectedObjIndex !== null ||
       selectedAnnotIndex !== null ||
@@ -1284,7 +1406,7 @@ export const App: React.FC = () => {
     if (shouldOpen) {
       setRightOpen(true);
     }
-  }, [selectedObjIndex, selectedAnnotIndex, mode]);
+  }, [activeTab?.kind, selectedObjIndex, selectedAnnotIndex, mode]);
 
   const startResize = useCallback(
     (side: "left" | "right", startX: number, resizerEl: HTMLDivElement | null) => {
@@ -1368,12 +1490,13 @@ export const App: React.FC = () => {
     [notify, refreshTabSignatures]
   );
 
+  const activeDocKind = activeTab?.kind ?? null;
   const activeDocRevision = activeTab?.doc.revision;
   const activeCurrentPage = activeTab?.currentPage;
 
   useEffect(() => {
     let cancelled = false;
-    if (!activeDocId || activeCurrentPage === undefined) {
+    if (!activeDocId || activeCurrentPage === undefined || activeDocKind === "markdown") {
       setObjects([]);
       return;
     }
@@ -1408,11 +1531,11 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [activeDocId, activeDocRevision, activeCurrentPage, mode]);
+  }, [activeDocId, activeDocKind, activeDocRevision, activeCurrentPage, mode]);
 
   useEffect(() => {
     let cancelled = false;
-    if (!activeDocId || activeCurrentPage === undefined) {
+    if (!activeDocId || activeCurrentPage === undefined || activeDocKind === "markdown") {
       setParagraphs([]);
       return;
     }
@@ -1431,10 +1554,37 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [activeDocId, activeDocRevision, activeCurrentPage, mode, reflowView]);
+  }, [activeDocId, activeDocKind, activeDocRevision, activeCurrentPage, mode, reflowView]);
 
   const handleSave = useCallback(async () => {
     if (!activeTab) return;
+    if (activeTab.kind === "markdown") {
+      const docId = activeTab.doc.doc_id;
+      const pending = mdSyncTimersRef.current.get(docId);
+      if (pending !== undefined) {
+        window.clearTimeout(pending);
+        mdSyncTimersRef.current.delete(docId);
+      }
+      try {
+        let target = activeTab.doc.file_path ?? undefined;
+        if (!target) {
+          const picked = await mdApi.pickSaveMd(activeTab.doc.file_name);
+          if (!picked) return;
+          target = picked;
+        }
+        const savedMd = await mdApi.saveMarkdown(docId, activeTab.md?.content ?? "", target);
+        const shim = mdInfoToDocShim(savedMd, activeTab.doc);
+        setTabs((prev) =>
+          prev.map((x) =>
+            x.doc.doc_id === docId ? { ...x, doc: shim, md: savedMd, mdDiskChanged: false } : x
+          )
+        );
+        notify(tRef.current.toastSaved);
+      } catch (err) {
+        notify(tRef.current.errSave(String(err)));
+      }
+      return;
+    }
     try {
       let target = activeTab.doc.file_path ?? undefined;
       if (!target) {
@@ -1451,6 +1601,29 @@ export const App: React.FC = () => {
 
   const handleSaveAs = useCallback(async () => {
     if (!activeTab) return;
+    if (activeTab.kind === "markdown") {
+      const picked = await mdApi.pickSaveMd(activeTab.doc.file_name);
+      if (!picked) return;
+      try {
+        const savedMd = await mdApi.saveMarkdown(
+          activeTab.doc.doc_id,
+          activeTab.md?.content ?? "",
+          picked
+        );
+        const shim = mdInfoToDocShim(savedMd, activeTab.doc);
+        setTabs((prev) =>
+          prev.map((x) =>
+            x.doc.doc_id === savedMd.doc_id
+              ? { ...x, doc: shim, md: savedMd, mdDiskChanged: false }
+              : x
+          )
+        );
+        notify(tRef.current.toastSavedAt(picked));
+      } catch (err) {
+        notify(tRef.current.errSave(String(err)));
+      }
+      return;
+    }
     const picked = await pdfApi.pickSavePdf(activeTab.doc.file_name);
     if (!picked) return;
     try {
@@ -1576,18 +1749,26 @@ export const App: React.FC = () => {
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "p" && activeTab) {
         e.preventDefault();
-        setModal("print");
+        setModal(activeTab.kind === "markdown" ? "md_export" : "print");
         return;
       }
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && activeTab) {
         e.preventDefault();
+        if (activeTab.kind === "markdown") {
+          mdEditorRef.current?.undo();
+          return;
+        }
         void pdfApi
           .undo(activeTab.doc.doc_id)
           .then((d) => updateActiveDoc(d))
           .catch((err) => notify(tRef.current.errUndo(String(err))));
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y" && activeTab) {
         e.preventDefault();
+        if (activeTab.kind === "markdown") {
+          mdEditorRef.current?.redo();
+          return;
+        }
         void pdfApi
           .redo(activeTab.doc.doc_id)
           .then((d) => updateActiveDoc(d))
@@ -1670,9 +1851,9 @@ export const App: React.FC = () => {
     exitFullscreen,
   ]);
 
-  // Load page annotations when active page or revision changes
+  // Load page annotations when active page or revision changes (PDF only)
   useEffect(() => {
-    if (!activeTab) {
+    if (!activeTab || activeTab.kind !== "pdf") {
       setPageAnnotations([]);
       return;
     }
@@ -1689,6 +1870,7 @@ export const App: React.FC = () => {
       alive = false;
     };
   }, [
+    activeTab?.kind,
     activeTab?.doc.doc_id,
     activeTab?.currentPage,
     activeTab?.globalRenderRev,
@@ -2068,7 +2250,7 @@ export const App: React.FC = () => {
   const selectedObj = objects.find((o) => o.index === selectedObjIndex) ?? null;
 
   const handleOpenFiles = async () => {
-    const picked = await pdfApi.pickPdfFiles(true);
+    const picked = await mdApi.pickOpenDocuments(true);
     if (!picked) return;
     const arr = Array.isArray(picked) ? picked : [picked];
     for (const p of arr) await openPath(p);
@@ -2080,6 +2262,7 @@ export const App: React.FC = () => {
       setTabs((prev) => [
         ...prev,
         {
+          kind: "pdf",
           doc: info,
           currentPage: 0,
           zoom: 1.0,
@@ -2097,8 +2280,42 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleNewMarkdown = async () => {
+    try {
+      const mdInfo = await mdApi.createBlankMarkdown();
+      const shim = mdInfoToDocShim(mdInfo);
+      setTabs((prev) => [
+        ...prev,
+        {
+          kind: "markdown",
+          doc: shim,
+          currentPage: 0,
+          zoom: 1.0,
+          bookmarks: [],
+          signatures: [],
+          pageRevisions: {},
+          globalRenderRev: 1,
+          searchQuery: "",
+          searchMatches: [],
+          md: mdInfo,
+          mdViewMode: "split",
+          mdHeadings: [],
+          mdDiskChanged: false,
+          mdActiveHeadingId: null,
+        },
+      ]);
+      setActiveDocId(mdInfo.doc_id);
+    } catch (err) {
+      notify(t.errGeneric(String(err)));
+    }
+  };
+
   const handleUndo = async () => {
     if (!activeTab) return;
+    if (activeTab.kind === "markdown") {
+      mdEditorRef.current?.undo();
+      return;
+    }
     try {
       updateActiveDoc(await pdfApi.undo(activeTab.doc.doc_id));
     } catch (err) {
@@ -2108,12 +2325,223 @@ export const App: React.FC = () => {
 
   const handleRedo = async () => {
     if (!activeTab) return;
+    if (activeTab.kind === "markdown") {
+      mdEditorRef.current?.redo();
+      return;
+    }
     try {
       updateActiveDoc(await pdfApi.redo(activeTab.doc.doc_id));
     } catch (err) {
       notify(t.errRedo(String(err)));
     }
   };
+
+  // Markdown workspace callbacks & external disk-change check
+  const handleMdContentChange = useCallback((docId: string, nextContent: string) => {
+    setTabs((prev) =>
+      prev.map((tb) => {
+        if (tb.doc.doc_id !== docId || !tb.md) return tb;
+        const nextMd: MdDocInfo = {
+          ...tb.md,
+          content: nextContent,
+          dirty: true,
+          revision: tb.md.revision + 1,
+        };
+        return {
+          ...tb,
+          md: nextMd,
+          doc: mdInfoToDocShim(nextMd, tb.doc),
+        };
+      })
+    );
+    const oldTimer = mdSyncTimersRef.current.get(docId);
+    if (oldTimer !== undefined) window.clearTimeout(oldTimer);
+    const tmr = window.setTimeout(() => {
+      mdSyncTimersRef.current.delete(docId);
+      void mdApi.updateMarkdownContent(docId, nextContent, true).catch(() => {});
+    }, 280);
+    mdSyncTimersRef.current.set(docId, tmr);
+  }, []);
+
+  const handleMdParsedMeta = useCallback(
+    (docId: string, headings: MdHeadingItem[], stats: MdDocStats, meta: Record<string, string>) => {
+      setTabs((prev) =>
+        prev.map((tb) => {
+          if (tb.doc.doc_id !== docId) return tb;
+          const prevH = tb.mdHeadings ?? [];
+          const sameHeadings =
+            prevH.length === headings.length &&
+            prevH.every(
+              (h, idx) =>
+                h.id === headings[idx].id &&
+                h.line === headings[idx].line &&
+                h.text === headings[idx].text
+            );
+          const sameStats =
+            tb.mdStats?.wordCount === stats.wordCount &&
+            tb.mdStats?.lineCount === stats.lineCount;
+          if (sameHeadings && sameStats) return tb;
+          return {
+            ...tb,
+            mdHeadings: headings,
+            mdStats: stats,
+            mdMeta: meta,
+          };
+        })
+      );
+    },
+    []
+  );
+
+  const handleMdActiveHeadingChange = useCallback((docId: string, headingId: string | null) => {
+    setTabs((prev) =>
+      prev.map((tb) =>
+        tb.doc.doc_id === docId && tb.mdActiveHeadingId !== headingId
+          ? { ...tb, mdActiveHeadingId: headingId }
+          : tb
+      )
+    );
+  }, []);
+
+  const handleMdReload = useCallback(
+    async (docId: string) => {
+      try {
+        const reloaded = await mdApi.reloadMarkdown(docId);
+        setTabs((prev) =>
+          prev.map((tb) =>
+            tb.doc.doc_id === docId
+              ? {
+                  ...tb,
+                  md: reloaded,
+                  doc: mdInfoToDocShim(reloaded, tb.doc),
+                  mdDiskChanged: false,
+                }
+              : tb
+          )
+        );
+        notify(tRef.current.mdToastReloaded);
+      } catch (err) {
+        notify(tRef.current.errGeneric(String(err)));
+      }
+    },
+    [notify]
+  );
+
+  const handleMdViewModeChange = useCallback((docId: string, nextMode: MdViewMode) => {
+    setTabs((prev) =>
+      prev.map((tb) => (tb.doc.doc_id === docId ? { ...tb, mdViewMode: nextMode } : tb))
+    );
+  }, []);
+
+  const handleMdInsertFormat = useCallback((kind: MdFormatKind) => {
+    mdEditorRef.current?.insertFormat(kind);
+  }, []);
+
+  const handleOpenGeneratedPdfTab = useCallback(
+    (created: DocInfo, toastMsg: string) => {
+      void pdfApi
+        .getBookmarks(created.doc_id)
+        .catch(() => [])
+        .then((bookmarks) => {
+          setTabs((prev) => [
+            ...prev,
+            {
+              kind: "pdf",
+              doc: created,
+              currentPage: 0,
+              zoom: 1.0,
+              bookmarks,
+              signatures: [],
+              pageRevisions: {},
+              globalRenderRev: 1,
+              searchQuery: "",
+              searchMatches: [],
+            },
+          ]);
+          setActiveDocId(created.doc_id);
+          notify(toastMsg);
+        });
+    },
+    [notify]
+  );
+
+  const handleQuickConvertMdToPdfTab = useCallback(async () => {
+    const tb = activeTabRef.current;
+    if (!tb || tb.kind !== "markdown" || !tb.md || mdConvertingPdf) return;
+    const baseName = tb.doc.file_name.replace(/\.(md|markdown)$/i, "") || "document";
+    setMdConvertingPdf(true);
+    try {
+      const built = await buildPrintHtml({
+        title: baseName,
+        author: tb.mdMeta?.author || "",
+        markdown: tb.md.content,
+        docId: tb.doc.doc_id,
+        template: "report",
+        includeToc: false,
+        pageSize: "A4",
+        orientation: "portrait",
+        marginsMm: { top: 18, right: 18, bottom: 18, left: 18 },
+        themeForMermaid: theme,
+      });
+      const created = await mdApi.convertMarkdownToPdfTab(
+        built.html,
+        {
+          page_size: "A4",
+          orientation: "portrait",
+          margin_top_mm: 18,
+          margin_bottom_mm: 18,
+          margin_left_mm: 18,
+          margin_right_mm: 18,
+          scale: 1.0,
+          print_backgrounds: true,
+          show_header_footer: false,
+          header_title: baseName,
+          footer_text: "",
+          embed_bookmarks: true,
+          pdf_title: tb.mdMeta?.title || baseName,
+          pdf_author: tb.mdMeta?.author || "",
+          headings: built.headings.map((h) => [h.text, h.level]),
+        },
+        `${baseName}.pdf`
+      );
+      handleOpenGeneratedPdfTab(created, tRef.current.mdToastConvertedPdfTab);
+    } catch (err) {
+      notify(tRef.current.errExport(String(err)));
+    } finally {
+      setMdConvertingPdf(false);
+    }
+  }, [mdConvertingPdf, theme, handleOpenGeneratedPdfTab, notify]);
+
+  useEffect(() => {
+    const onFocus = () => {
+      const tb = activeTabRef.current;
+      if (!tb || tb.kind !== "markdown" || !tb.doc.file_path) return;
+      const docId = tb.doc.doc_id;
+      const isDirty = tb.doc.dirty;
+      void mdApi
+        .checkMarkdownDiskChanged(docId)
+        .then((res) => {
+          if (!res.changed) return;
+          if (!isDirty) {
+            void handleMdReload(docId);
+          } else {
+            setTabs((prev) =>
+              prev.map((x) => (x.doc.doc_id === docId ? { ...x, mdDiskChanged: true } : x))
+            );
+          }
+        })
+        .catch(() => {});
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [handleMdReload]);
+
+  useEffect(() => {
+    return () => {
+      mdSyncTimersRef.current.forEach((tmr) => window.clearTimeout(tmr));
+      mdSyncTimersRef.current.clear();
+    };
+  }, []);
 
   const handleSearch = async (overrideQuery?: string, overrideScope?: SearchScope) => {
     const scope = overrideScope ?? searchScopeRef.current;
@@ -2236,6 +2664,10 @@ export const App: React.FC = () => {
     if (activeTabRef.current?.doc.doc_id !== docId) {
       setActiveDocId(docId);
     }
+    if (docId.startsWith("md-")) {
+      setMdJumpLine({ line: Math.max(1, pageIndex + 1), seq: ++mdJumpSeqRef.current });
+      return;
+    }
     setScrollRequest((sr) => ({ page: pageIndex, seq: (sr?.seq ?? 0) + 1 }));
     setTabs((prev) =>
       prev.map((tb) => (tb.doc.doc_id === docId ? { ...tb, currentPage: pageIndex } : tb))
@@ -2355,7 +2787,7 @@ export const App: React.FC = () => {
             className="qat-btn"
             title={t.printBtn}
             disabled={!activeTab}
-            onClick={() => setModal("print")}
+            onClick={() => setModal(activeTab?.kind === "markdown" ? "md_export" : "print")}
           >
             <Printer size={15} />
           </button>
@@ -2386,7 +2818,11 @@ export const App: React.FC = () => {
             data-tool="qat-undo"
             className="qat-btn"
             title={t.undo}
-            disabled={!activeTab?.doc.can_undo}
+            disabled={
+              activeTab?.kind === "markdown"
+                ? (activeTab.mdViewMode ?? "reader") === "reader"
+                : !activeTab?.doc.can_undo
+            }
             onClick={() => void handleUndo()}
           >
             <Undo2 size={15} />
@@ -2396,7 +2832,11 @@ export const App: React.FC = () => {
             data-tool="qat-redo"
             className="qat-btn"
             title={t.redo}
-            disabled={!activeTab?.doc.can_redo}
+            disabled={
+              activeTab?.kind === "markdown"
+                ? (activeTab.mdViewMode ?? "reader") === "reader"
+                : !activeTab?.doc.can_redo
+            }
             onClick={() => void handleRedo()}
           >
             <Redo2 size={15} />
@@ -2578,7 +3018,26 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {!isFullscreen && (
+      {!isFullscreen && activeTab?.kind === "markdown" ? (
+        <MarkdownRibbon
+          lang={lang}
+          fileMenuOpen={fileMenuOpen}
+          onToggleFileMenu={() => setFileMenuOpen((v) => !v)}
+          viewMode={activeTab.mdViewMode ?? "reader"}
+          onChangeViewMode={(nextMode) => handleMdViewModeChange(activeTab.doc.doc_id, nextMode)}
+          zoom={activeTab.zoom}
+          onZoomChange={handleZoomChange}
+          isFullscreen={isFullscreen}
+          onToggleFullscreen={() => void toggleFullscreen()}
+          canReloadFromDisk={Boolean(activeTab.doc.file_path)}
+          onReloadFromDisk={() => void handleMdReload(activeTab.doc.doc_id)}
+          onInsertFormat={handleMdInsertFormat}
+          onOpenExportModal={() => setModal("md_export")}
+          onQuickConvertToPdfTab={() => void handleQuickConvertMdToPdfTab()}
+          convertingPdf={mdConvertingPdf}
+          collapsed={ribbonCollapsed}
+        />
+      ) : !isFullscreen ? (
         <Ribbon
           lang={lang}
           doc={activeTab?.doc ?? null}
@@ -2729,7 +3188,7 @@ export const App: React.FC = () => {
         reflowView={reflowView}
         onToggleReflowView={() => setReflowView((v) => !v)}
       />
-      )}
+      ) : null}
 
       {!isFullscreen && (
         <div
@@ -2791,6 +3250,11 @@ export const App: React.FC = () => {
                   });
                 }}
               >
+                {tb.kind === "markdown" ? (
+                  <img src="/md-icon.png" alt="MD" className="doc-kind-icon" />
+                ) : (
+                  <span className="doc-kind-badge pdf">PDF</span>
+                )}
                 <span className="doc-tab-title">
                   {tb.doc.file_name}
                   {tb.doc.dirty ? " *" : ""}
@@ -2923,6 +3387,11 @@ export const App: React.FC = () => {
                 onInspectSignature={handleInspectSignature}
                 viewportTracker={viewportTrackerRef.current}
                 scrollMode={scrollMode}
+                mdHeadings={activeTab.kind === "markdown" ? activeTab.mdHeadings ?? [] : undefined}
+                activeMdHeadingId={activeTab.mdActiveHeadingId ?? null}
+                onSelectMdHeading={(id) =>
+                  setMdJumpHeading({ id, seq: ++mdJumpSeqRef.current })
+                }
                 onSelectPage={jumpToPage}
                 onClose={handleCloseLeft}
               />
@@ -2936,7 +3405,45 @@ export const App: React.FC = () => {
             </>
           )}
 
-          <PageCanvas
+          {activeTab.kind === "markdown" && activeTab.md ? (
+            <MarkdownWorkspace
+              key={activeTab.doc.doc_id}
+              lang={lang}
+              docId={activeTab.doc.doc_id}
+              filePath={activeTab.doc.file_path}
+              content={activeTab.md.content}
+              viewMode={activeTab.mdViewMode ?? "reader"}
+              zoom={activeTab.zoom}
+              theme={theme}
+              searchQuery={activeSearchQuery}
+              diskChanged={!!activeTab.mdDiskChanged}
+              jumpHeading={mdJumpHeading}
+              jumpLine={mdJumpLine}
+              editorHandleRef={mdEditorRef}
+              onChangeContent={(nextText) =>
+                handleMdContentChange(activeTab.doc.doc_id, nextText)
+              }
+              onParsedMeta={(headings, stats, meta) =>
+                handleMdParsedMeta(activeTab.doc.doc_id, headings, stats, meta)
+              }
+              onActiveHeadingChange={(id) =>
+                handleMdActiveHeadingChange(activeTab.doc.doc_id, id)
+              }
+              onReloadFromDisk={() => void handleMdReload(activeTab.doc.doc_id)}
+              onDismissDiskChange={() =>
+                setTabs((prev) =>
+                  prev.map((tb) =>
+                    tb.doc.doc_id === activeTab.doc.doc_id
+                      ? { ...tb, mdDiskChanged: false }
+                      : tb
+                  )
+                )
+              }
+              onOpenRelativePath={(absPath) => void openPath(absPath)}
+              onNotify={notify}
+            />
+          ) : (
+            <PageCanvas
             lang={lang}
             doc={activeTab.doc}
             globalRenderRev={activeTab.globalRenderRev}
@@ -2999,6 +3506,7 @@ export const App: React.FC = () => {
             signatures={activeTab.signatures}
             onInspectSignature={handleInspectSignature}
           />
+          )}
 
           {!isFullscreen && rightOpen && (
             <>
@@ -3165,6 +3673,13 @@ export const App: React.FC = () => {
                 onClick={() => void handleNewBlank()}
               >
                 {t.newBlank}
+              </button>
+              <button
+                type="button"
+                className="secondary-btn"
+                onClick={() => void handleNewMarkdown()}
+              >
+                {t.newMarkdownBtn}
               </button>
             </div>
           </div>
@@ -3344,42 +3859,55 @@ export const App: React.FC = () => {
             </div>
             {recentFiles.length > 0 ? (
               <div className="recent-files-list">
-                {recentFiles.map((rf) => (
-                  <div
-                    key={rf.path}
-                    className="recent-file-row"
-                    title={rf.path}
-                    onClick={() => void openPath(rf.path)}
-                  >
-                    <div className="recent-file-main">
-                      <span className="recent-file-name">{rf.name}</span>
-                      <span className="recent-file-path">{rf.path}</span>
-                    </div>
-                    <span className="recent-file-meta">
-                      {rf.size_bytes > 0
-                        ? `${Math.max(1, Math.round(rf.size_bytes / 1024))} KB`
-                        : ""}
-                    </span>
-                    <button
-                      type="button"
-                      className="recent-file-remove"
-                      title={t.removeRecentTip}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setRecentFiles((prev) => {
-                          const next = prev.filter((x) => x.path !== rf.path);
-                          try {
-                            localStorage.setItem("rustpdf_recent_files", JSON.stringify(next));
-                          } catch {}
-                          return next;
-                        });
-                        void pdfApi.removeRecentFile(rf.path).catch(() => {});
-                      }}
+                {recentFiles.map((rf) => {
+                  const isMd = isMarkdownPath(rf.path);
+                  return (
+                    <div
+                      key={rf.path}
+                      className="recent-file-row"
+                      title={rf.path}
+                      onClick={() => void openPath(rf.path)}
                     >
-                      ×
-                    </button>
-                  </div>
-                ))}
+                      <div className="recent-file-main">
+                        <span
+                          className="recent-file-name"
+                          style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                        >
+                          {isMd ? (
+                            <img src="/md-icon.png" alt="MD" className="doc-kind-icon" />
+                          ) : (
+                            <span className="doc-kind-badge pdf">PDF</span>
+                          )}
+                          <span>{rf.name}</span>
+                        </span>
+                        <span className="recent-file-path">{rf.path}</span>
+                      </div>
+                      <span className="recent-file-meta">
+                        {rf.size_bytes > 0
+                          ? `${Math.max(1, Math.round(rf.size_bytes / 1024))} KB`
+                          : ""}
+                      </span>
+                      <button
+                        type="button"
+                        className="recent-file-remove"
+                        title={t.removeRecentTip}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setRecentFiles((prev) => {
+                            const next = prev.filter((x) => x.path !== rf.path);
+                            try {
+                              localStorage.setItem("rustpdf_recent_files", JSON.stringify(next));
+                            } catch {}
+                            return next;
+                          });
+                          void pdfApi.removeRecentFile(rf.path).catch(() => {});
+                        }}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             ) : (
               <div className="recent-empty">{t.backstageNoRecent}</div>
@@ -3480,7 +4008,14 @@ export const App: React.FC = () => {
           >
             <PanelLeft size={12} />
           </button>
-          {activeTab ? (
+          {activeTab && activeTab.kind === "markdown" ? (
+            <div className="status-page-nav">
+              <span className="doc-kind-badge md">MD</span>
+              <span>{t.mdWordsCount(activeTab.mdStats?.wordCount ?? 0)}</span>
+              <span>· {t.mdLinesCount(activeTab.mdStats?.lineCount ?? 0)}</span>
+              <span>· {t.mdMinRead(activeTab.mdStats?.readingMinutes ?? 1)}</span>
+            </div>
+          ) : activeTab ? (
             <div className="status-page-nav">
               <button
                 type="button"
@@ -3531,26 +4066,32 @@ export const App: React.FC = () => {
         <div className="status-bar-group">
           {activeTab && (
             <>
-              <button
-                type="button"
-                className="status-pill-btn active"
-                onClick={toggleScrollMode}
-                title={t.toggleScrollModeTip}
-              >
-                {scrollMode === "continuous" ? (
-                  <GalleryVertical size={12} />
-                ) : (
-                  <FileText size={12} />
-                )}
-                <span>{scrollMode === "continuous" ? t.scrollContinuous : t.scrollSingle}</span>
-              </button>
+              {activeTab.kind === "pdf" && (
+                <button
+                  type="button"
+                  className="status-pill-btn active"
+                  onClick={toggleScrollMode}
+                  title={t.toggleScrollModeTip}
+                >
+                  {scrollMode === "continuous" ? (
+                    <GalleryVertical size={12} />
+                  ) : (
+                    <FileText size={12} />
+                  )}
+                  <span>{scrollMode === "continuous" ? t.scrollContinuous : t.scrollSingle}</span>
+                </button>
+              )}
               <div className="status-zoom-group">
                 <button
                   type="button"
                   className="status-zoom-btn"
                   title={t.zoomOut}
                   onClick={() =>
-                    handleZoomChange(Math.max(0.25, +(activeTab.zoom - 0.15).toFixed(2)))
+                    handleZoomChange(
+                      activeTab.kind === "markdown"
+                        ? Math.max(0.6, +(activeTab.zoom - 0.1).toFixed(2))
+                        : Math.max(0.25, +(activeTab.zoom - 0.15).toFixed(2))
+                    )
                   }
                 >
                   <Minus size={11} />
@@ -3568,7 +4109,11 @@ export const App: React.FC = () => {
                   className="status-zoom-btn"
                   title={t.zoomIn}
                   onClick={() =>
-                    handleZoomChange(Math.min(8.0, +(activeTab.zoom + 0.15).toFixed(2)))
+                    handleZoomChange(
+                      activeTab.kind === "markdown"
+                        ? Math.min(2.2, +(activeTab.zoom + 0.1).toFixed(2))
+                        : Math.min(8.0, +(activeTab.zoom + 0.15).toFixed(2))
+                    )
                   }
                 >
                   <Plus size={11} />
@@ -3602,13 +4147,16 @@ export const App: React.FC = () => {
         <FileBackstage
           lang={lang}
           doc={activeTab?.doc ?? null}
+          docKind={activeTab?.kind ?? "pdf"}
           currentPage={activeTab?.currentPage ?? 0}
           recentFiles={recentFiles}
           onClose={() => setFileMenuOpen(false)}
           onOpenFiles={handleOpenFiles}
           onOpenPath={openPath}
           onNewBlank={handleNewBlank}
+          onNewMarkdown={handleNewMarkdown}
           onSave={handleSave}
+          onSaveAs={handleSaveAs}
           onOpenModal={setModal}
           onDocUpdated={updateActiveDoc}
           onCloseDoc={() => {
@@ -3617,6 +4165,20 @@ export const App: React.FC = () => {
             requestCloseTabs([activeTab.doc.doc_id]);
           }}
           onNotify={notify}
+        />
+      )}
+
+      {modal === "md_export" && activeTab?.kind === "markdown" && activeTab.md && (
+        <MarkdownExportModal
+          lang={lang}
+          docId={activeTab.doc.doc_id}
+          fileName={activeTab.doc.file_name}
+          markdown={activeTab.md.content}
+          appTheme={theme}
+          onClose={() => setModal(null)}
+          onNotify={notify}
+          onOpenPdfPath={(path) => openPath(path)}
+          onOpenPdfTab={(doc, msg) => handleOpenGeneratedPdfTab(doc, msg)}
         />
       )}
 
@@ -3665,6 +4227,7 @@ export const App: React.FC = () => {
             setTabs((prev) => [
               ...prev,
               {
+                kind: "pdf",
                 doc: created,
                 currentPage: 0,
                 zoom: 1.0,
@@ -3684,6 +4247,7 @@ export const App: React.FC = () => {
 
       {modal !== "organize" &&
         modal !== "print" &&
+        modal !== "md_export" &&
         modal !== "digital_sign" &&
         modal !== "verify_sig" && (
           <ToolModals
@@ -3693,29 +4257,7 @@ export const App: React.FC = () => {
             currentPage={activeTab?.currentPage ?? 0}
             onClose={() => setModal(null)}
             onDocUpdated={updateActiveDoc}
-            onOpenGeneratedDoc={(created, msg) => {
-              void pdfApi
-                .getBookmarks(created.doc_id)
-                .catch(() => [])
-                .then((bookmarks) => {
-                  setTabs((prev) => [
-                    ...prev,
-                    {
-                      doc: created,
-                      currentPage: 0,
-                      zoom: 1.0,
-                      bookmarks,
-                      signatures: [],
-                      pageRevisions: {},
-                      globalRenderRev: 1,
-                      searchQuery: "",
-                      searchMatches: [],
-                    },
-                  ]);
-                  setActiveDocId(created.doc_id);
-                  notify(msg);
-                });
-            }}
+            onOpenGeneratedDoc={(created, msg) => handleOpenGeneratedPdfTab(created, msg)}
             onNotify={notify}
             onPlaceSignature={handlePlaceSignature}
           />

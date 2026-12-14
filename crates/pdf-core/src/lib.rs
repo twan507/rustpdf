@@ -18,6 +18,8 @@ pub mod signing;
 pub mod text_edit;
 pub mod types;
 
+pub use security::enrich_pdf_metadata_and_outlines;
+
 #[cfg(test)]
 mod tests;
 

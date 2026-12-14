@@ -62,12 +62,16 @@ fn parse_window_pos(raw: &str) -> Option<(i32, i32)> {
     Some((x, y))
 }
 
-fn is_existing_pdf(path: &str) -> bool {
+fn is_supported_file(path: &str) -> bool {
     let p = Path::new(path);
     p.is_file()
         && p.extension()
             .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("pdf"))
+            .map(|e| {
+                e.eq_ignore_ascii_case("pdf")
+                    || e.eq_ignore_ascii_case("md")
+                    || e.eq_ignore_ascii_case("markdown")
+            })
             .unwrap_or(false)
 }
 
@@ -96,7 +100,7 @@ pub fn parse_cli_args(args: &[String]) -> CliLaunchArgs {
             if !val.is_empty() {
                 parsed.detach_manifest = Some(val.to_string());
             }
-        } else if !arg.starts_with("--") && is_existing_pdf(arg) {
+        } else if !arg.starts_with("--") && is_supported_file(arg) {
             parsed.files.push(arg.clone());
         }
         i += 1;

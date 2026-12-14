@@ -1482,7 +1482,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((p) => {
                             <div style={{ flex: 1, minWidth: 0 }}>
                               <div className="search-match-meta">
                                 <span>
-                                  {t.pageWord} {m.page_index + 1}
+                                  {dr.doc_id.startsWith("md-") ? t.mdLineLabel : t.pageWord} {m.page_index + 1}
                                 </span>
                                 {m.from_ocr && (
                                   <span className="search-ocr-tag">{t.searchOcrTag}</span>
@@ -1511,7 +1511,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((p) => {
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div className="search-match-meta">
                       <span>
-                        {t.pageWord} {m.page_index + 1}
+                        {doc.doc_id.startsWith("md-") ? t.mdLineLabel : t.pageWord} {m.page_index + 1}
                       </span>
                       {m.from_ocr && <span className="search-ocr-tag">{t.searchOcrTag}</span>}
                     </div>

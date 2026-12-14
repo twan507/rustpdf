@@ -33,23 +33,38 @@
   WriteRegStr SHCTX "Software\Classes\RustPDF.Document\shell\open" "FriendlyAppName" "RustPDF"
   WriteRegStr SHCTX "Software\Classes\RustPDF.Document\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
 
-  ; 2. Register Applications\rustpdf.exe handler
+  ; 1b. Separate RustPDF.Markdown ProgID with dedicated blue Markdown document icon
+  WriteRegStr SHCTX "Software\Classes\RustPDF.Markdown" "" "Markdown Document (RustPDF)"
+  WriteRegStr SHCTX "Software\Classes\RustPDF.Markdown" "FriendlyTypeName" "Markdown Document (RustPDF)"
+  WriteRegStr SHCTX "Software\Classes\RustPDF.Markdown\DefaultIcon" "" "$\"$INSTDIR\icons\rustpdf-md.ico$\",0"
+  WriteRegStr SHCTX "Software\Classes\RustPDF.Markdown\shell" "" "open"
+  WriteRegStr SHCTX "Software\Classes\RustPDF.Markdown\shell\open" "" "Open with RustPDF"
+  WriteRegStr SHCTX "Software\Classes\RustPDF.Markdown\shell\open" "FriendlyAppName" "RustPDF"
+  WriteRegStr SHCTX "Software\Classes\RustPDF.Markdown\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
+
+  ; 2. Register Applications\rustpdf.exe handler (use app icon so non-PDF types never fall back to PDF doc icon)
   WriteRegStr SHCTX "Software\Classes\Applications\${MAINBINARYNAME}.exe" "FriendlyAppName" "RustPDF"
-  WriteRegStr SHCTX "Software\Classes\Applications\${MAINBINARYNAME}.exe\DefaultIcon" "" "$\"$INSTDIR\icons\rustpdf-doc.ico$\",0"
+  WriteRegStr SHCTX "Software\Classes\Applications\${MAINBINARYNAME}.exe\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
   WriteRegStr SHCTX "Software\Classes\Applications\${MAINBINARYNAME}.exe\SupportedTypes" ".pdf" ""
+  WriteRegStr SHCTX "Software\Classes\Applications\${MAINBINARYNAME}.exe\SupportedTypes" ".md" ""
+  WriteRegStr SHCTX "Software\Classes\Applications\${MAINBINARYNAME}.exe\SupportedTypes" ".markdown" ""
   WriteRegStr SHCTX "Software\Classes\Applications\${MAINBINARYNAME}.exe\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
 
-  ; 3. Register .pdf class metadata & OpenWithProgids
+  ; 3. Register .pdf and .md/.markdown OpenWithProgids (without hijacking default .md handler)
   WriteRegStr SHCTX "Software\Classes\.pdf" "" "RustPDF.Document"
   WriteRegStr SHCTX "Software\Classes\.pdf" "Content Type" "application/pdf"
   WriteRegStr SHCTX "Software\Classes\.pdf" "PerceivedType" "document"
   WriteRegStr SHCTX "Software\Classes\.pdf\OpenWithProgids" "RustPDF.Document" ""
+  WriteRegStr SHCTX "Software\Classes\.md\OpenWithProgids" "RustPDF.Markdown" ""
+  WriteRegStr SHCTX "Software\Classes\.markdown\OpenWithProgids" "RustPDF.Markdown" ""
 
   ; 4. Register Windows 10/11 Default Programs Capabilities & RegisteredApplications
   WriteRegStr SHCTX "Software\RustPDF\Capabilities" "ApplicationName" "RustPDF"
-  WriteRegStr SHCTX "Software\RustPDF\Capabilities" "ApplicationDescription" "RustPDF — Native PDF Viewer, Editor & CAD Markup Suite"
+  WriteRegStr SHCTX "Software\RustPDF\Capabilities" "ApplicationDescription" "RustPDF — Native PDF & Markdown Viewer, Editor & CAD Markup Suite"
   WriteRegStr SHCTX "Software\RustPDF\Capabilities" "ApplicationIcon" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
   WriteRegStr SHCTX "Software\RustPDF\Capabilities\FileAssociations" ".pdf" "RustPDF.Document"
+  WriteRegStr SHCTX "Software\RustPDF\Capabilities\FileAssociations" ".md" "RustPDF.Markdown"
+  WriteRegStr SHCTX "Software\RustPDF\Capabilities\FileAssociations" ".markdown" "RustPDF.Markdown"
   WriteRegStr SHCTX "Software\RegisteredApplications" "RustPDF" "Software\RustPDF\Capabilities"
 
   ; 5. Register Windows Explorer Thumbnail & Preview Handler COM DLL (system-wide HKLM under perMachine)
@@ -94,8 +109,11 @@
     DeleteRegValue SHCTX "Software\RegisteredApplications" "RustPDF"
     DeleteRegKey SHCTX "Software\RustPDF\Capabilities"
     DeleteRegKey /ifempty SHCTX "Software\RustPDF"
+    DeleteRegKey SHCTX "Software\Classes\RustPDF.Markdown"
     DeleteRegKey SHCTX "Software\Classes\Applications\${MAINBINARYNAME}.exe"
     DeleteRegValue SHCTX "Software\Classes\.pdf\OpenWithProgids" "RustPDF.Document"
+    DeleteRegValue SHCTX "Software\Classes\.md\OpenWithProgids" "RustPDF.Markdown"
+    DeleteRegValue SHCTX "Software\Classes\.markdown\OpenWithProgids" "RustPDF.Markdown"
     DeleteRegKey /ifempty SHCTX "Software\Classes\PDF Document"
 
     DeleteRegKey SHCTX "Software\Classes\CLSID\{D94A2701-5255-5354-5044-465052455631}"
@@ -115,8 +133,11 @@
     DeleteRegKey HKCU "Software\RustPDF\Capabilities"
     DeleteRegKey /ifempty HKCU "Software\RustPDF"
     DeleteRegKey HKCU "Software\Classes\RustPDF.Document"
+    DeleteRegKey HKCU "Software\Classes\RustPDF.Markdown"
     DeleteRegKey HKCU "Software\Classes\Applications\${MAINBINARYNAME}.exe"
     DeleteRegValue HKCU "Software\Classes\.pdf\OpenWithProgids" "RustPDF.Document"
+    DeleteRegValue HKCU "Software\Classes\.md\OpenWithProgids" "RustPDF.Markdown"
+    DeleteRegValue HKCU "Software\Classes\.markdown\OpenWithProgids" "RustPDF.Markdown"
 
     DeleteRegKey HKCU "Software\Classes\CLSID\{D94A2701-5255-5354-5044-465052455631}"
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\PreviewHandlers" "{D94A2701-5255-5354-5044-465052455631}"

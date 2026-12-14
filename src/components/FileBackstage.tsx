@@ -18,11 +18,13 @@ import {
   X,
 } from "lucide-react";
 import { pdfApi } from "../api/pdfApi";
+import { isMarkdownPath } from "../api/mdApi";
 import { strings, type Lang } from "../i18n/vi";
 import type {
   CompressPreset,
   DefaultPdfAppStatus,
   DocInfo,
+  DocKind,
   ModalKind,
   RecentFileEntry,
   ShellPreviewStatus,
@@ -33,6 +35,7 @@ export type BackstageSection = "open" | "create" | "save_as" | "export" | "optim
 export interface FileBackstageProps {
   lang: Lang;
   doc: DocInfo | null;
+  docKind?: DocKind;
   currentPage: number;
   initialSection?: BackstageSection;
   recentFiles: RecentFileEntry[];
@@ -40,7 +43,9 @@ export interface FileBackstageProps {
   onOpenFiles: () => Promise<void> | void;
   onOpenPath: (path: string) => Promise<void> | void;
   onNewBlank: () => Promise<void> | void;
+  onNewMarkdown?: () => Promise<void> | void;
   onSave: () => Promise<void> | void;
+  onSaveAs?: () => Promise<void> | void;
   onOpenModal: (m: ModalKind) => void;
   onDocUpdated: (doc: DocInfo, toast?: string) => void;
   onCloseDoc: () => void;
@@ -59,6 +64,7 @@ function extractParentDir(filePath: string): string | null {
 export const FileBackstage: React.FC<FileBackstageProps> = ({
   lang,
   doc,
+  docKind = "pdf",
   currentPage,
   initialSection = "open",
   recentFiles,
@@ -66,13 +72,16 @@ export const FileBackstage: React.FC<FileBackstageProps> = ({
   onOpenFiles,
   onOpenPath,
   onNewBlank,
+  onNewMarkdown,
   onSave,
+  onSaveAs,
   onOpenModal,
   onDocUpdated,
   onCloseDoc,
   onNotify,
 }) => {
   const t = strings[lang];
+  const isMdDoc = docKind === "markdown";
 
   const [section, setSection] = useState<BackstageSection>(() => {
     if (!doc && (initialSection === "save_as" || initialSection === "export" || initialSection === "optimize")) {
@@ -295,7 +304,14 @@ export const FileBackstage: React.FC<FileBackstageProps> = ({
             className={`backstage-item ${section === "save_as" ? "active" : ""}`}
             data-tool="backstage-save-as"
             disabled={!doc}
-            onClick={() => setSection("save_as")}
+            onClick={() => {
+              if (isMdDoc && onSaveAs) {
+                onClose();
+                void onSaveAs();
+                return;
+              }
+              setSection("save_as");
+            }}
           >
             <SaveAll size={15} />
             <span>{t.saveAs}</span>
@@ -307,7 +323,7 @@ export const FileBackstage: React.FC<FileBackstageProps> = ({
             disabled={!doc}
             onClick={() => {
               onClose();
-              onOpenModal("print");
+              onOpenModal(isMdDoc ? "md_export" : "print");
             }}
           >
             <Printer size={15} />
@@ -319,7 +335,14 @@ export const FileBackstage: React.FC<FileBackstageProps> = ({
             className={`backstage-item ${section === "export" ? "active" : ""}`}
             data-tool="backstage-export"
             disabled={!doc}
-            onClick={() => setSection("export")}
+            onClick={() => {
+              if (isMdDoc) {
+                onClose();
+                onOpenModal("md_export");
+                return;
+              }
+              setSection("export");
+            }}
           >
             <FileOutput size={15} />
             <span>{t.exportBtn}</span>
@@ -329,7 +352,7 @@ export const FileBackstage: React.FC<FileBackstageProps> = ({
             type="button"
             className={`backstage-item ${section === "optimize" ? "active" : ""}`}
             data-tool="backstage-optimize"
-            disabled={!doc}
+            disabled={!doc || isMdDoc}
             onClick={() => setSection("optimize")}
           >
             <FileArchive size={15} />
@@ -339,7 +362,7 @@ export const FileBackstage: React.FC<FileBackstageProps> = ({
           <button
             type="button"
             className="backstage-item"
-            disabled={!doc}
+            disabled={!doc || isMdDoc}
             onClick={() => {
               onClose();
               onOpenModal("doc_info");
@@ -396,27 +419,40 @@ export const FileBackstage: React.FC<FileBackstageProps> = ({
               <div className="backstage-recent-head">{t.recentFilesTitle}</div>
               {recentFiles.length > 0 ? (
                 <div className="recent-files-list">
-                  {recentFiles.map((rf) => (
-                    <div
-                      key={rf.path}
-                      className="recent-file-row"
-                      title={rf.path}
-                      onClick={() => {
-                        onClose();
-                        void onOpenPath(rf.path);
-                      }}
-                    >
-                      <div className="recent-file-main">
-                        <span className="recent-file-name">{rf.name}</span>
-                        <span className="recent-file-path">{rf.path}</span>
+                  {recentFiles.map((rf) => {
+                    const isMd = isMarkdownPath(rf.path);
+                    return (
+                      <div
+                        key={rf.path}
+                        className="recent-file-row"
+                        title={rf.path}
+                        onClick={() => {
+                          onClose();
+                          void onOpenPath(rf.path);
+                        }}
+                      >
+                        <div className="recent-file-main">
+                          <span
+                            className="recent-file-name"
+                            style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                          >
+                            {isMd ? (
+                              <img src="/md-icon.png" alt="MD" className="doc-kind-icon" />
+                            ) : (
+                              <span className="doc-kind-badge pdf">PDF</span>
+                            )}
+                            <span>{rf.name}</span>
+                          </span>
+                          <span className="recent-file-path">{rf.path}</span>
+                        </div>
+                        <span className="recent-file-meta">
+                          {rf.size_bytes > 0
+                            ? `${Math.max(1, Math.round(rf.size_bytes / 1024))} KB`
+                            : ""}
+                        </span>
                       </div>
-                      <span className="recent-file-meta">
-                        {rf.size_bytes > 0
-                          ? `${Math.max(1, Math.round(rf.size_bytes / 1024))} KB`
-                          : ""}
-                      </span>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               ) : (
                 <div className="recent-empty">{t.backstageNoRecent}</div>
@@ -440,6 +476,21 @@ export const FileBackstage: React.FC<FileBackstageProps> = ({
                   <div className="backstage-browse-title">{t.bsCreateA4P}</div>
                   <div className="backstage-browse-sub">{t.bsCreateA4PDesc}</div>
                 </button>
+
+                {onNewMarkdown && (
+                  <button
+                    type="button"
+                    className="backstage-variant-card"
+                    onClick={() => {
+                      onClose();
+                      void onNewMarkdown();
+                    }}
+                  >
+                    <img src="/md-icon.png" alt="MD" style={{ width: 22, height: 22, objectFit: "contain" }} />
+                    <div className="backstage-browse-title">{t.bsCreateMd}</div>
+                    <div className="backstage-browse-sub">{t.bsCreateMdDesc}</div>
+                  </button>
+                )}
 
                 <button
                   type="button"
