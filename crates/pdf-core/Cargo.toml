@@ -8,23 +8,23 @@ authors = ["RustPDF Contributors"]
 repository = "https://github.com/twan507/rustpdf"
 
 [dependencies]
-libloading = "0.8"
+libloading = "0.9"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "tiff", "ico", "tga", "pnm", "qoi"] }
 av1oxide = "0.6"
 uuid = { version = "1", features = ["v4"] }
-lopdf = { version = "0.47", default-features = false }
+lopdf = { version = "0.48", default-features = false }
 rand = "0.10"
 mozjpeg-rs = { version = "0.9", default-features = false, features = ["simd"] }
 rayon = "1.12"
 flate2 = "1"
 sha2 = "0.11"
-fax = "0.2"
+fax = "0.3"
 zopfli = { version = "0.8", default-features = false, features = ["std", "zlib"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
     "Foundation",
     "Foundation_Collections",
     "Globalization",
