@@ -26,14 +26,16 @@ mod tests;
 use pdfium_ffi::{evict_cached_doc, with_cached_doc, with_pdfium, OwnedDoc, OwnedPage};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use types::{
-    AnnotationInfo, BookmarkNode, CompressPreset, CompressResult, CreateAnnotationReq, DocInfo,
-    DocSearchResult, FitMode, FontFamilyInfo, MergeInput, NormRect, OcrLangInfo, OcrPagesReq,
-    OcrPagesResult, OrganizeStep, PageDimensionInfo, PageNumberConfig, PageObjectInfo, PageTextMap,
-    ParagraphInfo, PdfError, PdfMetadataInfo, PdfMetadataUpdate, PdfResult, PdfSignatureStatus,
-    PrintConfig, PrinterInfo, ReplaceParagraphReq, SearchMatch, ShapeTextSpec, SignPdfReq,
-    SigningCertInfo, SmartSearchResponse, WatermarkConfig,
+    AnnotationInfo, BookmarkNode, CompressMode, CompressPdfReq, CompressPreset, CompressProgress,
+    CompressResult, CreateAnnotationReq, DocInfo, DocSearchResult, FitMode, FontFamilyInfo,
+    MergeInput, NormRect, OcrLangInfo, OcrPagesReq, OcrPagesResult, OrganizeStep,
+    PageDimensionInfo, PageNumberConfig, PageObjectInfo, PageTextMap, ParagraphInfo, PdfError,
+    PdfMetadataInfo, PdfMetadataUpdate, PdfResult, PdfSignatureStatus, PdfSpaceAudit, PrintConfig,
+    PrinterInfo, ReplaceParagraphReq, SearchMatch, ShapeTextSpec, SignPdfReq, SigningCertInfo,
+    SmartSearchResponse, WatermarkConfig,
 };
 use uuid::Uuid;
 
@@ -1475,32 +1477,92 @@ impl DocumentManager {
         })
     }
 
+    pub fn audit_pdf_space(&self, doc_id: &str) -> PdfResult<PdfSpaceAudit> {
+        let (bytes, pw) = self.read_snapshot(doc_id)?;
+        let clean = if pw.is_some() {
+            with_pdfium(|api| {
+                let doc = OwnedDoc::from_bytes(api, bytes.clone(), pw.as_deref())?;
+                doc.save_to_bytes()
+            })?
+        } else {
+            bytes
+        };
+        compress::audit_pdf_space(&clean, pw.is_some())
+    }
+
     pub fn compress_pdf(&self, doc_id: &str, preset: CompressPreset) -> PdfResult<CompressResult> {
+        let req = CompressPdfReq {
+            mode: CompressMode::Preset { preset },
+            strip_metadata_junk: true,
+            deduplicate_streams: true,
+            output_path: None,
+        };
+        let cancel = AtomicBool::new(false);
+        self.compress_pdf_advanced(doc_id, &req, &cancel, |_| {})
+    }
+
+    pub fn compress_pdf_advanced<F>(
+        &self,
+        doc_id: &str,
+        req: &CompressPdfReq,
+        cancel: &AtomicBool,
+        on_progress: F,
+    ) -> PdfResult<CompressResult>
+    where
+        F: FnMut(CompressProgress),
+    {
         let (bytes, pw) = self.read_snapshot(doc_id)?;
         let original_bytes = bytes.len();
 
-        let stage1 = with_pdfium(|api| {
-            let doc = OwnedDoc::from_bytes(api, bytes.clone(), pw.as_deref())?;
-            compress::downsample_images_in_doc(api, &doc, preset)?;
-            doc.save_to_bytes()
-        })?;
+        let clean = if pw.is_some() {
+            with_pdfium(|api| {
+                let doc = OwnedDoc::from_bytes(api, bytes.clone(), pw.as_deref())?;
+                doc.save_to_bytes()
+            })?
+        } else {
+            bytes.clone()
+        };
 
-        let stage2 = compress::lopdf_structural_compress(&stage1).unwrap_or_else(|_| stage1.clone());
-        let chosen_clean = with_pdfium(|api| {
-            if OwnedDoc::from_bytes(api, stage2.clone(), None).is_ok() && stage2.len() <= stage1.len() {
-                Ok(stage2)
-            } else {
-                Ok(stage1)
-            }
+        let out = with_pdfium(|api| {
+            compress::compress_pdf_bytes(api, &clean, req, cancel, on_progress)
         })?;
 
         let final_bytes = if let Some(ref p) = pw {
-            security::encrypt_pdf_bytes(&chosen_clean, p, p)?
+            security::encrypt_pdf_bytes(&out.bytes, p, p)?
         } else {
-            chosen_clean
+            out.bytes
         };
 
         let compressed_bytes = final_bytes.len();
+        if let Some(ref path) = req.output_path {
+            let bytes_to_write = if compressed_bytes <= original_bytes {
+                &final_bytes
+            } else {
+                &bytes
+            };
+            std::fs::write(path, bytes_to_write)?;
+            let guard = self.sessions.lock().unwrap();
+            let s = guard
+                .get(doc_id)
+                .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
+            let doc_info = Self::build_info_cached(s);
+            return Ok(CompressResult {
+                doc_info,
+                original_bytes,
+                compressed_bytes: compressed_bytes.min(original_bytes),
+                target_bytes: out.target_bytes,
+                target_met: out.target_met,
+                effective_dpi: out.effective_dpi,
+                effective_quality: out.effective_quality,
+                images_optimized: out.images_optimized,
+                duplicates_removed: out.duplicates_removed,
+                junk_bytes_removed: out.junk_bytes_removed,
+                iterations: out.iterations,
+                strategy_note: out.strategy_note,
+                output_path: Some(path.clone()),
+            });
+        }
+
         let mut guard = self.sessions.lock().unwrap();
         let s = guard
             .get_mut(doc_id)
@@ -1522,6 +1584,16 @@ impl DocumentManager {
             doc_info,
             original_bytes,
             compressed_bytes: compressed_bytes.min(original_bytes),
+            target_bytes: out.target_bytes,
+            target_met: out.target_met,
+            effective_dpi: out.effective_dpi,
+            effective_quality: out.effective_quality,
+            images_optimized: out.images_optimized,
+            duplicates_removed: out.duplicates_removed,
+            junk_bytes_removed: out.junk_bytes_removed,
+            iterations: out.iterations,
+            strategy_note: out.strategy_note,
+            output_path: None,
         })
     }
 
@@ -1618,30 +1690,31 @@ impl DocumentManager {
         let (bytes, cur_pw) = self.read_snapshot(doc_id)?;
 
         let mut work_bytes = if flatten_all || compress_preset.is_some() || cur_pw.is_some() {
-            let stage1 = with_pdfium(|api| {
-                let doc = OwnedDoc::from_bytes(api, bytes.clone(), cur_pw.as_deref())?;
-                if flatten_all {
-                    let all_pages: Vec<usize> = (0..doc.page_count()).collect();
-                    annotations::flatten_annotations(api, &doc, &all_pages)?;
-                }
-                if let Some(preset) = compress_preset {
-                    compress::downsample_images_in_doc(api, &doc, preset)?;
-                }
-                doc.save_to_bytes()
-            })?;
-
-            if compress_preset.is_some() {
-                let stage2 =
-                    compress::lopdf_structural_compress(&stage1).unwrap_or_else(|_| stage1.clone());
+            let stage1 = if flatten_all || cur_pw.is_some() {
                 with_pdfium(|api| {
-                    if OwnedDoc::from_bytes(api, stage2.clone(), None).is_ok()
-                        && stage2.len() <= stage1.len()
-                    {
-                        Ok(stage2)
-                    } else {
-                        Ok(stage1)
+                    let doc = OwnedDoc::from_bytes(api, bytes.clone(), cur_pw.as_deref())?;
+                    if flatten_all {
+                        let all_pages: Vec<usize> = (0..doc.page_count()).collect();
+                        annotations::flatten_annotations(api, &doc, &all_pages)?;
                     }
+                    doc.save_to_bytes()
                 })?
+            } else {
+                bytes.clone()
+            };
+
+            if let Some(preset) = compress_preset {
+                let req = CompressPdfReq {
+                    mode: CompressMode::Preset { preset },
+                    strip_metadata_junk: true,
+                    deduplicate_streams: true,
+                    output_path: None,
+                };
+                let cancel = AtomicBool::new(false);
+                with_pdfium(|api| {
+                    compress::compress_pdf_bytes(api, &stage1, &req, &cancel, |_| {})
+                })?
+                .bytes
             } else {
                 stage1
             }

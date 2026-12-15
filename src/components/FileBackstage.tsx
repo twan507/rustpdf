@@ -20,6 +20,7 @@ import {
 import { pdfApi } from "../api/pdfApi";
 import { isMarkdownPath } from "../api/mdApi";
 import { strings, type Lang } from "../i18n/vi";
+import { CompressPanel, useCompressController } from "./CompressPanel";
 import type {
   CompressPreset,
   DefaultPdfAppStatus,
@@ -103,8 +104,13 @@ export const FileBackstage: React.FC<FileBackstageProps> = ({
   const [exportDpi, setExportDpi] = useState<number>(150);
   const [exportScopeAll, setExportScopeAll] = useState(true);
 
-  // Optimize state
-  const [optPreset, setOptPreset] = useState<CompressPreset>("balanced");
+  const compressCtrl = useCompressController(
+    section === "optimize",
+    doc,
+    onDocUpdated,
+    onNotify,
+    lang
+  );
 
   // Explorer Preview & Default PDF App state
   const [explorerStatus, setExplorerStatus] = useState<ShellPreviewStatus | null>(null);
@@ -234,23 +240,7 @@ export const FileBackstage: React.FC<FileBackstageProps> = ({
   };
 
   const handleExecuteOptimize = async () => {
-    if (!doc || busy) return;
-    setBusy(true);
-    try {
-      const res = await pdfApi.compressPdf(doc.doc_id, optPreset);
-      const beforeKb = Math.max(1, Math.round(res.original_bytes / 1024));
-      const afterKb = Math.max(1, Math.round(res.compressed_bytes / 1024));
-      const pct = Math.max(
-        0,
-        Math.round((1 - res.compressed_bytes / Math.max(1, res.original_bytes)) * 100)
-      );
-      onDocUpdated(res.doc_info, t.toastCompressed(beforeKb, afterKb, pct));
-      onClose();
-    } catch (err) {
-      onNotify(t.errCompress(String(err)));
-    } finally {
-      setBusy(false);
-    }
+    await compressCtrl.runCompress(() => onClose());
   };
 
   return (
@@ -720,35 +710,27 @@ export const FileBackstage: React.FC<FileBackstageProps> = ({
           {section === "optimize" && doc && (
             <>
               <h3 className="backstage-section-title">{t.bsOptimize}</h3>
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                {(["high", "balanced", "strong"] as CompressPreset[]).map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    className={`backstage-variant-card ${optPreset === preset ? "active" : ""}`}
-                    onClick={() => setOptPreset(preset)}
-                  >
-                    <div className="backstage-browse-title">
-                      {preset === "high"
-                        ? t.compressHigh
-                        : preset === "balanced"
-                        ? t.compressBalanced
-                        : t.compressStrong}
-                    </div>
-                  </button>
-                ))}
-              </div>
-              <div>
+              <CompressPanel lang={lang} variant="backstage" ctrl={compressCtrl} />
+              <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
                 <button
                   type="button"
                   className="primary-btn"
                   data-tool="backstage-optimize-run"
-                  disabled={busy}
+                  disabled={busy || compressCtrl.running}
                   onClick={() => void handleExecuteOptimize()}
                 >
                   <FileArchive size={15} />
-                  <span>{t.compressNowBtn}</span>
+                  <span>{compressCtrl.running ? t.applying : t.compressNowBtn}</span>
                 </button>
+                {compressCtrl.running && (
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    onClick={() => void compressCtrl.cancelCompress()}
+                  >
+                    {t.cancel}
+                  </button>
+                )}
               </div>
             </>
           )}

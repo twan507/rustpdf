@@ -1,16 +1,16 @@
 <div align="center">
   <img src="public/logo.png" width="84" alt="RustPDF Logo" />
   <h1>RustPDF</h1>
-  <p><strong>Standalone, ultra-fast Windows PDF viewer, true content editor, CAD markup suite, and document security workstation — powered by pure Rust &amp; Google PDFium.</strong></p>
+  <p><strong>Standalone, ultra-fast Windows PDF &amp; Markdown viewer, true content editor, target-size compressor, CAD markup suite, and document security workstation — powered by pure Rust &amp; Google PDFium.</strong></p>
 
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?logo=windows&logoColor=white" alt="Platform: Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Core-Rust%20%2B%20PDFium-EA580C?logo=rust&logoColor=white" alt="Core: Rust + PDFium" />
     <img src="https://img.shields.io/badge/Framework-Tauri%20v2-24C8DB?logo=tauri&logoColor=white" alt="Framework: Tauri v2" />
-    <a href="https://github.com/twan507/rustpdf/releases/latest"><img src="https://img.shields.io/badge/Download-v0.2.1%20Setup-16A34A?logo=github&logoColor=white" alt="Download v0.2.1" /></a>
-    <img src="https://img.shields.io/badge/Installer-~14.4%20MB-16A34A" alt="Installer: ~14.4 MB" />
-    <img src="https://img.shields.io/badge/Tests-49%20Rust%20%C2%B7%2028%20E2E-10B981" alt="Tests: 49 Rust · 28 E2E" />
+    <a href="https://github.com/twan507/rustpdf/releases/latest"><img src="https://img.shields.io/badge/Download-v0.3.0%20Setup-16A34A?logo=github&logoColor=white" alt="Download v0.3.0" /></a>
+    <img src="https://img.shields.io/badge/Installer-~18%20MB-16A34A" alt="Installer: ~18 MB" />
+    <img src="https://img.shields.io/badge/Tests-57%20Rust%20%C2%B7%2028%20E2E-10B981" alt="Tests: 57 Rust · 28 E2E" />
   </p>
 
   <p>
@@ -63,7 +63,7 @@ Most desktop PDF tools either bundle hundreds of megabytes of Electron and JavaS
 
 | Pillar | What RustPDF Delivers |
 | :--- | :--- |
-| **~14.4 MB Standalone Installer** | Ships as a single lightweight NSIS installer (`RustPDF_0.2.1_x64-setup.exe`) bundling native Rust binaries, `pdfium.dll`, bundled Tesseract 5.5 Vietnamese/English OCR, and the Explorer shell extension—no Electron, `PDF.js`, Python, or .NET runtime bloat. |
+| **~18 MB Standalone Installer** | Ships as a single lightweight NSIS installer (`RustPDF_0.3.0_x64-setup.exe`) bundling native Rust binaries, `pdfium.dll`, Tesseract 5.5 Vietnamese/English OCR, pure-Rust `< X` target-size compression (`mozjpeg-rs`, `fax`, `zopfli`), Markdown reader/editor/export, and the Explorer shell extension—no Electron, `PDF.js`, Python, or .NET runtime bloat. |
 | **100% Pure Rust + PDFium FFI** | Direct `libloading` FFI to Google PDFium with thread-safe `PDFIUM_LOCK` serialization, LRU `OwnedDoc` caching, async `spawn_blocking`, universal pure-Rust image decoding (including **AVIF** via `av1oxide`), and zero-Base64 binary PNG/JPEG IPC. |
 | **True PDF Content Engine** | Edits real `FPDF_PAGEOBJ_TEXT` objects with full Unicode CID TrueType fonts (never whiteout patches), burns true object/pixel redactions, and signs ISO 32000 PKCS#7 detached envelopes. |
 | **Bundled Offline Vietnamese & English OCR** | Ships with **Tesseract 5.5** (`vie.traineddata` + `eng.traineddata`) dynamically loaded via C API (with automatic Windows `Windows.Media.Ocr` fallback) — zero extra OS language packs required, 100% offline. |
@@ -105,16 +105,21 @@ Most desktop PDF tools either bundle hundreds of megabytes of Electron and JavaS
 - **Imposition Live Previews & Rich Page Numbers:**
   - **N-Up (`2 / 4 / 6 / 9`) & Saddle-Stitch Booklet:** Full-height 2-column live sheet previews (preloading front & back page thumbnails), visual layout preset cards, paper size (`A4 / A3 / Letter`), margin/gap, gutter slider, center fold line, and LTR/RTL binding controls — generating directly into a new unsaved tab.
   - **Automatic Page Numbers:** **14 popular numbering presets with live examples** (`1`, `1/N`, `Page 1 of N`, `- 1 -`, `— 1 —`, `[1]`, `01 / N`, Roman `i`/`I`, Alphabetical `A`) + custom token builder (`{n}`, `{total}`, `{n:02}`, `{n:03}`, `{roman}`, `{ROMAN}`, `{alpha}`, `{ALPHA}`), **all 6 positions** (`Top/Bottom × Left/Center/Right`) with an interactive 6-zone miniature page preview, font size, margin & color swatches, plus angled **Diagonal Watermarks**.
-- **2-Stage PDF Compression:** Combines PDFium embedded image downsampling with `lopdf` structural stream compression across 3 presets (*High 220 DPI*, *Balanced 150 DPI*, *Strong 100 DPI*).
+- **Strict `< X` Target-Size PDF Compression:** 4-stage pure-Rust pipeline combining two-pass SHA-256 stream deduplication, metadata/thumbnail/`PieceInfo` junk removal, `zopfli` non-image stream squeezing, `mozjpeg-rs` Baseline/Trellis/Grayscale JPEG optimization, `fax` CCITT Group 4 1-bit bi-level scan encoding with Otsu thresholding, and `rayon`-parallel Hybrid Binary + Log-Secant search with CTM-aware display DPI and PDFium readability checks. Minimal UI offers fixed `< 500 KB`, `< 1 MB`, `< 2 MB`, `< 5 MB`, `< 10 MB` options (calibrated ~5.5% below the target for both `1024` binary and `1000` decimal portal limits) plus an on-demand **Custom** input bar (Export Image PNG/JPEG DPI settings remain unchanged).
 - **Export & 4-Variant Save As:** Export pages to crisp **PNG**, lightweight **JPEG**, or **UTF-8 TXT**; save documents via File Backstage as **Standard PDF**, **Flattened PDF**, **Compressed PDF**, or **Password-Encrypted PDF**.
 
 ### 5. Native Vector Printing, Security, PKI Signing, OCR & Windows Integration
 - **2-Column Live Print Preview & Real Duplex Printing:** Configure custom page ranges (`1, 3-5, 8`), odd/even subsets, reverse order, grayscale, paper scaling / 1-2-4 N-Up, orientation, annotation inclusion, and hardware **1-Sided / 2-Sided Duplex** (*Flip on Long Edge* / *Flip on Short Edge*) via Win32 `DEVMODEW` + GDI vector rendering.
 - **AES-128 Encryption & Metadata:** View and edit PDF metadata (*Title*, *Author*, *Subject*, *Keywords*) and apply or remove **AES-128** open-file password protection.
-- **Universal Digital Signatures, CA Trust & Restore Signed Version:** Renders and prints all `/Subtype /Widget` (`/FT /Sig`) visual signature stamps and AcroForm fields via PDFium `FPDF_FFLDraw`; signs with ISO 32000 `/SubFilter /adbe.pkcs7.detached` (**Windows Certificate Store / USB Tokens**, **`.pfx` / `.p12`**, or **Self-Signed X.509**); verifies **5 signature standards** (`adbe.pkcs7.detached`, `ETSI.CAdES.detached`, `adbe.pkcs7.sha1`, `ETSI.RFC3161` timestamps, and `adbe.x509.rsa_sha1`) with **Windows Trusted Root CA** chain evaluation, interactive top Signature Banner, Signatures sidebar tab, clickable on-page hotspots, automatic `FPDF_INCREMENTAL` saving on signed PDFs, and 1-click **Restore Signed Version** for incremental updates.
+- **Universal Digital Signatures, Multi-Signature Revision Audit, CA Trust & Restore Signed Version:** Renders and prints all `/Subtype /Widget` (`/FT /Sig`) visual signature stamps and AcroForm fields via PDFium `FPDF_FFLDraw`; signs with ISO 32000 `/SubFilter /adbe.pkcs7.detached` (**Windows Certificate Store / USB Tokens**, **`.pfx` / `.p12`**, or **Self-Signed X.509**); verifies **5 signature standards** (`adbe.pkcs7.detached`, `ETSI.CAdES.detached`, `adbe.pkcs7.sha1`, `ETSI.RFC3161` timestamps, and `adbe.x509.rsa_sha1`) with **Windows Trusted Root CA** chain evaluation and ISO 32000-1 / `/DocMDP` incremental diff checks (recognizing clean multi-signature workflows without false alteration warnings while catching actual page edits between revisions), interactive top Signature Banner, Signatures sidebar tab, clickable on-page hotspots, automatic `FPDF_INCREMENTAL` saving on signed PDFs, and 1-click **Restore Signed Version** for incremental updates.
 - **True Permanent Redaction:** Draw redaction regions (Blackout or Whiteout) that permanently strip overlapping text/vector objects and scrub raw pixels inside intersecting images.
 - **Bundled Offline Vietnamese & English OCR:** Powered out-of-the-box by bundled **Tesseract 5.5** (`vie.traineddata` + `eng.traineddata`, loaded via C API with zero external installs) plus automatic fallback to Windows `Windows.Media.Ocr` — extract text from scanned pages and optionally embed an invisible searchable PDF text layer (`Searchable PDF`), or run automatically during smart search.
 - **Windows Default PDF App & Explorer Shell Preview:** The `perMachine` NSIS installer (`src-tauri/nsis/hooks.nsh`) installs to `C:\Program Files\RustPDF` and automatically registers `RustPDF.Document`, Windows 10/11 `RegisteredApplications` + `Capabilities`, custom `.pdf` document icons, and the pure-Rust Explorer COM DLL (`rustpdf_shell_preview.dll`) system-wide in `HKLM` (opening Windows Default Apps directly to RustPDF when Windows 10/11 `UserChoice` is locked to another app), backed by 1-click in-app management in **File → Explorer Preview** and the Start screen.
+
+### 6. Native Markdown Reader, Editor & PDF Export
+- **Multi-Tab `.md` / `.markdown` Workspace:** Open, read, and edit Markdown documents alongside PDFs across **Reader**, **Source** (CodeMirror 6), and **Split** modes featuring bidirectional synchronized scrolling, outline navigation, external disk-change watching, and image lightbox zoom.
+- **Rich Technical Rendering & Custom PDF Export:** Renders GFM Markdown (`markdown-it` + DOMPurify), syntax-highlighted code (`highlight.js`), **KaTeX** formulas, and **Mermaid** diagrams; exports cleanly formatted documents directly to native PDF with configurable margins, paper sizes, headers/footers, and table of contents.
+- **Distinct Blue `.md` Explorer Icon:** Includes a dedicated blue Markdown file icon (`rustpdf-md.ico`) and `RustPDF.Markdown` association so `.md` files remain visually distinct from PDFs in Windows Explorer.
 
 ---
 
@@ -122,11 +127,12 @@ Most desktop PDF tools either bundle hundreds of megabytes of Electron and JavaS
 
 ```mermaid
 flowchart LR
-    UI["React 18 + TypeScript UI\n(Desktop Ribbon, Backstage, 60fps Canvas)"]
+    UI["React 18 + TypeScript UI\n(Desktop Ribbon, Backstage, 60fps Canvas, Markdown)"]
     IPC["Tauri v2 Shell\n(Async spawn_blocking + Binary IPC)"]
     CORE["crates/pdf-core\n(Pure-Rust Engine & DocumentManager)"]
     PDFIUM["Google PDFium\n(pdfium.dll via libloading FFI)"]
     TESS["Tesseract 5.5 + av1oxide\n(Bundled vie/eng OCR · Pure-Rust AVIF)"]
+    COMP["mozjpeg-rs · fax G4 · zopfli · rayon\n(Strict < X Target Compression)"]
     LOPDF["lopdf\n(Compression · AES-128 · PKCS#7)"]
     WIN["Windows Native APIs\n(Win32 GDI/Winspool · Crypt32 · WinRT OCR/WIC · DWM)"]
     SHELL["crates/shell-preview\n(Explorer IThumbnailProvider & IPreviewHandler COM DLL)"]
@@ -135,6 +141,7 @@ flowchart LR
     IPC --> CORE
     CORE --> PDFIUM
     CORE --> TESS
+    CORE --> COMP
     CORE --> LOPDF
     CORE --> WIN
     SHELL --> PDFIUM
@@ -150,15 +157,16 @@ rustpdf/
 │   │                        # text_edit, objects, reflow, annotations, organize, document_ops,
 │   │                        # printing, security, compress, signing, redact, ocr)
 │   └── shell-preview/       # Pure-Rust Windows Explorer COM DLL (IThumbnailProvider + IPreviewHandler)
-├── src-tauri/               # Tauri v2 desktop shell, async IPC, Named Pipe window_ipc, DWM sync, NSIS
+├── src-tauri/               # Tauri v2 shell, async IPC, markdown.rs, md_export.rs, window_ipc, DWM, NSIS
 ├── src/                     # React 18 + TypeScript + Vite frontend
-│   ├── api/                 # pdfApi.ts (typed IPC) & renderCache.ts (cross-tab LRU Blob cache)
+│   ├── api/                 # pdfApi.ts, mdApi.ts & renderCache.ts (cross-tab LRU Blob cache)
 │   ├── components/          # Ribbon, FileBackstage, PageCanvas, LeftSidebar, RightInspector,
-│   │                        # OrganizeStudio, PrintModal, SignSecurityModal, ToolModals
+│   │                        # OrganizeStudio, PrintModal, SignSecurityModal, CompressPanel, ToolModals
+│   ├── markdown/            # MarkdownWorkspace, MarkdownEditor, MarkdownExportModal, mdParser, mdPrintTemplate
 │   ├── i18n/vi.ts           # Complete bilingual (VI / EN) string dictionary
 │   └── styles/app.css       # Light/Dark themes & 60fps CSS-variable layout
 ├── scripts/                 # fetch-pdfium.ps1, fetch-ocr.ps1, build-release.ps1, e2e-full.mjs
-├── resources/               # Bundled PDFium & Tesseract 5.5 binaries + tessdata (fetched), Shell DLL, icons
+├── resources/               # Bundled PDFium & Tesseract 5.5 binaries + tessdata, Shell DLL, .pdf/.md icons
 ├── docs/
 │   ├── ARCHITECTURE.md      # Deep-dive engineering architecture document
 │   └── screenshots/         # Retina UI screenshots
@@ -194,7 +202,7 @@ pnpm tauri dev
 
 ### Production Release Build (One Command)
 
-Builds `rustpdf_shell_preview.dll`, fetches PDFium + Tesseract OCR if missing, bundles the frontend, compiles `rustpdf.exe`, and packages the standalone NSIS installer (`target/release/bundle/nsis/RustPDF_0.2.1_x64-setup.exe`):
+Builds `rustpdf_shell_preview.dll`, fetches PDFium + Tesseract OCR if missing, bundles the frontend, compiles `rustpdf.exe`, and packages the standalone NSIS installer (`target/release/bundle/nsis/RustPDF_0.3.0_x64-setup.exe`):
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1
@@ -206,7 +214,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1
 # Frontend type-check & production bundle
 pnpm exec tsc --noEmit && pnpm run build
 
-# Rust workspace tests across all 3 crates (49 tests: 41 pdf-core + 7 rustpdf_lib + 1 shell-preview)
+# Rust workspace tests across all 3 crates (57 tests: 47 pdf-core + 9 rustpdf_lib + 1 shell-preview)
 # Note: run from VS 2022 x64 Native Tools prompt or load vcvars64.bat first
 cargo test --workspace -- --nocapture
 
@@ -257,4 +265,4 @@ Contributions, bug reports, and feature ideas are warmly welcome! Please review 
 ## License & Third-Party Notices
 
 - **RustPDF** is licensed under the **[MIT License](LICENSE)** (`Copyright (c) 2026 RustPDF Contributors`).
-- Attributions for Google PDFium, Tesseract OCR / Leptonica, `av1oxide`, Tauri v2, `lopdf`, `windows-rs`, `libloading`, `image`, React, Vite, TypeScript, and Lucide Icons are documented in **[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)**.
+- Attributions for Google PDFium, Tesseract OCR / Leptonica, `av1oxide`, `mozjpeg-rs`, `fax`, `zopfli`, `rayon`, Tauri v2, `lopdf`, `windows-rs`, `libloading`, `image`, React, Vite, TypeScript, CodeMirror 6, `markdown-it`, DOMPurify, KaTeX, Mermaid, `highlight.js`, and Lucide Icons are documented in **[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)**.

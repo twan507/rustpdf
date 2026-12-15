@@ -1,9 +1,9 @@
 {
   "name": "rustpdf",
   "private": true,
-  "version": "0.2.1",
+  "version": "0.3.0",
   "license": "MIT",
-  "description": "Native Windows PDF Editor & CAD Markup Suite built with Rust, PDFium, and Tauri v2",
+  "description": "Native Windows PDF & Markdown Editor, Target-Size Compressor & CAD Markup Suite built with Rust, PDFium, and Tauri v2",
   "homepage": "https://github.com/twan507/rustpdf#readme",
   "repository": "https://github.com/twan507/rustpdf",
   "type": "module",

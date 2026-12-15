@@ -3,6 +3,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AnnotationInfo,
   BookmarkNode,
+  CompressPdfReq,
   CompressPreset,
   CompressResult,
   CreateAnnotationReq,
@@ -24,6 +25,7 @@ import type {
   PdfMetadataInfo,
   PdfMetadataUpdate,
   PdfSignatureStatus,
+  PdfSpaceAudit,
   PeerWindowTarget,
   PrintConfig,
   PrinterInfo,
@@ -415,8 +417,12 @@ export const pdfApi = {
     }),
   flattenPageAnnotations: (docId: string, pages: number[]) =>
     invoke<DocInfo>("flatten_page_annotations", { docId, pages }),
+  auditPdfSpace: (docId: string) => invoke<PdfSpaceAudit>("audit_pdf_space", { docId }),
   compressPdf: (docId: string, preset: CompressPreset) =>
     invoke<CompressResult>("compress_pdf", { docId, preset }),
+  compressPdfAdvanced: (docId: string, req: CompressPdfReq) =>
+    invoke<CompressResult>("compress_pdf_advanced", { docId, req }),
+  cancelCompressPdf: () => invoke<void>("cancel_compress_pdf"),
 
   // Save Variants, Digital Signing & Permanent Redaction
   saveDocVariant: (

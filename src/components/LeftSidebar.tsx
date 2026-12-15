@@ -576,11 +576,16 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = memo(({
           ) : (
             signatures.map((sig, idx) => {
               const isCryptoOk = sig.byte_range_valid && sig.crypto_valid;
-              const statusKey = !isCryptoOk
-                ? "invalid"
-                : sig.trust_status === "trusted"
-                ? "trusted"
-                : "untrusted";
+              const isContentModified =
+                isCryptoOk &&
+                (sig.subsequent_changes === "content_modified" ||
+                  sig.status_detail === "valid_content_modified");
+              const statusKey =
+                !isCryptoOk || isContentModified
+                  ? "invalid"
+                  : sig.trust_status === "trusted"
+                  ? "trusted"
+                  : "untrusted";
               return (
                 <div
                   key={`${sig.field_name}-${idx}`}

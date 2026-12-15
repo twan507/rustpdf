@@ -1,16 +1,16 @@
 <div align="center">
   <img src="public/logo.png" width="84" alt="Logo RustPDF" />
   <h1>RustPDF</h1>
-  <p><strong>Phần mềm đọc, chỉnh sửa nội dung thật, đo đạc bản vẽ CAD, dàn trang và bảo mật PDF độc lập trên Windows — xây dựng bằng Rust thuần &amp; Google PDFium.</strong></p>
+  <p><strong>Phần mềm đọc, chỉnh sửa nội dung thật PDF &amp; Markdown, nén chặt theo dung lượng, đo đạc CAD và bảo mật trên Windows — xây dựng bằng Rust thuần &amp; Google PDFium.</strong></p>
 
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="Giấy phép: MIT" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?logo=windows&logoColor=white" alt="Nền tảng: Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Core-Rust%20%2B%20PDFium-EA580C?logo=rust&logoColor=white" alt="Lõi: Rust + PDFium" />
     <img src="https://img.shields.io/badge/Framework-Tauri%20v2-24C8DB?logo=tauri&logoColor=white" alt="Khung ứng dụng: Tauri v2" />
-    <a href="https://github.com/twan507/rustpdf/releases/latest"><img src="https://img.shields.io/badge/Download-v0.2.1%20Setup-16A34A?logo=github&logoColor=white" alt="Tải về v0.2.1" /></a>
-    <img src="https://img.shields.io/badge/Installer-~14.4%20MB-16A34A" alt="Bộ cài: ~14.4 MB" />
-    <img src="https://img.shields.io/badge/Tests-49%20Rust%20%C2%B7%2028%20E2E-10B981" alt="Kiểm thử: 49 Rust · 28 E2E" />
+    <a href="https://github.com/twan507/rustpdf/releases/latest"><img src="https://img.shields.io/badge/Download-v0.3.0%20Setup-16A34A?logo=github&logoColor=white" alt="Tải về v0.3.0" /></a>
+    <img src="https://img.shields.io/badge/Installer-~18%20MB-16A34A" alt="Bộ cài: ~18 MB" />
+    <img src="https://img.shields.io/badge/Tests-57%20Rust%20%C2%B7%2028%20E2E-10B981" alt="Kiểm thử: 57 Rust · 28 E2E" />
   </p>
 
   <p>
@@ -63,7 +63,7 @@ Phần lớn công cụ PDF trên desktop hiện nay hoặc quá nặng nề do 
 
 | Ưu điểm cốt lõi | Giá trị mang lại |
 | :--- | :--- |
-| **Bộ cài độc lập chỉ ~14.4 MB** | Một tệp cài đặt NSIS duy nhất (`RustPDF_0.2.1_x64-setup.exe`) chứa đầy đủ nhân Rust, `pdfium.dll`, bộ OCR Tesseract 5.5 Tiếng Việt + Tiếng Anh tích hợp sẵn và tiện ích xem trước Explorer — hoàn toàn không cần Electron, `PDF.js`, Python hay .NET. |
+| **Bộ cài độc lập chỉ ~18 MB** | Một tệp cài đặt NSIS duy nhất (`RustPDF_0.3.0_x64-setup.exe`) chứa đầy đủ nhân Rust, `pdfium.dll`, bộ OCR Tesseract 5.5 Tiếng Việt + Tiếng Anh tích hợp sẵn, nén chặt `< X` dung lượng (`mozjpeg-rs`, `fax`, `zopfli`), đọc/sửa/xuất PDF cho `.md` và tiện ích xem trước Explorer — hoàn toàn không cần Electron, `PDF.js`, Python hay .NET. |
 | **100% Rust thuần + PDFium FFI** | Kết nối trực tiếp Google PDFium qua `libloading` FFI, tuần tự hóa an toàn bằng `PDFIUM_LOCK`, bộ nhớ đệm LRU `OwnedDoc`, xử lý bất đồng bộ `spawn_blocking`, giải mã ảnh đa định dạng thuần Rust (gồm cả **AVIF** qua `av1oxide`) và truyền ảnh nhị phân không qua Base64. |
 | **Lõi chỉnh sửa & bảo mật thật** | Chỉnh sửa đối tượng chữ thật hỗ trợ tiếng Việt Unicode bằng phông CID TrueType (không vẽ hộp trắng che chữ), xóa mật phá hủy hoàn toàn văn bản & điểm ảnh, ký số chuẩn PKCS#7 / X.509. |
 | **OCR Tiếng Việt & Tiếng Anh tích hợp sẵn** | Đóng gói sẵn **Tesseract 5.5** (`vie.traineddata` + `eng.traineddata`) chạy 100% ngoại tuyến ngay khi cài xong (kèm tự động dự phòng `Windows.Media.Ocr`) — không cần cài thêm gói ngôn ngữ Windows. |
@@ -105,16 +105,21 @@ Phần lớn công cụ PDF trên desktop hiện nay hoặc quá nặng nề do 
 - **Dàn trang in ấn có xem trước trực tiếp & Đánh số trang phong phú:**
   - **Nhiều trang/tờ (N-Up `2 / 4 / 6 / 9`) & Đóng sách gấp đôi (Booklet):** Hộp thoại 2 cột tràn hết chiều cao có **xem trước trực tiếp toàn bộ tờ in** (nạp đầy đủ thumbnail cả trang đầu lẫn trang cuối ở chế độ Đóng sách), thẻ chọn bố cục trực quan, chọn khổ giấy (`A4 / A3 / Letter`), chỉnh lề/khe trang, thanh trượt lề gáy, đường gấp nét đứt và chiều đóng gáy Trái→Phải / Phải→Trái — tạo thẳng ra thẻ mới.
   - **Đánh số trang tự động:** **14 định dạng phổ biến có ví dụ hiển thị ngay** (`1`, `1/N`, `Trang 1/N`, `Trang 1 của N`, `- 1 -`, `— 1 —`, `[1]`, `01 / N`, số La Mã `i`/`I`, chữ cái `A`) + mẫu tùy chỉnh hỗ trợ chèn nhanh token (`{n}`, `{total}`, `{n:02}`, `{n:03}`, `{roman}`, `{ROMAN}`, `{alpha}`, `{ALPHA}`), **đủ 6 vị trí** (`Trên/Dưới × Trái/Giữa/Phải`) kèm **trang minh họa tương tác 6 điểm**, chỉnh cỡ chữ, cách mép và màu chữ; cùng công cụ **Hình mờ (Watermark)** nghiêng tùy chỉnh.
-- **Nén PDF 2 tầng:** Kết hợp giảm độ phân giải ảnh bằng PDFium và nén cấu trúc đối tượng bằng `lopdf` theo 3 mức (*Chất lượng cao 220 DPI*, *Cân bằng 150 DPI*, *Nén tối đa 100 DPI*).
+- **Nén PDF chặt `< X` theo dung lượng chỉ định:** Quy trình 4 tầng thuần Rust gồm khử trùng lặp luồng XObject/phông bằng SHA-256, dọn siêu dữ liệu/ảnh nháp/`PieceInfo`, nén luồng phi ảnh bằng `zopfli`, mã hóa lại ảnh bằng `mozjpeg-rs` (Baseline/Trellis/Đen trắng), nén scan 1-bit CCITT Group 4 qua `fax` với ngưỡng Otsu và dò tìm nhị phân + Log-Secant song song `rayon` theo DPI hiển thị, luôn kiểm tra mở đọc lại bằng PDFium. Giao diện tối giản gồm các mức `< 500 KB`, `< 1 MB`, `< 2 MB`, `< 5 MB`, `< 10 MB` (canh sẵn thấp hơn ngưỡng ~5,5% để đạt cả giới hạn `1024` lẫn `1000` trên cổng nộp hồ sơ) cùng nút **Tùy chọn** mở thanh nhập riêng khi cần (tính năng xuất ảnh PNG/JPEG giữ nguyên chọn DPI).
 - **Xuất tệp & Lưu thành 4 biến thể:** Xuất từng trang sang ảnh **PNG**, **JPEG** hoặc trích xuất văn bản **UTF-8 TXT**; lưu tài liệu qua menu Backstage dưới 4 dạng: **PDF Tiêu chuẩn**, **PDF Đã gộp phẳng**, **PDF Đã nén dung lượng** và **PDF Bảo vệ bằng mật khẩu**.
 
 ### 5. In vector bản địa, Bảo mật, Ký số PKI, OCR & Tích hợp Windows
 - **Hộp thoại In 2 cột & In 2 mặt thật (`DEVMODEW`):** Chọn phạm vi trang tùy biến (`1, 3-5, 8`), tập con chẵn/lẻ, in ngược, thang độ xám, tỷ lệ hoặc N-Up `1/2/4` trang/tờ, chọn hướng giấy, chọn có in chú thích hay không và điều khiển trực tiếp phần cứng **In 1 mặt / In 2 mặt** (*Lật theo cạnh dài* / *Lật theo cạnh ngắn*) qua Win32 GDI vector.
 - **Bảo mật AES-128 & Thông tin tệp:** Xem/sửa siêu dữ liệu (*Tiêu đề*, *Tác giả*, *Chủ đề*, *Từ khóa*) và đặt hoặc gỡ mật khẩu mở tệp mã hóa **AES-128**.
-- **Ký số PKI đa chuẩn, Chuỗi tin cậy CA & Khôi phục bản gốc lúc ký:** Hiển thị và in đầy đủ mọi dấu chữ ký số `/Subtype /Widget` (`/FT /Sig`) và trường AcroForm qua PDFium `FPDF_FFLDraw`; ký số chuẩn ISO 32000 `/SubFilter /adbe.pkcs7.detached` (**Windows Certificate Store / USB Token**, tệp **`.pfx` / `.p12`** hoặc **Tự ký X.509**); xác minh **5 chuẩn chữ ký số** (`adbe.pkcs7.detached`, `ETSI.CAdES.detached`, `adbe.pkcs7.sha1`, dấu thời gian `ETSI.RFC3161`, `adbe.x509.rsa_sha1`) kèm kiểm tra chuỗi tin cậy **Windows Trusted Root CA**, thanh trạng thái chữ ký trên trang, tab **Chữ ký** bên trái, nhấp trực tiếp vào khung chữ ký trên trang, tự động lưu tăng dần (`FPDF_INCREMENTAL`) với PDF đã ký và nút **Khôi phục bản gốc lúc ký**.
+- **Ký số PKI đa chuẩn, Đối soát đa chữ ký nhiều lượt, Chuỗi tin cậy CA & Khôi phục bản gốc lúc ký:** Hiển thị và in đầy đủ mọi dấu chữ ký số `/Subtype /Widget` (`/FT /Sig`) và trường AcroForm qua PDFium `FPDF_FFLDraw`; ký số chuẩn ISO 32000 `/SubFilter /adbe.pkcs7.detached` (**Windows Certificate Store / USB Token**, tệp **`.pfx` / `.p12`** hoặc **Tự ký X.509**); xác minh **5 chuẩn chữ ký số** (`adbe.pkcs7.detached`, `ETSI.CAdES.detached`, `adbe.pkcs7.sha1`, dấu thời gian `ETSI.RFC3161`, `adbe.x509.rsa_sha1`) kèm kiểm tra chuỗi tin cậy **Windows Trusted Root CA** và đối soát biến đổi từng lượt ký theo chuẩn ISO 32000-1 / `/DocMDP` (xác nhận hợp lệ tự nhiên cho văn bản ký nhiều bước nối tiếp mà không báo nhầm file bị sửa, đồng thời phát hiện nếu nội dung trang bị chỉnh sửa giữa các lượt ký), thanh trạng thái chữ ký trên trang, tab **Chữ ký** bên trái, nhấp trực tiếp vào khung chữ ký trên trang, tự động lưu tăng dần (`FPDF_INCREMENTAL`) với PDF đã ký và nút **Khôi phục bản gốc lúc ký**.
 - **Xóa mật vĩnh viễn (Permanent Redaction):** Khoanh vùng che đen hoặc che trắng để xóa vĩnh viễn các đối tượng chữ/vector chồng lấp và tẩy trực tiếp điểm ảnh trong hình ảnh bên dưới.
 - **OCR Tiếng Việt & Tiếng Anh tích hợp sẵn:** Tích hợp sẵn **Tesseract 5.5** (`vie.traineddata` + `eng.traineddata`, chạy ngoại tuyến hoàn toàn không cần cài gói ngôn ngữ Windows) kèm tự động dự phòng `Windows.Media.Ocr` — nhận dạng chữ từ trang scan, tùy chọn nhúng lớp văn bản tìm kiếm ẩn (`Searchable PDF`) và tự động chạy khi tìm kiếm thông minh.
 - **Tự động đặt trình mở PDF mặc định & Xem trước Windows Explorer:** Bộ cài NSIS chế độ toàn máy (`perMachine`, `src-tauri/nsis/hooks.nsh`) cài vào `C:\Program Files\RustPDF` và tự động đăng ký `RustPDF.Document`, `RegisteredApplications` + `Capabilities` chuẩn Windows 10/11, biểu tượng tệp `.pdf` riêng cùng COM DLL xem trước Explorer (`rustpdf_shell_preview.dll`) trên `HKLM` cho mọi tài khoản Windows (tự mở thẳng mục RustPDF trong Windows Default Apps nếu `UserChoice` đang bị khóa bởi ứng dụng khác), kèm nút quản lý 1 chạm ngay trong **Tệp → Xem trước Explorer** và màn hình Bắt đầu.
+
+### 6. Đọc, Chỉnh sửa & Xuất PDF cho Markdown (`.md`)
+- **Không gian làm việc `.md` / `.markdown` đa thẻ:** Mở, đọc và chỉnh sửa trực tiếp tệp Markdown cạnh tài liệu PDF với 3 chế độ **Trình đọc (Reader)**, **Mã nguồn (Source — CodeMirror 6)** và **Song song (Split)** có cuộn đồng bộ 2 chiều, cây mục lục, tự động theo dõi thay đổi trên ổ đĩa và phóng to ảnh.
+- **Hiển thị kỹ thuật phong phú & Xuất PDF tùy biến:** Hỗ trợ GFM Markdown (`markdown-it` + DOMPurify), tô màu mã nguồn (`highlight.js`), công thức toán **KaTeX** và sơ đồ **Mermaid**; xuất thẳng ra PDF bản địa với tùy chọn lề trang, khổ giấy, đầu/chân trang và mục lục.
+- **Biểu tượng tệp `.md` xanh riêng biệt:** Tích hợp biểu tượng tệp Markdown màu xanh riêng (`rustpdf-md.ico`) và liên kết `RustPDF.Markdown` giúp phân biệt rõ ràng `.md` và `.pdf` ngay trong Windows Explorer.
 
 ---
 
@@ -122,11 +127,12 @@ Phần lớn công cụ PDF trên desktop hiện nay hoặc quá nặng nề do 
 
 ```mermaid
 flowchart LR
-    UI["Giao diện React 18 + TypeScript\n(Desktop Ribbon, Backstage, Canvas 60fps)"]
+    UI["Giao diện React 18 + TypeScript\n(Desktop Ribbon, Backstage, Canvas 60fps, Markdown)"]
     IPC["Vỏ ứng dụng Tauri v2\n(Lệnh bất đồng bộ spawn_blocking + Binary IPC)"]
     CORE["crates/pdf-core\n(Lõi PDF Rust thuần & DocumentManager)"]
     PDFIUM["Google PDFium\n(pdfium.dll qua libloading FFI)"]
     TESS["Tesseract 5.5 + av1oxide\n(OCR vie/eng tích hợp · AVIF thuần Rust)"]
+    COMP["mozjpeg-rs · fax G4 · zopfli · rayon\n(Nén PDF chặt < X dung lượng)"]
     LOPDF["lopdf\n(Nén cấu trúc · AES-128 · PKCS#7)"]
     WIN["API Windows bản địa\n(Win32 GDI/Winspool · Crypt32 · WinRT OCR/WIC · DWM)"]
     SHELL["crates/shell-preview\n(COM DLL Explorer IThumbnailProvider & IPreviewHandler)"]
@@ -135,6 +141,7 @@ flowchart LR
     IPC --> CORE
     CORE --> PDFIUM
     CORE --> TESS
+    CORE --> COMP
     CORE --> LOPDF
     CORE --> WIN
     SHELL --> PDFIUM
@@ -148,17 +155,18 @@ rustpdf/
 ├── crates/
 │   ├── pdf-core/            # Lõi xử lý PDF thuần Rust (FFI, tọa độ, render, image_decode, search,
 │   │                        # sửa chữ/đối tượng, reflow, chú thích, tổ chức trang, dàn trang,
-│   │                        # in, bảo mật, nén, ký số, xóa mật, OCR)
+│   │                        # in, bảo mật, nén < X, ký số, xóa mật, OCR)
 │   └── shell-preview/       # Tiện ích COM DLL cho Windows Explorer (IThumbnailProvider & IPreviewHandler)
-├── src-tauri/               # Vỏ Tauri v2, IPC bất đồng bộ, Named Pipe window_ipc, DWM, cấu hình NSIS
+├── src-tauri/               # Vỏ Tauri v2, IPC bất đồng bộ, markdown.rs, md_export.rs, window_ipc, NSIS
 ├── src/                     # Giao diện React 18 + TypeScript + Vite
-│   ├── api/                 # pdfApi.ts (Tauri IPC) & renderCache.ts (bộ đệm Blob LRU xuyên thẻ)
+│   ├── api/                 # pdfApi.ts, mdApi.ts & renderCache.ts (bộ đệm Blob LRU xuyên thẻ)
 │   ├── components/          # Ribbon, FileBackstage, PageCanvas, LeftSidebar, RightInspector,
-│   │                        # OrganizeStudio, PrintModal, SignSecurityModal, ToolModals
+│   │                        # OrganizeStudio, PrintModal, SignSecurityModal, CompressPanel, ToolModals
+│   ├── markdown/            # MarkdownWorkspace, MarkdownEditor, MarkdownExportModal, mdParser, mdPrintTemplate
 │   ├── i18n/vi.ts           # Từ điển song ngữ hoàn chỉnh (Việt / Anh)
 │   └── styles/app.css       # Giao diện Sáng/Tối & bố cục co giãn 60fps bằng biến CSS
 ├── scripts/                 # fetch-pdfium.ps1, fetch-ocr.ps1, build-release.ps1, e2e-full.mjs
-├── resources/               # Thư viện pdfium.dll & Tesseract 5.5 + tessdata (tải tự động), Shell DLL, icon
+├── resources/               # Thư viện pdfium.dll & Tesseract 5.5 + tessdata, Shell DLL, icon .pdf/.md
 ├── docs/
 │   ├── ARCHITECTURE.md      # Tài liệu kiến trúc kỹ thuật chi tiết
 │   └── screenshots/         # Ảnh chụp màn hình độ phân giải cao
@@ -194,7 +202,7 @@ pnpm tauri dev
 
 ### Đóng gói bản phát hành (Một lệnh duy nhất)
 
-Tự động biên dịch `rustpdf_shell_preview.dll`, tải PDFium + Tesseract OCR nếu chưa có, đóng gói giao diện, biên dịch `rustpdf.exe` tối ưu và tạo bộ cài đặt NSIS độc lập (`target/release/bundle/nsis/RustPDF_0.2.1_x64-setup.exe`):
+Tự động biên dịch `rustpdf_shell_preview.dll`, tải PDFium + Tesseract OCR nếu chưa có, đóng gói giao diện, biên dịch `rustpdf.exe` tối ưu và tạo bộ cài đặt NSIS độc lập (`target/release/bundle/nsis/RustPDF_0.3.0_x64-setup.exe`):
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1
@@ -206,7 +214,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1
 # Kiểm tra kiểu TypeScript & đóng gói giao diện
 pnpm exec tsc --noEmit && pnpm run build
 
-# Chạy toàn bộ kiểm thử Rust trên cả 3 crate (49 bài kiểm thử: 41 pdf-core + 7 rustpdf_lib + 1 shell-preview)
+# Chạy toàn bộ kiểm thử Rust trên cả 3 crate (57 bài kiểm thử: 47 pdf-core + 9 rustpdf_lib + 1 shell-preview)
 # Lưu ý: chạy trong VS 2022 x64 Native Tools Command Prompt hoặc nạp vcvars64.bat trước
 cargo test --workspace -- --nocapture
 
@@ -257,4 +265,4 @@ Mọi đóng góp mã nguồn, báo lỗi hoặc đề xuất tính năng đều
 ## Giấy phép & Bản quyền bên thứ ba
 
 - **RustPDF** được phát hành theo **[Giấy phép MIT](LICENSE)** (`Copyright (c) 2026 RustPDF Contributors`).
-- Chi tiết ghi nhận bản quyền cho Google PDFium, Tesseract OCR / Leptonica, `av1oxide`, Tauri v2, `lopdf`, `windows-rs`, `libloading`, `image`, React, Vite, TypeScript và Lucide Icons xem tại **[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)**.
+- Chi tiết ghi nhận bản quyền cho Google PDFium, Tesseract OCR / Leptonica, `av1oxide`, `mozjpeg-rs`, `fax`, `zopfli`, `rayon`, Tauri v2, `lopdf`, `windows-rs`, `libloading`, `image`, React, Vite, TypeScript, CodeMirror 6, `markdown-it`, DOMPurify, KaTeX, Mermaid, `highlight.js` và Lucide Icons xem tại **[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)**.

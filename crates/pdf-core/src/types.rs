@@ -335,10 +335,86 @@ pub enum CompressPreset {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PdfSpaceAudit {
+    pub total_bytes: usize,
+    pub images_bytes: usize,
+    pub fonts_bytes: usize,
+    pub content_bytes: usize,
+    pub metadata_junk_bytes: usize,
+    pub other_bytes: usize,
+    pub image_count: usize,
+    pub unique_image_count: usize,
+    pub duplicate_image_bytes: usize,
+    pub has_signatures: bool,
+    pub is_encrypted: bool,
+    pub estimated_lossless_bytes: usize,
+    pub estimated_min_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum CompressMode {
+    Preset {
+        preset: CompressPreset,
+    },
+    TargetSize {
+        target_bytes: usize,
+        #[serde(default)]
+        allow_grayscale: bool,
+        #[serde(default)]
+        allow_bilevel_scans: bool,
+        #[serde(default)]
+        use_zopfli: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompressPdfReq {
+    #[serde(flatten)]
+    pub mode: CompressMode,
+    #[serde(default = "default_true")]
+    pub strip_metadata_junk: bool,
+    #[serde(default = "default_true")]
+    pub deduplicate_streams: bool,
+    #[serde(default)]
+    pub output_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompressProgress {
+    pub stage: String,
+    pub percent: u8,
+    pub current_bytes: usize,
+    pub target_bytes: Option<usize>,
+    pub iteration: usize,
+    pub max_iterations: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompressResult {
     pub doc_info: DocInfo,
     pub original_bytes: usize,
     pub compressed_bytes: usize,
+    #[serde(default)]
+    pub target_bytes: Option<usize>,
+    #[serde(default)]
+    pub target_met: bool,
+    #[serde(default)]
+    pub effective_dpi: Option<u32>,
+    #[serde(default)]
+    pub effective_quality: Option<u8>,
+    #[serde(default)]
+    pub images_optimized: usize,
+    #[serde(default)]
+    pub duplicates_removed: usize,
+    #[serde(default)]
+    pub junk_bytes_removed: usize,
+    #[serde(default)]
+    pub iterations: usize,
+    #[serde(default)]
+    pub strategy_note: String,
+    #[serde(default)]
+    pub output_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -399,6 +475,8 @@ pub struct PdfSignatureStatus {
     pub norm_rect: Option<NormRect>,
     #[serde(default)]
     pub signed_revision_end: Option<usize>,
+    #[serde(default)]
+    pub subsequent_changes: String,
     pub sub_filter: String,
 }
 

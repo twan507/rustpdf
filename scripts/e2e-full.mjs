@@ -689,6 +689,23 @@ async function main() {
               mutate(st);
               return toDocInfo(st);
             }
+            if (cmd === "audit_pdf_space") {
+              return {
+                total_bytes: 4194304,
+                images_bytes: 3670016,
+                fonts_bytes: 262144,
+                content_bytes: 131072,
+                metadata_junk_bytes: 98304,
+                other_bytes: 32768,
+                image_count: 5,
+                unique_image_count: 3,
+                duplicate_image_bytes: 524288,
+                has_signatures: false,
+                is_encrypted: false,
+                estimated_lossless_bytes: 3571712,
+                estimated_min_bytes: 786432
+              };
+            }
             if (cmd === "compress_pdf") {
               const st = docs.get(args.docId);
               mutate(st);
@@ -697,6 +714,29 @@ async function main() {
                 original_bytes: 512000,
                 compressed_bytes: 184320
               };
+            }
+            if (cmd === "compress_pdf_advanced") {
+              const st = docs.get(args.docId);
+              if (!args.req?.output_path) mutate(st);
+              const tgt = args.req?.target_bytes || 1048576;
+              return {
+                doc_info: toDocInfo(st),
+                original_bytes: 4194304,
+                compressed_bytes: Math.min(Math.max(1024, Math.floor(tgt * 0.94)), 1980000),
+                target_bytes: args.req?.mode === "target_size" ? tgt : null,
+                target_met: true,
+                effective_dpi: 150,
+                effective_quality: 68,
+                images_optimized: 3,
+                duplicates_removed: 2,
+                junk_bytes_removed: 98304,
+                iterations: 4,
+                strategy_note: "target_met",
+                output_path: args.req?.output_path || null
+              };
+            }
+            if (cmd === "cancel_compress_pdf") {
+              return null;
             }
             // Save variants, digital signing & redaction mock commands
             if (cmd === "save_doc_variant") {
@@ -714,6 +754,13 @@ async function main() {
             if (cmd === "sign_pdf") {
               const st = docs.get(args.docId);
               if (!st.signatures) st.signatures = [];
+              st.signatures = st.signatures.map((prev, idx) => ({
+                ...prev,
+                covers_whole_document: false,
+                subsequent_changes: "subsequent_signatures",
+                status_detail: "valid_subsequent_signatures",
+                signed_revision_end: 160487 + idx * 45000
+              }));
               st.signatures.push({
                 field_name: "Signature" + (st.signatures.length + 1),
                 signer_cn: args.req?.signer_label || "RustPDF Signer",
@@ -732,6 +779,7 @@ async function main() {
                 is_timestamp: false,
                 page_index: args.req?.page_index ?? 0,
                 norm_rect: args.req?.rect || { x: 0.62, y: 0.84, w: 0.34, h: 0.12 },
+                subsequent_changes: "none",
                 sub_filter: "adbe.pkcs7.detached"
               });
               mutate(st);
@@ -2075,17 +2123,54 @@ async function main() {
     console.log("SUITE 17 PASS: CAD Calibration, Crisp Distance Badge & Burn to PDF");
 
     // =========================================================================
-    // SUITE 18: Compress PDF & 0 Uncaught Exceptions
+    // SUITE 18: Compress PDF (< X Options + On-Demand Custom Bar + Audit)
     // =========================================================================
     await evalJs(`window.__E2E_CALLS__ = []`);
     await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[3].click()`); // Page tab
     await sleep(80);
     await evalJs(`document.querySelector('[data-tool="compress"]').click()`); // Compress PDF
-    await sleep(100);
+    await sleep(140);
+    assert(await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'audit_pdf_space')`), "Suite 18: audit_pdf_space not called");
+    assert(await evalJs(`!!document.querySelector('[data-tool="compress-audit-card"]')`), "Suite 18: compress-audit-card missing");
+    assert(!(await evalJs(`!!document.querySelector('[data-tool="compress-custom-bar"]')`)), "Suite 18: custom bar should be hidden until Custom clicked");
+    assert(!(await evalJs(`new RegExp("${viRe}").test(document.querySelector('.modal-card')?.innerText || '')`)), "Suite 18: VI leak in EN compress modal");
+
+    // Pick fixed < 1 MB option and execute
+    await evalJs(`document.querySelector('[data-tool="compress-chip"][data-chip="1 MB"]').click()`);
+    await sleep(60);
     await evalJs(`document.querySelector('.modal-foot .primary-btn').click()`);
-    await sleep(150);
-    assert(await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'compress_pdf')`), "Suite 18: compress_pdf not called");
-    console.log("SUITE 18 PASS: Compress PDF");
+    await sleep(160);
+    assert(
+      await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'compress_pdf_advanced' && c.args.req?.mode === 'target_size' && c.args.req?.target_bytes === 1048576)`),
+      "Suite 18: compress_pdf_advanced (< 1 MB = 1048576) not called"
+    );
+
+    // Re-open Compress PDF, click Custom to reveal custom bar, and enter 750 KB
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await evalJs(`document.querySelector('[data-tool="compress"]').click()`);
+    await sleep(140);
+    await evalJs(`document.querySelector('[data-tool="compress-chip-custom"]').click()`);
+    await sleep(80);
+    assert(await evalJs(`!!document.querySelector('[data-tool="compress-custom-bar"]')`), "Suite 18: custom bar did not appear after clicking Custom");
+    await evalJs(`(() => {
+      const sel = document.querySelector('[data-tool="compress-target-unit"]');
+      const selSet = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+      selSet.call(sel, 'KB');
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      const inp = document.querySelector('[data-tool="compress-target-value"]');
+      const inpSet = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      inpSet.call(inp, '750');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await sleep(60);
+    assert(!(await evalJs(`new RegExp("${viRe}").test(document.querySelector('.modal-card')?.innerText || '')`)), "Suite 18: VI leak in EN custom compress modal");
+    await evalJs(`document.querySelector('.modal-foot .primary-btn').click()`);
+    await sleep(160);
+    assert(
+      await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'compress_pdf_advanced' && c.args.req?.mode === 'target_size' && c.args.req?.target_bytes === 768000)`),
+      "Suite 18: compress_pdf_advanced (custom 750 KB = 768000) not called"
+    );
+    console.log("SUITE 18 PASS: Compress PDF (< X Fixed + Custom On-Demand)");
 
     // =========================================================================
     // SUITE 19: High-Zoom (>200%) Viewport Tile & Scanned-Page Edit-Text Guard
@@ -2735,8 +2820,34 @@ async function main() {
     await evalJs(`document.querySelector('.modal-foot .primary-btn').click()`);
     await sleep(80);
 
+    // 4. Counter-sign incrementally -> banner must remain GREEN (.trusted) & Details shows permitted subsequent signature
+    await evalJs(`document.querySelector('[data-tool="digital-sign"]').click()`);
+    await sleep(100);
+    await evalJs(`document.querySelector('[data-tool="sign-submit"]').click()`);
+    await sleep(220);
+    assert(
+      await evalJs(`!!document.querySelector('[data-tool="sig-banner"].trusted')`),
+      "Suite 26: Multi-signature banner turned warning/invalid instead of staying .trusted"
+    );
+    assert(
+      !(await evalJs(`new RegExp("${viRe}").test(document.querySelector('[data-tool="sig-banner"]').innerText)`)),
+      "Suite 26: Vietnamese leak in EN multi-signature banner"
+    );
+    await evalJs(`document.querySelector('[data-tool="sig-banner-details"]').click()`);
+    await sleep(160);
+    assert(
+      await evalJs(`document.querySelectorAll('.sig-status-card.valid').length === 2 && (document.querySelector('.modal-card')?.innerText || '').includes('followed by valid subsequent signature')`),
+      "Suite 26: Multi-signature Details modal missing 2 valid cards or subsequent signature note"
+    );
+    assert(
+      !(await evalJs(`new RegExp("${viRe}").test(document.querySelector('.modal-card').innerText)`)),
+      "Suite 26: Vietnamese leak in EN multi-signature Details modal"
+    );
+    await evalJs(`document.querySelector('.modal-foot .primary-btn').click()`);
+    await sleep(80);
+
     assert(exceptions.length === 0, `Suite 26: Uncaught JS exceptions detected: ${JSON.stringify(exceptions)}`);
-    console.log("SUITE 26 PASS: Interactive Digital Signatures (Banner, Sidebar Tab, On-Page Hotspot & 0 EN Leaks)");
+    console.log("SUITE 26 PASS: Interactive Digital Signatures (Single & Multi-Sig Banner, Sidebar Tab, On-Page Hotspot & 0 EN Leaks)");
 
     // =========================================================================
     // SUITE 27: Per-Tab Search Isolation, External File Tab-Append, Tab Drag-Reorder, Tear-Off Detach & 288px Sidebar

@@ -2,8 +2,8 @@ import React, { useEffect, useRef, useState } from "react";
 import { pdfApi } from "../api/pdfApi";
 import { fetchCachedThumbUrl, getCachedThumbUrl } from "../api/renderCache";
 import { strings, type Lang } from "../i18n/vi";
+import { CompressPanel, useCompressController } from "./CompressPanel";
 import type {
-  CompressPreset,
   DocInfo,
   FitMode,
   MergeInput,
@@ -167,9 +167,15 @@ export const ToolModals: React.FC<ToolModalsProps> = ({
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
 
-  const [compressPreset, setCompressPreset] = useState<CompressPreset>("balanced");
   const sigCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const sigDrawingRef = useRef(false);
+  const compressCtrl = useCompressController(
+    modal === "compress",
+    doc,
+    onDocUpdated,
+    onNotify,
+    lang
+  );
 
   // OCR modal states
   const [ocrLangs, setOcrLangs] = useState<OcrLangInfo[]>([]);
@@ -1279,17 +1285,7 @@ export const ToolModals: React.FC<ToolModalsProps> = ({
           )}
 
           {modal === "compress" && doc && (
-            <div className="field-row">
-              <label>{t.compressPresetLabel}</label>
-              <select
-                value={compressPreset}
-                onChange={(e) => setCompressPreset(e.target.value as CompressPreset)}
-              >
-                <option value="high">{t.compressHigh}</option>
-                <option value="balanced">{t.compressBalanced}</option>
-                <option value="strong">{t.compressStrong}</option>
-              </select>
-            </div>
+            <CompressPanel lang={lang} variant="modal" ctrl={compressCtrl} />
           )}
 
           {modal === "signature_pad" && (
@@ -1427,13 +1423,23 @@ export const ToolModals: React.FC<ToolModalsProps> = ({
         </div>
 
         <div className="modal-foot">
-          <button type="button" className="secondary-btn" onClick={onClose}>
+          <button
+            type="button"
+            className="secondary-btn"
+            onClick={() => {
+              if (modal === "compress" && compressCtrl.running) {
+                void compressCtrl.cancelCompress();
+              } else {
+                onClose();
+              }
+            }}
+          >
             {t.cancel}
           </button>
           <button
             type="button"
             className="primary-btn"
-            disabled={modal === "ocr" && ocrRunning}
+            disabled={(modal === "ocr" && ocrRunning) || (modal === "compress" && compressCtrl.running)}
             onClick={async () => {
               try {
                 if (modal === "split_page" && doc) {
@@ -1552,14 +1558,9 @@ export const ToolModals: React.FC<ToolModalsProps> = ({
                   });
                   onDocUpdated(updated, t.toastMetaSaved);
                 } else if (modal === "compress" && doc) {
-                  const res = await pdfApi.compressPdf(doc.doc_id, compressPreset);
-                  const beforeKb = Math.max(1, Math.round(res.original_bytes / 1024));
-                  const afterKb = Math.max(1, Math.round(res.compressed_bytes / 1024));
-                  const pct = Math.max(
-                    0,
-                    Math.round((1 - res.compressed_bytes / Math.max(1, res.original_bytes)) * 100)
-                  );
-                  onDocUpdated(res.doc_info, t.toastCompressed(beforeKb, afterKb, pct));
+                  const ok = await compressCtrl.runCompress();
+                  if (ok) onClose();
+                  return;
                 } else if (modal === "signature_pad") {
                   const c = sigCanvasRef.current;
                   if (c && onPlaceSignature) {
@@ -1605,7 +1606,9 @@ export const ToolModals: React.FC<ToolModalsProps> = ({
               : modal === "doc_info"
               ? t.metaSaveBtn
               : modal === "compress"
-              ? t.compressNowBtn
+              ? compressCtrl.running
+                ? t.applying
+                : t.compressNowBtn
               : modal === "signature_pad"
               ? t.signaturePlaceBtn
               : modal === "ocr"

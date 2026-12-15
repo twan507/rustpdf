@@ -3003,3 +3003,384 @@ fn test_enrich_pdf_metadata_and_outlines_roundtrip() {
     assert_eq!(bms[1].title, "Chương 2 Kết luận");
     assert_eq!(bms[1].page_index, Some(1));
 }
+
+#[test]
+fn test_compress_space_audit_and_deduplication() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+
+    let mut img = image::RgbImage::new(600, 600);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        let v = (((x * 23) ^ (y * 13)) & 0xFF) as u8;
+        *px = image::Rgb([v, v.wrapping_mul(5), 255 - v]);
+    }
+    let dir = std::env::temp_dir().join(format!("rustpdf_dedup_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_path = dir.join("dup.png");
+    img.save(&img_path).unwrap();
+
+    for (idx, pos) in [(0.05, 0.05), (0.35, 0.05), (0.05, 0.45)].iter().enumerate() {
+        let _ = idx;
+        mgr.insert_image_object(
+            &info.doc_id,
+            0,
+            &img_path.to_string_lossy(),
+            NormRect {
+                x: pos.0,
+                y: pos.1,
+                w: 0.25,
+                h: 0.25,
+            },
+        )
+        .expect("insert dup img");
+    }
+
+    let audit = mgr.audit_pdf_space(&info.doc_id).expect("audit");
+    assert_eq!(audit.image_count, 3);
+    assert_eq!(audit.unique_image_count, 1);
+    assert!(audit.duplicate_image_bytes > 0);
+    assert!(!audit.has_signatures);
+
+    let req = crate::types::CompressPdfReq {
+        mode: crate::types::CompressMode::TargetSize {
+            target_bytes: audit.total_bytes,
+            allow_grayscale: false,
+            allow_bilevel_scans: false,
+            use_zopfli: false,
+        },
+        strip_metadata_junk: true,
+        deduplicate_streams: true,
+        output_path: None,
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let res = mgr
+        .compress_pdf_advanced(&info.doc_id, &req, &cancel, |_| {})
+        .expect("compress dedup");
+    assert!(res.duplicates_removed >= 2);
+    assert!(res.compressed_bytes < res.original_bytes);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_compress_target_size_hits_budget_and_remains_readable() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "RustPDF Target Size Compression Keeps Text Selectable 2026",
+        0.08,
+        0.08,
+        "Arial",
+        false,
+        false,
+        14.0,
+        [0, 0, 0, 255],
+    )
+    .expect("add text");
+
+    let mut img = image::RgbImage::new(2000, 2000);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        let v = (((x * 41) ^ (y * 29)) & 0xFF) as u8;
+        *px = image::Rgb([v, (v.wrapping_add(73)), (255 - v)]);
+    }
+    let dir = std::env::temp_dir().join(format!("rustpdf_tgt_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_path = dir.join("huge.png");
+    img.save(&img_path).unwrap();
+
+    mgr.insert_image_object(
+        &info.doc_id,
+        0,
+        &img_path.to_string_lossy(),
+        NormRect {
+            x: 0.1,
+            y: 0.2,
+            w: 0.7,
+            h: 0.7,
+        },
+    )
+    .expect("insert huge img");
+
+    let orig_audit = mgr.audit_pdf_space(&info.doc_id).expect("audit");
+    // Target tightly below half the file size, safely above the embedded Arial font floor + strict margin
+    let target_bytes = (orig_audit.estimated_min_bytes + orig_audit.total_bytes / 5)
+        .min((orig_audit.total_bytes * 45) / 100)
+        .max(orig_audit.fonts_bytes + 220 * 1024);
+    let req = crate::types::CompressPdfReq {
+        mode: crate::types::CompressMode::TargetSize {
+            target_bytes,
+            allow_grayscale: false,
+            allow_bilevel_scans: false,
+            use_zopfli: false,
+        },
+        strip_metadata_junk: true,
+        deduplicate_streams: true,
+        output_path: None,
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let res = mgr
+        .compress_pdf_advanced(&info.doc_id, &req, &cancel, |_| {})
+        .expect("target compress");
+
+    assert!(
+        res.target_met
+            && res.compressed_bytes < target_bytes
+            && res.compressed_bytes <= (target_bytes * 96) / 100,
+        "Expected target_met strictly under target ({}), got compressed={} note={}",
+        target_bytes,
+        res.compressed_bytes,
+        res.strategy_note
+    );
+
+    let rendered_png = mgr
+        .render_page_png(&info.doc_id, 0, 1.0)
+        .expect("render compressed page");
+    assert!(rendered_png.len() > 100);
+
+    let text_map = mgr
+        .get_page_text_map(&info.doc_id, 0)
+        .expect("extract text map");
+    assert!(
+        text_map.text.contains("RustPDF Target Size Compression"),
+        "Expected text to stay selectable, got: {}",
+        text_map.text
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_compress_bilevel_scan_ccitt_g4_polarity_and_ratio() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+
+    let mut img = image::RgbImage::new(1200, 1600);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        let is_black = (400..800).contains(&x) && (500..1100).contains(&y);
+        let c = if is_black { 12 } else { 252 };
+        *px = image::Rgb([c, c, c]);
+    }
+    let dir = std::env::temp_dir().join(format!("rustpdf_g4_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_path = dir.join("scan.png");
+    img.save(&img_path).unwrap();
+
+    mgr.insert_image_object(
+        &info.doc_id,
+        0,
+        &img_path.to_string_lossy(),
+        NormRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        },
+    )
+    .expect("insert scan");
+
+    let orig = mgr.export_session_snapshot(&info.doc_id).unwrap().bytes.len();
+    let req = crate::types::CompressPdfReq {
+        mode: crate::types::CompressMode::TargetSize {
+            target_bytes: (orig / 2).max(16 * 1024),
+            allow_grayscale: false,
+            allow_bilevel_scans: true,
+            use_zopfli: false,
+        },
+        strip_metadata_junk: true,
+        deduplicate_streams: true,
+        output_path: None,
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let res = mgr
+        .compress_pdf_advanced(&info.doc_id, &req, &cancel, |_| {})
+        .expect("compress g4");
+
+    assert!(res.compressed_bytes < 50 * 1024, "Expected high G4 ratio, got {}", res.compressed_bytes);
+
+    let png = mgr
+        .render_page_png(&info.doc_id, 0, 1.0)
+        .expect("render g4 page");
+    let dec = image::load_from_memory(&png).expect("decode rendered png").to_rgb8();
+    let (rw, rh) = (dec.width(), dec.height());
+    let bg_px = dec.get_pixel(rw / 8, rh / 8);
+    let fg_px = dec.get_pixel(rw / 2, rh / 2);
+    assert!(
+        bg_px[0] >= 235 && bg_px[1] >= 235 && bg_px[2] >= 235,
+        "Expected white background >= 235, got {:?}",
+        bg_px
+    );
+    assert!(
+        fg_px[0] <= 25 && fg_px[1] <= 25 && fg_px[2] <= 25,
+        "Expected black foreground <= 25, got {:?}",
+        fg_px
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_compress_impossible_target_graceful_fallback() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "Vector Text Floor Test",
+        0.1,
+        0.1,
+        "Arial",
+        false,
+        false,
+        16.0,
+        [0, 0, 0, 255],
+    )
+    .expect("add text");
+
+    let req = crate::types::CompressPdfReq {
+        mode: crate::types::CompressMode::TargetSize {
+            target_bytes: 1500,
+            allow_grayscale: true,
+            allow_bilevel_scans: true,
+            use_zopfli: false,
+        },
+        strip_metadata_junk: true,
+        deduplicate_streams: true,
+        output_path: None,
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let res = mgr
+        .compress_pdf_advanced(&info.doc_id, &req, &cancel, |_| {})
+        .expect("graceful fallback");
+
+    assert!(!res.target_met, "1.5KB target should report target_met=false");
+    assert!(res.compressed_bytes <= res.original_bytes);
+    let png = mgr
+        .render_page_png(&info.doc_id, 0, 1.0)
+        .expect("render fallback page");
+    assert!(!png.is_empty());
+    let text = mgr.get_page_text_map(&info.doc_id, 0).expect("text map");
+    assert!(text.text.contains("Vector Text Floor Test"));
+}
+
+#[test]
+fn test_verify_multi_signature_incremental_permitted_vs_tampered() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "Original Signed Approval Document",
+        0.1,
+        0.15,
+        "Arial",
+        false,
+        false,
+        14.0,
+        [0, 0, 0, 255],
+    )
+    .expect("add text");
+
+    mgr.sign_pdf(
+        &info.doc_id,
+        &crate::types::SignPdfReq {
+            source: crate::types::SignCertSource::SelfSigned {
+                common_name: "Signer One".to_string(),
+            },
+            page_index: 0,
+            rect: NormRect {
+                x: 0.1,
+                y: 0.72,
+                w: 0.35,
+                h: 0.12,
+            },
+            signer_label: "Signer One".to_string(),
+            reason: "Initial Approval".to_string(),
+            location: "Quang Ninh".to_string(),
+            stamp_png_bytes: None,
+        },
+    )
+    .expect("sign 1");
+
+    let (signed_one, _) = mgr.read_snapshot(&info.doc_id).expect("snap1");
+
+    // (a) Clean 2nd incremental signature -> SIG[0] flagged as permitted subsequent_signatures
+    let multi_clean = crate::signing::append_incremental_signature_for_test(
+        &signed_one,
+        "Signer Two",
+        "Signature2",
+        false,
+    )
+    .expect("append 2nd clean sig");
+
+    let sigs_clean = crate::signing::verify_pdf_signatures(&multi_clean).expect("verify clean");
+    assert_eq!(sigs_clean.len(), 2);
+    assert!(sigs_clean[0].byte_range_valid && sigs_clean[0].crypto_valid);
+    assert!(!sigs_clean[0].covers_whole_document);
+    assert_eq!(sigs_clean[0].subsequent_changes, "subsequent_signatures");
+    assert_eq!(sigs_clean[0].status_detail, "valid_subsequent_signatures");
+    assert!(sigs_clean[0].signed_revision_end.is_some());
+    assert!(sigs_clean[1].byte_range_valid && sigs_clean[1].crypto_valid);
+    assert!(sigs_clean[1].covers_whole_document);
+    assert_eq!(sigs_clean[1].subsequent_changes, "none");
+
+    // (b) 2nd incremental signature accompanied by unauthorized page content edit -> content_modified
+    let multi_tampered = crate::signing::append_incremental_signature_for_test(
+        &signed_one,
+        "Signer Two",
+        "Signature2",
+        true,
+    )
+    .expect("append 2nd tampered sig");
+
+    let sigs_tampered =
+        crate::signing::verify_pdf_signatures(&multi_tampered).expect("verify tampered");
+    assert_eq!(sigs_tampered.len(), 2);
+    assert!(sigs_tampered[0].byte_range_valid && sigs_tampered[0].crypto_valid);
+    assert!(!sigs_tampered[0].covers_whole_document);
+    assert_eq!(sigs_tampered[0].subsequent_changes, "content_modified");
+    assert_eq!(sigs_tampered[0].status_detail, "valid_content_modified");
+    assert!(sigs_tampered[1].covers_whole_document);
+
+    // (c) Optional external real multi-signature PDF check via env var
+    if let Ok(path) = std::env::var("RUSTPDF_TEST_SIGNED_PDF") {
+        let p = std::path::Path::new(&path);
+        if p.exists() {
+            let real_bytes = std::fs::read(p).expect("read external signed PDF");
+            let real_sigs = crate::signing::verify_pdf_signatures(&real_bytes)
+                .expect("verify external signed PDF");
+            for (i, s) in real_sigs.iter().enumerate() {
+                println!(
+                    "REAL_SIG[{}] field={} signer={} trust={} br={} crypto={} whole={} sub={} detail={}",
+                    i,
+                    s.field_name,
+                    s.signer_cn,
+                    s.trust_status,
+                    s.byte_range_valid,
+                    s.crypto_valid,
+                    s.covers_whole_document,
+                    s.subsequent_changes,
+                    s.status_detail
+                );
+            }
+            assert!(real_sigs.len() >= 2, "Expected >= 2 signatures");
+            for (i, s) in real_sigs.iter().enumerate() {
+                assert!(
+                    s.byte_range_valid && s.crypto_valid,
+                    "Signature {} failed crypto/ByteRange",
+                    i
+                );
+                if i + 1 < real_sigs.len() {
+                    assert_eq!(
+                        s.subsequent_changes, "subsequent_signatures",
+                        "Signature {} expected subsequent_signatures, got {} ({})",
+                        i, s.subsequent_changes, s.status_detail
+                    );
+                } else {
+                    assert!(s.covers_whole_document);
+                    assert_eq!(s.subsequent_changes, "none");
+                }
+            }
+        }
+    }
+}

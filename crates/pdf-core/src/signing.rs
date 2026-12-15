@@ -6,8 +6,9 @@ use crate::pdfium_ffi::{
 use crate::types::{
     NormRect, PdfError, PdfResult, PdfSignatureStatus, SignCertSource, SignPdfReq, SigningCertInfo,
 };
-use lopdf::{Dictionary, Document, Object, StringFormat};
-use std::collections::HashMap;
+use lopdf::{Dictionary, Document, Object, ObjectId, StringFormat};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 
 const SIG_CONTENTS_BYTES: usize = 8192;
@@ -2184,7 +2185,56 @@ struct LopdfSigMeta {
     byte_range: Option<[usize; 4]>,
     contents: Vec<u8>,
     cert_der: Option<Vec<u8>>,
+    doc_mdp_permission: u32,
     is_timestamp: bool,
+}
+
+fn resolve_obj<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a Object> {
+    let mut cur = obj;
+    for _ in 0..8 {
+        match cur {
+            Object::Reference(id) => cur = doc.get_object(*id).ok()?,
+            other => return Some(other),
+        }
+    }
+    None
+}
+
+fn extract_doc_mdp_permission(doc: &Document, sig_dict: &Dictionary) -> u32 {
+    let Ok(ref_raw) = sig_dict.get(b"Reference") else {
+        return 0;
+    };
+    let Some(Object::Array(refs)) = resolve_obj(doc, ref_raw) else {
+        return 0;
+    };
+    for item in refs {
+        let Some(Object::Dictionary(sig_ref)) = resolve_obj(doc, item) else {
+            continue;
+        };
+        let is_doc_mdp = sig_ref
+            .get(b"TransformMethod")
+            .ok()
+            .and_then(|o| resolve_obj(doc, o))
+            .and_then(|o| o.as_name().ok())
+            .map(|n| n == b"DocMDP")
+            .unwrap_or(false);
+        if !is_doc_mdp {
+            continue;
+        }
+        if let Some(Object::Dictionary(tp)) = sig_ref
+            .get(b"TransformParams")
+            .ok()
+            .and_then(|o| resolve_obj(doc, o))
+        {
+            if let Ok(p) = tp.get(b"P").and_then(|o| o.as_i64()) {
+                if (1..=3).contains(&p) {
+                    return p as u32;
+                }
+            }
+        }
+        return 2;
+    }
+    0
 }
 
 fn extract_lopdf_cert_der(doc: &Document, dict: &Dictionary) -> Option<Vec<u8>> {
@@ -2308,6 +2358,7 @@ fn collect_lopdf_sig_metas(pdf_bytes: &[u8]) -> Vec<LopdfSigMeta> {
             byte_range,
             contents,
             cert_der: extract_lopdf_cert_der(&lo_doc, dict),
+            doc_mdp_permission: extract_doc_mdp_permission(&lo_doc, dict),
             is_timestamp: is_timestamp || sub_filter.eq_ignore_ascii_case("ETSI.RFC3161"),
         });
     }
@@ -2486,6 +2537,9 @@ pub fn verify_pdf_signatures_with_doc(
             if entry.cert_der.is_none() {
                 entry.cert_der = meta.cert_der;
             }
+            if entry.doc_mdp_permission == 0 {
+                entry.doc_mdp_permission = meta.doc_mdp_permission;
+            }
             entry.is_timestamp = entry.is_timestamp || meta.is_timestamp;
         }
     }
@@ -2502,12 +2556,17 @@ pub fn verify_pdf_signatures_with_doc(
             byte_range: meta.byte_range,
             contents: meta.contents,
             cert_der: meta.cert_der,
-            doc_mdp_permission: 0,
+            doc_mdp_permission: meta.doc_mdp_permission,
             is_timestamp: meta.is_timestamp,
         });
     }
 
-    let mut statuses = Vec::with_capacity(entries.len());
+    struct VerifiedSigEntry {
+        status: PdfSignatureStatus,
+        byte_range_end: Option<usize>,
+    }
+
+    let mut verified: Vec<VerifiedSigEntry> = Vec::with_capacity(entries.len());
     for (idx, entry) in entries.into_iter().enumerate() {
         let field_name = if !entry.field_name.is_empty() {
             entry.field_name
@@ -2684,31 +2743,565 @@ pub fn verify_pdf_signatures_with_doc(
         } else {
             None
         };
+        let byte_range_end = if byte_range_valid {
+            entry.byte_range.map(|[_, _, o2, l2]| o2.saturating_add(l2))
+        } else {
+            None
+        };
 
-        statuses.push(PdfSignatureStatus {
-            field_name,
-            signer_cn,
-            issuer_cn,
-            cert_valid_from,
-            cert_valid_to,
-            reason: entry.reason,
-            location: entry.location,
-            signing_time: format_pdf_date(&entry.signing_time),
-            byte_range_valid,
-            crypto_valid,
-            covers_whole_document,
-            trust_status,
-            status_detail,
-            doc_mdp_permission: entry.doc_mdp_permission,
-            is_timestamp: is_rfc3161,
-            page_index,
-            norm_rect,
-            signed_revision_end,
-            sub_filter: entry.sub_filter,
+        verified.push(VerifiedSigEntry {
+            byte_range_end,
+            status: PdfSignatureStatus {
+                field_name,
+                signer_cn,
+                issuer_cn,
+                cert_valid_from,
+                cert_valid_to,
+                reason: entry.reason,
+                location: entry.location,
+                signing_time: format_pdf_date(&entry.signing_time),
+                byte_range_valid,
+                crypto_valid,
+                covers_whole_document,
+                trust_status,
+                status_detail,
+                doc_mdp_permission: entry.doc_mdp_permission,
+                is_timestamp: is_rfc3161,
+                page_index,
+                norm_rect,
+                signed_revision_end,
+                subsequent_changes: "none".to_string(),
+                sub_filter: entry.sub_filter,
+            },
         });
     }
 
-    Ok(statuses)
+    // Order chronologically by covered revision byte end
+    verified.sort_by_key(|v| v.byte_range_end.unwrap_or(usize::MAX));
+
+    // Evaluate ISO 32000-1 / DocMDP incremental revision diffs for non-final revisions
+    let last_valid = verified
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, v)| v.status.byte_range_valid && v.status.crypto_valid)
+        .map(|(i, v)| {
+            (
+                i,
+                v.byte_range_end.unwrap_or(pdf_bytes.len()),
+                v.status.covers_whole_document,
+            )
+        });
+
+    if let Some((_, last_valid_end, last_covers_whole_doc)) = last_valid {
+        let full_doc = Document::load_mem(pdf_bytes).ok();
+        let last_sig_doc = if !last_covers_whole_doc && last_valid_end <= pdf_bytes.len() {
+            Document::load_mem(&pdf_bytes[..last_valid_end]).ok()
+        } else {
+            None
+        };
+
+        for entry in &mut verified {
+            if !entry.status.byte_range_valid || !entry.status.crypto_valid {
+                entry.status.subsequent_changes = "none".to_string();
+                continue;
+            }
+            if entry.status.covers_whole_document {
+                entry.status.subsequent_changes = "none".to_string();
+                continue;
+            }
+            let Some(end_i) = entry.byte_range_end else {
+                continue;
+            };
+            let Some(ref target_doc) = full_doc else {
+                entry.status.subsequent_changes = "unsigned_updates".to_string();
+                entry.status.status_detail = "valid_partial_revision".to_string();
+                continue;
+            };
+
+            if last_covers_whole_doc && end_i < last_valid_end {
+                match classify_incremental_diff(
+                    &pdf_bytes[..end_i],
+                    target_doc,
+                    entry.status.doc_mdp_permission,
+                ) {
+                    DiffVerdict::PermittedForSigning => {
+                        entry.status.subsequent_changes = "subsequent_signatures".to_string();
+                        entry.status.status_detail = "valid_subsequent_signatures".to_string();
+                    }
+                    DiffVerdict::NonContentUpdate => {
+                        entry.status.subsequent_changes = "unsigned_updates".to_string();
+                        entry.status.status_detail = "valid_partial_revision".to_string();
+                    }
+                    DiffVerdict::ContentModified => {
+                        entry.status.subsequent_changes = "content_modified".to_string();
+                        entry.status.status_detail = "valid_content_modified".to_string();
+                    }
+                }
+            } else {
+                let _ = &last_sig_doc;
+                match classify_incremental_diff(
+                    &pdf_bytes[..end_i],
+                    target_doc,
+                    entry.status.doc_mdp_permission,
+                ) {
+                    DiffVerdict::ContentModified => {
+                        entry.status.subsequent_changes = "content_modified".to_string();
+                        entry.status.status_detail = "valid_content_modified".to_string();
+                    }
+                    DiffVerdict::PermittedForSigning | DiffVerdict::NonContentUpdate => {
+                        entry.status.subsequent_changes = "unsigned_updates".to_string();
+                        entry.status.status_detail = "valid_partial_revision".to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(verified.into_iter().map(|v| v.status).collect())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffVerdict {
+    PermittedForSigning,
+    NonContentUpdate,
+    ContentModified,
+}
+
+fn canonical_obj_hash(doc: &Document, obj: &Object) -> [u8; 32] {
+    fn feed(
+        hasher: &mut Sha256,
+        doc: &Document,
+        obj: &Object,
+        depth: usize,
+        ancestors: &mut HashSet<ObjectId>,
+    ) {
+        if depth > 12 {
+            hasher.update(b"D!");
+            return;
+        }
+        match obj {
+            Object::Reference(id) => {
+                if !ancestors.insert(*id) {
+                    hasher.update(b"C!");
+                    return;
+                }
+                match doc.get_object(*id) {
+                    Ok(target) => feed(hasher, doc, target, depth + 1, ancestors),
+                    Err(_) => hasher.update(b"M!"),
+                }
+                ancestors.remove(id);
+            }
+            Object::Null => hasher.update(b"N"),
+            Object::Boolean(b) => {
+                hasher.update(b"B");
+                hasher.update([*b as u8]);
+            }
+            Object::Integer(i) => {
+                hasher.update(b"I");
+                hasher.update(i.to_le_bytes());
+            }
+            Object::Real(r) => {
+                hasher.update(b"R");
+                // Normalize signed zero and minor float formatting variance
+                let v = if *r == 0.0 { 0.0f64 } else { *r as f64 };
+                hasher.update(format!("{:.4}", v).as_bytes());
+            }
+            Object::Name(n) => {
+                hasher.update(b"K");
+                hasher.update((n.len() as u32).to_le_bytes());
+                hasher.update(n);
+            }
+            Object::String(bytes, _) => {
+                hasher.update(b"S");
+                hasher.update((bytes.len() as u32).to_le_bytes());
+                hasher.update(bytes);
+            }
+            Object::Array(arr) => {
+                hasher.update(b"A");
+                hasher.update((arr.len() as u32).to_le_bytes());
+                for item in arr {
+                    feed(hasher, doc, item, depth + 1, ancestors);
+                }
+            }
+            Object::Dictionary(dict) => {
+                let dict_type = dict.get(b"Type").ok().and_then(|o| o.as_name().ok());
+                if dict_type == Some(b"Catalog") {
+                    hasher.update(b"CAT");
+                    return;
+                }
+                if dict_type == Some(b"Page") {
+                    hasher.update(b"PAGE");
+                    return;
+                }
+                let is_sig_ref = dict_type == Some(b"SigRef");
+                hasher.update(b"D");
+                let mut sorted: BTreeMap<&[u8], &Object> = BTreeMap::new();
+                for (k, v) in dict.iter() {
+                    let ks = k.as_slice();
+                    if ks == b"Parent" || ks == b"P" || (is_sig_ref && ks == b"Data") {
+                        continue;
+                    }
+                    sorted.insert(ks, v);
+                }
+                hasher.update((sorted.len() as u32).to_le_bytes());
+                for (k, v) in sorted {
+                    hasher.update((k.len() as u32).to_le_bytes());
+                    hasher.update(k);
+                    feed(hasher, doc, v, depth + 1, ancestors);
+                }
+            }
+            Object::Stream(stream) => {
+                hasher.update(b"T");
+                let mut sorted: BTreeMap<&[u8], &Object> = BTreeMap::new();
+                for (k, v) in stream.dict.iter() {
+                    if k.as_slice() == b"Parent"
+                        || k.as_slice() == b"P"
+                        || k.as_slice() == b"Length"
+                    {
+                        continue;
+                    }
+                    sorted.insert(k.as_slice(), v);
+                }
+                hasher.update((sorted.len() as u32).to_le_bytes());
+                for (k, v) in sorted {
+                    hasher.update((k.len() as u32).to_le_bytes());
+                    hasher.update(k);
+                    feed(hasher, doc, v, depth + 1, ancestors);
+                }
+                let raw = stream
+                    .decompressed_content()
+                    .unwrap_or_else(|_| stream.content.clone());
+                hasher.update((raw.len() as u64).to_le_bytes());
+                hasher.update(&raw);
+            }
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    let mut ancestors = HashSet::new();
+    feed(&mut hasher, doc, obj, 0, &mut ancestors);
+    let out = hasher.finalize();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    arr
+}
+
+fn resolve_page_attr(doc: &Document, page_id: ObjectId, key: &[u8]) -> Option<Object> {
+    let mut cur_id = page_id;
+    for _ in 0..12 {
+        let dict = doc.get_dictionary(cur_id).ok()?;
+        if let Ok(val) = dict.get(key) {
+            return resolve_obj(doc, val).cloned().or_else(|| Some(val.clone()));
+        }
+        let parent_ref = dict.get(b"Parent").ok()?.as_reference().ok()?;
+        cur_id = parent_ref;
+    }
+    None
+}
+
+fn resolve_page_resources_subdicts(
+    doc: &Document,
+    page_id: ObjectId,
+) -> HashMap<Vec<u8>, HashMap<Vec<u8>, Object>> {
+    const SUBDICTS: &[&[u8]] = &[
+        b"Font",
+        b"XObject",
+        b"ExtGState",
+        b"ColorSpace",
+        b"Pattern",
+        b"Shading",
+        b"Properties",
+    ];
+    let mut chain: Vec<ObjectId> = Vec::new();
+    let mut cur = page_id;
+    for _ in 0..12 {
+        chain.push(cur);
+        let Ok(dict) = doc.get_dictionary(cur) else {
+            break;
+        };
+        let Ok(Object::Reference(pid)) = dict.get(b"Parent") else {
+            break;
+        };
+        cur = *pid;
+    }
+    // Apply from root Pages node down to leaf Page so closer overrides win
+    chain.reverse();
+    let mut result: HashMap<Vec<u8>, HashMap<Vec<u8>, Object>> = HashMap::new();
+    for node_id in chain {
+        let Ok(page_dict) = doc.get_dictionary(node_id) else {
+            continue;
+        };
+        let Ok(res_raw) = page_dict.get(b"Resources") else {
+            continue;
+        };
+        let Some(Object::Dictionary(res_dict)) = resolve_obj(doc, res_raw) else {
+            continue;
+        };
+        for &sub_name in SUBDICTS {
+            let Ok(sub_raw) = res_dict.get(sub_name) else {
+                continue;
+            };
+            let Some(Object::Dictionary(sub_dict)) = resolve_obj(doc, sub_raw) else {
+                continue;
+            };
+            let bucket = result.entry(sub_name.to_vec()).or_default();
+            for (k, v) in sub_dict.iter() {
+                bucket.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    result
+}
+
+enum AnnotItem<'a> {
+    Indirect(ObjectId, &'a Object, &'a Dictionary),
+    Direct(&'a Object, &'a Dictionary),
+}
+
+fn collect_page_annots<'a>(doc: &'a Document, page_id: ObjectId) -> Option<Vec<AnnotItem<'a>>> {
+    let page_dict = doc.get_dictionary(page_id).ok()?;
+    let Ok(annots_raw) = page_dict.get(b"Annots") else {
+        return Some(Vec::new());
+    };
+    let Some(Object::Array(arr)) = resolve_obj(doc, annots_raw) else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        match item {
+            Object::Reference(id) => {
+                if let Ok(target) = doc.get_object(*id) {
+                    if let Ok(dict) = target.as_dict() {
+                        out.push(AnnotItem::Indirect(*id, item, dict));
+                    }
+                }
+            }
+            Object::Dictionary(dict) => {
+                out.push(AnnotItem::Direct(item, dict));
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+fn dict_is_widget(dict: &Dictionary) -> bool {
+    dict.get(b"Subtype")
+        .ok()
+        .and_then(|o| o.as_name().ok())
+        .map(|n| n == b"Widget")
+        .unwrap_or(false)
+}
+
+fn widget_ft_is_sig(doc: &Document, dict: &Dictionary) -> bool {
+    if let Ok(ft) = dict.get(b"FT").and_then(|o| o.as_name()) {
+        return ft == b"Sig";
+    }
+    let mut cur_parent = dict.get(b"Parent").ok();
+    for _ in 0..4 {
+        let Some(p_raw) = cur_parent else {
+            break;
+        };
+        let Some(Object::Dictionary(p_dict)) = resolve_obj(doc, p_raw) else {
+            break;
+        };
+        if let Ok(ft) = p_dict.get(b"FT").and_then(|o| o.as_name()) {
+            return ft == b"Sig";
+        }
+        cur_parent = p_dict.get(b"Parent").ok();
+    }
+    false
+}
+
+fn annot_has_sig_value(doc: &Document, dict: &Dictionary) -> bool {
+    dict.get(b"V")
+        .ok()
+        .and_then(|o| resolve_obj(doc, o))
+        .map(|o| !matches!(o, Object::Null))
+        .unwrap_or(false)
+}
+
+fn classify_incremental_diff(
+    rev_a_bytes: &[u8],
+    rev_b_doc: &Document,
+    mdp_perm: u32,
+) -> DiffVerdict {
+    let Ok(rev_a) = Document::load_mem(rev_a_bytes) else {
+        return DiffVerdict::NonContentUpdate;
+    };
+    let pages_a = rev_a.get_pages();
+    let pages_b = rev_b_doc.get_pages();
+    if pages_a.len() != pages_b.len() {
+        return DiffVerdict::ContentModified;
+    }
+
+    let mut added_sig_widget = false;
+    let mut added_form_widget = false;
+    let mut added_non_sig_annot = false;
+
+    for (page_num, page_id_a) in pages_a {
+        let Some(&page_id_b) = pages_b.get(&page_num) else {
+            return DiffVerdict::ContentModified;
+        };
+
+        // 1. Page geometry & rotation must remain identical
+        for attr in [b"MediaBox".as_slice(), b"CropBox".as_slice()] {
+            let va = resolve_page_attr(&rev_a, page_id_a, attr);
+            let vb = resolve_page_attr(rev_b_doc, page_id_b, attr);
+            let same = match (va, vb) {
+                (None, None) => true,
+                (Some(oa), Some(ob)) => canonical_obj_hash(&rev_a, &oa) == canonical_obj_hash(rev_b_doc, &ob),
+                _ => false,
+            };
+            if !same {
+                return DiffVerdict::ContentModified;
+            }
+        }
+        let rot_a = resolve_page_attr(&rev_a, page_id_a, b"Rotate")
+            .and_then(|o| o.as_i64().ok())
+            .unwrap_or(0);
+        let rot_b = resolve_page_attr(rev_b_doc, page_id_b, b"Rotate")
+            .and_then(|o| o.as_i64().ok())
+            .unwrap_or(0);
+        if rot_a != rot_b {
+            return DiffVerdict::ContentModified;
+        }
+
+        // 2. Decoded page content stream(s) must remain byte-for-byte identical
+        let content_same =
+            rev_a.get_page_content(page_id_a) == rev_b_doc.get_page_content(page_id_b);
+        if !content_same {
+            return DiffVerdict::ContentModified;
+        }
+
+        // 3. Every existing page resource key must stay intact and unmodified
+        let res_a = resolve_page_resources_subdicts(&rev_a, page_id_a);
+        let res_b = resolve_page_resources_subdicts(rev_b_doc, page_id_b);
+        for (sub_name, map_a) in &res_a {
+            let Some(map_b) = res_b.get(sub_name) else {
+                if !map_a.is_empty() {
+                    return DiffVerdict::ContentModified;
+                }
+                continue;
+            };
+            for (res_key, obj_a) in map_a {
+                let Some(obj_b) = map_b.get(res_key) else {
+                    return DiffVerdict::ContentModified;
+                };
+                if canonical_obj_hash(&rev_a, obj_a) != canonical_obj_hash(rev_b_doc, obj_b) {
+                    return DiffVerdict::ContentModified;
+                }
+            }
+        }
+
+        // 4. Check annotations: no deletions or unauthorized edits; classify new annotations
+        let Some(annots_a) = collect_page_annots(&rev_a, page_id_a) else {
+            return DiffVerdict::ContentModified;
+        };
+        let Some(annots_b) = collect_page_annots(rev_b_doc, page_id_b) else {
+            return DiffVerdict::ContentModified;
+        };
+
+        let mut map_b_by_id: HashMap<ObjectId, (&Object, &Dictionary)> = HashMap::new();
+        let mut direct_b: Vec<(&Object, &Dictionary)> = Vec::new();
+        for item_b in &annots_b {
+            match item_b {
+                AnnotItem::Indirect(id, obj, dict) => {
+                    map_b_by_id.insert(*id, (*obj, *dict));
+                }
+                AnnotItem::Direct(obj, dict) => {
+                    direct_b.push((*obj, *dict));
+                }
+            }
+        }
+
+        let mut matched_ids: HashSet<ObjectId> = HashSet::new();
+        let mut direct_a_count = 0usize;
+        for item_a in &annots_a {
+            match item_a {
+                AnnotItem::Indirect(id_a, obj_a, dict_a) => {
+                    let Some((obj_b, dict_b)) = map_b_by_id.get(id_a) else {
+                        return DiffVerdict::ContentModified;
+                    };
+                    matched_ids.insert(*id_a);
+                    if canonical_obj_hash(&rev_a, obj_a) != canonical_obj_hash(rev_b_doc, obj_b) {
+                        // Allow an existing unsigned /FT /Sig field to transition into a signed field
+                        let allowed_fill_sig = dict_is_widget(dict_a)
+                            && dict_is_widget(dict_b)
+                            && widget_ft_is_sig(&rev_a, dict_a)
+                            && widget_ft_is_sig(rev_b_doc, dict_b)
+                            && !annot_has_sig_value(&rev_a, dict_a)
+                            && annot_has_sig_value(rev_b_doc, dict_b);
+                        if allowed_fill_sig {
+                            added_sig_widget = true;
+                        } else {
+                            return DiffVerdict::ContentModified;
+                        }
+                    }
+                }
+                AnnotItem::Direct(obj_a, dict_a) => {
+                    let Some((obj_b, dict_b)) = direct_b.get(direct_a_count) else {
+                        return DiffVerdict::ContentModified;
+                    };
+                    direct_a_count += 1;
+                    if canonical_obj_hash(&rev_a, obj_a) != canonical_obj_hash(rev_b_doc, obj_b) {
+                        let allowed_fill_sig = dict_is_widget(dict_a)
+                            && dict_is_widget(dict_b)
+                            && widget_ft_is_sig(&rev_a, dict_a)
+                            && widget_ft_is_sig(rev_b_doc, dict_b)
+                            && !annot_has_sig_value(&rev_a, dict_a)
+                            && annot_has_sig_value(rev_b_doc, dict_b);
+                        if allowed_fill_sig {
+                            added_sig_widget = true;
+                        } else {
+                            return DiffVerdict::ContentModified;
+                        }
+                    }
+                }
+            }
+        }
+
+        for item_b in &annots_b {
+            match item_b {
+                AnnotItem::Indirect(id_b, _, dict_b) => {
+                    if matched_ids.contains(id_b) {
+                        continue;
+                    }
+                    if dict_is_widget(dict_b) {
+                        if widget_ft_is_sig(rev_b_doc, dict_b) {
+                            added_sig_widget = true;
+                        } else {
+                            added_form_widget = true;
+                        }
+                    } else {
+                        added_non_sig_annot = true;
+                    }
+                }
+                AnnotItem::Direct(_, _) => {}
+            }
+        }
+        for (_, dict_b) in direct_b.into_iter().skip(direct_a_count) {
+            if dict_is_widget(dict_b) {
+                if widget_ft_is_sig(rev_b_doc, dict_b) {
+                    added_sig_widget = true;
+                } else {
+                    added_form_widget = true;
+                }
+            } else {
+                added_non_sig_annot = true;
+            }
+        }
+    }
+
+    if mdp_perm == 1 && (added_sig_widget || added_form_widget || added_non_sig_annot) {
+        return DiffVerdict::ContentModified;
+    }
+    if mdp_perm == 2 && added_non_sig_annot {
+        return DiffVerdict::ContentModified;
+    }
+    let _ = added_form_widget;
+    DiffVerdict::PermittedForSigning
 }
 
 pub fn verify_pdf_signatures(pdf_bytes: &[u8]) -> PdfResult<Vec<PdfSignatureStatus>> {
@@ -2810,4 +3403,308 @@ pub fn build_test_pkcs7_sha1_pdf(clean_pdf_bytes: &[u8], cn: &str) -> PdfResult<
         dst[i * 2 + 1] = HEX[(b & 0x0F) as usize];
     }
     Ok(pdf_bytes)
+}
+
+#[cfg(all(test, windows))]
+fn write_pdf_object_bytes(out: &mut Vec<u8>, obj: &Object) {
+    match obj {
+        Object::Null => out.extend_from_slice(b"null"),
+        Object::Boolean(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        Object::Integer(i) => out.extend_from_slice(i.to_string().as_bytes()),
+        Object::Real(r) => out.extend_from_slice(format!("{r}").as_bytes()),
+        Object::Name(n) => {
+            out.push(b'/');
+            out.extend_from_slice(n);
+        }
+        Object::String(bytes, StringFormat::Hexadecimal) => {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push(b'<');
+            for &b in bytes {
+                out.push(HEX[(b >> 4) as usize]);
+                out.push(HEX[(b & 0x0F) as usize]);
+            }
+            out.push(b'>');
+        }
+        Object::String(bytes, StringFormat::Literal) => {
+            out.push(b'(');
+            for &b in bytes {
+                match b {
+                    b'\\' | b'(' | b')' => {
+                        out.push(b'\\');
+                        out.push(b);
+                    }
+                    b'\r' => out.extend_from_slice(b"\\r"),
+                    b'\n' => out.extend_from_slice(b"\\n"),
+                    other => out.push(other),
+                }
+            }
+            out.push(b')');
+        }
+        Object::Array(arr) => {
+            out.push(b'[');
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b' ');
+                }
+                write_pdf_object_bytes(out, item);
+            }
+            out.push(b']');
+        }
+        Object::Dictionary(dict) => {
+            out.extend_from_slice(b"<<");
+            for (k, v) in dict.iter() {
+                out.push(b'/');
+                out.extend_from_slice(k);
+                out.push(b' ');
+                write_pdf_object_bytes(out, v);
+            }
+            out.extend_from_slice(b">>");
+        }
+        Object::Stream(stream) => {
+            let mut d = stream.dict.clone();
+            d.set(b"Length", Object::Integer(stream.content.len() as i64));
+            write_pdf_object_bytes(out, &Object::Dictionary(d));
+            out.extend_from_slice(b"\nstream\n");
+            out.extend_from_slice(&stream.content);
+            out.extend_from_slice(b"\nendstream");
+        }
+        Object::Reference((id, gen)) => {
+            out.extend_from_slice(format!("{} {} R", id, gen).as_bytes());
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+fn find_last_startxref(pdf_bytes: &[u8]) -> Option<usize> {
+    let tag = b"startxref";
+    let pos = pdf_bytes
+        .windows(tag.len())
+        .rposition(|w| w == tag)?;
+    let rest = &pdf_bytes[pos + tag.len()..];
+    let text = std::str::from_utf8(rest).ok()?;
+    text.split_whitespace().next()?.parse::<usize>().ok()
+}
+
+#[cfg(all(test, windows))]
+pub fn append_incremental_signature_for_test(
+    base_pdf: &[u8],
+    signer_cn: &str,
+    field_name: &str,
+    also_tamper_page_content: bool,
+) -> PdfResult<Vec<u8>> {
+    let cert = win_crypto::acquire_signing_cert(&SignCertSource::SelfSigned {
+        common_name: signer_cn.to_string(),
+    })?;
+    let lo_doc = Document::load_mem(base_pdf)
+        .map_err(|e| PdfError::Other(format!("lopdf load_mem failed: {e}")))?;
+    let root_id = lo_doc
+        .trailer
+        .get(b"Root")
+        .and_then(|o| o.as_reference())
+        .map_err(|e| PdfError::Other(format!("Missing /Root: {e}")))?;
+    let page_id = *lo_doc
+        .get_pages()
+        .get(&1)
+        .ok_or_else(|| PdfError::PageOutOfRange(0, 0))?;
+    let prev_xref = find_last_startxref(base_pdf)
+        .ok_or_else(|| PdfError::Other("Missing startxref in base_pdf".into()))?;
+
+    let mut next_num = lo_doc.max_id + 1;
+    let sig_id: ObjectId = (next_num, 0);
+    next_num += 1;
+    let widget_id: ObjectId = (next_num, 0);
+    next_num += 1;
+
+    let mut inc_objects: Vec<(ObjectId, Object)> = Vec::new();
+
+    // 1. Page dict (+ optional content tamper + updated /Annots)
+    let mut page_dict = lo_doc
+        .get_dictionary(page_id)
+        .map_err(|e| PdfError::Other(format!("Missing page dict: {e}")))?
+        .clone();
+    if also_tamper_page_content {
+        let tamper_id: ObjectId = (next_num, 0);
+        next_num += 1;
+        let payload = b"q 0 0 0 rg BT /F1 12 Tf 72 720 Td (TAMPERED_BETWEEN_SIGS) Tj ET Q\n".to_vec();
+        let tamper_stream = lopdf::Stream::new(Dictionary::new(), payload);
+        inc_objects.push((tamper_id, Object::Stream(tamper_stream)));
+        match page_dict.get(b"Contents").ok().cloned() {
+            Some(Object::Array(mut arr)) => {
+                arr.push(Object::Reference(tamper_id));
+                page_dict.set(b"Contents", Object::Array(arr));
+            }
+            Some(Object::Reference(cid)) => {
+                page_dict.set(
+                    b"Contents",
+                    Object::Array(vec![Object::Reference(cid), Object::Reference(tamper_id)]),
+                );
+            }
+            _ => {
+                page_dict.set(b"Contents", Object::Reference(tamper_id));
+            }
+        }
+    }
+
+    match page_dict.get(b"Annots").ok().cloned() {
+        Some(Object::Reference(annots_id)) => {
+            if let Ok(Object::Array(arr)) = lo_doc.get_object(annots_id) {
+                let mut next_arr = arr.clone();
+                next_arr.push(Object::Reference(widget_id));
+                inc_objects.push((annots_id, Object::Array(next_arr)));
+            }
+        }
+        Some(Object::Array(mut arr)) => {
+            arr.push(Object::Reference(widget_id));
+            page_dict.set(b"Annots", Object::Array(arr));
+        }
+        _ => {
+            page_dict.set(b"Annots", Object::Array(vec![Object::Reference(widget_id)]));
+        }
+    }
+    inc_objects.push((page_id, Object::Dictionary(page_dict)));
+
+    // 2. Update Catalog /AcroForm
+    let mut root_dict = lo_doc
+        .get_dictionary(root_id)
+        .map_err(|e| PdfError::Other(format!("Missing /Root dict: {e}")))?
+        .clone();
+    match root_dict.get(b"AcroForm").ok().cloned() {
+        Some(Object::Reference(acro_id)) => {
+            if let Ok(acro_orig) = lo_doc.get_dictionary(acro_id) {
+                let mut acro = acro_orig.clone();
+                acro.set(b"SigFlags", Object::Integer(3));
+                match acro.get_mut(b"Fields") {
+                    Ok(Object::Array(fields)) => fields.push(Object::Reference(widget_id)),
+                    _ => acro.set(b"Fields", Object::Array(vec![Object::Reference(widget_id)])),
+                }
+                inc_objects.push((acro_id, Object::Dictionary(acro)));
+            }
+        }
+        Some(Object::Dictionary(mut acro)) => {
+            acro.set(b"SigFlags", Object::Integer(3));
+            match acro.get_mut(b"Fields") {
+                Ok(Object::Array(fields)) => fields.push(Object::Reference(widget_id)),
+                _ => acro.set(b"Fields", Object::Array(vec![Object::Reference(widget_id)])),
+            }
+            root_dict.set(b"AcroForm", Object::Dictionary(acro));
+            inc_objects.push((root_id, Object::Dictionary(root_dict)));
+        }
+        _ => {
+            let mut acro = Dictionary::new();
+            acro.set(b"Fields", Object::Array(vec![Object::Reference(widget_id)]));
+            acro.set(b"SigFlags", Object::Integer(3));
+            let acro_id = (next_num, 0);
+            next_num += 1;
+            inc_objects.push((acro_id, Object::Dictionary(acro)));
+            root_dict.set(b"AcroForm", Object::Reference(acro_id));
+            inc_objects.push((root_id, Object::Dictionary(root_dict)));
+        }
+    }
+
+    // 3. New Sig + Widget dictionaries
+    let mut sig_dict = Dictionary::new();
+    sig_dict.set(b"Type", Object::Name(b"Sig".to_vec()));
+    sig_dict.set(b"Filter", Object::Name(b"Adobe.PPKLite".to_vec()));
+    sig_dict.set(b"SubFilter", Object::Name(b"adbe.pkcs7.detached".to_vec()));
+    sig_dict.set(b"Name", encode_pdf_string(signer_cn));
+    sig_dict.set(
+        b"M",
+        Object::String(b"D:20261215105500+07'00'".to_vec(), StringFormat::Literal),
+    );
+    sig_dict.set(
+        b"ByteRange",
+        Object::Array(vec![
+            Object::Integer(0),
+            Object::Integer(1_000_000_000),
+            Object::Integer(1_000_000_000),
+            Object::Integer(1_000_000_000),
+        ]),
+    );
+    sig_dict.set(
+        b"Contents",
+        Object::String(vec![0u8; SIG_CONTENTS_BYTES], StringFormat::Hexadecimal),
+    );
+    inc_objects.push((sig_id, Object::Dictionary(sig_dict)));
+
+    let mut widget_dict = Dictionary::new();
+    widget_dict.set(b"Type", Object::Name(b"Annot".to_vec()));
+    widget_dict.set(b"Subtype", Object::Name(b"Widget".to_vec()));
+    widget_dict.set(b"FT", Object::Name(b"Sig".to_vec()));
+    widget_dict.set(b"T", encode_pdf_string(field_name));
+    widget_dict.set(b"V", Object::Reference(sig_id));
+    widget_dict.set(b"P", Object::Reference(page_id));
+    widget_dict.set(
+        b"Rect",
+        Object::Array(vec![
+            Object::Real(60.0),
+            Object::Real(60.0),
+            Object::Real(210.0),
+            Object::Real(120.0),
+        ]),
+    );
+    widget_dict.set(b"F", Object::Integer(132));
+    inc_objects.push((widget_id, Object::Dictionary(widget_dict)));
+
+    // 4. Serialize incremental objects + xref + trailer appended after base_pdf
+    let mut out = base_pdf.to_vec();
+    if !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    let append_start = out.len();
+
+    inc_objects.sort_by_key(|(id, _)| id.0);
+    let mut offsets: Vec<(ObjectId, usize)> = Vec::with_capacity(inc_objects.len());
+    for (id, obj) in &inc_objects {
+        offsets.push((*id, out.len()));
+        out.extend_from_slice(format!("{} {} obj\n", id.0, id.1).as_bytes());
+        write_pdf_object_bytes(&mut out, obj);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+
+    let xref_offset = out.len();
+    out.extend_from_slice(b"xref\n");
+    for (id, off) in &offsets {
+        out.extend_from_slice(format!("{} 1\n{:010} {:05} n \n", id.0, off, id.1).as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<</Size {}/Prev {}/Root {} {} R>>\nstartxref\n{}\n%%EOF\n",
+            next_num, prev_xref, root_id.0, root_id.1, xref_offset
+        )
+        .as_bytes(),
+    );
+
+    // 5. Patch ByteRange & detached PKCS#7 signature inside appended tail only
+    let hex_len = SIG_CONTENTS_BYTES * 2;
+    let mut needle = Vec::with_capacity(hex_len + 2);
+    needle.push(b'<');
+    needle.resize(hex_len + 1, b'0');
+    needle.push(b'>');
+    let rel_c_start = find_subslice(&out[append_start..], &needle)
+        .ok_or_else(|| PdfError::Other("Failed to locate incremental /Contents placeholder".into()))?;
+    let c_start = append_start + rel_c_start;
+    let c_end = c_start + needle.len();
+
+    let br_needle = BYTE_RANGE_PLACEHOLDER.as_bytes();
+    let rel_br_pos = find_subslice(&out[append_start..], br_needle)
+        .ok_or_else(|| PdfError::Other("Failed to locate incremental /ByteRange placeholder".into()))?;
+    let br_pos = append_start + rel_br_pos;
+    let mut br_real = format!("[0 {} {} {}]", c_start, c_end, out.len() - c_end);
+    while br_real.len() < br_needle.len() {
+        br_real.push(' ');
+    }
+    out[br_pos..br_pos + br_needle.len()].copy_from_slice(br_real.as_bytes());
+
+    let der = win_crypto::sign_detached_pkcs7(&cert, &out[0..c_start], &out[c_end..])?;
+    if der.len() > SIG_CONTENTS_BYTES {
+        return Err(PdfError::Other("Incremental signature exceeds placeholder".into()));
+    }
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let dst = &mut out[c_start + 1..c_start + 1 + der.len() * 2];
+    for (i, &b) in der.iter().enumerate() {
+        dst[i * 2] = HEX[(b >> 4) as usize];
+        dst[i * 2 + 1] = HEX[(b & 0x0F) as usize];
+    }
+
+    Ok(out)
 }

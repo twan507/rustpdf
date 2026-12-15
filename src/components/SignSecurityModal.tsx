@@ -329,7 +329,18 @@ export const SignSecurityModal: React.FC<SignSecurityModalProps> = ({
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                   {signatures.map((sig, idx) => {
-                    const isValid = sig.byte_range_valid && sig.crypto_valid;
+                    const isCryptoOk = sig.byte_range_valid && sig.crypto_valid;
+                    const isContentModified =
+                      isCryptoOk &&
+                      (sig.subsequent_changes === "content_modified" ||
+                        sig.status_detail === "valid_content_modified");
+                    const isSubsequentSigs =
+                      isCryptoOk &&
+                      !isContentModified &&
+                      sig.covers_whole_document === false &&
+                      (sig.subsequent_changes === "subsequent_signatures" ||
+                        sig.status_detail === "valid_subsequent_signatures");
+                    const isValid = isCryptoOk && !isContentModified;
                     const isUntrusted = isValid && sig.trust_status === "untrusted";
                     const isFocused = focusedSigIndex === idx;
                     const badgeClass = !isValid ? "invalid" : isUntrusted ? "untrusted" : "valid";
@@ -382,11 +393,15 @@ export const SignSecurityModal: React.FC<SignSecurityModalProps> = ({
                         <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
                           {!sig.byte_range_valid
                             ? t.verifySigModifiedByteRange
-                            : isValid && sig.covers_whole_document === false
+                            : !sig.crypto_valid
+                            ? t.verifySigInvalid
+                            : isContentModified
+                            ? t.verifySigContentModifiedAfter
+                            : isSubsequentSigs
+                            ? t.verifySigSubsequentSigs
+                            : sig.covers_whole_document === false
                             ? t.verifySigPartialRev
-                            : isValid
-                            ? t.verifySigWholeDoc
-                            : t.verifySigInvalid}
+                            : t.verifySigWholeDoc}
                         </div>
                         {!sig.byte_range_valid && (
                           <div style={{ fontSize: 11, color: "var(--text-muted)", fontStyle: "italic" }}>

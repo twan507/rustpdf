@@ -75,7 +75,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path resources/bin | Out-Null
           Copy-Item -Force target/release/rustpdf_shell_preview.dll resources/bin/rustpdf_shell_preview.dll
 
-      - name: Run Rust workspace tests (49 tests)
+      - name: Run Rust workspace tests (57 tests)
         shell: pwsh
         run: cargo test --workspace -- --nocapture
 

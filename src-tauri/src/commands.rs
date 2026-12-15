@@ -1,10 +1,11 @@
 use pdf_core::types::{
-    AnnotationInfo, BookmarkNode, CompressPreset, CompressResult, CreateAnnotationReq,
-    DefaultPdfAppStatus, DocInfo, FitMode, FontFamilyInfo, MergeInput, NormRect, OcrLangInfo,
-    OcrPagesReq, OcrPagesResult, OrganizeStep, PageNumberConfig, PageObjectInfo, PageTextMap,
-    ParagraphInfo, PdfMetadataInfo, PdfMetadataUpdate, PdfSignatureStatus, PrintConfig,
-    PrinterInfo, ReplaceParagraphReq, SearchMatch, ShapeTextSpec, ShellPreviewStatus, SignPdfReq,
-    SigningCertInfo, SmartSearchResponse, WatermarkConfig,
+    AnnotationInfo, BookmarkNode, CompressPdfReq, CompressPreset, CompressResult,
+    CreateAnnotationReq, DefaultPdfAppStatus, DocInfo, FitMode, FontFamilyInfo, MergeInput,
+    NormRect, OcrLangInfo, OcrPagesReq, OcrPagesResult, OrganizeStep, PageNumberConfig,
+    PageObjectInfo, PageTextMap, ParagraphInfo, PdfMetadataInfo, PdfMetadataUpdate,
+    PdfSignatureStatus, PdfSpaceAudit, PrintConfig, PrinterInfo, ReplaceParagraphReq, SearchMatch,
+    ShapeTextSpec, ShellPreviewStatus, SignPdfReq, SigningCertInfo, SmartSearchResponse,
+    WatermarkConfig,
 };
 use crate::markdown::{MarkdownManager, MdDiskChangeInfo, MdDocInfo};
 use crate::md_export::{self, MdPdfExportConfig};
@@ -15,11 +16,11 @@ use crate::window_ipc::{
 use pdf_core::DocumentManager;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::ipc::Response;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecentFileEntry {
@@ -184,6 +185,7 @@ pub struct AppState {
     pub forward_state: Arc<Mutex<ForwardState>>,
     pub window_ipc: Arc<WindowIpcState>,
     pub detached_manifest: Mutex<Option<String>>,
+    pub compress_cancel: Arc<AtomicBool>,
     pub _instance_guard: Option<InstanceMutexGuard>,
 }
 
@@ -1370,6 +1372,17 @@ pub async fn flatten_page_annotations(
 }
 
 #[tauri::command]
+pub async fn audit_pdf_space(
+    state: State<'_, AppState>,
+    doc_id: String,
+) -> Result<PdfSpaceAudit, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.audit_pdf_space(&doc_id).map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn compress_pdf(
     state: State<'_, AppState>,
     doc_id: String,
@@ -1379,6 +1392,31 @@ pub async fn compress_pdf(
         mgr.compress_pdf(&doc_id, preset).map_err(err_str)
     })
     .await
+}
+
+#[tauri::command]
+pub async fn compress_pdf_advanced(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    doc_id: String,
+    req: CompressPdfReq,
+) -> Result<CompressResult, String> {
+    let cancel = Arc::clone(&state.compress_cancel);
+    cancel.store(false, Ordering::Relaxed);
+    let mgr = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || {
+        mgr.compress_pdf_advanced(&doc_id, &req, &cancel, |progress| {
+            let _ = app.emit("compress-progress", &progress);
+        })
+        .map_err(err_str)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+pub fn cancel_compress_pdf(state: State<'_, AppState>) {
+    state.compress_cancel.store(true, Ordering::Relaxed);
 }
 
 #[tauri::command]

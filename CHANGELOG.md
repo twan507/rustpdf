@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.3.0] - 2026-12-15
+
+### Added
+- **Strict `< X` Target-Size PDF Compression Engine (`crates/pdf-core/src/compress.rs`):** 4-stage pure-Rust compression pipeline keeping compressed output valid, text-selectable, and verified readable by PDFium before acceptance:
+  - **Lossless Stage:** Two-pass SHA-256 XObject/font stream deduplication, metadata/thumbnail/`PieceInfo` junk removal, and `zopfli` non-image stream squeezing.
+  - **MozJPEG & Bi-Level Scan Encoding:** `mozjpeg-rs` Baseline + Trellis + optional Grayscale JPEG re-encoding, opaque `/SMask` stripping, and `fax` CCITT Group 4 1-bit bi-level scan encoding with Otsu thresholding.
+  - **Strict Under-Limit Target Solver:** CTM-aware Form-recursive display DPI calculation and `rayon`-parallel Hybrid Binary + Log-Secant search calibrated ~5.5% below the chosen `< X` limit so compressed `.pdf` files pass both binary (`1024`-based) and decimal (`1000`-based) upload limits, with live progress and cancellation via `audit_pdf_space`, `compress_pdf_advanced`, and `cancel_compress_pdf`.
+- **Minimal `< X` & On-Demand Custom Compression UI (`CompressPanel.tsx`):** Unified compression view across Pages Ribbon and File Backstage (*Optimize PDF*) featuring 1-line current file size, conditional 1-line signed-PDF warning, a 3×2 fixed option grid (`< 500 KB`, `< 1 MB`, `< 2 MB`, `< 5 MB`, `< 10 MB`) plus an on-demand `Custom` (`Tùy chọn`) tile that reveals the `< [value] [KB|MB]` bar only when selected, grayscale fallback toggle, and Save as new file option (while keeping Export Image PNG/JPEG DPI untouched).
+- **Native Markdown Reader, Editor & PDF Export (`src/markdown/`, `src-tauri/src/markdown.rs`, `src-tauri/src/md_export.rs`):** Multi-tab `.md`/`.markdown` workspace supporting **Reader**, **Source** (CodeMirror 6), and **Split** views with bidirectional synchronized scrolling; `markdown-it` + DOMPurify + `highlight.js` + KaTeX math + Mermaid diagrams; live disk-change watcher; configurable native PDF export (page margins, paper sizes, headers/footers, TOC); and a dedicated blue `.md` Explorer icon (`rustpdf-md.ico`) with `RustPDF.Markdown` file association.
+
+### Changed
+- **Test Coverage Expansion:** Expanded Rust workspace tests from 49 to **57 tests** (`47` `pdf-core` + `9` `rustpdf_lib` + `1` `shell-preview`, including strict `< target_bytes` compression, space audit/deduplication, CCITT G4 bi-level scan ratio, ISO 32000 multi-signature incremental verification vs. content tampering, Markdown asset traversal guard, and BOM/CRLF disk-watch tests), and updated E2E Suites 18 & 26 for `< X` compression and multi-signature status.
+
+### Fixed
+- **ISO 32000-1 / DocMDP Multi-Signature Verification (`crates/pdf-core/src/signing.rs`, `App.tsx`, `SignSecurityModal.tsx`):** Eliminated false *"document was altered/updated after signing"* banner warnings on valid sequentially multi-signed PDFs (such as multi-step government/VGCA signatures and seals). Signatures are ordered chronologically by `ByteRange` end and checked across revisions (`pages`, geometry, decoded `/Contents`, `/Resources`, `/Annots`, and `/DocMDP /P` permission level) so clean subsequent signatures keep the green trusted status while actual page/content modifications or unauthorized trailing edits remain flagged.
+
+---
+
 ## [0.2.1] - 2026-12-11
 
 ### Added
@@ -55,6 +73,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Initial open-source MIT release of **RustPDF** for Windows 10/11 x64.
 - Pure-Rust + Google PDFium engine (`pdf-core`), Tauri v2 desktop Ribbon & Backstage UI, true Unicode Vietnamese CID text editing, Paragraph Reflow, No-Color shapes with 2D-aligned shape text, native `FPDFAnnot_*` annotations, CAD measurement, Organize Studio, Imposition, 2-stage compression, AES-128 encryption, PKI digital signing, permanent redaction, native Win32 GDI vector duplex printing, and pure-Rust Explorer Preview COM DLL (`rustpdf-shell-preview`).
 
+[0.3.0]: https://github.com/twan507/rustpdf/releases/tag/v0.3.0
 [0.2.1]: https://github.com/twan507/rustpdf/releases/tag/v0.2.1
 [0.2.0]: https://github.com/twan507/rustpdf/releases/tag/v0.2.0
 [0.1.1]: https://github.com/twan507/rustpdf/releases/tag/v0.1.1

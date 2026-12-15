@@ -353,10 +353,61 @@ export type CreateAnnotationReq =
 
 export type CompressPreset = "high" | "balanced" | "strong";
 
+export interface PdfSpaceAudit {
+  total_bytes: number;
+  images_bytes: number;
+  fonts_bytes: number;
+  content_bytes: number;
+  metadata_junk_bytes: number;
+  other_bytes: number;
+  image_count: number;
+  unique_image_count: number;
+  duplicate_image_bytes: number;
+  has_signatures: boolean;
+  is_encrypted: boolean;
+  estimated_lossless_bytes: number;
+  estimated_min_bytes: number;
+}
+
+export type CompressMode =
+  | { mode: "preset"; preset: CompressPreset }
+  | {
+      mode: "target_size";
+      target_bytes: number;
+      allow_grayscale: boolean;
+      allow_bilevel_scans: boolean;
+      use_zopfli: boolean;
+    };
+
+export type CompressPdfReq = CompressMode & {
+  strip_metadata_junk?: boolean;
+  deduplicate_streams?: boolean;
+  output_path?: string | null;
+};
+
+export interface CompressProgress {
+  stage: string;
+  percent: number;
+  current_bytes: number;
+  target_bytes: number | null;
+  iteration: number;
+  max_iterations: number;
+}
+
 export interface CompressResult {
   doc_info: DocInfo;
   original_bytes: number;
   compressed_bytes: number;
+  target_bytes?: number | null;
+  target_met?: boolean;
+  effective_dpi?: number | null;
+  effective_quality?: number | null;
+  images_optimized?: number;
+  duplicates_removed?: number;
+  junk_bytes_removed?: number;
+  iterations?: number;
+  strategy_note?: string;
+  output_path?: string | null;
 }
 
 export interface SigningCertInfo {
@@ -401,6 +452,7 @@ export interface PdfSignatureStatus {
   page_index?: number | null;
   norm_rect?: NormRect | null;
   signed_revision_end?: number | null;
+  subsequent_changes?: "none" | "subsequent_signatures" | "unsigned_updates" | "content_modified" | string;
 }
 
 export interface OcrLangInfo {

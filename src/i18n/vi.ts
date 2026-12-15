@@ -349,12 +349,18 @@ export const strings = {
       "Đã ký số — nội dung toàn vẹn, nhưng chứng thư của người ký chưa nằm trong kho tin cậy của Windows.",
     sigBannerInvalid:
       "Cảnh báo: Có ít nhất một chữ ký số không hợp lệ hoặc nội dung đã bị sửa đổi sau khi ký.",
+    sigBannerContentModified:
+      "Cảnh báo: Nội dung tài liệu đã bị chỉnh sửa sau khi ký số.",
     sigBannerPanelBtn: "Bảng chữ ký",
     sigBannerDetailsBtn: "Chi tiết",
     verifySigValidTrusted: "Hợp lệ & Tin cậy",
     verifySigValidUntrusted: "Hợp lệ (Chưa tin cậy)",
     verifySigPartialRev: "Hợp lệ cho phiên bản đã ký (có cập nhật sau)",
     verifySigWholeDoc: "Tài liệu chưa bị chỉnh sửa kể từ khi ký",
+    verifySigSubsequentSigs:
+      "Hợp lệ — có chữ ký số bổ sung hợp lệ sau đó (nội dung không đổi)",
+    verifySigContentModifiedAfter:
+      "Chữ ký hợp lệ cho bản gốc, nhưng nội dung trang đã bị chỉnh sửa sau đó",
     verifySigModifiedByteRange:
       "Nội dung tài liệu đã bị lưu lại hoặc chỉnh sửa sau khi ký.",
     verifySigIssuer: "Tổ chức cấp (CA)",
@@ -393,10 +399,22 @@ export const strings = {
     securityRemovePwBtn: "Gỡ mật khẩu",
     modalCompressTitle: "Nén giảm dung lượng PDF",
     compressPresetLabel: "Mức độ nén",
-    compressHigh: "Chất lượng cao (220 DPI — giữ chi tiết sắc nét)",
-    compressBalanced: "Cân bằng (150 DPI — khuyên dùng)",
-    compressStrong: "Nén tối đa (100 DPI — dung lượng nhỏ nhất)",
+    compressHigh: "Chất lượng cao (ít nén)",
+    compressBalanced: "Cân bằng (khuyên dùng)",
+    compressStrong: "Nén tối đa (nhỏ nhất)",
     compressNowBtn: "Thực hiện nén",
+    compressCurrentSizeLabel: "Dung lượng hiện tại",
+    compressSigWarning: "Tệp có chữ ký số — nén sẽ làm mất hiệu lực chữ ký.",
+    compressTargetLabel: "Nén nhỏ hơn",
+    compressCustomOption: "Tùy chọn",
+    compressCustomInputLabel: "Nhập dung lượng tối đa",
+    compressTargetAlreadyUnder: "Tệp hiện tại đã nhỏ hơn mức này.",
+    compressTargetTooLowWarn: (minEst: string) =>
+      `File này nén tối thiểu khoảng ~${minEst}.`,
+    compressOptGrayscale: "Cho phép chuyển đen trắng nếu cần",
+    compressOptSaveCopy: "Lưu thành tệp mới",
+    compressCancelling: "Đang hủy...",
+    compressProgressSimple: (pct: number) => `Đang nén... ${pct}%`,
     modalSignatureTitle: "Bảng ký tay điện tử",
     signatureClearBtn: "Xóa vẽ lại",
     signatureHint: "Ký tên vào khung bên dưới, sau đó chọn vị trí đặt lên trang PDF.",
@@ -659,6 +677,12 @@ export const strings = {
     dupReloadBtn: "Tải lại bản gốc",
     toastCompressed: (beforeKb: number, afterKb: number, pct: number) =>
       `Đã nén PDF: ${beforeKb} KB → ${afterKb} KB (giảm ${pct}%).`,
+    toastCompressedTargetMet: (beforeKb: number, afterKb: number, targetKb: number, pct: number) =>
+      `Đã nén < ${targetKb} KB: ${beforeKb} KB → ${afterKb} KB (giảm ${pct}%).`,
+    toastCompressedTargetPartial: (beforeKb: number, afterKb: number, targetKb: number) =>
+      `Đã nén tối đa ${beforeKb} KB → ${afterKb} KB (chưa xuống được ${targetKb} KB).`,
+    toastCompressedSavedCopy: (path: string, beforeKb: number, afterKb: number) =>
+      `Đã lưu tệp mới (${beforeKb} KB → ${afterKb} KB): ${path}`,
     errDetachTab: (e: string) => `Không thể tách thẻ sang cửa sổ mới: ${e}`,
     errPrint: (e: string) => `Lỗi in ấn: ${e}`,
     errExport: (e: string) => `Lỗi xuất tệp: ${e}`,
@@ -1172,12 +1196,18 @@ export const strings = {
       "Signed — signature integrity is valid, but the signer's certificate is not yet trusted by Windows.",
     sigBannerInvalid:
       "Warning: At least one digital signature is invalid or the document was altered after signing.",
+    sigBannerContentModified:
+      "Warning: Document content was modified after digital signing.",
     sigBannerPanelBtn: "Signatures Panel",
     sigBannerDetailsBtn: "Details",
     verifySigValidTrusted: "Valid & Trusted",
     verifySigValidUntrusted: "Valid (Untrusted Certificate)",
     verifySigPartialRev: "Valid for signed revision (subsequent updates exist)",
     verifySigWholeDoc: "Document has not been modified since signing",
+    verifySigSubsequentSigs:
+      "Valid — followed by valid subsequent signature(s) (content unchanged)",
+    verifySigContentModifiedAfter:
+      "Valid for the original revision, but page content was modified afterward",
     verifySigModifiedByteRange:
       "The document content was resaved or modified after signing.",
     verifySigIssuer: "Issued by",
@@ -1216,10 +1246,22 @@ export const strings = {
     securityRemovePwBtn: "Remove Password",
     modalCompressTitle: "Compress PDF",
     compressPresetLabel: "Compression Level",
-    compressHigh: "High Quality (220 DPI — crisp details)",
-    compressBalanced: "Balanced (150 DPI — recommended)",
-    compressStrong: "Maximum (100 DPI — smallest file size)",
+    compressHigh: "High Quality (Light)",
+    compressBalanced: "Balanced (Recommended)",
+    compressStrong: "Maximum Compression",
     compressNowBtn: "Compress",
+    compressCurrentSizeLabel: "Current size",
+    compressSigWarning: "Signed PDF — compressing will invalidate signatures.",
+    compressTargetLabel: "Compress under",
+    compressCustomOption: "Custom",
+    compressCustomInputLabel: "Enter max size",
+    compressTargetAlreadyUnder: "File is already smaller than this target.",
+    compressTargetTooLowWarn: (minEst: string) =>
+      `Minimum achievable size is roughly ~${minEst}.`,
+    compressOptGrayscale: "Allow grayscale if needed",
+    compressOptSaveCopy: "Save as new file",
+    compressCancelling: "Cancelling...",
+    compressProgressSimple: (pct: number) => `Compressing... ${pct}%`,
     modalSignatureTitle: "Handwritten Signature Pad",
     signatureClearBtn: "Clear",
     signatureHint: "Draw your signature in the box below, then place it on the PDF page.",
@@ -1482,6 +1524,12 @@ export const strings = {
     dupReloadBtn: "Reload from Disk",
     toastCompressed: (beforeKb: number, afterKb: number, pct: number) =>
       `Compressed PDF: ${beforeKb} KB → ${afterKb} KB (${pct}% smaller).`,
+    toastCompressedTargetMet: (beforeKb: number, afterKb: number, targetKb: number, pct: number) =>
+      `Compressed < ${targetKb} KB: ${beforeKb} KB → ${afterKb} KB (${pct}% smaller).`,
+    toastCompressedTargetPartial: (beforeKb: number, afterKb: number, targetKb: number) =>
+      `Compressed ${beforeKb} KB → ${afterKb} KB (could not reach ${targetKb} KB).`,
+    toastCompressedSavedCopy: (path: string, beforeKb: number, afterKb: number) =>
+      `Saved new file (${beforeKb} KB → ${afterKb} KB): ${path}`,
     errDetachTab: (e: string) => `Could not open tab in a new window: ${e}`,
     errPrint: (e: string) => `Print failed: ${e}`,
     errExport: (e: string) => `Export failed: ${e}`,

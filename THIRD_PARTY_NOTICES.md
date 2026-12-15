@@ -11,6 +11,10 @@ RustPDF incorporates or dynamically links against the following open-source soft
 | **Google PDFium** (`pdfium.dll`) | Native PDF parsing, rendering, editing, annotations, and serialization | Apache-2.0 / BSD-3-Clause | [pdfium.googlesource.com](https://pdfium.googlesource.com/pdfium/) · Prebuilt binaries via [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) |
 | **Tesseract OCR 5.5 & Leptonica** (`tesseract55.dll`, `leptonica-1.87.0.dll`, `tessdata_fast`) | Bundled offline Vietnamese & English OCR text recognition | Apache-2.0 / BSD-2-Clause | [github.com/tesseract-ocr/tesseract](https://github.com/tesseract-ocr/tesseract) · [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast) |
 | **`av1oxide`** | Pure-Rust AVIF / AV1 image decoder (`#avif`, grid, alpha, 8/10/12-bit, zero NASM) | BSD-2-Clause | [github.com/hakantr/av1oxide](https://github.com/hakantr/av1oxide) |
+| **`mozjpeg-rs`** | SIMD-accelerated Baseline + Trellis JPEG encoding for target-size compression | BSD-3-Clause | [github.com/imazen/mozjpeg-rs](https://github.com/imazen/mozjpeg-rs) |
+| **`fax`** | Pure-Rust CCITT Group 4 1-bit bi-level scan compression | MIT | [github.com/pdf-rs/fax](https://github.com/pdf-rs/fax) |
+| **`zopfli`** | High-density Deflate compression for non-image PDF streams | Apache-2.0 | [github.com/zopfli-rs/zopfli](https://github.com/zopfli-rs/zopfli) |
+| **`rayon` / `flate2` / `sha2`** | Parallel target-size search, Deflate decoding/encoding, and SHA-256 XObject deduplication | MIT / Apache-2.0 | [rayon-rs/rayon](https://github.com/rayon-rs/rayon) · [rust-lang/flate2-rs](https://github.com/rust-lang/flate2-rs) · [RustCrypto/hashes](https://github.com/RustCrypto/hashes) |
 | **Tauri v2** (`tauri`, `@tauri-apps/api`, `tauri-plugin-dialog`) | Lightweight native desktop shell, WebView2 integration, binary IPC, and NSIS bundling | MIT / Apache-2.0 | [tauri.app](https://tauri.app) |
 | **`lopdf`** | Pure-Rust PDF object-tree structural compression, metadata, AES-128 encryption, and PKCS#7 signature container assembly | MIT | [github.com/J-F-Liu/lopdf](https://github.com/J-F-Liu/lopdf) |
 | **Microsoft `windows-rs`** (`windows`, `windows-core`, `windows-implement`) | Win32 GDI/Winspool printing, DWM titlebar theming, WinRT `Windows.Media.Ocr` & WIC, and Windows Explorer COM Shell Extensions | MIT / Apache-2.0 | [github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
@@ -19,6 +23,12 @@ RustPDF incorporates or dynamically links against the following open-source soft
 | **React** (`react`, `react-dom`) | Declarative desktop UI component layer | MIT | [react.dev](https://react.dev) |
 | **Vite** (`vite`, `@vitejs/plugin-react`) | Frontend build toolchain and dev server | MIT | [vite.dev](https://vite.dev) |
 | **TypeScript** (`typescript`) | Static type system for the frontend UI and IPC bindings | Apache-2.0 | [typescriptlang.org](https://www.typescriptlang.org) |
+| **CodeMirror 6** (`codemirror`, `@codemirror/*`) | Native Markdown source editor with syntax highlighting and synchronized scroll | MIT | [codemirror.net](https://codemirror.net) |
+| **`markdown-it`** | CommonMark / GFM Markdown parser for Reader & Split preview | MIT | [github.com/markdown-it/markdown-it](https://github.com/markdown-it/markdown-it) |
+| **DOMPurify** (`dompurify`) | XSS sanitization of rendered Markdown HTML | MPL-2.0 / Apache-2.0 | [github.com/cure53/DOMPurify](https://github.com/cure53/DOMPurify) |
+| **KaTeX** (`katex`) | Fast LaTeX math typesetting in Markdown preview & PDF export | MIT | [katex.org](https://katex.org) |
+| **Mermaid** (`mermaid`) | Flowcharts, sequence, state, class, and ER diagrams in Markdown | MIT | [mermaid.js.org](https://mermaid.js.org) |
+| **`highlight.js`** (`highlight.js`) | Code block syntax highlighting across languages in Markdown | BSD-3-Clause | [highlightjs.org](https://highlightjs.org) |
 | **Lucide Icons** (`lucide-react`) | Crisp vector icon set for the ribbon, backstage, and inspectors | ISC | [lucide.dev](https://lucide.dev) |
 
 Additional Rust ecosystem crates (`serde`, `serde_json`, `thiserror`, `uuid`, `rand`) are dual-licensed under **MIT / Apache-2.0**.

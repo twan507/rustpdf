@@ -3299,12 +3299,31 @@ export const App: React.FC = () => {
       {!isFullscreen && activeTab && activeTab.signatures.length > 0 && !activeTab.sigBannerDismissed && (() => {
         const sigs = activeTab.signatures;
         const anyInvalid = sigs.some((s) => !s.byte_range_valid || !s.crypto_valid);
-        const anyUntrusted = !anyInvalid && sigs.some((s) => s.trust_status !== "trusted");
-        const anyPartial = !anyInvalid && sigs.some((s) => s.covers_whole_document === false);
-        const allTrusted = !anyInvalid && !anyUntrusted && !anyPartial;
-        const bannerKind = anyInvalid ? "invalid" : allTrusted ? "trusted" : "untrusted";
+        const anyContentModified =
+          !anyInvalid &&
+          sigs.some(
+            (s) =>
+              s.subsequent_changes === "content_modified" ||
+              s.status_detail === "valid_content_modified"
+          );
+        const anyUntrusted =
+          !anyInvalid && !anyContentModified && sigs.some((s) => s.trust_status !== "trusted");
+        const anyPartial =
+          !anyInvalid &&
+          !anyContentModified &&
+          sigs.some(
+            (s) =>
+              s.covers_whole_document === false &&
+              s.subsequent_changes !== "subsequent_signatures" &&
+              s.status_detail !== "valid_subsequent_signatures"
+          );
+        const allTrusted = !anyInvalid && !anyContentModified && !anyUntrusted && !anyPartial;
+        const bannerKind =
+          anyInvalid || anyContentModified ? "invalid" : allTrusted ? "trusted" : "untrusted";
         const bannerText = anyInvalid
           ? t.sigBannerInvalid
+          : anyContentModified
+          ? t.sigBannerContentModified
           : allTrusted
           ? t.sigBannerValidTrusted
           : anyUntrusted && anyPartial

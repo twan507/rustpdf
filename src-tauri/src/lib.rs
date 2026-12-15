@@ -8,6 +8,7 @@ use commands::AppState;
 use markdown::MarkdownManager;
 use pdf_core::DocumentManager;
 use single_instance::{ForwardState, SingleInstanceOutcome};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
 use window_ipc::WindowIpcState;
@@ -77,6 +78,7 @@ pub fn run() {
         forward_state,
         window_ipc,
         detached_manifest: Mutex::new(cli.detach_manifest),
+        compress_cancel: Arc::new(AtomicBool::new(false)),
         _instance_guard: instance_guard,
     };
 
@@ -228,7 +230,10 @@ pub fn run() {
             commands::update_page_annotation,
             commands::delete_page_annotation,
             commands::flatten_page_annotations,
+            commands::audit_pdf_space,
             commands::compress_pdf,
+            commands::compress_pdf_advanced,
+            commands::cancel_compress_pdf,
             commands::list_signing_certs,
             commands::sign_pdf,
             commands::verify_pdf_signatures,
