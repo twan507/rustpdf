@@ -3251,7 +3251,7 @@ export const App: React.FC = () => {
                 }}
               >
                 {tb.kind === "markdown" ? (
-                  <img src="/md-icon.png" alt="MD" className="doc-kind-icon" />
+                  <span className="doc-kind-badge md">MD</span>
                 ) : (
                   <span className="doc-kind-badge pdf">PDF</span>
                 )}
@@ -3893,7 +3893,7 @@ export const App: React.FC = () => {
                           style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
                         >
                           {isMd ? (
-                            <img src="/md-icon.png" alt="MD" className="doc-kind-icon" />
+                            <span className="doc-kind-badge md">MD</span>
                           ) : (
                             <span className="doc-kind-badge pdf">PDF</span>
                           )}

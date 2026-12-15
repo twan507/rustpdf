@@ -536,6 +536,7 @@ html[data-theme="dark"] .hljs-quote {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  min-width: 26px;
   font-size: 9px;
   font-weight: 800;
   letter-spacing: 0.03em;

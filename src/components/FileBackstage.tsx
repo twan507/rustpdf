@@ -427,7 +427,7 @@ export const FileBackstage: React.FC<FileBackstageProps> = ({
                             style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
                           >
                             {isMd ? (
-                              <img src="/md-icon.png" alt="MD" className="doc-kind-icon" />
+                              <span className="doc-kind-badge md">MD</span>
                             ) : (
                               <span className="doc-kind-badge pdf">PDF</span>
                             )}
