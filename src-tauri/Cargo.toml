@@ -9,7 +9,7 @@ repository = "https://github.com/twan507/rustpdf"
 
 [lib]
 name = "rustpdf_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

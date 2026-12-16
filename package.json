@@ -12,7 +12,8 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "test:e2e": "node scripts/e2e-full.mjs"
+    "test:e2e": "node scripts/e2e-full.mjs",
+    "sweep:target": "node scripts/target-sweep.cjs"
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.2",
