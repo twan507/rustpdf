@@ -6,6 +6,7 @@ import {
   ArrowUpRight,
   BadgeCheck,
   BookOpen,
+  Circle,
   Compass,
   Crop,
   Eraser,
@@ -16,6 +17,7 @@ import {
   FolderOpen,
   GalleryVertical,
   Grid2x2,
+  Grid3x3,
   Hand,
   Hash,
   Highlighter,
@@ -23,9 +25,10 @@ import {
   Layers,
   LayoutGrid,
   Lock,
+  Magnet,
   Maximize2,
+  Minus,
   MousePointer2,
-  MousePointerClick,
   MoveHorizontal,
   PenTool,
   Pilcrow,
@@ -89,12 +92,21 @@ interface RibbonProps {
   onAutoRotate: () => void;
   onInsertImage: () => void;
   onInsertRect: () => void;
+  onInsertShape?: (kind: "rect" | "round_rect" | "ellipse" | "line" | "arrow") => void;
   onDeleteSelectedObj: () => void;
   onReorderObjZ: (toFront: boolean) => void;
   hasSelectedObj: boolean;
   onOpenModal: (m: ModalKind) => void;
   reflowView?: boolean;
   onToggleReflowView?: () => void;
+  showRulers?: boolean;
+  onToggleRulers?: () => void;
+  showGrid?: boolean;
+  onToggleGrid?: () => void;
+  snapToGrid?: boolean;
+  onToggleSnapGrid?: () => void;
+  guideCount?: number;
+  onClearPageGuides?: () => void;
   collapsed?: boolean;
 }
 
@@ -301,6 +313,28 @@ export const Ribbon: React.FC<RibbonProps> = React.memo((p) => {
                 <ScanText size={17} />
                 <span>{t.ocrBtn}</span>
               </button>
+              <button
+                type="button"
+                data-tool="toggle-rulers"
+                className={`tool-btn ${p.showRulers ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={p.onToggleRulers}
+                title={t.rulersTip}
+              >
+                <Ruler size={17} />
+                <span>{t.rulersBtn}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="toggle-grid"
+                className={`tool-btn ${p.showGrid ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={p.onToggleGrid}
+                title={t.gridTip}
+              >
+                <Grid3x3 size={17} />
+                <span>{t.gridBtn}</span>
+              </button>
             </div>
 
             <div className="ribbon-group">
@@ -380,16 +414,6 @@ export const Ribbon: React.FC<RibbonProps> = React.memo((p) => {
             <div className="ribbon-group">
               <button
                 type="button"
-                data-tool="edit-all"
-                className={`tool-btn ${p.mode === "edit_all" ? "active" : ""}`}
-                disabled={!hasDoc}
-                onClick={() => toggleMode("edit_all")}
-              >
-                <MousePointerClick size={17} />
-                <span>{t.modeEditAll}</span>
-              </button>
-              <button
-                type="button"
                 data-tool="edit-object"
                 className={`tool-btn ${p.mode === "edit_object" ? "active" : ""}`}
                 disabled={!hasDoc}
@@ -461,6 +485,46 @@ export const Ribbon: React.FC<RibbonProps> = React.memo((p) => {
                 <Square size={17} />
                 <span>{t.insertRect}</span>
               </button>
+              <button
+                type="button"
+                data-tool="insert-round-rect"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onInsertShape?.("round_rect")}
+              >
+                <Square size={16} strokeWidth={1.7} />
+                <span>{t.insertRoundRect}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="insert-ellipse"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onInsertShape?.("ellipse")}
+              >
+                <Circle size={17} />
+                <span>{t.insertEllipse}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="insert-line"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onInsertShape?.("line")}
+              >
+                <Minus size={17} />
+                <span>{t.insertLine}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="insert-arrow"
+                className="tool-btn"
+                disabled={!hasDoc}
+                onClick={() => p.onInsertShape?.("arrow")}
+              >
+                <ArrowUpRight size={17} />
+                <span>{t.insertArrow}</span>
+              </button>
             </div>
 
             <div className="ribbon-group">
@@ -494,6 +558,54 @@ export const Ribbon: React.FC<RibbonProps> = React.memo((p) => {
                 <Trash2 size={17} />
                 <span>{t.deleteObj}</span>
               </button>
+            </div>
+
+            <div className="ribbon-group">
+              <button
+                type="button"
+                data-tool="edit-toggle-rulers"
+                className={`tool-btn ${p.showRulers ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={p.onToggleRulers}
+                title={t.rulersTip}
+              >
+                <Ruler size={17} />
+                <span>{t.rulersBtn}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="edit-toggle-grid"
+                className={`tool-btn ${p.showGrid ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={p.onToggleGrid}
+                title={t.gridTip}
+              >
+                <Grid3x3 size={17} />
+                <span>{t.gridBtn}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="edit-toggle-snap-grid"
+                className={`tool-btn ${p.snapToGrid ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={p.onToggleSnapGrid}
+                title={t.snapGridTip}
+              >
+                <Magnet size={17} />
+                <span>{t.snapGridBtn}</span>
+              </button>
+              {(p.guideCount ?? 0) > 0 && (
+                <button
+                  type="button"
+                  data-tool="clear-guides"
+                  className="tool-btn"
+                  disabled={!hasDoc}
+                  onClick={p.onClearPageGuides}
+                >
+                  <Eraser size={17} />
+                  <span>{t.clearGuidesBtn}</span>
+                </button>
+              )}
             </div>
           </>
         )}

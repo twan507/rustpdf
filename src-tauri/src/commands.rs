@@ -1,11 +1,11 @@
 use pdf_core::types::{
     AnnotationInfo, BookmarkNode, CompressPdfReq, CompressPreset, CompressResult,
-    CreateAnnotationReq, DefaultPdfAppStatus, DocInfo, FitMode, FontFamilyInfo, MergeInput,
-    NormRect, OcrLangInfo, OcrPagesReq, OcrPagesResult, OrganizeStep, PageNumberConfig,
-    PageObjectInfo, PageTextMap, ParagraphInfo, PdfMetadataInfo, PdfMetadataUpdate,
-    PdfSignatureStatus, PdfSpaceAudit, PrintConfig, PrinterInfo, ReplaceParagraphReq, SearchMatch,
-    ShapeTextSpec, ShellPreviewStatus, SignPdfReq, SigningCertInfo, SmartSearchResponse,
-    WatermarkConfig,
+    CreateAnnotationReq, DefaultPdfAppStatus, DocInfo, FitMode, FontFamilyInfo, InsertShapeReq,
+    MergeInput, NormRect, ObjectStyleExtReq, OcrLangInfo, OcrPagesReq, OcrPagesResult,
+    OrganizeStep, PageNumberConfig, PageObjectInfo, PageTextMap, ParagraphInfo, PdfMetadataInfo,
+    PdfMetadataUpdate, PdfSignatureStatus, PdfSpaceAudit, PrintConfig, PrinterInfo,
+    ReplaceParagraphReq, SearchMatch, ShapeTextSpec, ShellPreviewStatus, SignPdfReq,
+    SigningCertInfo, SmartSearchResponse, WatermarkConfig,
 };
 use crate::markdown::{MarkdownManager, MdDiskChangeInfo, MdDocInfo};
 use crate::md_export::{self, MdPdfExportConfig};
@@ -527,6 +527,22 @@ pub async fn render_page(
     Ok(Response::new(bytes))
 }
 
+#[tauri::command]
+pub async fn render_page_masked(
+    state: State<'_, AppState>,
+    doc_id: String,
+    page_index: usize,
+    scale: f32,
+    hidden_obj_indices: Vec<usize>,
+) -> Result<Response, String> {
+    let bytes = run_blocking(&state, move |mgr| {
+        mgr.render_page_masked_bmp(&doc_id, page_index, scale, &hidden_obj_indices)
+            .map_err(err_str)
+    })
+    .await?;
+    Ok(Response::new(bytes))
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn render_page_tile(
@@ -743,6 +759,39 @@ pub async fn transform_object(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn transform_objects_batch(
+    state: State<'_, AppState>,
+    doc_id: String,
+    page_index: usize,
+    obj_indices: Vec<usize>,
+    dx_norm: f32,
+    dy_norm: f32,
+    scale_x: f32,
+    scale_y: f32,
+    rotate_deg: f32,
+    flip_h: bool,
+    flip_v: bool,
+) -> Result<DocInfo, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.transform_objects_batch(
+            &doc_id,
+            page_index,
+            &obj_indices,
+            dx_norm,
+            dy_norm,
+            scale_x,
+            scale_y,
+            rotate_deg,
+            flip_h,
+            flip_v,
+        )
+        .map_err(err_str)
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn set_object_style(
     state: State<'_, AppState>,
@@ -763,6 +812,20 @@ pub async fn set_object_style(
             stroke_width,
         )
         .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_object_style_ext(
+    state: State<'_, AppState>,
+    doc_id: String,
+    page_index: usize,
+    req: ObjectStyleExtReq,
+) -> Result<DocInfo, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.set_object_style_ext(&doc_id, page_index, &req)
+            .map_err(err_str)
     })
     .await
 }
@@ -797,6 +860,20 @@ pub async fn delete_object(
 }
 
 #[tauri::command]
+pub async fn delete_objects_batch(
+    state: State<'_, AppState>,
+    doc_id: String,
+    page_index: usize,
+    obj_indices: Vec<usize>,
+) -> Result<DocInfo, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.delete_objects_batch(&doc_id, page_index, &obj_indices)
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn reorder_object_z(
     state: State<'_, AppState>,
     doc_id: String,
@@ -812,6 +889,66 @@ pub async fn reorder_object_z(
 }
 
 #[tauri::command]
+pub async fn reorder_object_z_step(
+    state: State<'_, AppState>,
+    doc_id: String,
+    page_index: usize,
+    obj_index: usize,
+    mode: String,
+) -> Result<DocInfo, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.reorder_object_z_step(&doc_id, page_index, obj_index, &mode)
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn align_objects(
+    state: State<'_, AppState>,
+    doc_id: String,
+    page_index: usize,
+    obj_indices: Vec<usize>,
+    op: String,
+) -> Result<DocInfo, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.align_objects(&doc_id, page_index, &obj_indices, &op)
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn duplicate_objects(
+    state: State<'_, AppState>,
+    doc_id: String,
+    page_index: usize,
+    obj_indices: Vec<usize>,
+    offset_norm_x: f32,
+    offset_norm_y: f32,
+) -> Result<(DocInfo, Vec<usize>), String> {
+    run_blocking(&state, move |mgr| {
+        mgr.duplicate_objects(&doc_id, page_index, &obj_indices, offset_norm_x, offset_norm_y)
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn ungroup_form_object(
+    state: State<'_, AppState>,
+    doc_id: String,
+    page_index: usize,
+    form_obj_index: usize,
+) -> Result<DocInfo, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.ungroup_form_object(&doc_id, page_index, form_obj_index)
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn insert_image_object(
     state: State<'_, AppState>,
     doc_id: String,
@@ -821,6 +958,21 @@ pub async fn insert_image_object(
 ) -> Result<DocInfo, String> {
     run_blocking(&state, move |mgr| {
         mgr.insert_image_object(&doc_id, page_index, &img_path, norm_rect)
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn replace_image_object(
+    state: State<'_, AppState>,
+    doc_id: String,
+    page_index: usize,
+    obj_index: usize,
+    img_path: String,
+) -> Result<DocInfo, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.replace_image_object(&doc_id, page_index, obj_index, &img_path)
             .map_err(err_str)
     })
     .await
@@ -846,6 +998,20 @@ pub async fn insert_rect_object(
             stroke_width,
         )
         .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn insert_shape_object(
+    state: State<'_, AppState>,
+    doc_id: String,
+    page_index: usize,
+    req: InsertShapeReq,
+) -> Result<DocInfo, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.insert_shape_object(&doc_id, page_index, &req)
+            .map_err(err_str)
     })
     .await
 }
@@ -1567,6 +1733,20 @@ pub async fn replace_paragraph_text(
 ) -> Result<DocInfo, String> {
     run_blocking(&state, move |mgr| {
         mgr.replace_paragraph_text(&doc_id, &req).map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn split_paragraph_text(
+    state: State<'_, AppState>,
+    doc_id: String,
+    first_req: ReplaceParagraphReq,
+    second_req: Option<ReplaceParagraphReq>,
+) -> Result<DocInfo, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.split_paragraph_text(&doc_id, &first_req, second_req.as_ref())
+            .map_err(err_str)
     })
     .await
 }

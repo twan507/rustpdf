@@ -52,7 +52,7 @@ pnpm tauri dev
 ```
 
 ### One-Command Production Release Build
-Compiles the Windows Explorer Shell Extension COM DLL (`rustpdf_shell_preview.dll`), fetches PDFium + Tesseract OCR if missing, bundles the frontend, compiles the Rust backend in release mode, and generates the standalone NSIS installer (`target/release/bundle/nsis/RustPDF_0.3.0_x64-setup.exe`):
+Compiles the Windows Explorer Shell Extension COM DLL (`rustpdf_shell_preview.dll`), fetches PDFium + Tesseract OCR if missing, bundles the frontend, compiles the Rust backend in release mode, and generates the standalone NSIS installer (`target/release/bundle/nsis/RustPDF_0.2.2_x64-setup.exe`):
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1
 ```
@@ -69,18 +69,18 @@ pnpm exec tsc --noEmit
 pnpm run build
 ```
 
-### 2. Rust Workspace Unit & Integration Tests (57 Tests)
-Covers all 3 crates (`pdf-core`: 47 tests, `rustpdf_lib`: 9 tests, `rustpdf-shell-preview`: 1 COM `IThumbnailProvider` HBITMAP test):
+### 2. Rust Workspace Unit & Integration Tests (65 Tests)
+Covers all 3 crates (`pdf-core`: 55 tests, `rustpdf_lib`: 9 tests, `rustpdf-shell-preview`: 1 COM `IThumbnailProvider` HBITMAP test):
 ```powershell
 cargo test --workspace -- --nocapture
 ```
 
-### 3. End-to-End UI & Feature Verification (28 Suites)
+### 3. End-to-End UI & Feature Verification (30 Suites)
 Runs the headless Microsoft Edge CDP E2E test harness against the live Vite bundle and mock IPC contract:
 ```powershell
 pnpm run test:e2e
 ```
-Expected result: **28/28 suites passed** with **0 uncaught JS exceptions**.
+Expected result: **30/30 suites passed** with **0 uncaught JS exceptions**.
 
 ### Disk Space & Build Cache Hygiene
 To prevent `target/` from accumulating tens of gigabytes of obsolete Cargo build variants, run `pnpm run sweep:target` (or `node scripts/target-sweep.cjs --dry-run` to preview). On Windows, measure directory sizes with PowerShell (`Get-ChildItem ... | Measure-Object Length -Sum`) rather than Git Bash `du` so NTFS access times remain accurate. See **[`AGENTS.md`](AGENTS.md)** for full build cache and worktree cleanup conventions.

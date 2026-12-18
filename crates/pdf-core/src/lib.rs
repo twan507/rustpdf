@@ -31,11 +31,11 @@ use std::sync::{Arc, Mutex};
 use types::{
     AnnotationInfo, BookmarkNode, CompressMode, CompressPdfReq, CompressPreset, CompressProgress,
     CompressResult, CreateAnnotationReq, DocInfo, DocSearchResult, FitMode, FontFamilyInfo,
-    MergeInput, NormRect, OcrLangInfo, OcrPagesReq, OcrPagesResult, OrganizeStep,
-    PageDimensionInfo, PageNumberConfig, PageObjectInfo, PageTextMap, ParagraphInfo, PdfError,
-    PdfMetadataInfo, PdfMetadataUpdate, PdfResult, PdfSignatureStatus, PdfSpaceAudit, PrintConfig,
-    PrinterInfo, ReplaceParagraphReq, SearchMatch, ShapeTextSpec, SignPdfReq, SigningCertInfo,
-    SmartSearchResponse, WatermarkConfig,
+    InsertShapeReq, MergeInput, NormRect, ObjectStyleExtReq, OcrLangInfo, OcrPagesReq,
+    OcrPagesResult, OrganizeStep, PageDimensionInfo, PageNumberConfig, PageObjectInfo,
+    PageTextMap, ParagraphInfo, PdfError, PdfMetadataInfo, PdfMetadataUpdate, PdfResult,
+    PdfSignatureStatus, PdfSpaceAudit, PrintConfig, PrinterInfo, ReplaceParagraphReq, SearchMatch,
+    ShapeTextSpec, SignPdfReq, SigningCertInfo, SmartSearchResponse, WatermarkConfig,
 };
 use uuid::Uuid;
 
@@ -93,6 +93,20 @@ impl ThumbLruCache {
                 self.total_bytes = self.total_bytes.saturating_sub(v.len());
                 false
             } else {
+                true
+            }
+        });
+    }
+
+    fn evict_page(&mut self, doc_id: &str, page_index: usize, old_rev: u64, new_rev: u64) {
+        self.entries.retain_mut(|(k, v)| {
+            if k.doc_id == doc_id && k.page_index == page_index {
+                self.total_bytes = self.total_bytes.saturating_sub(v.len());
+                false
+            } else {
+                if k.doc_id == doc_id && k.revision == old_rev {
+                    k.revision = new_rev;
+                }
                 true
             }
         });
@@ -170,6 +184,30 @@ impl DocumentManager {
             .lock()
             .unwrap()
             .retain(|(id, _, _), _| id != doc_id);
+    }
+
+    fn invalidate_page_caches(
+        &self,
+        doc_id: &str,
+        page_index: usize,
+        old_rev: u64,
+        new_rev: u64,
+    ) {
+        evict_cached_doc(doc_id);
+        self.thumb_cache
+            .lock()
+            .unwrap()
+            .evict_page(doc_id, page_index, old_rev, new_rev);
+        let mut ocr = self.ocr_page_cache.lock().unwrap();
+        let moved: Vec<((String, u64, usize), Vec<ocr::OcrWordBox>)> = ocr
+            .iter()
+            .filter(|((id, rev, pg), _)| id == doc_id && *rev == old_rev && *pg != page_index)
+            .map(|((id, _, pg), v)| ((id.clone(), new_rev, *pg), v.clone()))
+            .collect();
+        ocr.retain(|(id, rev, pg), _| !(id == doc_id && (*pg == page_index || *rev == old_rev)));
+        for (k, v) in moved {
+            ocr.insert(k, v);
+        }
     }
 
     fn compute_pages(bytes: &[u8], password: Option<&str>) -> PdfResult<Vec<PageDimensionInfo>> {
@@ -391,6 +429,55 @@ impl DocumentManager {
         self.get_doc_info(doc_id)
     }
 
+    fn mutate_page_in_place<F>(&self, doc_id: &str, page_index: usize, op: F) -> PdfResult<DocInfo>
+    where
+        F: FnOnce(&pdfium_ffi::PdfiumApi, &OwnedDoc) -> PdfResult<()>,
+    {
+        self.mutate_page_in_place_result(doc_id, page_index, op)
+            .map(|(info, ())| info)
+    }
+
+    fn mutate_page_in_place_result<F, R>(
+        &self,
+        doc_id: &str,
+        page_index: usize,
+        op: F,
+    ) -> PdfResult<(DocInfo, R)>
+    where
+        F: FnOnce(&pdfium_ffi::PdfiumApi, &OwnedDoc) -> PdfResult<R>,
+    {
+        let (bytes, password) = {
+            let guard = self.sessions.lock().unwrap();
+            let s = guard
+                .get(doc_id)
+                .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
+            (s.bytes.clone(), s.password.clone())
+        };
+
+        let (new_bytes, result) = with_pdfium(|api| {
+            let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), password.as_deref())?;
+            let result = op(api, &doc)?;
+            let new_bytes = doc.save_to_bytes()?;
+            Ok((new_bytes, result))
+        })?;
+
+        let (old_rev, new_rev) = {
+            let mut guard = self.sessions.lock().unwrap();
+            let s = guard
+                .get_mut(doc_id)
+                .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
+            let old = std::mem::replace(&mut s.bytes, Arc::new(new_bytes));
+            s.push_undo(old);
+            s.dirty = true;
+            let old_rev = s.revision;
+            s.revision += 1;
+            (old_rev, s.revision)
+        };
+        self.invalidate_page_caches(doc_id, page_index, old_rev, new_rev);
+        let info = self.get_doc_info(doc_id)?;
+        Ok((info, result))
+    }
+
     fn replace_doc_bytes<F>(&self, doc_id: &str, op: F) -> PdfResult<DocInfo>
     where
         F: FnOnce(&pdfium_ffi::PdfiumApi, &OwnedDoc) -> PdfResult<Vec<u8>>,
@@ -493,6 +580,24 @@ impl DocumentManager {
             rev,
             || self.read_snapshot_arc(doc_id),
             |api, doc| render::render_page_bmp(api, doc, page_index, scale, 16384),
+        )
+    }
+
+    pub fn render_page_masked_bmp(
+        &self,
+        doc_id: &str,
+        page_index: usize,
+        scale: f32,
+        hidden_obj_indices: &[usize],
+    ) -> PdfResult<Vec<u8>> {
+        let rev = self.read_revision(doc_id)?;
+        with_cached_doc(
+            doc_id,
+            rev,
+            || self.read_snapshot_arc(doc_id),
+            |api, doc| {
+                render::render_page_masked_bmp(api, doc, page_index, scale, 16384, hidden_obj_indices)
+            },
         )
     }
 
@@ -854,9 +959,40 @@ impl DocumentManager {
         scale_y: f32,
         rotate_deg: f32,
     ) -> PdfResult<DocInfo> {
-        self.mutate_in_place(doc_id, |api, doc| {
+        self.mutate_page_in_place(doc_id, page_index, |api, doc| {
             objects::transform_object(
                 api, doc, page_index, obj_index, dx_norm, dy_norm, scale_x, scale_y, rotate_deg,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn transform_objects_batch(
+        &self,
+        doc_id: &str,
+        page_index: usize,
+        obj_indices: &[usize],
+        dx_norm: f32,
+        dy_norm: f32,
+        scale_x: f32,
+        scale_y: f32,
+        rotate_deg: f32,
+        flip_h: bool,
+        flip_v: bool,
+    ) -> PdfResult<DocInfo> {
+        self.mutate_page_in_place(doc_id, page_index, |api, doc| {
+            objects::transform_objects_batch(
+                api,
+                doc,
+                page_index,
+                obj_indices,
+                dx_norm,
+                dy_norm,
+                scale_x,
+                scale_y,
+                rotate_deg,
+                flip_h,
+                flip_v,
             )
         })
     }
@@ -870,10 +1006,21 @@ impl DocumentManager {
         stroke_rgba: Option<[u8; 4]>,
         stroke_width: Option<f32>,
     ) -> PdfResult<DocInfo> {
-        self.mutate_in_place(doc_id, |api, doc| {
+        self.mutate_page_in_place(doc_id, page_index, |api, doc| {
             objects::set_object_style(
                 api, doc, page_index, obj_index, fill_rgba, stroke_rgba, stroke_width,
             )
+        })
+    }
+
+    pub fn set_object_style_ext(
+        &self,
+        doc_id: &str,
+        page_index: usize,
+        req: &ObjectStyleExtReq,
+    ) -> PdfResult<DocInfo> {
+        self.mutate_page_in_place(doc_id, page_index, |api, doc| {
+            objects::set_object_style_ext(api, doc, page_index, req)
         })
     }
 
@@ -884,14 +1031,25 @@ impl DocumentManager {
         obj_index: usize,
         spec: ShapeTextSpec,
     ) -> PdfResult<DocInfo> {
-        self.mutate_in_place(doc_id, |api, doc| {
+        self.mutate_page_in_place(doc_id, page_index, |api, doc| {
             objects::set_shape_text(api, doc, page_index, obj_index, spec)
         })
     }
 
     pub fn delete_object(&self, doc_id: &str, page_index: usize, obj_index: usize) -> PdfResult<DocInfo> {
-        self.mutate_in_place(doc_id, |api, doc| {
+        self.mutate_page_in_place(doc_id, page_index, |api, doc| {
             objects::delete_object(api, doc, page_index, obj_index)
+        })
+    }
+
+    pub fn delete_objects_batch(
+        &self,
+        doc_id: &str,
+        page_index: usize,
+        obj_indices: &[usize],
+    ) -> PdfResult<DocInfo> {
+        self.mutate_page_in_place(doc_id, page_index, |api, doc| {
+            objects::delete_objects_batch(api, doc, page_index, obj_indices)
         })
     }
 
@@ -902,8 +1060,89 @@ impl DocumentManager {
         obj_index: usize,
         to_front: bool,
     ) -> PdfResult<DocInfo> {
-        self.mutate_in_place(doc_id, |api, doc| {
-            objects::reorder_object_z(api, doc, page_index, obj_index, to_front)
+        self.reorder_object_z_step(
+            doc_id,
+            page_index,
+            obj_index,
+            if to_front { "front" } else { "back" },
+        )
+    }
+
+    pub fn reorder_object_z_step(
+        &self,
+        doc_id: &str,
+        page_index: usize,
+        obj_index: usize,
+        mode: &str,
+    ) -> PdfResult<DocInfo> {
+        let (bytes, password) = {
+            let guard = self.sessions.lock().unwrap();
+            let s = guard
+                .get(doc_id)
+                .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
+            (s.bytes.clone(), s.password.clone())
+        };
+
+        let prep_bytes = objects::coalesce_page_contents_for_zorder(&bytes, page_index)
+            .map(Arc::new)
+            .unwrap_or(bytes);
+
+        let new_bytes = with_pdfium(|api| {
+            let doc =
+                OwnedDoc::from_arc_bytes(api, Arc::clone(&prep_bytes), password.as_deref())?;
+            objects::reorder_object_z_step(api, &doc, page_index, obj_index, mode)?;
+            doc.save_to_bytes()
+        })?;
+
+        let (old_rev, new_rev) = {
+            let mut guard = self.sessions.lock().unwrap();
+            let s = guard
+                .get_mut(doc_id)
+                .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
+            let old = std::mem::replace(&mut s.bytes, Arc::new(new_bytes));
+            s.push_undo(old);
+            s.dirty = true;
+            let old_rev = s.revision;
+            s.revision += 1;
+            (old_rev, s.revision)
+        };
+        self.invalidate_page_caches(doc_id, page_index, old_rev, new_rev);
+        self.get_doc_info(doc_id)
+    }
+
+    pub fn align_objects(
+        &self,
+        doc_id: &str,
+        page_index: usize,
+        obj_indices: &[usize],
+        op: &str,
+    ) -> PdfResult<DocInfo> {
+        self.mutate_page_in_place(doc_id, page_index, |api, doc| {
+            objects::align_objects(api, doc, page_index, obj_indices, op)
+        })
+    }
+
+    pub fn duplicate_objects(
+        &self,
+        doc_id: &str,
+        page_index: usize,
+        obj_indices: &[usize],
+        offset_norm_x: f32,
+        offset_norm_y: f32,
+    ) -> PdfResult<(DocInfo, Vec<usize>)> {
+        self.mutate_page_in_place_result(doc_id, page_index, |api, doc| {
+            objects::duplicate_objects(api, doc, page_index, obj_indices, offset_norm_x, offset_norm_y)
+        })
+    }
+
+    pub fn ungroup_form_object(
+        &self,
+        doc_id: &str,
+        page_index: usize,
+        form_obj_index: usize,
+    ) -> PdfResult<DocInfo> {
+        self.mutate_page_in_place(doc_id, page_index, |api, doc| {
+            objects::ungroup_form_object(api, doc, page_index, form_obj_index).map(|_| ())
         })
     }
 
@@ -915,8 +1154,21 @@ impl DocumentManager {
         norm_rect: NormRect,
     ) -> PdfResult<DocInfo> {
         let img_bytes = std::fs::read(img_path)?;
-        self.mutate_in_place(doc_id, |api, doc| {
+        self.mutate_page_in_place(doc_id, page_index, |api, doc| {
             objects::insert_image_object(api, doc, page_index, &img_bytes, norm_rect)
+        })
+    }
+
+    pub fn replace_image_object(
+        &self,
+        doc_id: &str,
+        page_index: usize,
+        obj_index: usize,
+        img_path: &str,
+    ) -> PdfResult<DocInfo> {
+        let img_bytes = std::fs::read(img_path)?;
+        self.mutate_page_in_place(doc_id, page_index, |api, doc| {
+            objects::replace_image_object(api, doc, page_index, obj_index, &img_bytes)
         })
     }
 
@@ -929,8 +1181,19 @@ impl DocumentManager {
         stroke_rgba: [u8; 4],
         stroke_width: f32,
     ) -> PdfResult<DocInfo> {
-        self.mutate_in_place(doc_id, |api, doc| {
+        self.mutate_page_in_place(doc_id, page_index, |api, doc| {
             objects::insert_rect_object(api, doc, page_index, norm_rect, fill_rgba, stroke_rgba, stroke_width)
+        })
+    }
+
+    pub fn insert_shape_object(
+        &self,
+        doc_id: &str,
+        page_index: usize,
+        req: &InsertShapeReq,
+    ) -> PdfResult<DocInfo> {
+        self.mutate_page_in_place(doc_id, page_index, |api, doc| {
+            objects::insert_shape_object(api, doc, page_index, req)
         })
     }
 
@@ -947,7 +1210,7 @@ impl DocumentManager {
         font_size: f32,
         fill_rgba: [u8; 4],
     ) -> PdfResult<DocInfo> {
-        self.mutate_in_place(doc_id, |api, doc| {
+        self.mutate_page_in_place(doc_id, page_index, |api, doc| {
             text_edit::replace_text_object(
                 api, doc, page_index, obj_index, new_text, font_family, bold, italic, font_size,
                 fill_rgba,
@@ -969,7 +1232,7 @@ impl DocumentManager {
         font_size: f32,
         fill_rgba: [u8; 4],
     ) -> PdfResult<DocInfo> {
-        self.mutate_in_place(doc_id, |api, doc| {
+        self.mutate_page_in_place(doc_id, page_index, |api, doc| {
             text_edit::add_text_object(
                 api, doc, page_index, text, norm_x, norm_y, font_family, bold, italic, font_size,
                 fill_rgba,
@@ -1820,6 +2083,23 @@ impl DocumentManager {
         doc_id: &str,
         req: &ReplaceParagraphReq,
     ) -> PdfResult<DocInfo> {
-        self.mutate_in_place(doc_id, |api, doc| reflow::replace_paragraph_text(api, doc, req))
+        self.mutate_page_in_place(doc_id, req.page_index, |api, doc| {
+            reflow::replace_paragraph_text(api, doc, req)
+        })
+    }
+
+    pub fn split_paragraph_text(
+        &self,
+        doc_id: &str,
+        first_req: &ReplaceParagraphReq,
+        second_req: Option<&ReplaceParagraphReq>,
+    ) -> PdfResult<DocInfo> {
+        self.mutate_page_in_place(doc_id, first_req.page_index, |api, doc| {
+            reflow::replace_paragraph_text(api, doc, first_req)?;
+            if let Some(sec) = second_req {
+                reflow::replace_paragraph_text(api, doc, sec)?;
+            }
+            Ok(())
+        })
     }
 }

@@ -12,8 +12,10 @@ import type {
   FitMode,
   FontFamilyInfo,
   ImportedTabPayload,
+  InsertShapeReq,
   MergeInput,
   NormRect,
+  ObjectStyleExtReq,
   OcrLangInfo,
   OcrPagesReq,
   OcrPagesResult,
@@ -87,6 +89,21 @@ export const pdfApi = {
 
   renderPageUrl: async (docId: string, pageIndex: number, scale: number): Promise<string> => {
     const buf = await invoke<ArrayBuffer>("render_page", { docId, pageIndex, scale });
+    return bytesToImageUrl(buf);
+  },
+
+  renderPageMaskedUrl: async (
+    docId: string,
+    pageIndex: number,
+    scale: number,
+    hiddenObjIndices: number[]
+  ): Promise<string> => {
+    const buf = await invoke<ArrayBuffer>("render_page_masked", {
+      docId,
+      pageIndex,
+      scale,
+      hiddenObjIndices,
+    });
     return bytesToImageUrl(buf);
   },
 
@@ -171,6 +188,34 @@ export const pdfApi = {
       strokeWidth,
     }),
 
+  transformObjectsBatch: (
+    docId: string,
+    pageIndex: number,
+    objIndices: number[],
+    dxNorm: number,
+    dyNorm: number,
+    scaleX = 1,
+    scaleY = 1,
+    rotateDeg = 0,
+    flipH = false,
+    flipV = false
+  ) =>
+    invoke<DocInfo>("transform_objects_batch", {
+      docId,
+      pageIndex,
+      objIndices,
+      dxNorm,
+      dyNorm,
+      scaleX,
+      scaleY,
+      rotateDeg,
+      flipH,
+      flipV,
+    }),
+
+  setObjectStyleExt: (docId: string, pageIndex: number, req: ObjectStyleExtReq) =>
+    invoke<DocInfo>("set_object_style_ext", { docId, pageIndex, req }),
+
   setShapeText: (
     docId: string,
     pageIndex: number,
@@ -187,11 +232,45 @@ export const pdfApi = {
   deleteObject: (docId: string, pageIndex: number, objIndex: number) =>
     invoke<DocInfo>("delete_object", { docId, pageIndex, objIndex }),
 
+  deleteObjectsBatch: (docId: string, pageIndex: number, objIndices: number[]) =>
+    invoke<DocInfo>("delete_objects_batch", { docId, pageIndex, objIndices }),
+
   reorderObjectZ: (docId: string, pageIndex: number, objIndex: number, toFront: boolean) =>
     invoke<DocInfo>("reorder_object_z", { docId, pageIndex, objIndex, toFront }),
 
+  reorderObjectZStep: (
+    docId: string,
+    pageIndex: number,
+    objIndex: number,
+    mode: "front" | "forward" | "backward" | "back"
+  ) => invoke<DocInfo>("reorder_object_z_step", { docId, pageIndex, objIndex, mode }),
+
+  alignObjects: (docId: string, pageIndex: number, objIndices: number[], op: string) =>
+    invoke<DocInfo>("align_objects", { docId, pageIndex, objIndices, op }),
+
+  duplicateObjects: (
+    docId: string,
+    pageIndex: number,
+    objIndices: number[],
+    offsetNormX = 0.02,
+    offsetNormY = 0.02
+  ) =>
+    invoke<[DocInfo, number[]]>("duplicate_objects", {
+      docId,
+      pageIndex,
+      objIndices,
+      offsetNormX,
+      offsetNormY,
+    }),
+
+  ungroupFormObject: (docId: string, pageIndex: number, formObjIndex: number) =>
+    invoke<DocInfo>("ungroup_form_object", { docId, pageIndex, formObjIndex }),
+
   insertImageObject: (docId: string, pageIndex: number, imgPath: string, normRect: NormRect) =>
     invoke<DocInfo>("insert_image_object", { docId, pageIndex, imgPath, normRect }),
+
+  replaceImageObject: (docId: string, pageIndex: number, objIndex: number, imgPath: string) =>
+    invoke<DocInfo>("replace_image_object", { docId, pageIndex, objIndex, imgPath }),
 
   insertRectObject: (
     docId: string,
@@ -209,6 +288,9 @@ export const pdfApi = {
       strokeRgba,
       strokeWidth,
     }),
+
+  insertShapeObject: (docId: string, pageIndex: number, req: InsertShapeReq) =>
+    invoke<DocInfo>("insert_shape_object", { docId, pageIndex, req }),
 
   replaceTextObject: (
     docId: string,
@@ -459,6 +541,11 @@ export const pdfApi = {
     invoke<ParagraphInfo[]>("list_page_paragraphs", { docId, pageIndex }),
   replaceParagraphText: (docId: string, req: ReplaceParagraphReq) =>
     invoke<DocInfo>("replace_paragraph_text", { docId, req }),
+  splitParagraphText: (
+    docId: string,
+    firstReq: ReplaceParagraphReq,
+    secondReq: ReplaceParagraphReq | null
+  ) => invoke<DocInfo>("split_paragraph_text", { docId, firstReq, secondReq }),
   getShellPreviewStatus: () => invoke<ShellPreviewStatus>("get_shell_preview_status"),
   setShellPreviewRegistered: (enable: boolean) =>
     invoke<ShellPreviewStatus>("set_shell_preview_registered", { enable }),

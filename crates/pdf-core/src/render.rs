@@ -1,6 +1,6 @@
 use crate::pdfium_ffi::{
-    to_utf16_null, FsRectF, OwnedDoc, OwnedPage, PdfiumApi, FPDF_ANNOT, FPDF_BITMAP_BGRA,
-    FPDF_FORCEHALFTONE, FPDF_LCD_TEXT, FpdfBookmark,
+    to_utf16_null, FpdfPageObject, FsRectF, OwnedDoc, OwnedPage, PdfiumApi, FPDF_ANNOT,
+    FPDF_BITMAP_BGRA, FPDF_FORCEHALFTONE, FPDF_LCD_TEXT, FpdfBookmark,
 };
 use crate::types::{BookmarkNode, PageTextMap, PdfError, PdfResult, SearchMatch};
 use image::codecs::jpeg::JpegEncoder;
@@ -148,6 +148,71 @@ pub fn render_page_bmp(
     let mut buf = vec![0u8; BMP_HEADER_LEN + pixel_bytes];
     write_top_down_bgra_bmp_header(&mut buf, target_w, target_h);
     render_loaded_page_bgra_into(api, doc, &page, target_w, target_h, &mut buf[BMP_HEADER_LEN..], true)?;
+    Ok(buf)
+}
+
+struct RestoreActiveGuard<'a> {
+    api: &'a PdfiumApi,
+    objs: Vec<FpdfPageObject>,
+}
+
+impl<'a> Drop for RestoreActiveGuard<'a> {
+    fn drop(&mut self) {
+        if let Some(set_active) = self.api.fpdf_page_obj_set_is_active {
+            for &obj in &self.objs {
+                unsafe {
+                    set_active(obj, 1);
+                }
+            }
+        }
+    }
+}
+
+/// Renders a page with specific object indices temporarily deactivated (without mutating the PDF)
+/// so the WYSIWYG inline text editor sits on a clean background preserving underlying images/gradients.
+pub fn render_page_masked_bmp(
+    api: &PdfiumApi,
+    doc: &OwnedDoc,
+    page_index: usize,
+    scale: f32,
+    max_dim: u32,
+    hidden_obj_indices: &[usize],
+) -> PdfResult<Vec<u8>> {
+    let page = OwnedPage::load_with_form(api, doc, page_index)?;
+    let mut guard = RestoreActiveGuard {
+        api,
+        objs: Vec::new(),
+    };
+    if let Some(set_active) = api.fpdf_page_obj_set_is_active {
+        let count = unsafe { (api.fpdf_page_count_objects)(page.page) }.max(0) as usize;
+        for &idx in hidden_obj_indices {
+            if idx < count {
+                let obj = unsafe { (api.fpdf_page_get_object)(page.page, idx as c_int) };
+                if !obj.is_null() {
+                    unsafe {
+                        if set_active(obj, 0) != 0 {
+                            guard.objs.push(obj);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (disp_w, disp_h) = page.geometry().display_size();
+    let (target_w, target_h) = compute_render_dims(disp_w, disp_h, scale, max_dim);
+    let pixel_bytes = (target_w as usize) * (target_h as usize) * 4;
+    let mut buf = vec![0u8; BMP_HEADER_LEN + pixel_bytes];
+    write_top_down_bgra_bmp_header(&mut buf, target_w, target_h);
+    render_loaded_page_bgra_into(
+        api,
+        doc,
+        &page,
+        target_w,
+        target_h,
+        &mut buf[BMP_HEADER_LEN..],
+        true,
+    )?;
+    drop(guard);
     Ok(buf)
 }
 

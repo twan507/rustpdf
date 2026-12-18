@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Printer } from "lucide-react";
 import { pdfApi } from "../api/pdfApi";
 import { strings, type Lang } from "../i18n/vi";
@@ -84,9 +84,16 @@ export const PrintModal: React.FC<PrintModalProps> = ({
   const [duplex, setDuplex] = useState<"simplex" | "long_edge" | "short_edge">("simplex");
   const [lastDuplexEdge, setLastDuplexEdge] = useState<"long_edge" | "short_edge">("long_edge");
 
+  const modalCardRef = useRef<HTMLDivElement | null>(null);
+  const handleSubmitRef = useRef<() => Promise<void>>(async () => {});
+
   const [previewCursor, setPreviewCursor] = useState(0);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [printing, setPrinting] = useState(false);
+
+  useEffect(() => {
+    modalCardRef.current?.focus();
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -232,10 +239,49 @@ export const PrintModal: React.FC<PrintModalProps> = ({
       setPrinting(false);
     }
   };
+  handleSubmitRef.current = handleSubmit;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        return;
+      }
+      if (
+        e.key !== "Enter" ||
+        e.isComposing ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.altKey ||
+        e.shiftKey
+      ) {
+        return;
+      }
+      const activeEl = document.activeElement as HTMLElement | null;
+      const inModal = !!(activeEl && modalCardRef.current?.contains(activeEl));
+      if (
+        inModal &&
+        activeEl?.tagName === "BUTTON" &&
+        !activeEl.matches('[data-tool="print-submit"]')
+      ) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      void handleSubmitRef.current();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, []);
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card print-modal-card" onClick={(e) => e.stopPropagation()}>
+      <div
+        ref={modalCardRef}
+        tabIndex={-1}
+        className="modal-card print-modal-card"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-head">
           <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
             <Printer size={16} />
@@ -678,6 +724,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
           <button
             type="button"
             className="primary-btn"
+            data-tool="print-submit"
             disabled={printing || !printerName}
             onClick={() => void handleSubmit()}
           >

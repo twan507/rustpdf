@@ -12,10 +12,226 @@
 !define MUI_TEXTCOLOR "1C1917"
 !define MUI_ABORTWARNING
 
+Var RustPdfSidebarBmp
+
+; Resample a DIB with Win32 GDI HALFTONE (+ optional aspect-preserving center crop)
+; Stack in (pushed in reverse): hwnd, bmpPath, coverMode (0|1), deleteOld (0|1)
+; Stack out: hDstBitmap (or 0 on failure)
+!macro RUSTPDF_HALFTONE_BITMAP_BODY
+  System::Store "S"
+  Pop $0
+  Pop $1
+  Pop $2
+  Pop $3
+
+  ${If} $0 == 0
+    Push 0
+    System::Store "L"
+    Return
+  ${EndIf}
+
+  System::Alloc 16
+  Pop $4
+  System::Call 'USER32::GetClientRect(pr0, pr4)'
+  System::Call '*$4(i, i, i.r5, i.r6)'
+  System::Free $4
+  ${If} $5 <= 0
+  ${OrIf} $6 <= 0
+    Push 0
+    System::Store "L"
+    Return
+  ${EndIf}
+  StrCpy $R7 $5
+  StrCpy $R8 $6
+
+  ; IMAGE_BITMAP (0), LR_LOADFROMFILE | LR_CREATEDIBSECTION (0x2010)
+  System::Call 'USER32::LoadImageW(p0, tr1, i0, i0, i0, i0x2010)p.r7'
+  ${If} $7 == 0
+    Push 0
+    System::Store "L"
+    Return
+  ${EndIf}
+
+  System::Alloc 24
+  Pop $4
+  System::Call 'GDI32::GetObjectW(pr7, i24, pr4)'
+  System::Call '*$4(i, i.r8, i.r9)'
+  System::Free $4
+  ${If} $9 < 0
+    IntOp $9 0 - $9
+  ${EndIf}
+  ${If} $8 <= 0
+  ${OrIf} $9 <= 0
+    System::Call 'GDI32::DeleteObject(pr7)'
+    Push 0
+    System::Store "L"
+    Return
+  ${EndIf}
+
+  StrCpy $R0 0
+  StrCpy $R1 0
+  StrCpy $R2 $8
+  StrCpy $R3 $9
+  ${If} $2 = 1
+    IntOp $4 $8 * $R8
+    IntOp $5 $R7 * $9
+    ${If} $4 > $5
+      IntOp $R2 $R7 * $9
+      IntOp $R2 $R2 / $R8
+      ${If} $R2 > $8
+        StrCpy $R2 $8
+      ${EndIf}
+      ${If} $R2 < 1
+        StrCpy $R2 1
+      ${EndIf}
+      IntOp $R0 $8 - $R2
+      IntOp $R0 $R0 / 2
+    ${ElseIf} $4 < $5
+      IntOp $R3 $R8 * $8
+      IntOp $R3 $R3 / $R7
+      ${If} $R3 > $9
+        StrCpy $R3 $9
+      ${EndIf}
+      ${If} $R3 < 1
+        StrCpy $R3 1
+      ${EndIf}
+      IntOp $R1 $9 - $R3
+      IntOp $R1 $R1 / 2
+    ${EndIf}
+  ${EndIf}
+
+  ; Create compatible bitmap from screen DC (never memory DC) so full 32bpp color is preserved
+  System::Call 'USER32::GetDC(p0)p.r4'
+  System::Call 'GDI32::CreateCompatibleDC(pr4)p.r5'
+  StrCpy $R4 $5
+  System::Call 'GDI32::CreateCompatibleDC(pr4)p.r5'
+  StrCpy $R5 $5
+  System::Call 'GDI32::CreateCompatibleBitmap(pr4, i$R7, i$R8)p.r5'
+  StrCpy $R6 $5
+  System::Call 'USER32::ReleaseDC(p0, pr4)'
+
+  ${If} $R4 == 0
+  ${OrIf} $R5 == 0
+  ${OrIf} $R6 == 0
+    ${If} $R4 != 0
+      System::Call 'GDI32::DeleteDC(p$R4)'
+    ${EndIf}
+    ${If} $R5 != 0
+      System::Call 'GDI32::DeleteDC(p$R5)'
+    ${EndIf}
+    ${If} $R6 != 0
+      System::Call 'GDI32::DeleteObject(p$R6)'
+    ${EndIf}
+    System::Call 'GDI32::DeleteObject(pr7)'
+    Push 0
+    System::Store "L"
+    Return
+  ${EndIf}
+
+  System::Call 'GDI32::SelectObject(p$R4, pr7)p.r5'
+  System::Call 'GDI32::SelectObject(p$R5, p$R6)p.r6'
+  System::Call 'GDI32::SetStretchBltMode(p$R5, i4)'
+  System::Call 'GDI32::SetBrushOrgEx(p$R5, i0, i0, p0)'
+  System::Call 'GDI32::StretchBlt(p$R5, i0, i0, i$R7, i$R8, p$R4, i$R0, i$R1, i$R2, i$R3, i0x00CC0020)'
+  System::Call 'GDI32::SelectObject(p$R4, pr5)'
+  System::Call 'GDI32::SelectObject(p$R5, pr6)'
+  System::Call 'GDI32::DeleteDC(p$R4)'
+  System::Call 'GDI32::DeleteDC(p$R5)'
+  System::Call 'GDI32::DeleteObject(pr7)'
+
+  ; STM_SETIMAGE (0x0172), IMAGE_BITMAP (0)
+  SendMessage $0 0x0172 0 $R6 $4
+  ${If} $3 = 1
+  ${AndIf} $4 != 0
+  ${AndIf} $4 != $R6
+    System::Call 'GDI32::DeleteObject(pr4)'
+  ${EndIf}
+  System::Call 'USER32::InvalidateRect(pr0, p0, i1)'
+
+  Push $R6
+  System::Store "L"
+!macroend
+
+Function RustPdfApplyHalftoneBitmap
+  !insertmacro RUSTPDF_HALFTONE_BITMAP_BODY
+FunctionEnd
+
+Function un.RustPdfApplyHalftoneBitmap
+  !insertmacro RUSTPDF_HALFTONE_BITMAP_BODY
+FunctionEnd
+
+Function RustPdfApplySidebarHalftone
+  FindWindow $1 "#32770" "" $HWNDPARENT
+  ${If} $1 != 0
+    StrCpy $0 0
+    ${Do}
+      System::Call 'USER32::FindWindowExW(pr1, pr0, w"Static", p0)p.r0'
+      ${If} $0 == 0
+        ${Break}
+      ${EndIf}
+      System::Call 'USER32::GetWindowLongW(pr0, i-16)i.r2'
+      IntOp $2 $2 & 0x1F
+      ${If} $2 = 14
+        ${Break}
+      ${EndIf}
+    ${Loop}
+    ${If} $0 != 0
+      ${If} $RustPdfSidebarBmp != ""
+      ${AndIf} $RustPdfSidebarBmp != 0
+        System::Call 'GDI32::DeleteObject(p$RustPdfSidebarBmp)'
+        StrCpy $RustPdfSidebarBmp ""
+      ${EndIf}
+      Push 0
+      Push 1
+      Push "$PLUGINSDIR\modern-wizard.bmp"
+      Push $0
+      Call RustPdfApplyHalftoneBitmap
+      Pop $RustPdfSidebarBmp
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+Function RustPdfWelcomeShow
+  Call RustPdfApplySidebarHalftone
+FunctionEnd
+
+Function RustPdfFinishShow
+  Call RustPdfApplySidebarHalftone
+FunctionEnd
+
+Function RustPdfOnGuiInit
+  GetDlgItem $0 $HWNDPARENT 1046
+  ${If} $0 != 0
+    Push 1
+    Push 0
+    Push "$PLUGINSDIR\modern-header.bmp"
+    Push $0
+    Call RustPdfApplyHalftoneBitmap
+    Pop $0
+  ${EndIf}
+FunctionEnd
+
+Function un.RustPdfOnGuiInit
+  GetDlgItem $0 $HWNDPARENT 1046
+  ${If} $0 != 0
+    Push 1
+    Push 0
+    Push "$PLUGINSDIR\modern-header.bmp"
+    Push $0
+    Call un.RustPdfApplyHalftoneBitmap
+    Pop $0
+  ${EndIf}
+FunctionEnd
+
+!define MUI_CUSTOMFUNCTION_GUIINIT RustPdfOnGuiInit
+!define MUI_CUSTOMFUNCTION_UNGUIINIT un.RustPdfOnGuiInit
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW RustPdfWelcomeShow
+
 !define MUI_WELCOMEPAGE_TITLE "Welcome to RustPDF Setup"
-!define MUI_WELCOMEPAGE_TEXT "Setup will install RustPDF on your computer.$\r$\n$\r$\n• Crisp PDF viewer & native text/object editor$\r$\n• CAD annotations, measurements & PKI signing$\r$\n• Windows Explorer preview & .pdf file integration$\r$\n$\r$\nClick Next to continue."
+!define MUI_WELCOMEPAGE_TEXT "Setup will install RustPDF on your computer.$\r$\n$\r$\n• Crisp PDF & Markdown viewer and editor$\r$\n• CAD annotations, measurements & PKI signing$\r$\n• Windows Explorer preview & .pdf / .md integration$\r$\n$\r$\nClick Next to continue."
 
 !macro NSIS_HOOK_PREFINISHPAGE
+  !define MUI_PAGE_CUSTOMFUNCTION_SHOW RustPdfFinishShow
   !define MUI_FINISHPAGE_TITLE "RustPDF is ready to use"
   !define MUI_FINISHPAGE_TEXT "RustPDF ${VERSION} has been installed on your computer.$\r$\n$\r$\nClick Finish to close Setup."
   !define MUI_FINISHPAGE_LINK "Visit RustPDF on GitHub"

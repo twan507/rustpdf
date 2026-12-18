@@ -1,20 +1,44 @@
 use crate::fonts;
 use crate::objects;
 use crate::pdfium_ffi::{
-    to_utf16_null, FpdfFont, FsMatrix, OwnedDoc, OwnedPage, PdfiumApi, FPDF_FONT_TRUETYPE,
+    to_utf16_null, FpdfDocument, FpdfFont, FsMatrix, OwnedDoc, OwnedPage, PdfiumApi,
+    FPDF_FONT_TRUETYPE,
 };
-use crate::types::{NormRect, PageObjectInfo, ParagraphInfo, PdfError, PdfResult, ReplaceParagraphReq};
-use std::collections::HashSet;
+use crate::types::{
+    NormRect, PageObjectInfo, ParagraphInfo, ParagraphLineInfo, ParagraphRunInfo,
+    ParagraphRunInput, PdfError, PdfResult, ReplaceParagraphReq,
+};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_uint};
 
+#[derive(Debug, Clone, Copy)]
+struct HSep {
+    y: f32,
+    x1: f32,
+    x2: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VSep {
+    x: f32,
+    y1: f32,
+    y2: f32,
+}
+
+#[derive(Debug, Clone)]
 struct VisualLine {
     obj_indices: Vec<usize>,
     norm_rect: NormRect,
     pdf_bounds: [f32; 4],
+    baseline_norm: [f32; 2],
     text: String,
     font_name: String,
     font_size: f32,
+    bold: bool,
+    italic: bool,
     fill_rgba: [u8; 4],
+    angle_deg: f32,
+    runs: Vec<ParagraphRunInfo>,
 }
 
 fn union_norm(a: NormRect, b: NormRect) -> NormRect {
@@ -39,13 +63,200 @@ fn union_bounds(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-fn clean_font_family(raw: &str) -> String {
-    let stripped = raw.split('+').last().unwrap_or(raw);
-    let base = stripped.split('-').next().unwrap_or(stripped);
-    if base.is_empty() {
-        "Arial".to_string()
+fn angle_diff_deg(a: f32, b: f32) -> f32 {
+    let d = (a - b).rem_euclid(360.0);
+    d.min(360.0 - d)
+}
+
+fn collect_separators(
+    all_objs: &[PageObjectInfo],
+    disp_w: f32,
+    disp_h: f32,
+) -> (Vec<HSep>, Vec<VSep>) {
+    let mut h_seps = Vec::new();
+    let mut v_seps = Vec::new();
+
+    for obj in all_objs {
+        if obj.obj_type != "path" {
+            continue;
+        }
+        let mut had_seg = false;
+        if let Some(ref segs) = obj.path_hit_segments {
+            for &[x1, y1, x2, y2] in segs {
+                had_seg = true;
+                let dx = (x2 - x1).abs();
+                let dy = (y2 - y1).abs();
+                if dy <= 0.008 && dx >= 0.04 {
+                    h_seps.push(HSep {
+                        y: (y1 + y2) * 0.5,
+                        x1: x1.min(x2),
+                        x2: x1.max(x2),
+                    });
+                } else if dx <= 0.008 && dy >= 0.03 {
+                    v_seps.push(VSep {
+                        x: (x1 + x2) * 0.5,
+                        y1: y1.min(y2),
+                        y2: y1.max(y2),
+                    });
+                }
+            }
+        }
+
+        let nr = obj.norm_rect;
+        if nr.h * disp_h <= 4.5 && nr.w >= 0.06 {
+            h_seps.push(HSep {
+                y: nr.y + nr.h * 0.5,
+                x1: nr.x,
+                x2: nr.x + nr.w,
+            });
+        } else if nr.w * disp_w <= 4.5 && nr.h >= 0.03 {
+            v_seps.push(VSep {
+                x: nr.x + nr.w * 0.5,
+                y1: nr.y,
+                y2: nr.y + nr.h,
+            });
+        } else if !had_seg && nr.w >= 0.05 && nr.h >= 0.015 {
+            h_seps.push(HSep {
+                y: nr.y,
+                x1: nr.x,
+                x2: nr.x + nr.w,
+            });
+            h_seps.push(HSep {
+                y: nr.y + nr.h,
+                x1: nr.x,
+                x2: nr.x + nr.w,
+            });
+            v_seps.push(VSep {
+                x: nr.x,
+                y1: nr.y,
+                y2: nr.y + nr.h,
+            });
+            v_seps.push(VSep {
+                x: nr.x + nr.w,
+                y1: nr.y,
+                y2: nr.y + nr.h,
+            });
+        }
+    }
+
+    (h_seps, v_seps)
+}
+
+fn crosses_h_sep(y1: f32, y2: f32, x_min: f32, x_max: f32, h_seps: &[HSep]) -> bool {
+    let ya = y1.min(y2);
+    let yb = y1.max(y2);
+    if yb - ya <= 0.004 {
+        return false;
+    }
+    h_seps.iter().any(|s| {
+        s.y > ya + 0.002 && s.y < yb - 0.002 && (s.x2.min(x_max) - s.x1.max(x_min)) > 0.01
+    })
+}
+
+fn crosses_v_sep(x1: f32, x2: f32, y_min: f32, y_max: f32, v_seps: &[VSep]) -> bool {
+    let xa = x1.min(x2);
+    let xb = x1.max(x2);
+    if xb - xa <= 0.004 {
+        return false;
+    }
+    v_seps.iter().any(|s| {
+        s.x > xa + 0.002 && s.x < xb - 0.002 && (s.y2.min(y_max) - s.y1.max(y_min)) > 0.005
+    })
+}
+
+fn starts_list_item(s: &str) -> bool {
+    let t = s.trim_start();
+    if t.starts_with("- ") || t.starts_with("• ") || t.starts_with("– ") || t.starts_with("* ") {
+        return true;
+    }
+    let mut chars = t.chars().peekable();
+    let mut digits = 0usize;
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_digit() {
+            digits += 1;
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    if (1..=3).contains(&digits) {
+        if let Some(&sep) = chars.peek() {
+            return sep == '.' || sep == ')' || sep == ' ';
+        }
+    }
+    false
+}
+
+#[inline]
+fn run_styles_match(a: &ParagraphRunInfo, b: &ParagraphRunInfo) -> bool {
+    a.font_family.eq_ignore_ascii_case(&b.font_family)
+        && (a.font_size - b.font_size).abs() < 0.2
+        && a.bold == b.bold
+        && a.italic == b.italic
+        && a.fill_rgba == b.fill_rgba
+}
+
+fn resolve_span_style(s: &PageObjectInfo) -> (String, f32, bool, bool, [u8; 4]) {
+    let (family, bold, italic) = fonts::match_system_font(
+        s.font_name.as_deref().unwrap_or(""),
+        s.font_family.as_deref(),
+        s.font_weight,
+        s.font_italic,
+        None,
+    );
+    let fs = s.font_size.unwrap_or(12.0).max(4.0);
+    (family, fs, bold, italic, s.fill_rgba)
+}
+
+fn detect_paragraph_alignment(lines: &[VisualLine], disp_w: f32) -> String {
+    if lines.len() < 2 {
+        return "left".to_string();
+    }
+
+    let mut min_l = f32::MAX;
+    let mut max_l = f32::MIN;
+    let mut min_r = f32::MAX;
+    let mut max_r = f32::MIN;
+    let mut min_c = f32::MAX;
+    let mut max_c = f32::MIN;
+    let mut max_w_pt = 0.0f32;
+
+    for l in lines {
+        let x1 = l.norm_rect.x * disp_w;
+        let x2 = (l.norm_rect.x + l.norm_rect.w) * disp_w;
+        let xc = (x1 + x2) * 0.5;
+        min_l = min_l.min(x1);
+        max_l = max_l.max(x1);
+        min_r = min_r.min(x2);
+        max_r = max_r.max(x2);
+        min_c = min_c.min(xc);
+        max_c = max_c.max(xc);
+        max_w_pt = max_w_pt.max(x2 - x1);
+    }
+
+    let left_spread = max_l - min_l;
+    let right_spread = max_r - min_r;
+    let center_spread = max_c - min_c;
+
+    if lines.len() >= 3 && max_w_pt > 100.0 && left_spread <= 6.0 {
+        let mut nl_min_r = f32::MAX;
+        let mut nl_max_r = f32::MIN;
+        for l in &lines[..lines.len() - 1] {
+            let x2 = (l.norm_rect.x + l.norm_rect.w) * disp_w;
+            nl_min_r = nl_min_r.min(x2);
+            nl_max_r = nl_max_r.max(x2);
+        }
+        if (nl_max_r - nl_min_r) <= 8.0 {
+            return "justify".to_string();
+        }
+    }
+
+    if right_spread <= 8.0 && left_spread > 14.0 {
+        "right".to_string()
+    } else if center_spread <= 8.0 && left_spread > 14.0 && right_spread > 14.0 {
+        "center".to_string()
     } else {
-        base.to_string()
+        "left".to_string()
     }
 }
 
@@ -55,10 +266,13 @@ pub fn list_page_paragraphs(
     page_index: usize,
 ) -> PdfResult<Vec<ParagraphInfo>> {
     let page = OwnedPage::load(api, doc.doc, page_index)?;
-    let (disp_w, disp_h) = page.geometry().display_size();
+    let geom = page.geometry();
+    let (disp_w, disp_h) = geom.display_size();
     drop(page);
 
     let all_objs = objects::list_page_objects(api, doc, page_index)?;
+    let (h_seps, v_seps) = collect_separators(&all_objs, disp_w, disp_h);
+
     let mut text_objs: Vec<PageObjectInfo> = all_objs
         .into_iter()
         .filter(|o| o.obj_type == "text" && !o.text.as_deref().unwrap_or("").trim().is_empty())
@@ -82,43 +296,106 @@ pub fn list_page_paragraphs(
             })
     });
 
-    // Step 1: Group text objects on the same visual line
+    // Step 1: Group text objects on the same visual line (angle-aware)
     let mut raw_lines: Vec<Vec<PageObjectInfo>> = Vec::new();
     for obj in text_objs {
+        let obj_cx = obj.norm_rect.x + obj.norm_rect.w * 0.5;
         let obj_cy = obj.norm_rect.y + obj.norm_rect.h * 0.5;
         let obj_fs = obj.font_size.unwrap_or(12.0).max(4.0);
         let tol_y = (obj_fs / disp_h.max(1.0)) * 0.55;
+        let tol_perp_pt = obj_fs * 0.55;
 
-        if let Some(last_line) = raw_lines.last_mut() {
-            let ref_obj = &last_line[0];
-            let ref_cy = ref_obj.norm_rect.y + ref_obj.norm_rect.h * 0.5;
-            if (obj_cy - ref_cy).abs() <= tol_y {
-                last_line.push(obj);
+        let mut matched_idx = None;
+        for idx in (0..raw_lines.len()).rev() {
+            let ref_obj = &raw_lines[idx][0];
+            if angle_diff_deg(obj.rotation_deg, ref_obj.rotation_deg) > 8.0 {
                 continue;
             }
+            let ref_cx = ref_obj.norm_rect.x + ref_obj.norm_rect.w * 0.5;
+            let ref_cy = ref_obj.norm_rect.y + ref_obj.norm_rect.h * 0.5;
+            if ref_obj.rotation_deg.abs() <= 10.0 && obj.rotation_deg.abs() <= 10.0 {
+                if (obj_cy - ref_cy).abs() <= tol_y {
+                    matched_idx = Some(idx);
+                    break;
+                }
+            } else {
+                let rad = ref_obj.rotation_deg.to_radians();
+                let u_down_x = rad.sin();
+                let u_down_y = rad.cos();
+                let dx_pt = (obj_cx - ref_cx) * disp_w;
+                let dy_pt = (obj_cy - ref_cy) * disp_h;
+                let perp_pt = (dx_pt * u_down_x + dy_pt * u_down_y).abs();
+                if perp_pt <= tol_perp_pt {
+                    matched_idx = Some(idx);
+                    break;
+                }
+            }
         }
-        raw_lines.push(vec![obj]);
+
+        if let Some(idx) = matched_idx {
+            raw_lines[idx].push(obj);
+        } else {
+            raw_lines.push(vec![obj]);
+        }
     }
 
     let mut lines: Vec<VisualLine> = Vec::with_capacity(raw_lines.len());
     for mut spans in raw_lines {
-        spans.sort_by(|a, b| {
-            a.norm_rect
-                .x
-                .partial_cmp(&b.norm_rect.x)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        let avg_angle = spans[0].rotation_deg;
+        if avg_angle.abs() <= 10.0 {
+            spans.sort_by(|a, b| {
+                a.norm_rect
+                    .x
+                    .partial_cmp(&b.norm_rect.x)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        } else {
+            let rad = avg_angle.to_radians();
+            let u_right_x = rad.cos();
+            let u_right_y = -rad.sin();
+            spans.sort_by(|a, b| {
+                let pa = (a.norm_rect.x + a.norm_rect.w * 0.5) * disp_w * u_right_x
+                    + (a.norm_rect.y + a.norm_rect.h * 0.5) * disp_h * u_right_y;
+                let pb = (b.norm_rect.x + b.norm_rect.w * 0.5) * disp_w * u_right_x
+                    + (b.norm_rect.y + b.norm_rect.h * 0.5) * disp_h * u_right_y;
+                pa.partial_cmp(&pb).unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
 
-        // Split into horizontal segments only when there is a large column/tab gap (> 4x font size),
-        // while joining touching Vietnamese kerning/diacritic shards without spurious spaces.
+        // Split into horizontal segments across column/table gaps (> 4x font size) or vertical separators
         let mut segments: Vec<Vec<PageObjectInfo>> = Vec::new();
         for sp in spans {
             if let Some(seg) = segments.last_mut() {
                 let prev = seg.last().unwrap();
                 let avg_fs = ((prev.font_size.unwrap_or(12.0) + sp.font_size.unwrap_or(12.0)) * 0.5)
                     .max(4.0);
-                let gap_pt = (sp.norm_rect.x - (prev.norm_rect.x + prev.norm_rect.w)) * disp_w;
-                if gap_pt > avg_fs * 4.0 {
+                let split_gap = if avg_angle.abs() <= 10.0 {
+                    let gap_pt = (sp.norm_rect.x - (prev.norm_rect.x + prev.norm_rect.w)) * disp_w;
+                    let crosses = crosses_v_sep(
+                        prev.norm_rect.x + prev.norm_rect.w * 0.5,
+                        sp.norm_rect.x + sp.norm_rect.w * 0.5,
+                        prev.norm_rect.y.min(sp.norm_rect.y),
+                        (prev.norm_rect.y + prev.norm_rect.h)
+                            .max(sp.norm_rect.y + sp.norm_rect.h),
+                        &v_seps,
+                    );
+                    gap_pt > avg_fs * 4.0 || crosses
+                } else {
+                    let rad = avg_angle.to_radians();
+                    let u_rx = rad.cos();
+                    let u_ry = -rad.sin();
+                    let p_prev = (prev.norm_rect.x + prev.norm_rect.w * 0.5) * disp_w * u_rx
+                        + (prev.norm_rect.y + prev.norm_rect.h * 0.5) * disp_h * u_ry;
+                    let p_sp = (sp.norm_rect.x + sp.norm_rect.w * 0.5) * disp_w * u_rx
+                        + (sp.norm_rect.y + sp.norm_rect.h * 0.5) * disp_h * u_ry;
+                    let half_span = ((prev.norm_rect.w * u_rx).abs() * disp_w
+                        + (prev.norm_rect.h * u_ry).abs() * disp_h
+                        + (sp.norm_rect.w * u_rx).abs() * disp_w
+                        + (sp.norm_rect.h * u_ry).abs() * disp_h)
+                        * 0.5;
+                    (p_sp - p_prev - half_span) > avg_fs * 4.0
+                };
+                if split_gap {
                     segments.push(vec![sp]);
                     continue;
                 }
@@ -134,6 +411,7 @@ pub fn list_page_paragraphs(
             let mut pb = first.pdf_bounds;
             let mut indices = Vec::with_capacity(seg.len());
             let mut joined = String::new();
+            let mut runs: Vec<ParagraphRunInfo> = Vec::new();
             let mut prev_right_norm: Option<f32> = None;
             let mut prev_ended_ws = false;
 
@@ -148,86 +426,213 @@ pub fn list_page_paragraphs(
                         prev_ended_ws = true;
                         continue;
                     }
-                    let starts_ws = clean.chars().next().map(|c| c.is_whitespace()).unwrap_or(false);
-                    let ends_ws = clean.chars().last().map(|c| c.is_whitespace()).unwrap_or(false);
+                    let starts_ws = clean
+                        .chars()
+                        .next()
+                        .map(|c| c.is_whitespace())
+                        .unwrap_or(false);
+                    let ends_ws = clean
+                        .chars()
+                        .last()
+                        .map(|c| c.is_whitespace())
+                        .unwrap_or(false);
+                    let mut inserted_space = false;
                     if let Some(pr) = prev_right_norm {
                         let fs = s.font_size.unwrap_or(12.0).max(4.0);
                         let gap_pt = (s.norm_rect.x - pr) * disp_w;
                         let need_space = prev_ended_ws || starts_ws || gap_pt > fs * 0.16;
                         if need_space && !joined.is_empty() && !joined.ends_with(' ') {
                             joined.push(' ');
+                            inserted_space = true;
                         }
                     }
                     joined.push_str(trimmed);
+
+                    let (family, fs, bold, italic, fill_rgba) = resolve_span_style(s);
+                    let span_run = ParagraphRunInfo {
+                        text: trimmed.to_string(),
+                        font_family: family,
+                        font_size: fs,
+                        bold,
+                        italic,
+                        fill_rgba,
+                    };
+                    if let Some(last_run) = runs.last_mut() {
+                        if inserted_space {
+                            last_run.text.push(' ');
+                        }
+                        if run_styles_match(last_run, &span_run) {
+                            last_run.text.push_str(&span_run.text);
+                        } else {
+                            runs.push(span_run);
+                        }
+                    } else {
+                        runs.push(span_run);
+                    }
+
                     prev_right_norm = Some(s.norm_rect.x + s.norm_rect.w);
                     prev_ended_ws = ends_ws;
                 }
             }
 
             if !joined.trim().is_empty() {
+                let (dom_family, dom_fs, dom_bold, dom_italic, dom_fill) =
+                    if let Some(r0) = runs.first() {
+                        (
+                            r0.font_family.clone(),
+                            r0.font_size,
+                            r0.bold,
+                            r0.italic,
+                            r0.fill_rgba,
+                        )
+                    } else {
+                        resolve_span_style(first)
+                    };
+
+                let (bx, by) = geom.pdf_point_to_norm_ui(first.matrix[4] as f32, first.matrix[5] as f32);
+                let matrix_valid = bx >= first.norm_rect.x - 0.05
+                    && bx <= first.norm_rect.x + first.norm_rect.w + 0.05
+                    && by >= first.norm_rect.y - 0.02
+                    && by <= first.norm_rect.y + first.norm_rect.h + 0.05;
+                let baseline_norm = if matrix_valid {
+                    [bx, by]
+                } else {
+                    let asc = fonts::font_ascent_ratio(&dom_family, dom_bold, dom_italic);
+                    [nr.x, nr.y + nr.h * asc]
+                };
+
                 lines.push(VisualLine {
                     obj_indices: indices,
                     norm_rect: nr,
                     pdf_bounds: pb,
+                    baseline_norm,
                     text: joined,
-                    font_name: first.font_name.clone().unwrap_or_else(|| "Arial".to_string()),
-                    font_size: first.font_size.unwrap_or(12.0).max(4.0),
-                    fill_rgba: first.fill_rgba,
+                    font_name: dom_family,
+                    font_size: dom_fs,
+                    bold: dom_bold,
+                    italic: dom_italic,
+                    fill_rgba: dom_fill,
+                    angle_deg: first.rotation_deg,
+                    runs,
                 });
             }
         }
     }
 
-    fn starts_list_item(s: &str) -> bool {
-        let t = s.trim_start();
-        if t.starts_with("- ") || t.starts_with("• ") || t.starts_with("– ") || t.starts_with("* ") {
-            return true;
-        }
-        let mut chars = t.chars().peekable();
-        let mut digits = 0usize;
-        while let Some(&c) = chars.peek() {
-            if c.is_ascii_digit() {
-                digits += 1;
-                chars.next();
-            } else {
-                break;
-            }
-        }
-        if digits >= 1 && digits <= 3 {
-            if let Some(&sep) = chars.peek() {
-                return sep == '.' || sep == ')' || sep == ' ';
-            }
-        }
-        false
-    }
-
-    // Step 2: Cluster consecutive lines into coherent paragraphs while keeping TOC / list items separate
+    // Step 2: 2D column- & separator-aware clustering across open paragraphs
     let mut clusters: Vec<Vec<VisualLine>> = Vec::new();
     for line in lines {
-        if let Some(prev_cluster) = clusters.last_mut() {
-            let prev = prev_cluster.last().unwrap();
-            let avg_fs = (prev.font_size + line.font_size) * 0.5;
-            let dy_pt = (line.norm_rect.y - prev.norm_rect.y) * disp_h;
-            let fs_similar = (line.font_size - prev.font_size).abs() <= avg_fs * 0.25 + 1.5;
-            let close_vert = dy_pt >= -avg_fs * 0.3 && dy_pt <= avg_fs * 1.55;
+        let mut target_cluster: Option<usize> = None;
 
-            let left_diff_pt = (line.norm_rect.x - prev.norm_rect.x).abs() * disp_w;
-            let horiz_overlap = (line.norm_rect.x + line.norm_rect.w)
-                .min(prev.norm_rect.x + prev.norm_rect.w)
-                - line.norm_rect.x.max(prev.norm_rect.x);
-            let same_column = left_diff_pt <= 48.0 || (horiz_overlap > 0.0 && left_diff_pt <= 80.0);
+        for ci in (0..clusters.len()).rev() {
+            let prev = clusters[ci].last().unwrap();
+            if angle_diff_deg(line.angle_deg, prev.angle_deg) > 10.0 {
+                continue;
+            }
+            let avg_fs = (prev.font_size + line.font_size) * 0.5;
+            let fs_similar = (line.font_size - prev.font_size).abs() <= avg_fs * 0.25 + 1.5;
+            if !fs_similar {
+                continue;
+            }
 
             let prev_is_toc = prev.text.contains("....");
             let cur_is_toc = line.text.contains("....");
-            let list_break = starts_list_item(&line.text) && (starts_list_item(&prev.text) || prev.norm_rect.w < 0.65);
-
-            if fs_similar && close_vert && same_column && !prev_is_toc && !cur_is_toc && !list_break {
-                prev_cluster.push(line);
+            let list_break = starts_list_item(&line.text)
+                && (starts_list_item(&prev.text) || prev.norm_rect.w < 0.65);
+            if prev_is_toc || cur_is_toc || list_break {
                 continue;
             }
+
+            let compatible = if line.angle_deg.abs() <= 10.0 && prev.angle_deg.abs() <= 10.0 {
+                let dy_pt = (line.norm_rect.y - prev.norm_rect.y) * disp_h;
+                let close_vert = dy_pt >= -avg_fs * 0.3 && dy_pt <= avg_fs * 1.55;
+                if !close_vert {
+                    false
+                } else {
+                    let left_diff_pt = (line.norm_rect.x - prev.norm_rect.x).abs() * disp_w;
+                    let right_diff_pt = ((line.norm_rect.x + line.norm_rect.w)
+                        - (prev.norm_rect.x + prev.norm_rect.w))
+                        .abs()
+                        * disp_w;
+                    let center_diff_pt = ((line.norm_rect.x + line.norm_rect.w * 0.5)
+                        - (prev.norm_rect.x + prev.norm_rect.w * 0.5))
+                        .abs()
+                        * disp_w;
+                    let horiz_overlap = (line.norm_rect.x + line.norm_rect.w)
+                        .min(prev.norm_rect.x + prev.norm_rect.w)
+                        - line.norm_rect.x.max(prev.norm_rect.x);
+                    let same_column = left_diff_pt <= 48.0
+                        || (horiz_overlap > 0.0
+                            && (left_diff_pt <= 80.0
+                                || right_diff_pt <= 24.0
+                                || center_diff_pt <= 24.0));
+                    if !same_column {
+                        false
+                    } else {
+                        let x_min = prev.norm_rect.x.min(line.norm_rect.x);
+                        let x_max = (prev.norm_rect.x + prev.norm_rect.w)
+                            .max(line.norm_rect.x + line.norm_rect.w);
+                        let y_min = prev.norm_rect.y.min(line.norm_rect.y);
+                        let y_max = (prev.norm_rect.y + prev.norm_rect.h)
+                            .max(line.norm_rect.y + line.norm_rect.h);
+                        let block_h = crosses_h_sep(
+                            prev.norm_rect.y + prev.norm_rect.h * 0.5,
+                            line.norm_rect.y + line.norm_rect.h * 0.5,
+                            x_min,
+                            x_max,
+                            &h_seps,
+                        );
+                        let block_v = crosses_v_sep(
+                            prev.norm_rect.x + prev.norm_rect.w * 0.5,
+                            line.norm_rect.x + line.norm_rect.w * 0.5,
+                            y_min,
+                            y_max,
+                            &v_seps,
+                        );
+                        !block_h && !block_v
+                    }
+                }
+            } else {
+                let rad = prev.angle_deg.to_radians();
+                let u_rx = rad.cos();
+                let u_ry = -rad.sin();
+                let u_dx = rad.sin();
+                let u_dy = rad.cos();
+                let dx_pt = (line.baseline_norm[0] - prev.baseline_norm[0]) * disp_w;
+                let dy_pt = (line.baseline_norm[1] - prev.baseline_norm[1]) * disp_h;
+                let along_pt = (dx_pt * u_rx + dy_pt * u_ry).abs();
+                let down_pt = dx_pt * u_dx + dy_pt * u_dy;
+                along_pt <= 48.0 && down_pt >= -avg_fs * 0.3 && down_pt <= avg_fs * 1.55
+            };
+
+            if compatible {
+                target_cluster = Some(ci);
+                break;
+            }
         }
-        clusters.push(vec![line]);
+
+        if let Some(ci) = target_cluster {
+            clusters[ci].push(line);
+        } else {
+            clusters.push(vec![line]);
+        }
     }
+
+    // Sort clusters cleanly top-to-bottom, left-to-right before assigning IDs
+    clusters.sort_by(|ca, cb| {
+        ca[0]
+            .norm_rect
+            .y
+            .partial_cmp(&cb[0].norm_rect.y)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                ca[0]
+                    .norm_rect
+                    .x
+                    .partial_cmp(&cb[0].norm_rect.x)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
 
     let mut out = Vec::with_capacity(clusters.len());
     for (id, cluster) in clusters.into_iter().enumerate() {
@@ -236,19 +641,68 @@ pub fn list_page_paragraphs(
         let mut pb = first.pdf_bounds;
         let mut obj_indices = Vec::new();
         let mut line_texts = Vec::with_capacity(cluster.len());
+        let mut para_lines = Vec::with_capacity(cluster.len());
         let line_count = cluster.len();
-        let raw_font = first.font_name.clone();
-        let font_lower = raw_font.to_ascii_lowercase();
-        let bold = font_lower.contains("bold") || font_lower.contains("black") || font_lower.contains("heavy");
-        let italic = font_lower.contains("italic") || font_lower.contains("oblique");
+
+        let font_name = first.font_name.clone();
         let font_size = first.font_size;
+        let bold = first.bold;
+        let italic = first.italic;
         let fill_rgba = first.fill_rgba;
+        let angle_deg = first.angle_deg;
+        let first_baseline_norm = Some(first.baseline_norm);
+        let align = detect_paragraph_alignment(&cluster, disp_w);
+
+        let line_spacing_pt = if cluster.len() >= 2 {
+            let mut sum_dy = 0.0f32;
+            let mut steps = 0usize;
+            for w in cluster.windows(2) {
+                let step = if angle_deg.abs() <= 10.0 {
+                    (w[1].baseline_norm[1] - w[0].baseline_norm[1]) * disp_h
+                } else {
+                    let dx_pt = (w[1].baseline_norm[0] - w[0].baseline_norm[0]) * disp_w;
+                    let dy_pt = (w[1].baseline_norm[1] - w[0].baseline_norm[1]) * disp_h;
+                    (dx_pt * dx_pt + dy_pt * dy_pt).sqrt()
+                };
+                if step >= font_size * 0.8 && step <= font_size * 2.5 {
+                    sum_dy += step;
+                    steps += 1;
+                }
+            }
+            if steps > 0 {
+                (sum_dy / steps as f32).clamp(font_size * 0.9, font_size * 2.5)
+            } else {
+                font_size * 1.26
+            }
+        } else {
+            font_size * 1.26
+        };
+
+        let mut distinct_styles: HashSet<(String, i32, bool, bool, [u8; 4])> = HashSet::new();
+        for l in &cluster {
+            for r in &l.runs {
+                distinct_styles.insert((
+                    r.font_family.to_ascii_lowercase(),
+                    (r.font_size * 2.0).round() as i32,
+                    r.bold,
+                    r.italic,
+                    r.fill_rgba,
+                ));
+            }
+        }
+        let has_mixed_styles = distinct_styles.len() > 1;
 
         for l in cluster {
             nr = union_norm(nr, l.norm_rect);
             pb = union_bounds(pb, l.pdf_bounds);
             obj_indices.extend(l.obj_indices);
-            line_texts.push(l.text);
+            line_texts.push(l.text.clone());
+            para_lines.push(ParagraphLineInfo {
+                text: l.text,
+                norm_rect: l.norm_rect,
+                baseline_norm: l.baseline_norm,
+                runs: l.runs,
+            });
         }
 
         let column_width_pt = (nr.w * disp_w).max(60.0);
@@ -259,38 +713,104 @@ pub fn list_page_paragraphs(
             pdf_bounds: pb,
             column_width_pt,
             text: line_texts.join(" "),
-            font_name: clean_font_family(&raw_font),
+            font_name,
             font_size,
             bold,
             italic,
             fill_rgba,
             line_count,
+            line_spacing_pt,
+            align,
+            angle_deg,
+            first_baseline_norm,
+            lines: para_lines,
+            has_mixed_styles,
         });
     }
 
     Ok(out)
 }
 
-fn measure_text_width_pt(
-    api: &PdfiumApi,
-    doc: &OwnedDoc,
-    fnt: FpdfFont,
+struct FontHandleCache<'a> {
+    api: &'a PdfiumApi,
+    doc: FpdfDocument,
+    handles: HashMap<(String, bool, bool), FpdfFont>,
+}
+
+impl<'a> FontHandleCache<'a> {
+    fn new(api: &'a PdfiumApi, doc: FpdfDocument) -> Self {
+        Self {
+            api,
+            doc,
+            handles: HashMap::new(),
+        }
+    }
+
+    fn load(&mut self, family: &str, bold: bool, italic: bool) -> PdfResult<FpdfFont> {
+        let key = (family.to_ascii_lowercase(), bold, italic);
+        if let Some(&fnt) = self.handles.get(&key) {
+            return Ok(fnt);
+        }
+
+        let bytes = fonts::load_font_bytes(family, bold, italic)
+            .or_else(|_| fonts::load_font_bytes("Arial", bold, italic))
+            .or_else(|_| fonts::load_font_bytes("Arial", false, false))?;
+        let fnt = unsafe {
+            (self.api.fpdf_text_load_font)(
+                self.doc,
+                bytes.as_ptr(),
+                bytes.len() as c_uint,
+                FPDF_FONT_TRUETYPE,
+                1,
+            )
+        };
+        if fnt.is_null() {
+            return Err(PdfError::Font("FPDFText_LoadFont returned null".into()));
+        }
+        self.handles.insert(key, fnt);
+        Ok(fnt)
+    }
+}
+
+impl Drop for FontHandleCache<'_> {
+    fn drop(&mut self) {
+        for (_, fnt) in self.handles.drain() {
+            if !fnt.is_null() {
+                unsafe {
+                    (self.api.fpdf_font_close)(fnt);
+                }
+            }
+        }
+    }
+}
+
+fn measure_text_width_pt_with_fallback(
+    font_cache: &mut FontHandleCache<'_>,
+    family: &str,
+    bold: bool,
+    italic: bool,
     font_size: f32,
     text: &str,
 ) -> f32 {
     if text.is_empty() {
         return 0.0;
     }
+    if let Some(w) = fonts::measure_text_width_pt(family, bold, italic, font_size, text) {
+        return w;
+    }
+    let Ok(fnt) = font_cache.load(family, bold, italic) else {
+        return (text.chars().count() as f32) * font_size * 0.52;
+    };
     unsafe {
-        let tmp = (api.fpdf_page_obj_create_text_obj)(doc.doc, fnt, font_size);
+        let tmp = (font_cache.api.fpdf_page_obj_create_text_obj)(font_cache.doc, fnt, font_size);
         if tmp.is_null() {
             return (text.chars().count() as f32) * font_size * 0.52;
         }
         let u16s = to_utf16_null(text);
-        (api.fpdf_text_set_text)(tmp, u16s.as_ptr());
+        (font_cache.api.fpdf_text_set_text)(tmp, u16s.as_ptr());
         let (mut l, mut b, mut r, mut t) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        let ok = (api.fpdf_page_obj_get_bounds)(tmp, &mut l, &mut b, &mut r, &mut t);
-        (api.fpdf_page_obj_destroy)(tmp);
+        let ok = (font_cache.api.fpdf_page_obj_get_bounds)(tmp, &mut l, &mut b, &mut r, &mut t);
+        (font_cache.api.fpdf_page_obj_destroy)(tmp);
         if ok != 0 {
             (r - l).abs()
         } else {
@@ -299,44 +819,293 @@ fn measure_text_width_pt(
     }
 }
 
-fn wrap_text_to_width(
-    api: &PdfiumApi,
-    doc: &OwnedDoc,
-    fnt: FpdfFont,
+#[derive(Debug, Clone)]
+struct RunStyle {
+    font_family: String,
     font_size: f32,
-    text: &str,
-    max_width_pt: f32,
-) -> Vec<String> {
-    let max_w = max_width_pt.max(36.0);
-    let mut wrapped = Vec::new();
+    bold: bool,
+    italic: bool,
+    fill_rgba: [u8; 4],
+}
 
-    for raw_para in text.split('\n') {
-        let trimmed = raw_para.trim();
-        if trimmed.is_empty() {
-            wrapped.push(String::new());
-            continue;
-        }
-        let mut cur_line = String::new();
-        for word in trimmed.split_whitespace() {
-            let candidate = if cur_line.is_empty() {
-                word.to_string()
+impl RunStyle {
+    fn same(&self, o: &Self) -> bool {
+        self.font_family.eq_ignore_ascii_case(&o.font_family)
+            && (self.font_size - o.font_size).abs() < 0.1
+            && self.bold == o.bold
+            && self.italic == o.italic
+            && self.fill_rgba == o.fill_rgba
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StyledFrag {
+    text: String,
+    style: RunStyle,
+    width_pt: f32,
+}
+
+#[derive(Debug, Clone)]
+struct StyledWord {
+    frags: Vec<StyledFrag>,
+    total_w: f32,
+    space_style: Option<RunStyle>,
+    space_w: f32,
+}
+
+#[derive(Debug, Clone)]
+struct PlacedFrag {
+    text: String,
+    style: RunStyle,
+    x_pt: f32,
+    width_pt: f32,
+}
+
+#[derive(Debug, Clone)]
+struct WrappedStyledLine {
+    frags: Vec<PlacedFrag>,
+    width_pt: f32,
+    max_font_size: f32,
+}
+
+fn tokenize_logical_line_words(
+    line_runs: &[ParagraphRunInput],
+    font_cache: &mut FontHandleCache<'_>,
+) -> Vec<StyledWord> {
+    let mut words: Vec<StyledWord> = Vec::new();
+    let mut cur_frags: Vec<StyledFrag> = Vec::new();
+
+    for run in line_runs {
+        let style = RunStyle {
+            font_family: run.font_family.clone(),
+            font_size: run.font_size.max(4.0),
+            bold: run.bold,
+            italic: run.italic,
+            fill_rgba: run.fill_rgba,
+        };
+        let mut buf = String::new();
+        for ch in run.text.chars() {
+            if ch.is_whitespace() && ch != '\n' {
+                if !buf.is_empty() {
+                    let w = measure_text_width_pt_with_fallback(
+                        font_cache,
+                        &style.font_family,
+                        style.bold,
+                        style.italic,
+                        style.font_size,
+                        &buf,
+                    );
+                    cur_frags.push(StyledFrag {
+                        text: std::mem::take(&mut buf),
+                        style: style.clone(),
+                        width_pt: w,
+                    });
+                }
+                if !cur_frags.is_empty() {
+                    let sw = measure_text_width_pt_with_fallback(
+                        font_cache,
+                        &style.font_family,
+                        style.bold,
+                        style.italic,
+                        style.font_size,
+                        " ",
+                    )
+                    .max(style.font_size * 0.25);
+                    let total_w = cur_frags.iter().map(|f| f.width_pt).sum();
+                    words.push(StyledWord {
+                        frags: std::mem::take(&mut cur_frags),
+                        total_w,
+                        space_style: Some(style.clone()),
+                        space_w: sw,
+                    });
+                }
             } else {
-                format!("{} {}", cur_line, word)
-            };
-            let w = measure_text_width_pt(api, doc, fnt, font_size, &candidate);
-            if w <= max_w || cur_line.is_empty() {
-                cur_line = candidate;
-            } else {
-                wrapped.push(cur_line);
-                cur_line = word.to_string();
+                buf.push(ch);
             }
         }
-        if !cur_line.is_empty() {
-            wrapped.push(cur_line);
+        if !buf.is_empty() {
+            let w = measure_text_width_pt_with_fallback(
+                font_cache,
+                &style.font_family,
+                style.bold,
+                style.italic,
+                style.font_size,
+                &buf,
+            );
+            cur_frags.push(StyledFrag {
+                text: buf,
+                style,
+                width_pt: w,
+            });
         }
     }
 
-    wrapped
+    if !cur_frags.is_empty() {
+        let total_w = cur_frags.iter().map(|f| f.width_pt).sum();
+        words.push(StyledWord {
+            frags: cur_frags,
+            total_w,
+            space_style: None,
+            space_w: 0.0,
+        });
+    }
+    words
+}
+
+fn split_runs_by_newline(runs: &[ParagraphRunInput]) -> Vec<Vec<ParagraphRunInput>> {
+    let mut logical_lines: Vec<Vec<ParagraphRunInput>> = vec![Vec::new()];
+    for r in runs {
+        let mut first = true;
+        for part in r.text.split('\n') {
+            if !first {
+                logical_lines.push(Vec::new());
+            }
+            first = false;
+            if !part.is_empty() {
+                logical_lines.last_mut().unwrap().push(ParagraphRunInput {
+                    text: part.to_string(),
+                    font_family: r.font_family.clone(),
+                    font_size: r.font_size,
+                    bold: r.bold,
+                    italic: r.italic,
+                    fill_rgba: r.fill_rgba,
+                });
+            }
+        }
+    }
+    logical_lines
+}
+
+fn build_line_frags(
+    words: &[&StyledWord],
+    extra_per_space: f32,
+) -> (Vec<PlacedFrag>, f32, f32) {
+    let mut raw: Vec<PlacedFrag> = Vec::new();
+    let mut cursor = 0.0f32;
+    let mut max_fs = 4.0f32;
+
+    for (wi, w) in words.iter().enumerate() {
+        for f in &w.frags {
+            max_fs = max_fs.max(f.style.font_size);
+            raw.push(PlacedFrag {
+                text: f.text.clone(),
+                style: f.style.clone(),
+                x_pt: cursor,
+                width_pt: f.width_pt,
+            });
+            cursor += f.width_pt;
+        }
+        if wi + 1 < words.len() {
+            let sw = if w.space_w > 0.0 {
+                w.space_w
+            } else {
+                w.frags
+                    .last()
+                    .map(|f| f.style.font_size * 0.28)
+                    .unwrap_or(3.0)
+            };
+            if extra_per_space == 0.0 {
+                if let Some(ref sp_style) = w.space_style {
+                    if let Some(last) = raw.last_mut() {
+                        if last.style.same(sp_style) {
+                            last.text.push(' ');
+                            last.width_pt += sw;
+                        }
+                    }
+                }
+            }
+            cursor += sw + extra_per_space;
+        }
+    }
+
+    // Coalesce contiguous same-style frags when not stretched by justify
+    let mut coalesced: Vec<PlacedFrag> = Vec::with_capacity(raw.len());
+    for f in raw {
+        if let Some(prev) = coalesced.last_mut() {
+            if prev.style.same(&f.style) && (prev.x_pt + prev.width_pt - f.x_pt).abs() <= 0.15 {
+                prev.text.push_str(&f.text);
+                prev.width_pt += f.width_pt;
+                continue;
+            }
+        }
+        coalesced.push(f);
+    }
+
+    (coalesced, cursor, max_fs)
+}
+
+fn wrap_runs_to_width(
+    runs: &[ParagraphRunInput],
+    max_width_pt: f32,
+    align: &str,
+    default_size: f32,
+    font_cache: &mut FontHandleCache<'_>,
+) -> Vec<WrappedStyledLine> {
+    let max_w = max_width_pt.max(36.0);
+    let logical_lines = split_runs_by_newline(runs);
+    let mut out = Vec::new();
+
+    for lruns in logical_lines {
+        let words = tokenize_logical_line_words(&lruns, font_cache);
+        if words.is_empty() {
+            out.push(WrappedStyledLine {
+                frags: Vec::new(),
+                width_pt: 0.0,
+                max_font_size: default_size,
+            });
+            continue;
+        }
+
+        let mut cur_words: Vec<&StyledWord> = Vec::new();
+        let mut cur_w = 0.0f32;
+        let mut prev_space_w = 0.0f32;
+
+        for w in &words {
+            let candidate_w = if cur_words.is_empty() {
+                w.total_w
+            } else {
+                cur_w + prev_space_w + w.total_w
+            };
+
+            if candidate_w <= max_w || cur_words.is_empty() {
+                cur_words.push(w);
+                cur_w = candidate_w;
+                prev_space_w = w.space_w;
+            } else {
+                let extra = if align == "justify" && cur_words.len() >= 2 && max_w > cur_w {
+                    let spaces = (cur_words.len() - 1) as f32;
+                    let avg_fs = cur_words
+                        .iter()
+                        .filter_map(|cw| cw.frags.first().map(|f| f.style.font_size))
+                        .fold(default_size, f32::max);
+                    ((max_w - cur_w) / spaces).min(avg_fs * 1.5)
+                } else {
+                    0.0
+                };
+                let (frags, width_pt, max_fs) = build_line_frags(&cur_words, extra);
+                out.push(WrappedStyledLine {
+                    frags,
+                    width_pt,
+                    max_font_size: max_fs,
+                });
+                cur_words.clear();
+                cur_words.push(w);
+                cur_w = w.total_w;
+                prev_space_w = w.space_w;
+            }
+        }
+
+        if !cur_words.is_empty() {
+            let (frags, width_pt, max_fs) = build_line_frags(&cur_words, 0.0);
+            out.push(WrappedStyledLine {
+                frags,
+                width_pt,
+                max_font_size: max_fs,
+            });
+        }
+    }
+
+    out
 }
 
 pub fn replace_paragraph_text(
@@ -355,27 +1124,38 @@ pub fn replace_paragraph_text(
         .copied()
         .filter(|&i| i < count)
         .collect();
+    let min_insert_idx = removed_set.iter().copied().min();
 
-    let font_bytes = fonts::load_font_bytes(&req.font_family, req.bold, req.italic)?;
-    let fnt = unsafe {
-        (api.fpdf_text_load_font)(
-            doc.doc,
-            font_bytes.as_ptr(),
-            font_bytes.len() as c_uint,
-            FPDF_FONT_TRUETYPE,
-            1,
-        )
+    let effective_runs: Vec<ParagraphRunInput> = match req.runs {
+        Some(ref rs) if !rs.is_empty() => rs.clone(),
+        _ => vec![ParagraphRunInput {
+            text: req.new_text.clone(),
+            font_family: req.font_family.clone(),
+            font_size: req.font_size,
+            bold: req.bold,
+            italic: req.italic,
+            fill_rgba: req.fill_rgba,
+        }],
     };
-    if fnt.is_null() {
-        return Err(PdfError::Font("FPDFText_LoadFont returned null".into()));
-    }
 
+    let mut font_cache = FontHandleCache::new(api, doc.doc);
     let size = req.font_size.max(4.0);
-    let leading = size * 1.26;
-    let wrapped_lines = if req.new_text.trim().is_empty() {
+    let leading = req
+        .line_spacing_pt
+        .filter(|&v| v > 2.0)
+        .unwrap_or_else(|| size * 1.26);
+    let align = req
+        .align
+        .as_deref()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "left".to_string());
+    let col_w = req.column_width_pt.max(36.0);
+
+    let all_empty = effective_runs.iter().all(|r| r.text.trim().is_empty());
+    let wrapped_lines = if all_empty {
         Vec::new()
     } else {
-        wrap_text_to_width(api, doc, fnt, size, &req.new_text, req.column_width_pt)
+        wrap_runs_to_width(&effective_runs, col_w, &align, size, &mut font_cache)
     };
 
     let orig_bottom_norm = req.orig_norm_rect.y + req.orig_norm_rect.h;
@@ -383,7 +1163,7 @@ pub fn replace_paragraph_text(
     let new_h_pt = (wrapped_lines.len() as f32) * leading;
     let delta_y_pt = new_h_pt - orig_h_pt;
 
-    // 1. Push objects below this paragraph down/up if push_below is enabled
+    // 1. Push objects below this paragraph down/up if push_below is enabled (keeping ClipPath synced)
     if req.push_below && delta_y_pt.abs() > 1.0 {
         let dy_norm = delta_y_pt / disp_h.max(1.0);
         let (dx_pdf, dy_pdf) = geom.ui_delta_to_pdf_delta(0.0, dy_norm);
@@ -417,6 +1197,9 @@ pub fn replace_paragraph_text(
                         dx_pdf as f64,
                         dy_pdf as f64,
                     );
+                    if let Some(f) = api.fpdf_page_obj_transform_clip_path {
+                        f(obj, 1.0, 0.0, 0.0, 1.0, dx_pdf as f64, dy_pdf as f64);
+                    }
                 }
             }
         }
@@ -436,32 +1219,78 @@ pub fn replace_paragraph_text(
         }
     }
 
-    // 3. Insert newly wrapped lines
-    unsafe {
-        for (i, line) in wrapped_lines.iter().enumerate() {
-            if line.is_empty() {
+    let remaining_count = unsafe { (api.fpdf_page_count_objects)(page.page) }.max(0) as usize;
+    let mut insert_cursor = min_insert_idx
+        .map(|i| i.min(remaining_count))
+        .unwrap_or(remaining_count);
+
+    let angle_deg = req.angle_deg.unwrap_or(0.0);
+    let rad = angle_deg.to_radians();
+    let cos_a = rad.cos();
+    let sin_a = rad.sin();
+    let first_line_fs = wrapped_lines
+        .first()
+        .map(|l| l.max_font_size)
+        .unwrap_or(size);
+    let (anchor_x, anchor_y, use_baseline_origin) = match req.first_baseline_norm {
+        Some([_bx, by]) if angle_deg.abs() <= 1.0 => (req.orig_norm_rect.x, by, true),
+        Some([bx, by]) => (bx, by, true),
+        None => (req.orig_norm_rect.x, req.orig_norm_rect.y, false),
+    };
+    let effective_anchor_x = anchor_x;
+
+    // 3. Insert newly wrapped styled lines preserving original Z-order slot
+    for (i, line) in wrapped_lines.iter().enumerate() {
+        if line.frags.is_empty() {
+            continue;
+        }
+        let line_start_dx = match align.as_str() {
+            "center" => ((col_w - line.width_pt) * 0.5).max(0.0),
+            "right" => (col_w - line.width_pt).max(0.0),
+            _ => 0.0,
+        };
+        let dy_local = if use_baseline_origin {
+            -((i as f32) * leading)
+        } else {
+            -(first_line_fs * 0.85 + (i as f32) * leading)
+        };
+
+        for frag in &line.frags {
+            if frag.text.is_empty() {
                 continue;
             }
-            let tobj = (api.fpdf_page_obj_create_text_obj)(doc.doc, fnt, size);
+            let fnt = font_cache.load(
+                &frag.style.font_family,
+                frag.style.bold,
+                frag.style.italic,
+            )?;
+            let tobj = unsafe {
+                (api.fpdf_page_obj_create_text_obj)(doc.doc, fnt, frag.style.font_size)
+            };
             if tobj.is_null() {
                 continue;
             }
-            let u16s = to_utf16_null(line);
-            (api.fpdf_text_set_text)(tobj, u16s.as_ptr());
-            (api.fpdf_page_obj_set_fill_color)(
-                tobj,
-                req.fill_rgba[0] as c_uint,
-                req.fill_rgba[1] as c_uint,
-                req.fill_rgba[2] as c_uint,
-                req.fill_rgba[3] as c_uint,
-            );
-            let y_offset_pt = -(size * 0.85 + (i as f32) * leading);
+            let u16s = to_utf16_null(&frag.text);
+            unsafe {
+                (api.fpdf_text_set_text)(tobj, u16s.as_ptr());
+                (api.fpdf_page_obj_set_fill_color)(
+                    tobj,
+                    frag.style.fill_rgba[0] as c_uint,
+                    frag.style.fill_rgba[1] as c_uint,
+                    frag.style.fill_rgba[2] as c_uint,
+                    frag.style.fill_rgba[3] as c_uint,
+                );
+            }
+
+            let dx_local = line_start_dx + frag.x_pt;
+            let dx_vis = dx_local * cos_a - dy_local * sin_a;
+            let dy_vis = dx_local * sin_a + dy_local * cos_a;
             let m = geom.upright_text_matrix(
-                req.orig_norm_rect.x,
-                req.orig_norm_rect.y,
-                0.0,
-                y_offset_pt,
-                0.0,
+                effective_anchor_x,
+                anchor_y,
+                dx_vis,
+                dy_vis,
+                angle_deg,
             );
             let mat = FsMatrix {
                 a: m[0],
@@ -471,15 +1300,22 @@ pub fn replace_paragraph_text(
                 e: m[4],
                 f: m[5],
             };
-            (api.fpdf_page_obj_set_matrix)(tobj, &mat);
-            (api.fpdf_page_insert_object)(page.page, tobj);
+            unsafe {
+                (api.fpdf_page_obj_set_matrix)(tobj, &mat);
+                if (api.fpdf_page_insert_object_at_index)(page.page, tobj, insert_cursor) != 0 {
+                    insert_cursor += 1;
+                } else {
+                    (api.fpdf_page_insert_object)(page.page, tobj);
+                    insert_cursor += 1;
+                }
+            }
         }
+    }
 
-        let gen_ok = (api.fpdf_page_generate_content)(page.page);
-        (api.fpdf_font_close)(fnt);
-        if gen_ok == 0 {
-            return Err(PdfError::Other("FPDFPage_GenerateContent failed".into()));
-        }
+    let gen_ok = unsafe { (api.fpdf_page_generate_content)(page.page) };
+    drop(font_cache);
+    if gen_ok == 0 {
+        return Err(PdfError::Other("FPDFPage_GenerateContent failed".into()));
     }
 
     Ok(())

@@ -75,11 +75,11 @@ jobs:
           New-Item -ItemType Directory -Force -Path resources/bin | Out-Null
           Copy-Item -Force target/release/rustpdf_shell_preview.dll resources/bin/rustpdf_shell_preview.dll
 
-      - name: Run Rust workspace tests (57 tests)
+      - name: Run Rust workspace tests (65 tests)
         shell: pwsh
         run: cargo test --workspace -- --nocapture
 
-      - name: Run headless Edge E2E tests (28 suites)
+      - name: Run headless Edge E2E tests (30 suites)
         shell: pwsh
         run: pnpm run test:e2e
 

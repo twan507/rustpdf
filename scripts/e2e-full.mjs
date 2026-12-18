@@ -146,12 +146,12 @@ async function main() {
       return res.result?.value;
     };
 
-    const mouseMove = (x, y, buttons = 0) =>
-      send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, buttons });
-    const mouseDown = (x, y, button = "left", buttons = 1, clickCount = 1) =>
-      send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, buttons, clickCount });
-    const mouseUp = (x, y, button = "left", buttons = 0, clickCount = 1) =>
-      send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, buttons, clickCount });
+    const mouseMove = (x, y, buttons = 0, modifiers = 0) =>
+      send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, buttons, modifiers });
+    const mouseDown = (x, y, button = "left", buttons = 1, clickCount = 1, modifiers = 0) =>
+      send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, buttons, clickCount, modifiers });
+    const mouseUp = (x, y, button = "left", buttons = 0, clickCount = 1, modifiers = 0) =>
+      send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, buttons, clickCount, modifiers });
     const mouseWheel = (x, y, deltaY, modifiers = 0) =>
       send("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: 0, deltaY, modifiers });
     const keyPress = async (key, code, modifiers = 0) => {
@@ -213,7 +213,12 @@ async function main() {
                 text: "Hello RustPDF",
                 font_name: "Arial",
                 font_size: 14,
-                matrix: [1, 0, 0, 1, 80, 680]
+                matrix: [1, 0, 0, 1, 80, 680],
+                rotation_deg: 0,
+                opacity: 1,
+                dash_pattern: [],
+                line_cap: 0,
+                line_join: 0
               },
               {
                 index: 1,
@@ -226,7 +231,12 @@ async function main() {
                 text: null,
                 font_name: null,
                 font_size: null,
-                matrix: [1, 0, 0, 1, 0, 0]
+                matrix: [1, 0, 0, 1, 0, 0],
+                rotation_deg: 0,
+                opacity: 1,
+                dash_pattern: [],
+                line_cap: 0,
+                line_join: 0
               }
             ]
           };
@@ -408,7 +418,7 @@ async function main() {
                 suggestions: []
               };
             }
-            if (cmd === "render_page" || cmd === "render_page_tile" || cmd === "render_thumbnail") {
+            if (cmd === "render_page" || cmd === "render_page_masked" || cmd === "render_page_tile" || cmd === "render_thumbnail") {
               return PNG_1X1.buffer.slice(0);
             }
             if (cmd === "set_window_theme") {
@@ -456,6 +466,34 @@ async function main() {
                   w: nw,
                   h: nh
                 };
+                if (args.rotateDeg) {
+                  let r = ((target.rotation_deg || 0) - args.rotateDeg + 180) % 360;
+                  if (r < 0) r += 360;
+                  target.rotation_deg = r - 180;
+                }
+              }
+              mutate(st);
+              return toDocInfo(st);
+            }
+            if (cmd === "transform_objects_batch") {
+              const st = docs.get(args.docId);
+              const list = st.objectsByPage[args.pageIndex] || [];
+              const idSet = new Set(args.objIndices || []);
+              for (const target of list) {
+                if (!idSet.has(target.index)) continue;
+                const nw = target.norm_rect.w * (args.scaleX ?? 1);
+                const nh = target.norm_rect.h * (args.scaleY ?? 1);
+                target.norm_rect = {
+                  x: target.norm_rect.x + (args.dxNorm ?? 0) - (nw - target.norm_rect.w) * 0.5,
+                  y: target.norm_rect.y + (args.dyNorm ?? 0) - (nh - target.norm_rect.h) * 0.5,
+                  w: nw,
+                  h: nh
+                };
+                if (args.rotateDeg) {
+                  let r = ((target.rotation_deg || 0) - args.rotateDeg + 180) % 360;
+                  if (r < 0) r += 360;
+                  target.rotation_deg = r - 180;
+                }
               }
               mutate(st);
               return toDocInfo(st);
@@ -467,6 +505,23 @@ async function main() {
                 if (args.fillRgba) target.fill_rgba = [...args.fillRgba];
                 if (args.strokeRgba) target.stroke_rgba = [...args.strokeRgba];
                 if (args.strokeWidth !== null && args.strokeWidth !== undefined) target.stroke_width = args.strokeWidth;
+              }
+              mutate(st);
+              return toDocInfo(st);
+            }
+            if (cmd === "set_object_style_ext") {
+              const st = docs.get(args.docId);
+              const req = args.req || {};
+              const idSet = new Set(req.obj_indices || []);
+              for (const target of st.objectsByPage[args.pageIndex] || []) {
+                if (!idSet.has(target.index)) continue;
+                if (req.fill_rgba) target.fill_rgba = [...req.fill_rgba];
+                if (req.stroke_rgba) target.stroke_rgba = [...req.stroke_rgba];
+                if (req.stroke_width !== null && req.stroke_width !== undefined) target.stroke_width = req.stroke_width;
+                if (req.opacity !== null && req.opacity !== undefined) target.opacity = req.opacity;
+                if (req.dash_pattern) target.dash_pattern = [...req.dash_pattern];
+                if (req.line_cap !== null && req.line_cap !== undefined) target.line_cap = req.line_cap;
+                if (req.line_join !== null && req.line_join !== undefined) target.line_join = req.line_join;
               }
               mutate(st);
               return toDocInfo(st);
@@ -507,23 +562,34 @@ async function main() {
               mutate(st);
               return toDocInfo(st);
             }
-            if (cmd === "insert_rect_object" || cmd === "insert_image_object") {
+            if (cmd === "insert_rect_object" || cmd === "insert_image_object" || cmd === "insert_shape_object") {
               const st = docs.get(args.docId);
               const list = st.objectsByPage[args.pageIndex] || (st.objectsByPage[args.pageIndex] = []);
               const nextIdx = list.reduce((m, o) => Math.max(m, o.index + 1), 0);
+              const req = args.req || {};
               list.push({
                 index: nextIdx,
                 obj_type: cmd === "insert_image_object" ? "image" : "path",
-                norm_rect: args.normRect,
+                norm_rect: req.norm_rect || args.normRect,
                 pdf_bounds: [0, 0, 100, 100],
-                fill_rgba: args.fillRgba || [0, 0, 0, 255],
-                stroke_rgba: args.strokeRgba || [0, 0, 0, 0],
-                stroke_width: args.strokeWidth || 0,
+                fill_rgba: req.fill_rgba || args.fillRgba || [0, 0, 0, 255],
+                stroke_rgba: req.stroke_rgba || args.strokeRgba || [0, 0, 0, 0],
+                stroke_width: req.stroke_width ?? args.strokeWidth ?? 0,
                 text: null,
                 font_name: null,
                 font_size: null,
-                matrix: [1, 0, 0, 1, 0, 0]
+                matrix: [1, 0, 0, 1, 0, 0],
+                rotation_deg: 0,
+                opacity: 1,
+                dash_pattern: req.dash_pattern || [],
+                line_cap: req.line_cap || 0,
+                line_join: req.line_join || 0
               });
+              mutate(st);
+              return toDocInfo(st);
+            }
+            if (cmd === "replace_image_object") {
+              const st = docs.get(args.docId);
               mutate(st);
               return toDocInfo(st);
             }
@@ -531,6 +597,14 @@ async function main() {
               const st = docs.get(args.docId);
               const list = st.objectsByPage[args.pageIndex] || [];
               st.objectsByPage[args.pageIndex] = list.filter(o => o.index !== args.objIndex);
+              mutate(st);
+              return toDocInfo(st);
+            }
+            if (cmd === "delete_objects_batch") {
+              const st = docs.get(args.docId);
+              const idSet = new Set(args.objIndices || []);
+              const list = st.objectsByPage[args.pageIndex] || [];
+              st.objectsByPage[args.pageIndex] = list.filter(o => !idSet.has(o.index));
               mutate(st);
               return toDocInfo(st);
             }
@@ -543,6 +617,83 @@ async function main() {
                 if (args.toFront) list.push(item);
                 else list.unshift(item);
                 list.forEach((o, i) => { o.index = i; });
+              }
+              mutate(st);
+              return toDocInfo(st);
+            }
+            if (cmd === "reorder_object_z_step") {
+              const st = docs.get(args.docId);
+              const list = st.objectsByPage[args.pageIndex] || [];
+              const pos = list.findIndex(o => o.index === args.objIndex);
+              if (pos >= 0 && list.length > 1) {
+                const [item] = list.splice(pos, 1);
+                if (args.mode === "front") list.push(item);
+                else if (args.mode === "back") list.unshift(item);
+                else if (args.mode === "forward") list.splice(Math.min(list.length, pos + 1), 0, item);
+                else if (args.mode === "backward") list.splice(Math.max(0, pos - 1), 0, item);
+                else list.splice(pos, 0, item);
+                list.forEach((o, i) => { o.index = i; });
+              }
+              mutate(st);
+              return toDocInfo(st);
+            }
+            if (cmd === "align_objects") {
+              const st = docs.get(args.docId);
+              const list = st.objectsByPage[args.pageIndex] || [];
+              const items = list.filter(o => (args.objIndices || []).includes(o.index));
+              if (items.length >= 2) {
+                const minX = Math.min(...items.map(o => o.norm_rect.x));
+                const maxR = Math.max(...items.map(o => o.norm_rect.x + o.norm_rect.w));
+                const minY = Math.min(...items.map(o => o.norm_rect.y));
+                const maxB = Math.max(...items.map(o => o.norm_rect.y + o.norm_rect.h));
+                for (const o of items) {
+                  if (args.op === "left") o.norm_rect.x = minX;
+                  else if (args.op === "right") o.norm_rect.x = maxR - o.norm_rect.w;
+                  else if (args.op === "center_h") o.norm_rect.x = (minX + maxR - o.norm_rect.w) * 0.5;
+                  else if (args.op === "top") o.norm_rect.y = minY;
+                  else if (args.op === "bottom") o.norm_rect.y = maxB - o.norm_rect.h;
+                  else if (args.op === "center_v") o.norm_rect.y = (minY + maxB - o.norm_rect.h) * 0.5;
+                }
+              }
+              mutate(st);
+              return toDocInfo(st);
+            }
+            if (cmd === "duplicate_objects") {
+              const st = docs.get(args.docId);
+              const list = st.objectsByPage[args.pageIndex] || (st.objectsByPage[args.pageIndex] = []);
+              const newIndices = [];
+              let nextIdx = list.reduce((m, o) => Math.max(m, o.index + 1), 0);
+              for (const idx of new Set(args.objIndices || [])) {
+                const src = list.find(o => o.index === idx);
+                if (!src) continue;
+                const copy = {
+                  ...src,
+                  index: nextIdx,
+                  norm_rect: {
+                    ...src.norm_rect,
+                    x: src.norm_rect.x + (args.offsetNormX ?? 0.02),
+                    y: src.norm_rect.y + (args.offsetNormY ?? 0.02)
+                  },
+                  shape_text: src.shape_text ? { ...src.shape_text } : null
+                };
+                list.push(copy);
+                newIndices.push(nextIdx);
+                nextIdx += 1;
+              }
+              mutate(st);
+              return [toDocInfo(st), newIndices];
+            }
+            if (cmd === "ungroup_form_object") {
+              const st = docs.get(args.docId);
+              const list = st.objectsByPage[args.pageIndex] || [];
+              const pos = list.findIndex(o => o.index === args.formObjIndex);
+              if (pos >= 0) {
+                const base = list[pos];
+                const nextIdx = list.reduce((m, o) => Math.max(m, o.index + 1), 0);
+                list.splice(pos, 1,
+                  { ...base, index: nextIdx, obj_type: "path", norm_rect: { ...base.norm_rect, w: base.norm_rect.w * 0.5 } },
+                  { ...base, index: nextIdx + 1, obj_type: "path", norm_rect: { ...base.norm_rect, x: base.norm_rect.x + base.norm_rect.w * 0.5, w: base.norm_rect.w * 0.5 } }
+                );
               }
               mutate(st);
               return toDocInfo(st);
@@ -856,11 +1007,12 @@ async function main() {
                   bold: false,
                   italic: false,
                   fill_rgba: [27, 31, 39, 255],
+                  first_baseline_norm: [0.14, 0.175],
                   line_count: 2
                 }
               ];
             }
-            if (cmd === "replace_paragraph_text") {
+            if (cmd === "replace_paragraph_text" || cmd === "split_paragraph_text") {
               const st = docs.get(args.docId);
               mutate(st);
               return toDocInfo(st);
@@ -1161,12 +1313,16 @@ async function main() {
       await mouseMove(indGeom.ix, indGeom.iy + step * 42, 1);
       await sleep(25);
     }
-    await sleep(60);
-    const afterDragScrub = await evalJs(`({
-      isDragging: document.querySelector('[data-tool="thumb-viewport-indicator"]').classList.contains('dragging'),
-      canvasScroll: document.querySelector('.canvas-viewport').scrollTop,
-      pageVal: parseInt(document.querySelector('.status-page-input').value, 10)
-    })`);
+    let afterDragScrub = null;
+    for (let i = 0; i < 15; i++) {
+      afterDragScrub = await evalJs(`({
+        isDragging: document.querySelector('[data-tool="thumb-viewport-indicator"]').classList.contains('dragging'),
+        canvasScroll: document.querySelector('.canvas-viewport').scrollTop,
+        pageVal: parseInt(document.querySelector('.status-page-input').value, 10)
+      })`);
+      if (afterDragScrub.isDragging && afterDragScrub.canvasScroll > 700 && afterDragScrub.pageVal > 1) break;
+      await sleep(50);
+    }
     assert(
       afterDragScrub.isDragging && afterDragScrub.canvasScroll > 700 && afterDragScrub.pageVal > 1,
       `Suite 3: Thumbnail viewport indicator drag-scrub failed: ${JSON.stringify(afterDragScrub)}`
@@ -1174,11 +1330,15 @@ async function main() {
 
     // Hold drag at bottom edge of .thumb-list -> continuous downward edge auto-scroll
     await mouseMove(indGeom.ix, indGeom.listBottom - 8, 1);
-    await sleep(450);
-    const afterBottomEdge = await evalJs(`({
-      thumbScroll: document.querySelector('.thumb-list').scrollTop,
-      canvasScroll: document.querySelector('.canvas-viewport').scrollTop
-    })`);
+    let afterBottomEdge = null;
+    for (let i = 0; i < 24; i++) {
+      afterBottomEdge = await evalJs(`({
+        thumbScroll: document.querySelector('.thumb-list').scrollTop,
+        canvasScroll: document.querySelector('.canvas-viewport').scrollTop
+      })`);
+      if (afterBottomEdge.thumbScroll > 80 && afterBottomEdge.canvasScroll > afterDragScrub.canvasScroll + 300) break;
+      await sleep(50);
+    }
     assert(
       afterBottomEdge.thumbScroll > 80 && afterBottomEdge.canvasScroll > afterDragScrub.canvasScroll + 300,
       `Suite 3: Bottom-edge auto-scroll failed: ${JSON.stringify(afterBottomEdge)} vs ${JSON.stringify(afterDragScrub)}`
@@ -1186,11 +1346,15 @@ async function main() {
 
     // Hold drag at top edge of .thumb-list -> continuous upward edge auto-scroll
     await mouseMove(indGeom.ix, indGeom.listTop + 8, 1);
-    await sleep(450);
-    const afterTopEdge = await evalJs(`({
-      thumbScroll: document.querySelector('.thumb-list').scrollTop,
-      canvasScroll: document.querySelector('.canvas-viewport').scrollTop
-    })`);
+    let afterTopEdge = null;
+    for (let i = 0; i < 24; i++) {
+      afterTopEdge = await evalJs(`({
+        thumbScroll: document.querySelector('.thumb-list').scrollTop,
+        canvasScroll: document.querySelector('.canvas-viewport').scrollTop
+      })`);
+      if (afterTopEdge.thumbScroll < afterBottomEdge.thumbScroll - 40 && afterTopEdge.canvasScroll < afterBottomEdge.canvasScroll - 250) break;
+      await sleep(50);
+    }
     assert(
       afterTopEdge.thumbScroll < afterBottomEdge.thumbScroll - 40 && afterTopEdge.canvasScroll < afterBottomEdge.canvasScroll - 250,
       `Suite 3: Top-edge auto-scroll failed: ${JSON.stringify(afterTopEdge)} vs ${JSON.stringify(afterBottomEdge)}`
@@ -1488,13 +1652,36 @@ async function main() {
     console.log("SUITE 8 PASS: Strict Text Editing Separation & Add Text");
 
     // =========================================================================
-    // SUITE 9: Object Editing (Non-Text Only), Persistent RightInspector, Resize, Style, Z-Order, Nudge, Insert & Delete
+    // SUITE 9: Object Editing (All Types Including Text), Crisp 1px Borders, Persistent RightInspector, Resize, Style, Z-Order, Nudge, Insert & Delete
     // =========================================================================
+    assert(!(await evalJs(`document.querySelector('[data-tool="edit-all"]')`)), "Suite 9: Edit All button should be removed");
     await evalJs(`document.querySelector('[data-tool="edit-object"]').click()`); // Edit Object
     await sleep(150);
-    // Strict separation: no text objects in Edit Object mode, only non-text objects
-    assert((await evalJs(`document.querySelectorAll('.obj-box.type-text').length`)) === 0 && (await evalJs(`document.querySelectorAll('.obj-box:not(.type-text)').length`)) >= 1, "Suite 9: Edit Object must show non-text objects only");
-    const o1 = await evalJs(`(() => { const r = document.querySelector('.obj-box.mode-edit-object').getBoundingClientRect(); return { x: r.left + r.width/2, y: r.top + r.height/2 }; })()`);
+    // Unified Edit Object mode: shows BOTH text & non-text objects
+    assert(
+      (await evalJs(`document.querySelectorAll('.obj-box.type-text.mode-edit-object').length`)) >= 1 &&
+      (await evalJs(`document.querySelectorAll('.obj-box.type-path.mode-edit-object').length`)) >= 1,
+      "Suite 9: Edit Object must show both text and non-text objects"
+    );
+
+    // Selecting & dragging a text object in Edit Object must move it WITHOUT opening inline text editor
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    const txtObjPos = await evalJs(`(() => { const r = document.querySelector('.obj-box.type-text.mode-edit-object').getBoundingClientRect(); return { x: r.left + r.width/2, y: r.top + r.height/2 }; })()`);
+    await mouseMove(txtObjPos.x, txtObjPos.y, 0);
+    await mouseDown(txtObjPos.x, txtObjPos.y);
+    await mouseMove(txtObjPos.x + 22, txtObjPos.y + 12, 1);
+    await mouseUp(txtObjPos.x + 22, txtObjPos.y + 12);
+    await sleep(180);
+    assert(
+      (await evalJs(`!!document.querySelector('.obj-box.type-text.selected')`)) &&
+      !(await evalJs(`document.querySelector('.floating-text-editor, .inline-on-page-editor')`)) &&
+      (await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'transform_object')`)),
+      "Suite 9: Text object in Edit Object should drag/transform without opening inline text editor"
+    );
+    const selBorderWidth = await evalJs(`getComputedStyle(document.querySelector('.obj-box.selected')).borderTopWidth`);
+    assert(selBorderWidth === "1px", `Suite 9: Expected thin 1px selection border, got ${selBorderWidth}`);
+
+    const o1 = await evalJs(`(() => { const r = document.querySelector('.obj-box.type-path.mode-edit-object').getBoundingClientRect(); return { x: r.left + r.width/2, y: r.top + r.height/2 }; })()`);
     await mouseMove(o1.x, o1.y, 0);
     await mouseDown(o1.x, o1.y);
     await mouseUp(o1.x, o1.y);
@@ -1508,14 +1695,14 @@ async function main() {
     await sleep(120);
     assert((await evalJs(`!!document.querySelector('.sidebar-right')`)) && (await evalJs(`!!document.querySelector('.inspector-empty-state')`)), "Suite 9: RightInspector auto-closed or missing empty state");
 
-    // Re-select object
+    // Re-select path object
     await mouseDown(o1.x, o1.y);
     await mouseUp(o1.x, o1.y);
     await sleep(100);
 
     // Drag outside canvas -> exactly 1 transform_object call
     await evalJs(`window.__E2E_CALLS__ = []`);
-    const o2 = await evalJs(`(() => { const r = document.querySelector('.obj-box.mode-edit-object').getBoundingClientRect(); return { x: r.left + r.width/2, y: r.top + r.height/2 }; })()`);
+    const o2 = await evalJs(`(() => { const r = document.querySelector('.obj-box.type-path.mode-edit-object').getBoundingClientRect(); return { x: r.left + r.width/2, y: r.top + r.height/2 }; })()`);
     await mouseDown(o2.x, o2.y);
     await sleep(50);
     await mouseMove(o2.x + 80, o2.y + 30, 1);
@@ -1537,6 +1724,47 @@ async function main() {
       await sleep(250);
     }
     assert((await evalJs(`window.__E2E_CALLS__.filter(c => c.cmd === 'transform_object').length`)) === 4, "Suite 9: Expected 4 corner resize calls");
+
+    // Off-page resize beyond left page boundary + magnetic edge snap
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    const stageLeftInfo = await evalJs(`(() => {
+      const sr = document.querySelector('.page-stage').getBoundingClientRect();
+      const wh = document.querySelector('.obj-handle.w').getBoundingClientRect();
+      return { stageLeft: sr.left, hx: wh.left + wh.width / 2, hy: wh.top + wh.height / 2 };
+    })()`);
+    await mouseMove(stageLeftInfo.hx, stageLeftInfo.hy, 0);
+    await mouseDown(stageLeftInfo.hx, stageLeftInfo.hy);
+    await mouseMove(stageLeftInfo.stageLeft - 28, stageLeftInfo.hy, 1);
+    await mouseUp(stageLeftInfo.stageLeft - 28, stageLeftInfo.hy);
+    await sleep(250);
+    const offPageBox = await evalJs(`(() => {
+      const vp = document.querySelector('.canvas-viewport').getBoundingClientRect();
+      const sr = document.querySelector('.page-stage').getBoundingClientRect();
+      const br = document.querySelector('.obj-box.selected').getBoundingClientRect();
+      const wh = document.querySelector('.obj-handle.w').getBoundingClientRect();
+      return { vpLeft: vp.left, stageLeft: sr.left, boxLeft: br.left, hx: wh.left + wh.width / 2, hy: wh.top + wh.height / 2 };
+    })()`);
+    assert(offPageBox.boxLeft < offPageBox.stageLeft - 12 && offPageBox.hx > offPageBox.vpLeft + 4, `Suite 9: Expected off-page object left < stageLeft and handle inside viewport: ${JSON.stringify(offPageBox)}`);
+
+    // Drag back close to page left edge (within 8px snap zone) -> snap guide appears & snaps to edge
+    await mouseMove(offPageBox.hx, offPageBox.hy, 0);
+    await mouseDown(offPageBox.hx, offPageBox.hy);
+    await mouseMove(offPageBox.stageLeft + 3, offPageBox.hy, 1);
+    await sleep(60);
+    const snapCheck = await evalJs(`(() => ({
+      hasGuide: !!document.querySelector('.page-snap-guide.edge-left'),
+      brLeft: document.querySelector('.obj-box.selected')?.getBoundingClientRect().left,
+      srLeft: document.querySelector('.page-stage')?.getBoundingClientRect().left,
+    }))()`);
+    assert(snapCheck.hasGuide, `Suite 9: Left edge snap guide did not appear: ${JSON.stringify({ offPageBox, snapCheck })}`);
+    await mouseUp(offPageBox.stageLeft + 3, offPageBox.hy);
+    await sleep(250);
+    const snappedBox = await evalJs(`(() => {
+      const sr = document.querySelector('.page-stage').getBoundingClientRect();
+      const br = document.querySelector('.obj-box.selected').getBoundingClientRect();
+      return { stageLeft: sr.left, boxLeft: br.left };
+    })()`);
+    assert(Math.abs(snappedBox.boxLeft - snappedBox.stageLeft) <= 3, `Suite 9: Expected snapped box left near stageLeft: ${JSON.stringify(snappedBox)}`);
 
     // Arrow nudge & Z-order & Style & Insert Rect/Image & Delete
     await evalJs(`window.__E2E_CALLS__ = []`);
@@ -1565,7 +1793,7 @@ async function main() {
     await evalJs(`document.querySelector('.obj-box.type-image').dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))`);
     await sleep(100);
     assert((await evalJs(`document.querySelectorAll('.sidebar-right input[type="color"]').length`)) === 0, "Suite 9: Image object must not show Fill/Stroke color pickers");
-    await evalJs(`document.querySelector('.obj-box.mode-edit-object').dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))`);
+    await evalJs(`document.querySelector('.obj-box.type-path.mode-edit-object').dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))`);
     await sleep(100);
     await keyPress("Delete", "Delete");
     await sleep(150);
@@ -1573,33 +1801,7 @@ async function main() {
     for (const req of ["transform_object", "reorder_object_z", "set_object_style", "insert_rect_object", "insert_image_object", "delete_object"]) {
       assert(s9Cmds.includes(req), `Suite 9: Missing command ${req}`);
     }
-    // Verify Edit All mode renders BOTH text & non-text overlays with context-sensitive hover cursors
-    await evalJs(`document.querySelector('[data-tool="edit-all"]').click()`);
-    await sleep(140);
-    const editAllCheck = await evalJs(`(() => {
-      const stage = document.querySelector('.page-stage');
-      const txtBox = document.querySelector('.obj-box.type-text');
-      const objBox = document.querySelector('.obj-box:not(.type-text)');
-      const imgBox = document.querySelector('.obj-box.type-image');
-      return {
-        txtCount: document.querySelectorAll('.obj-box.type-text').length,
-        objCount: document.querySelectorAll('.obj-box:not(.type-text)').length,
-        stageCursor: stage ? getComputedStyle(stage).cursor : '',
-        txtCursor: txtBox ? getComputedStyle(txtBox).cursor : '',
-        objCursor: objBox ? getComputedStyle(objBox).cursor : '',
-        imgCursor: imgBox ? getComputedStyle(imgBox).cursor : '',
-      };
-    })()`);
-    assert(
-      editAllCheck.txtCount >= 1 &&
-      editAllCheck.objCount >= 1 &&
-      editAllCheck.stageCursor === 'default' &&
-      editAllCheck.txtCursor === 'text' &&
-      (editAllCheck.objCursor === 'pointer' || editAllCheck.objCursor === 'grab') &&
-      (!editAllCheck.imgCursor || editAllCheck.imgCursor === 'grab'),
-      `Suite 9: Edit All overlays/cursors check failed: ${JSON.stringify(editAllCheck)}`
-    );
-    console.log("SUITE 9 PASS: Non-text Object editing, Edit All & smart hover cursors, persistent RightInspector, resize, style, z-order & delete");
+    console.log("SUITE 9 PASS: Unified Object Editing (including Text), Thin 1px Borders, Persistent RightInspector, Resize, Style, Z-Order & Delete");
 
     // =========================================================================
     // SUITE 10: Interactive Crop Mode
@@ -1902,12 +2104,16 @@ async function main() {
     // SUITE 15: Print (Ctrl+P), Export (PNG/TXT) & Doc Info / Password
     // =========================================================================
     await evalJs(`window.__E2E_CALLS__ = []`);
+    await evalJs(`document.querySelector('[data-tool="export"]')?.focus()`);
+    await sleep(40);
     await keyPress("p", "KeyP", 2 /* Ctrl */);
-    await sleep(150);
+    await sleep(180);
     assert(await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'list_printers')`), "Suite 15: list_printers not called");
-    await evalJs(`document.querySelector('.modal-foot .primary-btn').click()`); // Print
-    await sleep(150);
-    assert(await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'print_doc')`), "Suite 15: print_doc not called");
+    assert(await evalJs(`!!document.querySelector('.print-modal-card')?.contains(document.activeElement)`), "Suite 15: Print modal must move focus out of background controls");
+    await keyPress("Enter", "Enter");
+    await sleep(180);
+    assert(await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'print_doc')`), "Suite 15: Pressing Enter in Print modal must invoke print_doc");
+    assert(await evalJs(`!document.querySelector('.print-modal-card') && !window.__E2E_CALLS__.some(c => c.cmd === 'export_pages_to_images')`), "Suite 15: Enter must submit print and not trigger background button");
 
     // Export modal -> PNG
     await evalJs(`document.querySelector('[data-tool="export"]').click()`); // Export
@@ -3186,7 +3392,405 @@ async function main() {
 
     assert(exceptions.length === 0, `Suite 28: Uncaught JS exceptions detected: ${JSON.stringify(exceptions)}`);
     console.log("SUITE 28 PASS: Smart Search (All Tabs, Fuzzy Suggestions, OCR Badge) & Cross-Window Tab/Window Merge");
-    console.log("\nALL 28 E2E SUITES PASSED!");
+
+    // =========================================================================
+    // SUITE 29: Rulers, Viewport Grid, Unit Switch, Guide Lines & Snap-to-Grid
+    // =========================================================================
+    await evalJs(`document.querySelector('[data-tool="qat-new"]').click()`); // Open fresh blank PDF after Suite 28 merged last tab
+    await sleep(220);
+    await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[0].click()`); // Home tab
+    await sleep(80);
+    await keyPress("r", "KeyR", 2 /* Ctrl */);
+    await sleep(120);
+    const rulerInit = await evalJs(`(() => {
+      const shell = document.querySelector('.canvas-ruler-shell');
+      const rh = document.querySelector('[data-tool="ruler-h"]')?.getBoundingClientRect();
+      const rv = document.querySelector('[data-tool="ruler-v"]')?.getBoundingClientRect();
+      const unit = document.querySelector('[data-tool="ruler-unit-btn"]')?.textContent?.trim();
+      return {
+        rulersAttr: shell?.getAttribute('data-rulers'),
+        hw: rh?.width || 0,
+        hh: rh?.height || 0,
+        vw: rv?.width || 0,
+        vh: rv?.height || 0,
+        unit,
+      };
+    })()`);
+    assert(
+      rulerInit.rulersAttr === "on" && rulerInit.hw > 200 && rulerInit.hh >= 20 && rulerInit.vh > 200 && rulerInit.unit === "mm",
+      `Suite 29: Rulers failed to activate: ${JSON.stringify(rulerInit)}`
+    );
+
+    const expectedUnits = ["cm", "in", "pt", "mm"];
+    for (const expU of expectedUnits) {
+      await evalJs(`document.querySelector('[data-tool="ruler-unit-btn"]').click()`);
+      await sleep(50);
+      const curU = await evalJs(`document.querySelector('[data-tool="ruler-unit-btn"]')?.textContent?.trim()`);
+      assert(curU === expU, `Suite 29: Expected ruler unit '${expU}', got '${curU}'`);
+    }
+
+    // Enable Grid independently via Ctrl+U, verify it stays ON even when Rulers toggle OFF
+    await keyPress("u", "KeyU", 2 /* Ctrl */);
+    await sleep(120);
+    const gridOnCheck = await evalJs(`(() => {
+      const g = document.querySelector('[data-tool="viewport-grid"]')?.getBoundingClientRect();
+      const shell = document.querySelector('.canvas-ruler-shell');
+      return { attr: shell?.getAttribute('data-grid'), w: g?.width || 0, h: g?.height || 0 };
+    })()`);
+    assert(gridOnCheck.attr === "on" && gridOnCheck.w > 200 && gridOnCheck.h > 200, `Suite 29: Viewport grid failed: ${JSON.stringify(gridOnCheck)}`);
+
+    await keyPress("r", "KeyR", 2 /* Ctrl */); // Rulers OFF, Grid stays ON
+    await sleep(100);
+    const gridIndependent = await evalJs(`({
+      rulers: document.querySelector('.canvas-ruler-shell')?.getAttribute('data-rulers'),
+      grid: document.querySelector('.canvas-ruler-shell')?.getAttribute('data-grid'),
+      hasGridCanvas: !!document.querySelector('[data-tool="viewport-grid"]'),
+    })`);
+    assert(gridIndependent.rulers === "off" && gridIndependent.grid === "on" && gridIndependent.hasGridCanvas, `Suite 29: Grid should stay ON independently: ${JSON.stringify(gridIndependent)}`);
+
+    await keyPress("r", "KeyR", 2 /* Ctrl */); // Turn Rulers back ON
+    await sleep(120);
+
+    // Drag vertical guide from left ruler (to ~65% page width) and horizontal guide from top ruler (to ~45% page height)
+    const dragPts = await evalJs(`(() => {
+      const rv = document.querySelector('[data-tool="ruler-v"]').getBoundingClientRect();
+      const rh = document.querySelector('[data-tool="ruler-h"]').getBoundingClientRect();
+      const st = document.querySelector('.page-stage').getBoundingClientRect();
+      return {
+        vx: rv.left + rv.width / 2,
+        vy: rv.top + rv.height * 0.4,
+        vDropX: st.left + st.width * 0.65,
+        hx: rh.left + rh.width * 0.4,
+        hy: rh.top + rh.height / 2,
+        hDropY: st.top + st.height * 0.45,
+      };
+    })()`);
+    await mouseMove(dragPts.vx, dragPts.vy, 0);
+    await mouseDown(dragPts.vx, dragPts.vy);
+    await sleep(30);
+    await mouseMove(dragPts.vDropX, dragPts.vy, 1);
+    await mouseUp(dragPts.vDropX, dragPts.vy);
+    await sleep(100);
+
+    await mouseMove(dragPts.hx, dragPts.hy, 0);
+    await mouseDown(dragPts.hx, dragPts.hy);
+    await sleep(30);
+    await mouseMove(dragPts.hx, dragPts.hDropY, 1);
+    await mouseUp(dragPts.hx, dragPts.hDropY);
+    await sleep(100);
+    const guideCounts = await evalJs(`({
+      v: document.querySelectorAll('.user-guide.axis-v').length,
+      h: document.querySelectorAll('.user-guide.axis-h').length,
+    })`);
+    assert(
+      guideCounts.v === 1 && guideCounts.h === 1,
+      `Suite 29: Dragging guides from rulers failed: ${JSON.stringify(guideCounts)}`
+    );
+
+    // Edit tab -> Insert Rect -> Enable Snap Grid -> Drag rect near vertical guide -> Snap triggers & commits
+    await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[1].click()`);
+    await sleep(80);
+    await evalJs(`document.querySelector('[data-tool="insert-rect"]').click()`);
+    await sleep(180);
+    await evalJs(`document.querySelector('[data-tool="edit-toggle-snap-grid"]').click()`);
+    await sleep(80);
+    assert(await evalJs(`document.querySelector('[data-tool="edit-toggle-snap-grid"]').classList.contains('active') && !!document.querySelector('[data-tool="status-snap-grid"].active')`), "Suite 29: Snap Grid toggle failed");
+
+    const snapDragInfo = await evalJs(`(() => {
+      const sr = document.querySelector('.page-stage').getBoundingClientRect();
+      const br = document.querySelector('.obj-box.type-path.selected').getBoundingClientRect();
+      const vg = document.querySelector('.user-guide.axis-v');
+      const vNorm = parseFloat(vg.style.left) / 100;
+      const guideX = sr.left + vNorm * sr.width;
+      return {
+        ox: br.left + br.width / 2,
+        oy: br.top + br.height / 2,
+        brLeft: br.left,
+        guideX,
+        deltaX: (guideX - br.left) + 2,
+      };
+    })()`);
+    await mouseMove(snapDragInfo.ox, snapDragInfo.oy, 0);
+    await mouseDown(snapDragInfo.ox, snapDragInfo.oy);
+    await mouseMove(snapDragInfo.ox + snapDragInfo.deltaX, snapDragInfo.oy, 1);
+    await sleep(60);
+    assert(await evalJs(`!!document.querySelector('.user-guide.axis-v.is-snapped')`), "Suite 29: Vertical guide did not highlight on snap");
+    await mouseUp(snapDragInfo.ox + snapDragInfo.deltaX, snapDragInfo.oy);
+    await sleep(220);
+    const snappedRectLeft = await evalJs(`document.querySelector('.obj-box.type-path.selected').getBoundingClientRect().left`);
+    assert(
+      Math.abs(snappedRectLeft - snapDragInfo.guideX) <= 3,
+      `Suite 29: Rect left did not snap to guide: got=${snappedRectLeft} expected=${snapDragInfo.guideX}`
+    );
+
+    // Zero VI leaks in EN mode with Rulers/Grid/Snap visible
+    assert(!(await evalJs(`new RegExp("${viRe}").test(document.body.innerText)`)), "Suite 29: VI leak detected in EN Rulers/Grid UI");
+
+    // Double-click horizontal guide to remove one, then right-click corner unit button to clear remaining guides
+    await evalJs(`document.querySelector('.user-guide.axis-h').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`);
+    await sleep(80);
+    assert((await evalJs(`document.querySelectorAll('.user-guide').length`)) === 1, "Suite 29: Double-click did not remove guide");
+    await evalJs(`document.querySelector('[data-tool="ruler-unit-btn"]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))`);
+    await sleep(80);
+    assert((await evalJs(`document.querySelectorAll('.user-guide').length`)) === 0, "Suite 29: Right-click corner did not clear guides");
+
+    // Cleanly toggle OFF Rulers, Grid & Snap
+    await evalJs(`document.querySelector('[data-tool="edit-toggle-snap-grid"]').click()`);
+    await evalJs(`document.querySelector('[data-tool="status-grid"]').click()`);
+    await evalJs(`document.querySelector('[data-tool="status-rulers"]').click()`);
+    await sleep(80);
+    assert(
+      await evalJs(`document.querySelector('.canvas-ruler-shell')?.getAttribute('data-rulers') === 'off' && document.querySelector('.canvas-ruler-shell')?.getAttribute('data-grid') === 'off'`),
+      "Suite 29: Failed to toggle off rulers & grid"
+    );
+
+    assert(exceptions.length === 0, `Suite 29: Uncaught JS exceptions detected: ${JSON.stringify(exceptions)}`);
+    console.log("SUITE 29 PASS: Rulers, Viewport Grid, Unit Switch, Draggable Guides & Snap-to-Grid/Guides");
+
+    // =========================================================================
+    // SUITE 30: Extended Shapes, Rotation Sign, Z-Step, Shift Off-Page Resize, Batch Move/Align/Duplicate/Delete & Masked Paragraph Edit
+    // =========================================================================
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[1].click()`); // Edit tab
+    await sleep(80);
+    await keyPress("Escape", "Escape");
+    await sleep(60);
+
+    // 1. Insert ellipse shape -> rotate +90 deg CW -> Inspector rotation shows "90.0"
+    await evalJs(`document.querySelector('[data-tool="insert-ellipse"]').click()`);
+    await sleep(180);
+    assert(await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'insert_shape_object')`), "Suite 30: insert_shape_object not called for ellipse");
+
+    await evalJs(`document.querySelector('[data-tool="inspector-rotate-cw"]').click()`);
+    await sleep(180);
+    const rotInputVal = await evalJs(`document.querySelector('[data-tool="inspector-rot-input"]')?.value`);
+    assert(Math.abs(Number(rotInputVal) - 90) < 0.2, `Suite 30: Expected CW rotation input 90.0, got '${rotInputVal}'`);
+
+    // 2. Extended style (dashed stroke) -> set_object_style_ext
+    await evalJs(`(() => {
+      const sel = document.querySelector('[data-tool="inspector-dash-select"]');
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+      setter.call(sel, 'dashed');
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await sleep(140);
+    assert(
+      await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'set_object_style_ext' && Array.isArray(c.args.req?.dash_pattern) && c.args.req.dash_pattern.length === 2)`),
+      "Suite 30: set_object_style_ext dashed pattern not called"
+    );
+
+    // 3. Z-step backward & forward preserve selection cleanly
+    await evalJs(`document.querySelector('[data-tool="inspector-z-backward"]').click()`);
+    await sleep(160);
+    await evalJs(`document.querySelector('[data-tool="inspector-z-forward"]').click()`);
+    await sleep(160);
+    assert(
+      await evalJs(`
+        window.__E2E_CALLS__.some(c => c.cmd === 'reorder_object_z_step' && c.args.mode === 'backward') &&
+        window.__E2E_CALLS__.some(c => c.cmd === 'reorder_object_z_step' && c.args.mode === 'forward') &&
+        document.querySelectorAll('.obj-box.selected').length === 1
+      `),
+      "Suite 30: Z-step forward/backward or selection continuity failed"
+    );
+
+    // 4. Shift + corner NW resize past left/top page edge -> off-page preserved + aspect locked
+    const shiftPre = await evalJs(`(() => {
+      const sr = document.querySelector('.page-stage').getBoundingClientRect();
+      const br = document.querySelector('.obj-box.selected').getBoundingClientRect();
+      const nw = document.querySelector('.obj-box.selected .obj-handle.nw').getBoundingClientRect();
+      return {
+        stageLeft: sr.left,
+        stageTop: sr.top,
+        ratio: br.width / Math.max(1, br.height),
+        hx: nw.left + nw.width / 2,
+        hy: nw.top + nw.height / 2,
+      };
+    })()`);
+    await mouseMove(shiftPre.hx, shiftPre.hy, 0, 8);
+    await mouseDown(shiftPre.hx, shiftPre.hy, "left", 1, 1, 8);
+    await mouseMove(shiftPre.stageLeft - 36, shiftPre.hy - 60, 1, 8);
+    await mouseUp(shiftPre.stageLeft - 36, shiftPre.hy - 60, "left", 0, 1, 8);
+    await sleep(240);
+    const shiftPost = await evalJs(`(() => {
+      const sr = document.querySelector('.page-stage').getBoundingClientRect();
+      const br = document.querySelector('.obj-box.selected').getBoundingClientRect();
+      return {
+        stageLeft: sr.left,
+        boxLeft: br.left,
+        ratio: br.width / Math.max(1, br.height),
+      };
+    })()`);
+    assert(
+      shiftPost.boxLeft < shiftPost.stageLeft - 8 &&
+        Math.abs(shiftPost.ratio - shiftPre.ratio) <= 0.06,
+      `Suite 30: Shift off-page aspect-locked resize failed: ${JSON.stringify({ shiftPre, shiftPost })}`
+    );
+
+    // 5. Insert line -> Shift+click off-page ellipse -> multi-select group drag (+45px, NO double-addition!)
+    await evalJs(`document.querySelector('[data-tool="insert-line"]').click()`);
+    await sleep(180);
+    const ellipsePick = await evalJs(`(() => {
+      const others = Array.from(document.querySelectorAll('.obj-box:not(.type-text):not(.selected)'));
+      others.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+      const target = others[0];
+      const r = target.getBoundingClientRect();
+      return { x: r.left + 14, y: r.top + 14 };
+    })()`);
+    await mouseMove(ellipsePick.x, ellipsePick.y, 0, 8);
+    await mouseDown(ellipsePick.x, ellipsePick.y, "left", 1, 1, 8);
+    await mouseUp(ellipsePick.x, ellipsePick.y, "left", 0, 1, 8);
+    await sleep(120);
+    assert(
+      await evalJs(`document.querySelectorAll('.obj-box.selected').length === 2 && !!document.querySelector('.obj-group-box')`),
+      "Suite 30: Shift+click multi-select failed"
+    );
+
+    const beforeGroupDrag = await evalJs(`(() => {
+      const g = document.querySelector('.obj-group-box').getBoundingClientRect();
+      const boxes = Array.from(document.querySelectorAll('.obj-box.selected'));
+      const lineBox = boxes[boxes.length - 1].getBoundingClientRect();
+      return { groupLeft: g.left, ox: lineBox.right - 14, oy: lineBox.top + lineBox.height / 2 };
+    })()`);
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await mouseMove(beforeGroupDrag.ox, beforeGroupDrag.oy, 0, 1);
+    await mouseDown(beforeGroupDrag.ox, beforeGroupDrag.oy, "left", 1, 1, 1);
+    await mouseMove(beforeGroupDrag.ox + 45, beforeGroupDrag.oy, 1, 1);
+    await mouseUp(beforeGroupDrag.ox + 45, beforeGroupDrag.oy, "left", 0, 1, 1);
+    await sleep(240);
+    const afterGroupLeft = await evalJs(`document.querySelector('.obj-group-box')?.getBoundingClientRect().left`);
+    assert(
+      (await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'transform_objects_batch')`)) &&
+        Math.abs((afterGroupLeft - beforeGroupDrag.groupLeft) - 45) <= 4,
+      `Suite 30: Multi-select group move jumped/failed: delta=${afterGroupLeft - beforeGroupDrag.groupLeft}px`
+    );
+
+    // 6. Align Left -> Duplicate (Ctrl+D) -> Batch Delete (Delete)
+    await evalJs(`document.querySelector('[data-tool="inspector-align-left"]').click()`);
+    await sleep(150);
+    assert(await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'align_objects' && c.args.op === 'left')`), "Suite 30: align_objects(left) not called");
+
+    await keyPress("d", "KeyD", 2 /* Ctrl */);
+    await sleep(160);
+    assert(await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'duplicate_objects')`), "Suite 30: duplicate_objects not called on Ctrl+D");
+
+    await keyPress("Delete", "Delete");
+    await sleep(160);
+    assert(await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'delete_objects_batch')`), "Suite 30: delete_objects_batch not called on Delete");
+
+    // 7. Inline WYSIWYG paragraph edit -> render_page_masked + 8 handles + 4-edge move + wrap resize + split_paragraph_text
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await evalJs(`document.querySelector('[data-tool="edit-paragraph"]').click()`);
+    await sleep(160);
+    await evalJs(`document.querySelector('.para-box').click()`);
+    await sleep(200);
+    assert(
+      await evalJs(`
+        window.__E2E_CALLS__.some(c => c.cmd === 'render_page_masked') &&
+        !!document.querySelector('.inline-on-page-editor') &&
+        document.querySelectorAll('.inline-resize-handle').length === 8 &&
+        document.querySelectorAll('.inline-move-edge').length === 4
+      `),
+      "Suite 30: render_page_masked, 8 inline handles, or 4 inline move edges missing"
+    );
+
+    // Drag east handle narrower (-60px) and drag top move border (+30px, +25px), then Apply
+    const eHandle = await evalJs(`(() => { const r = document.querySelector('[data-inline-handle="e"]').getBoundingClientRect(); return { x: r.left + r.width/2, y: r.top + r.height/2 }; })()`);
+    await mouseMove(eHandle.x, eHandle.y, 0);
+    await mouseDown(eHandle.x, eHandle.y);
+    await mouseMove(eHandle.x - 60, eHandle.y, 1);
+    await mouseUp(eHandle.x - 60, eHandle.y);
+    await sleep(60);
+
+    const topEdge = await evalJs(`(() => { const r = document.querySelector('[data-tool="inline-move-edge-top"]').getBoundingClientRect(); return { x: r.left + Math.max(10, r.width * 0.22), y: r.top + r.height/2 }; })()`);
+    await mouseMove(topEdge.x, topEdge.y, 0);
+    await mouseDown(topEdge.x, topEdge.y);
+    await mouseMove(topEdge.x + 30, topEdge.y + 25, 1);
+    await mouseUp(topEdge.x + 30, topEdge.y + 25);
+    await sleep(60);
+
+    await evalJs(`document.querySelector('.inline-on-page-editor .primary-btn').click()`);
+    await sleep(180);
+    const paraMoveCall = await evalJs(`window.__E2E_CALLS__.find(c => c.cmd === 'replace_paragraph_text')?.args?.req ?? null`);
+    assert(
+      paraMoveCall &&
+        paraMoveCall.column_width_pt < 270 &&
+        paraMoveCall.orig_norm_rect?.x > 0.14 &&
+        paraMoveCall.orig_norm_rect?.y > 0.16 &&
+        Array.isArray(paraMoveCall.first_baseline_norm) &&
+        paraMoveCall.first_baseline_norm[1] > 0.175,
+      `Suite 30: Inline wrap resize / edge move payload mismatch: ${JSON.stringify(paraMoveCall)}`
+    );
+
+    // Edit Text single-obj wrap width change routes to replace_paragraph_text (not replace_text_object)
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await evalJs(`document.querySelector('[data-tool="edit-text"]').click()`);
+    let hasEditTextBox = false;
+    for (let i = 0; i < 30; i++) {
+      if (await evalJs(`!!document.querySelector('.obj-box.mode-edit-text')`)) {
+        hasEditTextBox = true;
+        break;
+      }
+      await sleep(50);
+    }
+    assert(hasEditTextBox, "Suite 30: .obj-box.mode-edit-text did not appear in Edit Text mode");
+    await evalJs(`document.querySelector('.obj-box.mode-edit-text').click()`);
+    let hasSingleHandleE = false;
+    for (let i = 0; i < 30; i++) {
+      if (await evalJs(`!!document.querySelector('[data-inline-handle="e"]')`)) {
+        hasSingleHandleE = true;
+        break;
+      }
+      await sleep(50);
+    }
+    if (!hasSingleHandleE) {
+      const diagState = await evalJs(`({
+        activeEditText: !!document.querySelector('[data-tool="edit-text"].active'),
+        editTextBoxes: document.querySelectorAll('.obj-box.mode-edit-text').length,
+        inlineCount: document.querySelectorAll('.inline-on-page-editor').length,
+        handleCount: document.querySelectorAll('[data-inline-handle]').length,
+        calls: (window.__E2E_CALLS__ || []).map(c => c.cmd),
+      })`);
+      assert(false, `Suite 30: [data-inline-handle="e"] missing after click: ${JSON.stringify(diagState)}`);
+    }
+    const eHandleSingle = await evalJs(`(() => { const r = document.querySelector('[data-inline-handle="e"]').getBoundingClientRect(); return { x: r.left + r.width/2, y: r.top + r.height/2 }; })()`);
+    await mouseMove(eHandleSingle.x, eHandleSingle.y, 0);
+    await mouseDown(eHandleSingle.x, eHandleSingle.y);
+    await mouseMove(eHandleSingle.x - 45, eHandleSingle.y, 1);
+    await mouseUp(eHandleSingle.x - 45, eHandleSingle.y);
+    await sleep(60);
+    await evalJs(`document.querySelector('.inline-on-page-editor .primary-btn').click()`);
+    await sleep(160);
+    assert(
+      await evalJs(`
+        window.__E2E_CALLS__.some(c => c.cmd === 'replace_paragraph_text' && c.args.req.column_width_pt < 270) &&
+        !window.__E2E_CALLS__.some(c => c.cmd === 'replace_text_object')
+      `),
+      "Suite 30: Narrowing single text object width in Edit Text should route to replace_paragraph_text"
+    );
+
+    // Reopen paragraph for atomic split_paragraph_text verification
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await evalJs(`document.querySelector('[data-tool="edit-paragraph"]').click()`);
+    await sleep(150);
+    await evalJs(`document.querySelector('.para-box').click()`);
+    await sleep(180);
+    await evalJs(`(() => {
+      const ta = document.querySelector('.inline-rich-textarea');
+      ta.focus();
+      ta.setSelectionRange(12, 12);
+    })()`);
+    await sleep(60);
+    await evalJs(`document.querySelector('[data-tool="split-textbox-btn"]').click()`);
+    await sleep(180);
+    assert(
+      await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'split_paragraph_text')`),
+      "Suite 30: Atomic split_paragraph_text not called"
+    );
+
+    assert(!(await evalJs(`new RegExp("${viRe}").test(document.body.innerText)`)), "Suite 30: VI leak detected in EN mode");
+    assert(exceptions.length === 0, `Suite 30: Uncaught JS exceptions detected: ${JSON.stringify(exceptions)}`);
+    console.log("SUITE 30 PASS: Extended Shapes, Rotation Sign, Z-Step, Shift Off-Page Resize, Batch Ops & Masked Paragraph Split");
+    console.log("\nALL 30 E2E SUITES PASSED!");
     ws.close();
   } finally {
     try { edgeProc?.kill("SIGKILL"); } catch {}

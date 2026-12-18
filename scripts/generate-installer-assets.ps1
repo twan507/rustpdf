@@ -5,6 +5,124 @@
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
 
+if (-not ("RustPdfBmpArtist" -as [type])) {
+    $artistSrc = @"
+using System;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+
+public static class RustPdfBmpArtist {
+    // Classic 8x8 Bayer ordered dithering matrix normalized to [-0.5, +0.5)
+    private static readonly int[,] Bayer8 = new int[8, 8] {
+        { 0, 32,  8, 40,  2, 34, 10, 42 },
+        {48, 16, 56, 24, 50, 18, 58, 26 },
+        {12, 44,  4, 36, 14, 46,  6, 38 },
+        {60, 28, 52, 20, 62, 30, 54, 22 },
+        { 3, 35, 11, 43,  1, 33,  9, 41 },
+        {51, 19, 59, 27, 49, 17, 57, 25 },
+        {15, 47,  7, 39, 13, 45,  5, 37 },
+        {63, 31, 55, 23, 61, 29, 53, 21 }
+    };
+
+    private static double Lerp(double a, double b, double t) {
+        return a + (b - a) * t;
+    }
+
+    public static void PaintSidebarBackdrop(Bitmap bmp) {
+        int w = bmp.Width;
+        int h = bmp.Height;
+        Rectangle rect = new Rectangle(0, 0, w, h);
+        BitmapData data = bmp.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
+        try {
+            int stride = Math.Abs(data.Stride);
+            byte[] bytes = new byte[stride * h];
+            double cx = w * 0.5;
+            double cy = h * 0.325;
+            double sigma = w * 0.44;
+            double invTwoSigmaSq = 1.0 / (2.0 * sigma * sigma);
+
+            for (int y = 0; y < h; y++) {
+                double ny = (double)y / Math.Max(1, h - 1);
+                // Smooth cubic vertical charcoal-espresso base gradient
+                double t = ny;
+                double baseR = Lerp(Lerp(42.0, 26.0, t), 14.0, t * t);
+                double baseG = Lerp(Lerp(28.0, 18.0, t), 10.0, t * t);
+                double baseB = Lerp(Lerp(22.0, 15.0, t),  9.0, t * t);
+
+                int row = y * stride;
+                int by = y & 7;
+                double dy = y - cy;
+                for (int x = 0; x < w; x++) {
+                    double dx = x - cx;
+                    // True continuous Gaussian glow — zero contour rings or hard ellipse edges
+                    double g1 = Math.Exp(-(dx * dx + dy * dy) * invTwoSigmaSq);
+                    double g2 = Math.Exp(-(dx * dx + dy * dy) * invTwoSigmaSq * 0.35);
+                    double r = baseR + g1 * 74.0 + g2 * 24.0;
+                    double g = baseG + g1 * 28.0 + g2 * 10.0;
+                    double b = baseB + g1 *  6.0 + g2 *  3.0;
+
+                    double dither = ((Bayer8[by, x & 7] + 0.5) / 64.0 - 0.5) * 1.15;
+                    int nr = (int)Math.Round(r + dither);
+                    int ng = (int)Math.Round(g + dither);
+                    int nb = (int)Math.Round(b + dither);
+
+                    int idx = row + x * 3;
+                    bytes[idx]     = (byte)(nb < 0 ? 0 : (nb > 255 ? 255 : nb));
+                    bytes[idx + 1] = (byte)(ng < 0 ? 0 : (ng > 255 ? 255 : ng));
+                    bytes[idx + 2] = (byte)(nr < 0 ? 0 : (nr > 255 ? 255 : nr));
+                }
+            }
+            Marshal.Copy(bytes, 0, data.Scan0, bytes.Length);
+        } finally {
+            bmp.UnlockBits(data);
+        }
+    }
+
+    public static void ApplyOrderedDither24(Bitmap bmp, double strength) {
+        if (strength <= 0.0) return;
+        int w = bmp.Width;
+        int h = bmp.Height;
+        Rectangle rect = new Rectangle(0, 0, w, h);
+        BitmapData data = bmp.LockBits(rect, ImageLockMode.ReadWrite, PixelFormat.Format24bppRgb);
+        try {
+            int stride = Math.Abs(data.Stride);
+            byte[] bytes = new byte[stride * h];
+            Marshal.Copy(data.Scan0, bytes, 0, bytes.Length);
+            for (int y = 0; y < h; y++) {
+                int row = y * stride;
+                int by = y & 7;
+                for (int x = 0; x < w; x++) {
+                    int idx = row + x * 3;
+                    byte b = bytes[idx];
+                    byte g = bytes[idx + 1];
+                    byte r = bytes[idx + 2];
+                    if ((r == 255 && g == 255 && b == 255) || (r == 0 && g == 0 && b == 0)) {
+                        continue;
+                    }
+                    double d = ((Bayer8[by, x & 7] + 0.5) / 64.0 - 0.5) * strength;
+                    int nb = (int)Math.Round(b + d);
+                    int ng = (int)Math.Round(g + d);
+                    int nr = (int)Math.Round(r + d);
+                    bytes[idx]     = (byte)(nb < 0 ? 0 : (nb > 255 ? 255 : nb));
+                    bytes[idx + 1] = (byte)(ng < 0 ? 0 : (ng > 255 ? 255 : ng));
+                    bytes[idx + 2] = (byte)(nr < 0 ? 0 : (nr > 255 ? 255 : nr));
+                }
+            }
+            Marshal.Copy(bytes, 0, data.Scan0, bytes.Length);
+        } finally {
+            bmp.UnlockBits(data);
+        }
+    }
+}
+"@
+    $refs = @(
+        [System.Drawing.Bitmap].Assembly.Location,
+        [System.Runtime.InteropServices.Marshal].Assembly.Location
+    ) | Where-Object { $_ } | Select-Object -Unique
+    Add-Type -TypeDefinition $artistSrc -ReferencedAssemblies $refs
+}
+
 $Root = Split-Path -Parent $PSScriptRoot
 $IconPath = Join-Path $Root "src-tauri\icons\icon.png"
 $NsisDir = Join-Path $Root "src-tauri\nsis"
@@ -25,107 +143,41 @@ function New-RoundedRectPath([float]$x, [float]$y, [float]$w, [float]$h, [float]
     return $p
 }
 
-function Save-DownsampledBmp24([System.Drawing.Bitmap]$HiRes, [int]$TargetW, [int]$TargetH, [string]$BmpPath, [string]$PngPreviewPath) {
-    $out = New-Object System.Drawing.Bitmap($TargetW, $TargetH, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
-    $g = [System.Drawing.Graphics]::FromImage($out)
-    try {
-        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
-        $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-        $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-        $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
-        $g.DrawImage($HiRes, 0, 0, $TargetW, $TargetH)
-    } finally {
-        $g.Dispose()
-    }
-    $out.Save($BmpPath, [System.Drawing.Imaging.ImageFormat]::Bmp)
-    if ($PngPreviewPath) {
-        $previewParent = Split-Path -Parent $PngPreviewPath
-        if ($previewParent) { New-Item -ItemType Directory -Force -Path $previewParent | Out-Null }
-        $out.Save($PngPreviewPath, [System.Drawing.Imaging.ImageFormat]::Png)
-    }
-    $out.Dispose()
-}
-
 $logo = [System.Drawing.Image]::FromFile($IconPath)
 
 try {
     # =========================================================================
-    # 1. Sidebar Artwork: 328 x 628 (2x HiDPI of 164 x 314), 4x supersampled
+    # 1. Sidebar Artwork: 492 x 942 (3x HiDPI of 164 x 314)
+    #    - 64-bit continuous Gaussian gradient backdrop + 8x8 Bayer dithering
+    #    - 3x supersampled transparent foreground (drop shadow, icon, text)
     # =========================================================================
-    $sTargetW = 328
-    $sTargetH = 628
-    $scale = 4
-    $W = $sTargetW * $scale
-    $H = $sTargetH * $scale
+    $sTargetW = 492
+    $sTargetH = 942
+    $fgScale = 3
+    $W = $sTargetW * $fgScale
+    $H = $sTargetH * $fgScale
 
-    $canvas = New-Object System.Drawing.Bitmap($W, $H, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-    $g = [System.Drawing.Graphics]::FromImage($canvas)
+    $fg = New-Object System.Drawing.Bitmap($W, $H, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $g = [System.Drawing.Graphics]::FromImage($fg)
     try {
+        $g.Clear([System.Drawing.Color]::Transparent)
         $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
         $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
         $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
         $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
         $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
 
-        # Deep warm charcoal-espresso vertical gradient
-        $bgRect = New-Object System.Drawing.Rectangle(0, 0, $W, $H)
-        $bgBrush = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
-            (New-Object System.Drawing.Point(0, 0)),
-            (New-Object System.Drawing.Point(0, $H)),
-            [System.Drawing.Color]::FromArgb(255, 43, 28, 23),
-            [System.Drawing.Color]::FromArgb(255, 15, 10, 9)
-        )
-        $blend = New-Object System.Drawing.Drawing2D.ColorBlend(3)
-        $blend.Colors = @(
-            [System.Drawing.Color]::FromArgb(255, 46, 29, 23),
-            [System.Drawing.Color]::FromArgb(255, 26, 18, 16),
-            [System.Drawing.Color]::FromArgb(255, 14, 10, 9)
-        )
-        $blend.Positions = @(0.0, 0.48, 1.0)
-        $bgBrush.InterpolationColors = $blend
-        $g.FillRectangle($bgBrush, $bgRect)
-        $bgBrush.Dispose()
-
-        # Ultra-subtle engineering drafting grid lines
-        $gridPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(8, 255, 185, 145), [float](1.0 * $scale))
-        $step = 44 * $scale
-        for ($gx = $step; $gx -lt $W; $gx += $step) {
-            $g.DrawLine($gridPen, $gx, 0, $gx, $H)
-        }
-        for ($gy = $step; $gy -lt $H; $gy += $step) {
-            $g.DrawLine($gridPen, 0, $gy, $W, $gy)
-        }
-        $gridPen.Dispose()
-
-        # Seamless multi-stop warm rust-orange radial glow behind the floating icon
         $cx = [float]($W * 0.5)
-        $cy = [float]($H * 0.33)
-        $glowR = [float]($W * 0.85)
-        $glowPath = New-Object System.Drawing.Drawing2D.GraphicsPath
-        $glowPath.AddEllipse($cx - $glowR, $cy - $glowR, $glowR * 2.0, $glowR * 2.0)
-        $glowBrush = New-Object System.Drawing.Drawing2D.PathGradientBrush($glowPath)
-        $glowBrush.CenterPoint = New-Object System.Drawing.PointF($cx, $cy)
-        $glowBlend = New-Object System.Drawing.Drawing2D.ColorBlend(4)
-        $glowBlend.Colors = @(
-            [System.Drawing.Color]::FromArgb(0, 234, 88, 12),
-            [System.Drawing.Color]::FromArgb(14, 234, 88, 12),
-            [System.Drawing.Color]::FromArgb(52, 234, 88, 12),
-            [System.Drawing.Color]::FromArgb(95, 245, 110, 35)
-        )
-        $glowBlend.Positions = @(0.0, 0.38, 0.72, 1.0)
-        $glowBrush.InterpolationColors = $glowBlend
-        $g.FillPath($glowBrush, $glowPath)
-        $glowBrush.Dispose()
-        $glowPath.Dispose()
+        $cy = [float]($H * 0.325)
 
         # Soft multi-layer elevated drop shadow behind the PDF document icon
-        $side = [int]($W * 0.54)
+        $side = [int]($W * 0.48)
         $ix = [int](($W - $side) / 2)
         $iy = [int]($cy - $side / 2)
-        for ($layer = 6; $layer -ge 1; $layer--) {
-            $spread = $layer * 7 * $scale / 2.0
-            $alpha = [int](28 / $layer + 6)
-            $shPath = New-RoundedRectPath ($ix + $side * 0.10 - $spread * 0.4) ($iy + $side * 0.08 + $layer * 3) ($side * 0.80 + $spread * 0.8) ($side * 0.90 + $spread * 0.6) ($side * 0.12)
+        for ($layer = 8; $layer -ge 1; $layer--) {
+            $spread = $layer * 3.8 * $fgScale
+            $alpha = [int](20 / $layer + 3)
+            $shPath = New-RoundedRectPath ($ix + $side * 0.11 - $spread * 0.42) ($iy + $side * 0.08 + $layer * 1.8 * $fgScale) ($side * 0.78 + $spread * 0.84) ($side * 0.88 + $spread * 0.65) ($side * 0.13)
             $shBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb($alpha, 0, 0, 0))
             $g.FillPath($shBrush, $shPath)
             $shBrush.Dispose()
@@ -135,13 +187,12 @@ try {
         # Crisp RustPDF document icon
         $g.DrawImage($logo, $ix, $iy, $side, $side)
 
-        # Centered typography
+        # Centered typography with clean safe margins
         $sf = New-Object System.Drawing.StringFormat
         $sf.Alignment = [System.Drawing.StringAlignment]::Center
         $sf.LineAlignment = [System.Drawing.StringAlignment]::Near
 
-        # Title: RustPDF
-        $titleFont = New-Object System.Drawing.Font("Segoe UI", [float]($W * 0.118), [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
+        $titleFont = New-Object System.Drawing.Font("Segoe UI", [float]($W * 0.112), [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
         $titleBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 255, 255, 255))
         $titleY = [float]($iy + $side + $H * 0.052)
         $g.DrawString("RustPDF", $titleFont, $titleBrush, $cx, $titleY, $sf)
@@ -149,53 +200,70 @@ try {
         $titleBrush.Dispose()
 
         # Warm rust-orange rounded accent pill bar
-        $barW = [float]($W * 0.24)
-        $barH = [float]($H * 0.0068)
-        $barY = [float]($titleY + $W * 0.175)
+        $barW = [float]($W * 0.22)
+        $barH = [float]($H * 0.0064)
+        $barY = [float]($titleY + $W * 0.168)
         $barPath = New-RoundedRectPath ($cx - $barW / 2.0) $barY $barW $barH ($barH / 2.0)
         $barBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 232, 93, 42))
         $g.FillPath($barBrush, $barPath)
         $barBrush.Dispose()
         $barPath.Dispose()
 
-        # Tagline (2 crisp lines)
-        $subFont = New-Object System.Drawing.Font("Segoe UI", [float]($W * 0.058), [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
-        $subBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(245, 235, 220, 212))
+        # Crisp subtitle
+        $subFont = New-Object System.Drawing.Font("Segoe UI", [float]($W * 0.054), [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
+        $subBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(242, 235, 222, 214))
         $subY1 = [float]($barY + $H * 0.036)
-        $subY2 = [float]($subY1 + $W * 0.088)
-        $g.DrawString("PDF Editor & Viewer", $subFont, $subBrush, $cx, $subY1, $sf)
-        $g.DrawString("CAD Markup • PKI Sign", $subFont, $subBrush, $cx, $subY2, $sf)
+        $subY2 = [float]($subY1 + $W * 0.084)
+        $g.DrawString("PDF & Markdown Suite", $subFont, $subBrush, $cx, $subY1, $sf)
+        $g.DrawString("Editor • CAD • PKI Sign", $subFont, $subBrush, $cx, $subY2, $sf)
         $subFont.Dispose()
         $subBrush.Dispose()
 
-        # Subtle bottom badge
-        $footFont = New-Object System.Drawing.Font("Segoe UI", [float]($W * 0.044), [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
-        $footBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(190, 174, 156, 147))
-        $g.DrawString("Open Source • MIT License", $footFont, $footBrush, $cx, [float]($H * 0.905), $sf)
+        # Subtle bottom badge inside generous vertical safe margin
+        $footFont = New-Object System.Drawing.Font("Segoe UI", [float]($W * 0.041), [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
+        $footBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(185, 174, 156, 147))
+        $g.DrawString("Open Source • MIT License", $footFont, $footBrush, $cx, [float]($H * 0.895), $sf)
         $footFont.Dispose()
         $footBrush.Dispose()
         $sf.Dispose()
-
-        # Subtle warm right-edge separator so sidebar meets the white right pane crisply
-        $edgePen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(75, 232, 93, 42), [float](2.0 * $scale))
-        $g.DrawLine($edgePen, $W - $scale, 0, $W - $scale, $H)
-        $edgePen.Dispose()
     } finally {
         $g.Dispose()
     }
 
+    $sidebarOut = New-Object System.Drawing.Bitmap($sTargetW, $sTargetH, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+    [RustPdfBmpArtist]::PaintSidebarBackdrop($sidebarOut)
+    $sg = [System.Drawing.Graphics]::FromImage($sidebarOut)
+    $sia = New-Object System.Drawing.Imaging.ImageAttributes
+    try {
+        $sia.SetWrapMode([System.Drawing.Drawing2D.WrapMode]::TileFlipXY)
+        $sg.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+        $sg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $sg.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+        $sg.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+        $dstRect = New-Object System.Drawing.Rectangle(0, 0, $sTargetW, $sTargetH)
+        $sg.DrawImage($fg, $dstRect, 0, 0, $fg.Width, $fg.Height, [System.Drawing.GraphicsUnit]::Pixel, $sia)
+    } finally {
+        $sia.Dispose()
+        $sg.Dispose()
+    }
+    $fg.Dispose()
+
     $sidebarBmp = Join-Path $NsisDir "sidebar.bmp"
-    $sidebarPreview = if ($PreviewDir) { Join-Path $PreviewDir "sidebar-preview.png" } else { "" }
-    Save-DownsampledBmp24 $canvas $sTargetW $sTargetH $sidebarBmp $sidebarPreview
-    $canvas.Dispose()
+    $sidebarOut.Save($sidebarBmp, [System.Drawing.Imaging.ImageFormat]::Bmp)
+    if ($PreviewDir) {
+        New-Item -ItemType Directory -Force -Path $PreviewDir | Out-Null
+        $sidebarOut.Save((Join-Path $PreviewDir "sidebar-preview.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+    }
+    $sidebarOut.Dispose()
 
     # =========================================================================
-    # 2. Header Artwork: 300 x 114 (2x HiDPI of 150 x 57), 4x supersampled
+    # 2. Header Artwork: 450 x 171 (3x HiDPI of 150 x 57), 3x supersampled
     # =========================================================================
-    $hTargetW = 300
-    $hTargetH = 114
-    $HW = $hTargetW * $scale
-    $HH = $hTargetH * $scale
+    $hTargetW = 450
+    $hTargetH = 171
+    $hScale = 3
+    $HW = $hTargetW * $hScale
+    $HH = $hTargetH * $hScale
 
     $hCanvas = New-Object System.Drawing.Bitmap($HW, $HH, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $hg = [System.Drawing.Graphics]::FromImage($hCanvas)
@@ -208,7 +276,6 @@ try {
         # Pure white background matching MUI_BGCOLOR "FFFFFF"
         $hg.Clear([System.Drawing.Color]::White)
 
-        # Crisp right-aligned RustPDF icon with generous vertical & right padding
         $hIconSide = [int]($HH * 0.72)
         $hPadRight = [int]($HH * 0.24)
         $hIx = $HW - $hIconSide - $hPadRight
@@ -218,10 +285,32 @@ try {
         $hg.Dispose()
     }
 
-    $headerBmp = Join-Path $NsisDir "header.bmp"
-    $headerPreview = if ($PreviewDir) { Join-Path $PreviewDir "header-preview.png" } else { "" }
-    Save-DownsampledBmp24 $hCanvas $hTargetW $hTargetH $headerBmp $headerPreview
+    $headerOut = New-Object System.Drawing.Bitmap($hTargetW, $hTargetH, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+    $hdg = [System.Drawing.Graphics]::FromImage($headerOut)
+    $hia = New-Object System.Drawing.Imaging.ImageAttributes
+    try {
+        $hia.SetWrapMode([System.Drawing.Drawing2D.WrapMode]::TileFlipXY)
+        $hdg.Clear([System.Drawing.Color]::White)
+        $hdg.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+        $hdg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $hdg.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+        $hdg.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+        $hdst = New-Object System.Drawing.Rectangle(0, 0, $hTargetW, $hTargetH)
+        $hdg.DrawImage($hCanvas, $hdst, 0, 0, $hCanvas.Width, $hCanvas.Height, [System.Drawing.GraphicsUnit]::Pixel, $hia)
+    } finally {
+        $hia.Dispose()
+        $hdg.Dispose()
+    }
     $hCanvas.Dispose()
+    [RustPdfBmpArtist]::ApplyOrderedDither24($headerOut, 1.0)
+
+    $headerBmp = Join-Path $NsisDir "header.bmp"
+    $headerOut.Save($headerBmp, [System.Drawing.Imaging.ImageFormat]::Bmp)
+    if ($PreviewDir) {
+        New-Item -ItemType Directory -Force -Path $PreviewDir | Out-Null
+        $headerOut.Save((Join-Path $PreviewDir "header-preview.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+    }
+    $headerOut.Dispose()
 
     Write-Host "Generated:"
     Get-Item $sidebarBmp, $headerBmp | ForEach-Object {

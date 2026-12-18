@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlignCenter,
   AlignLeft,
@@ -8,10 +8,22 @@ import {
   Copy,
   FoldVertical,
   Highlighter,
+  Scissors,
   Underline,
   X,
 } from "lucide-react";
 import { pdfApi } from "../api/pdfApi";
+import { InlineTextOverlay, type InlineTextApplyPayload } from "./InlineTextOverlay";
+import {
+  computeAspectLockedRect,
+  computeGroupBounds,
+  computeObjectSmartSnap,
+  computeRotationDeltaDeg,
+  hitTestPageObjects,
+  marqueeIntersectsObject,
+  type SmartSnapGuide,
+} from "../utils/editorGeometry";
+import { paragraphToRuns, runsToPlainText } from "../utils/richTextRuns";
 import {
   computePageRenderScale,
   fetchCachedPageUrl,
@@ -32,16 +44,26 @@ import type {
   MeasureUnit,
   NormRect,
   PageDimensionInfo,
+  PageGuide,
   PageObjectInfo,
   PageTextMap,
   ParagraphInfo,
+  ParagraphRunInput,
   PdfSignatureStatus,
   ReplaceParagraphReq,
+  RulerUnit,
   ScrollMode,
   SearchMatch,
   ShapeTextSpec,
   ViewportTracker,
 } from "../types";
+import {
+  chooseRulerStep,
+  computeGridSnapStepNorm,
+  formatGuideReadout,
+  formatRulerLabel,
+  PT_PER_UNIT,
+} from "../utils/rulerMath";
 
 interface PageCanvasProps {
   lang: Lang;
@@ -60,7 +82,9 @@ interface PageCanvasProps {
   mode: InteractionMode;
   objects: PageObjectInfo[];
   selectedObjIndex: number | null;
+  selectedObjIndices?: number[];
   onSelectObj: (idx: number | null) => void;
+  onSelectObjs?: (indices: number[]) => void;
   searchHighlights: SearchMatch[];
   fonts: FontFamilyInfo[];
   cropRect: NormRect;
@@ -72,6 +96,17 @@ interface PageCanvasProps {
     dyNorm: number,
     sx: number,
     sy: number
+  ) => Promise<void> | void;
+  onTransformObjectsBatch?: (
+    pageIdx: number,
+    objIndices: number[],
+    dxNorm: number,
+    dyNorm: number,
+    sx: number,
+    sy: number,
+    rotateDeg: number,
+    flipH: boolean,
+    flipV: boolean
   ) => Promise<void> | void;
   onReplaceText: (
     pageIdx: number,
@@ -126,24 +161,53 @@ interface PageCanvasProps {
   onRemovePendingRedaction?: (index: number) => void;
   paragraphs?: ParagraphInfo[];
   onReplaceParagraph?: (req: ReplaceParagraphReq) => void;
+  onJoinParagraphs?: (pageIdx: number, paras: ParagraphInfo[]) => Promise<void> | void;
+  onSplitParagraph?: (
+    pageIdx: number,
+    para: ParagraphInfo,
+    beforeRuns: ParagraphRunInput[],
+    afterRuns: ParagraphRunInput[],
+    splitRatioY: number
+  ) => Promise<void> | void;
   reflowView?: boolean;
   onExitReflow?: () => void;
   onOpenOcr?: () => void;
   signatures?: PdfSignatureStatus[];
   onInspectSignature?: (sig: PdfSignatureStatus, idx: number) => void;
+  theme?: "light" | "dark";
+  isFullscreen?: boolean;
+  showRulers?: boolean;
+  showGrid?: boolean;
+  snapToGrid?: boolean;
+  rulerUnit?: RulerUnit;
+  onCycleRulerUnit?: () => void;
+  guides?: PageGuide[];
+  onAddGuide?: (guide: Omit<PageGuide, "id">) => void;
+  onUpdateGuide?: (id: string, posNorm: number) => void;
+  onDeleteGuide?: (id: string) => void;
+  onClearPageGuides?: (pageIndex: number) => void;
 }
 
 type DragKind =
   | "move_obj"
   | "resize_obj_nw"
+  | "resize_obj_n"
   | "resize_obj_ne"
-  | "resize_obj_sw"
+  | "resize_obj_e"
   | "resize_obj_se"
+  | "resize_obj_s"
+  | "resize_obj_sw"
+  | "resize_obj_w"
+  | "rotate_obj"
   | "move_annot"
   | "resize_annot_nw"
+  | "resize_annot_n"
   | "resize_annot_ne"
-  | "resize_annot_sw"
+  | "resize_annot_e"
   | "resize_annot_se"
+  | "resize_annot_s"
+  | "resize_annot_sw"
+  | "resize_annot_w"
   | "move_crop"
   | "resize_crop_nw"
   | "resize_crop_ne"
@@ -153,6 +217,7 @@ type DragKind =
 interface DragState {
   kind: DragKind;
   objIdx: number;
+  objIndices?: number[];
   startX: number;
   startY: number;
   dxNorm: number;
@@ -160,6 +225,13 @@ interface DragState {
   moved: boolean;
   committing: boolean;
   origRect: NormRect;
+  stageW: number;
+  stageH: number;
+  altKey: boolean;
+  shiftKey?: boolean;
+  centerPx?: { x: number; y: number };
+  rotateDeg?: number;
+  origRectsByIdx?: Record<number, NormRect>;
 }
 
 interface TextEditorState {
@@ -168,25 +240,39 @@ interface TextEditorState {
   objIdx: number;
   nx: number;
   ny: number;
+  normRect: NormRect;
+  columnWidthPt: number;
+  angleDeg: number;
   text: string;
   font: string;
   bold: boolean;
   italic: boolean;
   size: number;
   color: string;
+  runs: ParagraphRunInput[];
+  align: "left" | "center" | "right" | "justify";
+  lineSpacingPt: number;
+  pushBelow: boolean;
+  firstBaselineNorm?: [number, number] | null;
 }
 
 interface ParagraphEditorState {
   pageIdx: number;
+  para: ParagraphInfo;
   objIndices: number[];
   columnWidthPt: number;
   origNormRect: NormRect;
+  angleDeg: number;
+  firstBaselineNorm: [number, number] | null;
   text: string;
   font: string;
   bold: boolean;
   italic: boolean;
   size: number;
   color: string;
+  runs: ParagraphRunInput[];
+  align: "left" | "center" | "right" | "justify";
+  lineSpacingPt: number;
   pushBelow: boolean;
 }
 
@@ -221,57 +307,421 @@ function matchFontFamily(pdfFontName: string | null, fonts: FontFamilyInfo[]): s
   return partial ? partial.family : fallback;
 }
 
-function computePreviewRect(orig: NormRect, kind: DragKind, dx: number, dy: number): NormRect {
-  if (kind === "move_obj") {
-    return { x: orig.x + dx, y: orig.y + dy, w: orig.w, h: orig.h };
+const PAGE_EDGE_SNAP_PX = 8;
+const GUIDE_SNAP_PX = 7;
+const GRID_SNAP_PX = 6;
+const PASTEBOARD_MOVE_MARGIN = 0.35;
+const PASTEBOARD_RESIZE_MIN = -2.0;
+const PASTEBOARD_RESIZE_MAX = 3.0;
+const REFLOW_INLINE_NORM_RECT: NormRect = { x: 0.02, y: 0.25, w: 0.96, h: 0.6 };
+
+interface SnapContext {
+  snapToGrid: boolean;
+  gridStepNormX: number;
+  gridStepNormY: number;
+  vGuides: number[];
+  hGuides: number[];
+}
+
+interface PreviewRectResult {
+  rect: NormRect;
+  snapLeft: boolean;
+  snapRight: boolean;
+  snapTop: boolean;
+  snapBottom: boolean;
+  snapGuideXs: number[];
+  snapGuideYs: number[];
+  snapGridX?: boolean;
+  snapGridY?: boolean;
+}
+
+function findNearestGuide(
+  val: number,
+  guides: number[],
+  thresh: number
+): number | null {
+  let best: number | null = null;
+  let bestDist = thresh;
+  for (const g of guides) {
+    const d = Math.abs(val - g);
+    if (d <= bestDist) {
+      bestDist = d;
+      best = g;
+    }
   }
-  if (kind === "move_annot") {
+  return best;
+}
+
+function findNearestGridLine(
+  val: number,
+  step: number,
+  thresh: number
+): number | null {
+  if (step <= 0) return null;
+  const snapped = Math.round(val / step) * step;
+  return Math.abs(val - snapped) <= thresh ? snapped : null;
+}
+
+function computePreviewRectWithSnap(
+  orig: NormRect,
+  kind: DragKind,
+  dx: number,
+  dy: number,
+  stageW: number,
+  stageH: number,
+  bypassSnap = false,
+  snapCtx?: SnapContext
+): PreviewRectResult {
+  const snapX = stageW > 1 ? PAGE_EDGE_SNAP_PX / stageW : 0.012;
+  const snapY = stageH > 1 ? PAGE_EDGE_SNAP_PX / stageH : 0.012;
+  const guideSnapX = stageW > 1 ? GUIDE_SNAP_PX / stageW : 0.01;
+  const guideSnapY = stageH > 1 ? GUIDE_SNAP_PX / stageH : 0.01;
+  const gridThreshX =
+    snapCtx && snapCtx.gridStepNormX > 0
+      ? Math.min(stageW > 1 ? GRID_SNAP_PX / stageW : 0.009, snapCtx.gridStepNormX * 0.35)
+      : 0;
+  const gridThreshY =
+    snapCtx && snapCtx.gridStepNormY > 0
+      ? Math.min(stageH > 1 ? GRID_SNAP_PX / stageH : 0.009, snapCtx.gridStepNormY * 0.35)
+      : 0;
+
+  if (kind === "move_obj" || kind === "move_annot") {
+    let x = Math.max(
+      -orig.w - PASTEBOARD_MOVE_MARGIN,
+      Math.min(1 + PASTEBOARD_MOVE_MARGIN, orig.x + dx)
+    );
+    let y = Math.max(
+      -orig.h - PASTEBOARD_MOVE_MARGIN,
+      Math.min(1 + PASTEBOARD_MOVE_MARGIN, orig.y + dy)
+    );
+    const snapGuideXs: number[] = [];
+    const snapGuideYs: number[] = [];
+    let snapGridX = false;
+    let snapGridY = false;
+
+    if (!bypassSnap) {
+      let xLocked = false;
+      const dLeft = Math.abs(x);
+      const dRight = Math.abs(x + orig.w - 1);
+      if (dLeft <= snapX && dLeft <= dRight) {
+        x = 0;
+        xLocked = true;
+      } else if (dRight <= snapX) {
+        x = 1 - orig.w;
+        xLocked = true;
+      }
+
+      if (!xLocked && snapCtx && snapCtx.vGuides.length > 0) {
+        let bestDelta = guideSnapX + 1;
+        let bestPos = x;
+        let hitGuide: number | null = null;
+        for (const g of snapCtx.vGuides) {
+          const candidates: [number, number][] = [
+            [Math.abs(x - g), g],
+            [Math.abs(x + orig.w - g), g - orig.w],
+            [Math.abs(x + orig.w * 0.5 - g), g - orig.w * 0.5],
+          ];
+          for (const [d, candidateX] of candidates) {
+            if (d <= guideSnapX && d < bestDelta) {
+              bestDelta = d;
+              bestPos = candidateX;
+              hitGuide = g;
+            }
+          }
+        }
+        if (hitGuide !== null) {
+          x = bestPos;
+          xLocked = true;
+          snapGuideXs.push(hitGuide);
+        }
+      }
+
+      if (!xLocked && snapCtx?.snapToGrid && gridThreshX > 0) {
+        const gL = findNearestGridLine(x, snapCtx.gridStepNormX, gridThreshX);
+        const gR = findNearestGridLine(x + orig.w, snapCtx.gridStepNormX, gridThreshX);
+        if (gL !== null && (gR === null || Math.abs(x - gL) <= Math.abs(x + orig.w - gR))) {
+          x = gL;
+          snapGridX = true;
+        } else if (gR !== null) {
+          x = gR - orig.w;
+          snapGridX = true;
+        }
+      }
+
+      let yLocked = false;
+      const dTop = Math.abs(y);
+      const dBottom = Math.abs(y + orig.h - 1);
+      if (dTop <= snapY && dTop <= dBottom) {
+        y = 0;
+        yLocked = true;
+      } else if (dBottom <= snapY) {
+        y = 1 - orig.h;
+        yLocked = true;
+      }
+
+      if (!yLocked && snapCtx && snapCtx.hGuides.length > 0) {
+        let bestDelta = guideSnapY + 1;
+        let bestPos = y;
+        let hitGuide: number | null = null;
+        for (const g of snapCtx.hGuides) {
+          const candidates: [number, number][] = [
+            [Math.abs(y - g), g],
+            [Math.abs(y + orig.h - g), g - orig.h],
+            [Math.abs(y + orig.h * 0.5 - g), g - orig.h * 0.5],
+          ];
+          for (const [d, candidateY] of candidates) {
+            if (d <= guideSnapY && d < bestDelta) {
+              bestDelta = d;
+              bestPos = candidateY;
+              hitGuide = g;
+            }
+          }
+        }
+        if (hitGuide !== null) {
+          y = bestPos;
+          yLocked = true;
+          snapGuideYs.push(hitGuide);
+        }
+      }
+
+      if (!yLocked && snapCtx?.snapToGrid && gridThreshY > 0) {
+        const gT = findNearestGridLine(y, snapCtx.gridStepNormY, gridThreshY);
+        const gB = findNearestGridLine(y + orig.h, snapCtx.gridStepNormY, gridThreshY);
+        if (gT !== null && (gB === null || Math.abs(y - gT) <= Math.abs(y + orig.h - gB))) {
+          y = gT;
+          snapGridY = true;
+        } else if (gB !== null) {
+          y = gB - orig.h;
+          snapGridY = true;
+        }
+      }
+    }
+
+    const snapLeft = !bypassSnap && Math.abs(x) <= 0.0015;
+    const snapRight = !bypassSnap && Math.abs(x + orig.w - 1) <= 0.0015;
+    const snapTop = !bypassSnap && Math.abs(y) <= 0.0015;
+    const snapBottom = !bypassSnap && Math.abs(y + orig.h - 1) <= 0.0015;
+
     return {
-      x: Math.max(0, Math.min(1 - orig.w, orig.x + dx)),
-      y: Math.max(0, Math.min(1 - orig.h, orig.y + dy)),
-      w: orig.w,
-      h: orig.h,
+      rect: { x, y, w: orig.w, h: orig.h },
+      snapLeft,
+      snapRight,
+      snapTop,
+      snapBottom,
+      snapGuideXs,
+      snapGuideYs,
+      snapGridX,
+      snapGridY,
     };
   }
+
   const minDim = 0.015;
   let left = orig.x;
   let top = orig.y;
   let right = orig.x + orig.w;
   let bottom = orig.y + orig.h;
 
-  if (
+  const moveL = kind.endsWith("_nw") || kind.endsWith("_sw") || kind.endsWith("_w");
+  const moveR = kind.endsWith("_ne") || kind.endsWith("_se") || kind.endsWith("_e");
+  const moveT = kind.endsWith("_nw") || kind.endsWith("_ne") || kind.endsWith("_n");
+  const moveB = kind.endsWith("_sw") || kind.endsWith("_se") || kind.endsWith("_s");
+
+  let snapLeft = false;
+  let snapRight = false;
+  let snapTop = false;
+  let snapBottom = false;
+  const snapGuideXs: number[] = [];
+  const snapGuideYs: number[] = [];
+  let snapGridX = false;
+  let snapGridY = false;
+
+  if (moveL) {
+    left = Math.max(PASTEBOARD_RESIZE_MIN, Math.min(right - minDim, orig.x + dx));
+    if (!bypassSnap) {
+      let locked = false;
+      if (Math.abs(left) <= snapX && 0 <= right - minDim) {
+        left = 0;
+        snapLeft = true;
+        locked = true;
+      } else if (Math.abs(left - 1) <= snapX && 1 <= right - minDim) {
+        left = 1;
+        snapRight = true;
+        locked = true;
+      }
+      if (!locked && snapCtx?.vGuides.length) {
+        const g = findNearestGuide(left, snapCtx.vGuides, guideSnapX);
+        if (g !== null && g <= right - minDim) {
+          left = g;
+          locked = true;
+          snapGuideXs.push(g);
+        }
+      }
+      if (!locked && snapCtx?.snapToGrid && gridThreshX > 0) {
+        const gl = findNearestGridLine(left, snapCtx.gridStepNormX, gridThreshX);
+        if (gl !== null && gl <= right - minDim) {
+          left = gl;
+          snapGridX = true;
+        }
+      }
+    }
+  }
+  if (moveR) {
+    right = Math.min(PASTEBOARD_RESIZE_MAX, Math.max(left + minDim, orig.x + orig.w + dx));
+    if (!bypassSnap) {
+      let locked = false;
+      if (Math.abs(right - 1) <= snapX && 1 >= left + minDim) {
+        right = 1;
+        snapRight = true;
+        locked = true;
+      } else if (Math.abs(right) <= snapX && 0 >= left + minDim) {
+        right = 0;
+        snapLeft = true;
+        locked = true;
+      }
+      if (!locked && snapCtx?.vGuides.length) {
+        const g = findNearestGuide(right, snapCtx.vGuides, guideSnapX);
+        if (g !== null && g >= left + minDim) {
+          right = g;
+          locked = true;
+          snapGuideXs.push(g);
+        }
+      }
+      if (!locked && snapCtx?.snapToGrid && gridThreshX > 0) {
+        const gl = findNearestGridLine(right, snapCtx.gridStepNormX, gridThreshX);
+        if (gl !== null && gl >= left + minDim) {
+          right = gl;
+          snapGridX = true;
+        }
+      }
+    }
+  }
+  if (moveT) {
+    top = Math.max(PASTEBOARD_RESIZE_MIN, Math.min(bottom - minDim, orig.y + dy));
+    if (!bypassSnap) {
+      let locked = false;
+      if (Math.abs(top) <= snapY && 0 <= bottom - minDim) {
+        top = 0;
+        snapTop = true;
+        locked = true;
+      } else if (Math.abs(top - 1) <= snapY && 1 <= bottom - minDim) {
+        top = 1;
+        snapBottom = true;
+        locked = true;
+      }
+      if (!locked && snapCtx?.hGuides.length) {
+        const g = findNearestGuide(top, snapCtx.hGuides, guideSnapY);
+        if (g !== null && g <= bottom - minDim) {
+          top = g;
+          locked = true;
+          snapGuideYs.push(g);
+        }
+      }
+      if (!locked && snapCtx?.snapToGrid && gridThreshY > 0) {
+        const gl = findNearestGridLine(top, snapCtx.gridStepNormY, gridThreshY);
+        if (gl !== null && gl <= bottom - minDim) {
+          top = gl;
+          snapGridY = true;
+        }
+      }
+    }
+  }
+  if (moveB) {
+    bottom = Math.min(PASTEBOARD_RESIZE_MAX, Math.max(top + minDim, orig.y + orig.h + dy));
+    if (!bypassSnap) {
+      let locked = false;
+      if (Math.abs(bottom - 1) <= snapY && 1 >= top + minDim) {
+        bottom = 1;
+        snapBottom = true;
+        locked = true;
+      } else if (Math.abs(bottom) <= snapY && 0 >= top + minDim) {
+        bottom = 0;
+        snapTop = true;
+        locked = true;
+      }
+      if (!locked && snapCtx?.hGuides.length) {
+        const g = findNearestGuide(bottom, snapCtx.hGuides, guideSnapY);
+        if (g !== null && g >= top + minDim) {
+          bottom = g;
+          locked = true;
+          snapGuideYs.push(g);
+        }
+      }
+      if (!locked && snapCtx?.snapToGrid && gridThreshY > 0) {
+        const gl = findNearestGridLine(bottom, snapCtx.gridStepNormY, gridThreshY);
+        if (gl !== null && gl >= top + minDim) {
+          bottom = gl;
+          snapGridY = true;
+        }
+      }
+    }
+  }
+
+  return {
+    rect: { x: left, y: top, w: right - left, h: bottom - top },
+    snapLeft,
+    snapRight,
+    snapTop,
+    snapBottom,
+    snapGuideXs,
+    snapGuideYs,
+    snapGridX,
+    snapGridY,
+  };
+}
+
+function computeObjectDragResult(
+  orig: NormRect,
+  kind: DragKind,
+  dx: number,
+  dy: number,
+  stageW: number,
+  stageH: number,
+  altKey: boolean,
+  shiftKey: boolean,
+  snapCtx: SnapContext | undefined,
+  objects: PageObjectInfo[],
+  dragIndices: number[]
+): PreviewRectResult & { smartGuides: SmartSnapGuide[] } {
+  const isCornerResize =
     kind === "resize_obj_nw" ||
-    kind === "resize_obj_sw" ||
-    kind === "resize_annot_nw" ||
-    kind === "resize_annot_sw"
-  ) {
-    left = Math.max(0, Math.min(right - minDim, orig.x + dx));
-  }
-  if (
     kind === "resize_obj_ne" ||
-    kind === "resize_obj_se" ||
-    kind === "resize_annot_ne" ||
-    kind === "resize_annot_se"
-  ) {
-    right = Math.min(1, Math.max(left + minDim, orig.x + orig.w + dx));
-  }
-  if (
-    kind === "resize_obj_nw" ||
-    kind === "resize_obj_ne" ||
-    kind === "resize_annot_nw" ||
-    kind === "resize_annot_ne"
-  ) {
-    top = Math.max(0, Math.min(bottom - minDim, orig.y + dy));
-  }
-  if (
     kind === "resize_obj_sw" ||
-    kind === "resize_obj_se" ||
-    kind === "resize_annot_sw" ||
-    kind === "resize_annot_se"
-  ) {
-    bottom = Math.min(1, Math.max(top + minDim, orig.y + orig.h + dy));
+    kind === "resize_obj_se";
+  if (shiftKey && isCornerResize) {
+    return {
+      rect: computeAspectLockedRect(orig, kind, dx, dy, orig.w / Math.max(0.001, orig.h)),
+      snapLeft: false,
+      snapRight: false,
+      snapTop: false,
+      snapBottom: false,
+      snapGuideXs: [],
+      snapGuideYs: [],
+      snapGridX: false,
+      snapGridY: false,
+      smartGuides: [],
+    };
   }
-  return { x: left, y: top, w: right - left, h: bottom - top };
+  const base = computePreviewRectWithSnap(orig, kind, dx, dy, stageW, stageH, altKey, snapCtx);
+  if (!altKey && (kind === "move_obj" || kind.startsWith("resize_obj_"))) {
+    const lockX = base.snapLeft || base.snapRight || base.snapGuideXs.length > 0 || !!base.snapGridX;
+    const lockY = base.snapTop || base.snapBottom || base.snapGuideYs.length > 0 || !!base.snapGridY;
+    const smart = computeObjectSmartSnap(
+      base.rect,
+      kind,
+      stageW,
+      stageH,
+      objects,
+      new Set(dragIndices),
+      5,
+      { lockX, lockY }
+    );
+    return {
+      ...base,
+      rect: smart.rect,
+      smartGuides: smart.guides,
+    };
+  }
+  return { ...base, smartGuides: [] };
 }
 
 interface TextSelectionState {
@@ -454,6 +904,7 @@ function computeMeasureResult(
 }
 
 interface PageSlotProps {
+  lang: Lang;
   docId: string;
   pageRev: number;
   pageMeta: PageDimensionInfo;
@@ -461,15 +912,22 @@ interface PageSlotProps {
   zoom: number;
   isActive: boolean;
   nearActive: boolean;
+  reflowView: boolean;
   viewportEl: HTMLDivElement | null;
   mode: InteractionMode;
   objects: PageObjectInfo[];
   selectedObjIndex: number | null;
+  selectedObjIndices: number[];
   dragState: DragState | null;
   cropRect: NormRect;
   pageMatches: SearchMatch[];
   fonts: FontFamilyInfo[];
   textSelection: TextSelectionState | null;
+  textEditor: TextEditorState | null;
+  paraEditor: ParagraphEditorState | null;
+  selectedParaIds: number[];
+  marqueeRect: NormRect | null;
+  justDraggedUntilRef: React.MutableRefObject<number>;
   annotTool: AnnotTool;
   annotColor: string;
   annotStrokeWidth: number;
@@ -518,6 +976,17 @@ interface PageSlotProps {
   registerRef: (pageIndex: number, el: HTMLDivElement | null, prevEl?: HTMLDivElement | null) => void;
   onActivatePage: (pageIndex: number) => void;
   onSelectObj: (idx: number | null) => void;
+  onSelectObjs: (indices: number[]) => void;
+  onToggleParaSelect: (paraId: number, multi: boolean) => void;
+  onClearParaSelect: () => void;
+  onJoinSelectedParas: (pageIdx: number, paras: ParagraphInfo[]) => void;
+  onCommitInlineText: (payload: InlineTextApplyPayload) => void;
+  onSplitInlinePara: (
+    beforeRuns: ParagraphRunInput[],
+    afterRuns: ParagraphRunInput[],
+    splitRatioY: number
+  ) => void;
+  onCancelInlineText: () => void;
   onSelectAnnot?: (idx: number | null) => void;
   onDeleteMeasurement?: (id: string) => void;
   onRemovePendingRedaction?: (index: number) => void;
@@ -526,16 +995,25 @@ interface PageSlotProps {
   setNoteEditor: (ed: NoteEditorState | null) => void;
   setParaEditor: (ed: ParagraphEditorState | null) => void;
   setShapeEditor: (ed: ShapeEditorState | null) => void;
+  onStartMarquee: (pageIdx: number, nx: number, ny: number, additive: boolean) => void;
   onStageMouseDown: (pageIdx: number, nx: number, ny: number, e: React.MouseEvent<HTMLDivElement>) => void;
   onStageMouseMove: (pageIdx: number, nx: number, ny: number) => void;
   onStageMouseUp: (pageIdx: number, nx: number, ny: number) => void;
   onStageDoubleClick: (pageIdx: number, nx: number, ny: number) => void;
   onCopySelection: () => void;
   onQuickAnnotateSelection: (kind: "highlight" | "underline") => void;
+  snapContext?: SnapContext;
+  pageGuides?: PageGuide[];
+  rulerUnit?: RulerUnit;
+  draggingGuideId?: string | null;
+  onStartMoveGuide?: (guide: PageGuide, e: React.MouseEvent<HTMLDivElement>) => void;
+  onDeleteGuide?: (id: string) => void;
+  guideTip?: string;
 }
 
 const PageSlot: React.FC<PageSlotProps> = memo(
   ({
+    lang,
     docId,
     pageRev,
     pageMeta,
@@ -543,15 +1021,22 @@ const PageSlot: React.FC<PageSlotProps> = memo(
     zoom,
     isActive,
     nearActive,
+    reflowView,
     viewportEl,
     mode,
     objects,
     selectedObjIndex,
+    selectedObjIndices,
     dragState,
     cropRect,
     pageMatches,
     fonts,
     textSelection,
+    textEditor,
+    paraEditor,
+    selectedParaIds,
+    marqueeRect,
+    justDraggedUntilRef,
     annotTool,
     annotColor,
     annotStrokeWidth,
@@ -584,6 +1069,13 @@ const PageSlot: React.FC<PageSlotProps> = memo(
     registerRef,
     onActivatePage,
     onSelectObj,
+    onSelectObjs,
+    onToggleParaSelect,
+    onClearParaSelect,
+    onJoinSelectedParas,
+    onCommitInlineText,
+    onSplitInlinePara,
+    onCancelInlineText,
     onSelectAnnot,
     onDeleteMeasurement,
     onRemovePendingRedaction,
@@ -592,15 +1084,24 @@ const PageSlot: React.FC<PageSlotProps> = memo(
     setNoteEditor,
     setParaEditor,
     setShapeEditor,
+    onStartMarquee,
     onStageMouseDown,
     onStageMouseMove,
     onStageMouseUp,
     onStageDoubleClick,
     onCopySelection,
     onQuickAnnotateSelection,
+    snapContext,
+    pageGuides = [],
+    rulerUnit = "mm",
+    draggingGuideId = null,
+    onStartMoveGuide,
+    onDeleteGuide,
+    guideTip = "",
   }) => {
     const localRef = useRef<HTMLDivElement | null>(null);
     const prevZoomSlotRef = useRef<number>(zoom);
+    const [hoveredObjIdx, setHoveredObjIdx] = useState<number | null>(null);
     const [inView, setInView] = useState(() => nearActive);
     const [imgUrl, setImgUrl] = useState<string | null>(() => {
       if (typeof window === "undefined") return null;
@@ -706,6 +1207,69 @@ const PageSlot: React.FC<PageSlotProps> = memo(
     const stageW = Math.round(pageMeta.width_pt * zoom * (96 / 72));
     const stageH = Math.round(pageMeta.height_pt * zoom * (96 / 72));
 
+    const hiddenIndices = useMemo(() => {
+      if (!isActive || reflowView) return [];
+      if (textEditor && !textEditor.isNew && textEditor.pageIdx === pageMeta.index && textEditor.objIdx >= 0) {
+        return [textEditor.objIdx];
+      }
+      if (paraEditor && paraEditor.pageIdx === pageMeta.index && paraEditor.objIndices.length > 0) {
+        return paraEditor.objIndices;
+      }
+      return [];
+    }, [isActive, reflowView, textEditor, paraEditor, pageMeta.index]);
+
+    const hiddenKey = hiddenIndices.join(",");
+    const [maskedImgUrl, setMaskedImgUrl] = useState<string | null>(null);
+    const maskedUrlRef = useRef<string | null>(null);
+
+    useEffect(() => {
+      return () => {
+        if (maskedUrlRef.current && maskedUrlRef.current.startsWith("blob:")) {
+          URL.revokeObjectURL(maskedUrlRef.current);
+          maskedUrlRef.current = null;
+        }
+      };
+    }, []);
+
+    useEffect(() => {
+      if (!shouldRender || hiddenIndices.length === 0) {
+        if (maskedUrlRef.current && maskedUrlRef.current.startsWith("blob:")) {
+          URL.revokeObjectURL(maskedUrlRef.current);
+        }
+        maskedUrlRef.current = null;
+        setMaskedImgUrl(null);
+        return;
+      }
+      let cancelled = false;
+      const dpr = window.devicePixelRatio || 1;
+      const renderScale = computePageRenderScale(zoom, dpr);
+      pdfApi
+        .renderPageMaskedUrl(docId, pageMeta.index, renderScale, hiddenIndices)
+        .then((url) => {
+          if (cancelled) {
+            if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+            return;
+          }
+          const prev = maskedUrlRef.current;
+          maskedUrlRef.current = url;
+          setMaskedImgUrl(url);
+          if (prev && prev !== url && prev.startsWith("blob:")) {
+            URL.revokeObjectURL(prev);
+          }
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    }, [shouldRender, docId, pageMeta.index, pageRev, zoom, hiddenKey]);
+
+    const activeSelectedIndices =
+      selectedObjIndices.length > 0
+        ? selectedObjIndices
+        : selectedObjIndex !== null
+          ? [selectedObjIndex]
+          : [];
+
     // High-zoom (>185%) viewport-only tile sharpening (zero full-page stalls!)
     useEffect(() => {
       if (!shouldRender || zoom <= 1.85 || !localRef.current || !viewportEl) {
@@ -776,42 +1340,179 @@ const PageSlot: React.FC<PageSlotProps> = memo(
     }, [shouldRender, zoom, pageRev, tileSeq, stageW, stageH, pageMeta.index, viewportEl, fetchTileUrl]);
     const showActiveOutline = isActive && mode !== "view" && mode !== "hand";
 
-    const getRelCoords = (e: React.MouseEvent<HTMLDivElement>): [number, number] => {
+    useEffect(() => {
+      if (!isActive || mode !== "edit_object" || dragState || marqueeRect) {
+        setHoveredObjIdx(null);
+      }
+    }, [isActive, mode, dragState, marqueeRect]);
+
+    const getRawRelCoords = (e: React.MouseEvent<HTMLDivElement>): [number, number] => {
       const el = localRef.current;
       if (!el) return [0, 0];
       const rect = el.getBoundingClientRect();
-      const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-      const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
-      return [nx, ny];
+      return [
+        (e.clientX - rect.left) / Math.max(1, rect.width),
+        (e.clientY - rect.top) / Math.max(1, rect.height),
+      ];
+    };
+
+    const getRelCoords = (e: React.MouseEvent<HTMLDivElement>): [number, number] => {
+      const [nx, ny] = getRawRelCoords(e);
+      return [Math.max(0, Math.min(1, nx)), Math.max(0, Math.min(1, ny))];
+    };
+
+    const startEditObjectPointerDown = (
+      e: React.MouseEvent<HTMLDivElement>,
+      fallbackObj?: PageObjectInfo
+    ) => {
+      if (e.button !== 0 || mode !== "edit_object") return;
+      const isSyntheticZero = e.clientX === 0 && e.clientY === 0;
+      const [nx, ny] = getRawRelCoords(e);
+      const hit =
+        isSyntheticZero && fallbackObj
+          ? fallbackObj
+          : hitTestPageObjects(nx, ny, stageW, stageH, objects, {
+              excludeText: false,
+              strokeTolPx: 7,
+            });
+      const isMod = e.shiftKey || e.ctrlKey || e.metaKey;
+
+      if (isMod) {
+        if (hit) {
+          const exists = activeSelectedIndices.includes(hit.index);
+          const nextList = exists
+            ? activeSelectedIndices.filter((i) => i !== hit.index)
+            : [...activeSelectedIndices, hit.index];
+          onSelectObjs(nextList);
+          return;
+        }
+        onStartMarquee(pageMeta.index, nx, ny, true);
+        return;
+      }
+
+      if (activeSelectedIndices.length >= 2) {
+        const selObjs = objects.filter((o) => activeSelectedIndices.includes(o.index));
+        const gBounds = computeGroupBounds(selObjs.map((o) => o.norm_rect));
+        const inGroup =
+          !!gBounds &&
+          nx >= gBounds.x &&
+          nx <= gBounds.x + gBounds.w &&
+          ny >= gBounds.y &&
+          ny <= gBounds.y + gBounds.h;
+        if (inGroup && (!hit || activeSelectedIndices.includes(hit.index)) && gBounds) {
+          const origRectsByIdx: Record<number, NormRect> = {};
+          for (const o of selObjs) {
+            origRectsByIdx[o.index] = o.norm_rect;
+          }
+          setTextEditor(null);
+          setParaEditor(null);
+          setDragState({
+            kind: "move_obj",
+            objIdx: activeSelectedIndices[0],
+            objIndices: activeSelectedIndices,
+            startX: e.clientX,
+            startY: e.clientY,
+            dxNorm: 0,
+            dyNorm: 0,
+            moved: false,
+            committing: false,
+            origRect: gBounds,
+            stageW,
+            stageH,
+            altKey: e.altKey,
+            shiftKey: e.shiftKey,
+            origRectsByIdx,
+          });
+          return;
+        }
+      }
+
+      if (hit) {
+        setTextEditor(null);
+        setParaEditor(null);
+        onSelectObjs([hit.index]);
+        setDragState({
+          kind: "move_obj",
+          objIdx: hit.index,
+          objIndices: [hit.index],
+          startX: e.clientX,
+          startY: e.clientY,
+          dxNorm: 0,
+          dyNorm: 0,
+          moved: false,
+          committing: false,
+          origRect: hit.norm_rect,
+          stageW,
+          stageH,
+          altKey: e.altKey,
+          shiftKey: e.shiftKey,
+          origRectsByIdx: { [hit.index]: hit.norm_rect },
+        });
+        return;
+      }
+
+      onSelectObjs([]);
+      setTextEditor(null);
+      setParaEditor(null);
+      onStartMarquee(pageMeta.index, nx, ny, false);
     };
 
     const handleStageClick = (e: React.MouseEvent<HTMLDivElement>) => {
       if (e.target !== localRef.current) return;
+      if (performance.now() < justDraggedUntilRef.current) return;
+      if (mode === "edit_object" && (e.shiftKey || e.ctrlKey || e.metaKey)) return;
       if (!isActive) {
         onActivatePage(pageMeta.index);
       }
       onSelectObj(null);
+      onSelectObjs([]);
+      onClearParaSelect();
       onSelectAnnot?.(null);
       if (mode === "add_text" && localRef.current) {
         const [nx, ny] = getRelCoords(e);
+        const clampedX = Math.max(0.01, Math.min(0.88, nx));
+        const clampedY = Math.max(0.01, Math.min(0.95, ny));
+        const defFont = fonts[0]?.family ?? "Arial";
         setTextEditor({
           pageIdx: pageMeta.index,
           isNew: true,
           objIdx: -1,
-          nx: Math.max(0.01, Math.min(0.95, nx)),
-          ny: Math.max(0.01, Math.min(0.95, ny)),
+          nx: clampedX,
+          ny: clampedY,
+          normRect: { x: clampedX, y: clampedY, w: 0.28, h: 0.04 },
+          columnWidthPt: pageMeta.width_pt * 0.28,
+          angleDeg: 0,
           text: "",
-          font: fonts[0]?.family ?? "Arial",
+          font: defFont,
           bold: false,
           italic: false,
           size: 14,
           color: "#1b1f27",
+          runs: [
+            {
+              text: "",
+              font_family: defFont,
+              font_size: 14,
+              bold: false,
+              italic: false,
+              fill_rgba: [27, 31, 39, 255],
+            },
+          ],
+          align: "left",
+          lineSpacingPt: 17.6,
+          pushBelow: false,
+          firstBaselineNorm: null,
         });
       } else {
         setTextEditor(null);
         setParaEditor(null);
       }
     };
+
+    const hoveredObj =
+      mode === "edit_object" && hoveredObjIdx !== null
+        ? objects.find((o) => o.index === hoveredObjIdx) ?? null
+        : null;
 
     const stageCursor =
       mode === "hand"
@@ -820,13 +1521,19 @@ const PageSlot: React.FC<PageSlotProps> = memo(
           ? "text"
           : mode === "view"
             ? "text"
-            : mode === "measure" || mode === "redact"
-              ? "crosshair"
-              : mode === "annotate"
-                ? annotTool === "highlight" || annotTool === "underline"
-                  ? "text"
-                  : "crosshair"
-                : "default";
+            : mode === "edit_object"
+              ? hoveredObj
+                ? hoveredObj.obj_type === "image"
+                  ? "grab"
+                  : "pointer"
+                : "default"
+              : mode === "measure" || mode === "redact"
+                ? "crosshair"
+                : mode === "annotate"
+                  ? annotTool === "highlight" || annotTool === "underline"
+                    ? "text"
+                    : "crosshair"
+                  : "default";
 
     const svgW = Math.max(1, pageMeta.width_pt);
     const svgH = Math.max(1, pageMeta.height_pt);
@@ -844,13 +1551,27 @@ const PageSlot: React.FC<PageSlotProps> = memo(
         onMouseDown={(e) => {
           if (e.button !== 0) return;
           if (!isActive) onActivatePage(pageMeta.index);
+          if (isActive && mode === "edit_object") {
+            startEditObjectPointerDown(e);
+            return;
+          }
           const [nx, ny] = getRelCoords(e);
           onStageMouseDown(pageMeta.index, nx, ny, e);
         }}
         onMouseMove={(e) => {
           const [nx, ny] = getRelCoords(e);
+          if (isActive && mode === "edit_object" && !dragState && !marqueeRect) {
+            const [rawNx, rawNy] = getRawRelCoords(e);
+            const hovered = hitTestPageObjects(rawNx, rawNy, stageW, stageH, objects, {
+              excludeText: false,
+              strokeTolPx: 7,
+            });
+            const nextIdx = hovered ? hovered.index : null;
+            setHoveredObjIdx((prev) => (prev === nextIdx ? prev : nextIdx));
+          }
           onStageMouseMove(pageMeta.index, nx, ny);
         }}
+        onMouseLeave={() => setHoveredObjIdx(null)}
         onMouseUp={(e) => {
           const [nx, ny] = getRelCoords(e);
           onStageMouseUp(pageMeta.index, nx, ny);
@@ -860,9 +1581,9 @@ const PageSlot: React.FC<PageSlotProps> = memo(
           onStageDoubleClick(pageMeta.index, nx, ny);
         }}
       >
-        {imgUrl ? (
+        {(maskedImgUrl || imgUrl) ? (
           <img
-            src={imgUrl}
+            src={maskedImgUrl || imgUrl || undefined}
             alt=""
             decoding="async"
             style={{ width: stageW, height: stageH }}
@@ -871,7 +1592,7 @@ const PageSlot: React.FC<PageSlotProps> = memo(
           <div className="page-placeholder">{pageLabel}</div>
         )}
 
-        {hiTile && (
+        {hiTile && !maskedImgUrl && (
           <img
             className="page-hi-tile"
             src={hiTile.url}
@@ -1208,12 +1929,16 @@ const PageSlot: React.FC<PageSlotProps> = memo(
               dragState.objIdx === a.index;
             const liveRect =
               isDraggingThis && dragState
-                ? computePreviewRect(
+                ? computePreviewRectWithSnap(
                     dragState.origRect,
                     dragState.kind,
                     dragState.dxNorm,
-                    dragState.dyNorm
-                  )
+                    dragState.dyNorm,
+                    dragState.stageW || stageW,
+                    dragState.stageH || stageH,
+                    dragState.altKey,
+                    snapContext
+                  ).rect
                 : a.norm_rect;
             return (
               <div
@@ -1240,6 +1965,9 @@ const PageSlot: React.FC<PageSlotProps> = memo(
                     moved: false,
                     committing: false,
                     origRect: a.norm_rect,
+                    stageW,
+                    stageH,
+                    altKey: e.altKey,
                   });
                 }}
                 onClick={(e) => e.stopPropagation()}
@@ -1258,14 +1986,14 @@ const PageSlot: React.FC<PageSlotProps> = memo(
               >
                 {isSel && (
                   <>
-                    {(["nw", "ne", "sw", "se"] as const).map((corner) => (
+                    {(["nw", "n", "ne", "e", "se", "s", "sw", "w"] as const).map((handle) => (
                       <div
-                        key={corner}
-                        className={`obj-handle ${corner}`}
+                        key={handle}
+                        className={`obj-handle ${handle}`}
                         onMouseDown={(e) => {
                           e.stopPropagation();
                           setDragState({
-                            kind: `resize_annot_${corner}`,
+                            kind: `resize_annot_${handle}`,
                             objIdx: a.index,
                             startX: e.clientX,
                             startY: e.clientY,
@@ -1274,6 +2002,9 @@ const PageSlot: React.FC<PageSlotProps> = memo(
                             moved: true,
                             committing: false,
                             origRect: a.norm_rect,
+                            stageW,
+                            stageH,
+                            altKey: e.altKey,
                           });
                         }}
                       />
@@ -1360,124 +2091,231 @@ const PageSlot: React.FC<PageSlotProps> = memo(
         {/* Reflow Paragraph Overlays */}
         {isActive &&
           mode === "edit_paragraph" &&
-          paragraphs.map((para) => (
-            <div
-              key={`para-${para.id}`}
-              className="para-box"
-              style={{
-                left: `${para.norm_rect.x * 100}%`,
-                top: `${para.norm_rect.y * 100}%`,
-                width: `${Math.max(0.02, para.norm_rect.w) * 100}%`,
-                height: `${Math.max(0.015, para.norm_rect.h) * 100}%`,
-              }}
-              title={para.text}
-              onMouseDown={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation();
-                setParaEditor({
-                  pageIdx: pageMeta.index,
-                  objIndices: para.obj_indices,
-                  columnWidthPt: para.column_width_pt,
-                  origNormRect: para.norm_rect,
-                  text: para.text,
-                  font: matchFontFamily(para.font_name, fonts),
-                  bold: para.bold,
-                  italic: para.italic,
-                  size: Math.round((para.font_size || 12) * 10) / 10,
-                  color: rgbaToHex(para.fill_rgba),
-                  pushBelow: true,
-                });
-              }}
-            />
-          ))}
-
-        {/* Coherent Line & Paragraph Text Overlays in Edit Text & Edit All modes */}
-        {isActive &&
-          (mode === "edit_text" || mode === "edit_all") &&
-          paragraphs.length > 0 &&
-          objects.some((o) => o.obj_type === "text") &&
-          paragraphs.map((para) => (
-            <div
-              key={`edit-para-${para.id}`}
-              className="obj-box type-text mode-edit-text"
-              style={{
-                left: `${para.norm_rect.x * 100}%`,
-                top: `${para.norm_rect.y * 100}%`,
-                width: `${Math.max(0.015, para.norm_rect.w) * 100}%`,
-                height: `${Math.max(0.012, para.norm_rect.h) * 100}%`,
-                zIndex: Math.max(400, 620 - Math.round(para.norm_rect.w * para.norm_rect.h * 200)),
-              }}
-              title={para.text}
-              onMouseDown={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation();
-                onSelectObj(null);
-                if (para.obj_indices.length === 1) {
-                  const singleObj = objects.find((o) => o.index === para.obj_indices[0]);
-                  if (singleObj) {
-                    setTextEditor({
-                      pageIdx: pageMeta.index,
-                      isNew: false,
-                      objIdx: singleObj.index,
-                      nx: singleObj.norm_rect.x,
-                      ny: singleObj.norm_rect.y,
-                      text: singleObj.text ?? para.text,
-                      font: matchFontFamily(singleObj.font_name ?? para.font_name, fonts),
-                      bold:
-                        (singleObj.font_name ?? "").toLowerCase().includes("bold") || para.bold,
-                      italic:
-                        (singleObj.font_name ?? "").toLowerCase().includes("italic") ||
-                        para.italic,
-                      size: Math.round((singleObj.font_size ?? para.font_size ?? 12) * 10) / 10,
-                      color: rgbaToHex(singleObj.fill_rgba ?? para.fill_rgba),
-                    });
+          paragraphs.map((para) => {
+            const isParaMulti = selectedParaIds.includes(para.id);
+            return (
+              <div
+                key={`para-${para.id}`}
+                className={`para-box ${isParaMulti ? "para-multi-selected" : ""}`}
+                style={{
+                  left: `${para.norm_rect.x * 100}%`,
+                  top: `${para.norm_rect.y * 100}%`,
+                  width: `${Math.max(0.02, para.norm_rect.w) * 100}%`,
+                  height: `${Math.max(0.015, para.norm_rect.h) * 100}%`,
+                }}
+                title={para.text}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (e.shiftKey || e.ctrlKey || e.metaKey) {
+                    onToggleParaSelect(para.id, true);
                     return;
                   }
-                }
-                setParaEditor({
-                  pageIdx: pageMeta.index,
-                  objIndices: para.obj_indices,
-                  columnWidthPt: para.column_width_pt,
-                  origNormRect: para.norm_rect,
-                  text: para.text,
-                  font: matchFontFamily(para.font_name, fonts),
-                  bold: para.bold,
-                  italic: para.italic,
-                  size: Math.round((para.font_size || 12) * 10) / 10,
-                  color: rgbaToHex(para.fill_rgba),
-                  pushBelow: para.line_count > 1,
-                });
-              }}
-            />
-          ))}
+                  onClearParaSelect();
+                  const runs = paragraphToRuns(para, fonts[0]?.family ?? "Arial");
+                  const dom = runs[0];
+                  setTextEditor(null);
+                  setParaEditor({
+                    pageIdx: pageMeta.index,
+                    para,
+                    objIndices: para.obj_indices,
+                    columnWidthPt: para.column_width_pt,
+                    origNormRect: para.norm_rect,
+                    angleDeg: para.angle_deg ?? 0,
+                    firstBaselineNorm: para.first_baseline_norm ?? null,
+                    text: runsToPlainText(runs),
+                    font: dom?.font_family ?? matchFontFamily(para.font_name, fonts),
+                    bold: dom?.bold ?? para.bold,
+                    italic: dom?.italic ?? para.italic,
+                    size: dom?.font_size ?? Math.round((para.font_size || 12) * 10) / 10,
+                    color: rgbaToHex(dom?.fill_rgba ?? para.fill_rgba),
+                    runs,
+                    align: ((para.align as "left" | "center" | "right" | "justify") || "left"),
+                    lineSpacingPt: para.line_spacing_pt || (para.font_size || 12) * 1.26,
+                    pushBelow: true,
+                  });
+                }}
+              />
+            );
+          })}
 
-        {/* Real PDF Object & Fallback Text Overlays (Edit Text, Edit Objects, Edit All) */}
+        {/* Coherent Line & Paragraph Text Overlays in Edit Text mode */}
         {isActive &&
-          (mode === "edit_object" ||
-            mode === "edit_all" ||
-            (mode === "edit_text" && paragraphs.length === 0)) &&
+          mode === "edit_text" &&
+          paragraphs.length > 0 &&
+          objects.some((o) => o.obj_type === "text") &&
+          paragraphs.map((para) => {
+            const isParaMulti = selectedParaIds.includes(para.id);
+            const liveRect = para.norm_rect;
+            return (
+              <div
+                key={`edit-para-${para.id}`}
+                className={`obj-box type-text mode-edit-text ${isParaMulti ? "para-multi-selected" : ""}`}
+                style={{
+                  left: `${liveRect.x * 100}%`,
+                  top: `${liveRect.y * 100}%`,
+                  width: `${Math.max(0.015, liveRect.w) * 100}%`,
+                  height: `${Math.max(0.012, liveRect.h) * 100}%`,
+                  zIndex: Math.max(400, 620 - Math.round(para.norm_rect.w * para.norm_rect.h * 200)),
+                }}
+                title={para.text}
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (performance.now() < justDraggedUntilRef.current) return;
+                  if (e.shiftKey || e.ctrlKey || e.metaKey) {
+                    onToggleParaSelect(para.id, true);
+                    return;
+                  }
+                  onClearParaSelect();
+                  onSelectObj(null);
+                  onSelectObjs([]);
+                  const runs = paragraphToRuns(para, fonts[0]?.family ?? "Arial");
+                  const dom = runs[0];
+                  if (para.obj_indices.length === 1 && !para.has_mixed_styles) {
+                    const singleObj = objects.find((o) => o.index === para.obj_indices[0]);
+                    if (singleObj) {
+                      setParaEditor(null);
+                      setTextEditor({
+                        pageIdx: pageMeta.index,
+                        isNew: false,
+                        objIdx: singleObj.index,
+                        nx: singleObj.norm_rect.x,
+                        ny: singleObj.norm_rect.y,
+                        normRect: singleObj.norm_rect,
+                        columnWidthPt: Math.max(para.column_width_pt, singleObj.norm_rect.w * pageMeta.width_pt),
+                        angleDeg: singleObj.rotation_deg ?? para.angle_deg ?? 0,
+                        text: singleObj.text ?? para.text,
+                        font: dom?.font_family ?? matchFontFamily(singleObj.font_name ?? para.font_name, fonts),
+                        bold: dom?.bold ?? ((singleObj.font_name ?? "").toLowerCase().includes("bold") || para.bold),
+                        italic: dom?.italic ?? ((singleObj.font_name ?? "").toLowerCase().includes("italic") || para.italic),
+                        size: dom?.font_size ?? Math.round((singleObj.font_size ?? para.font_size ?? 12) * 10) / 10,
+                        color: rgbaToHex(dom?.fill_rgba ?? singleObj.fill_rgba ?? para.fill_rgba),
+                        runs,
+                        align: ((para.align as "left" | "center" | "right" | "justify") || "left"),
+                        lineSpacingPt: para.line_spacing_pt || (singleObj.font_size ?? para.font_size ?? 12) * 1.26,
+                        pushBelow: false,
+                        firstBaselineNorm: para.first_baseline_norm ?? null,
+                      });
+                      return;
+                    }
+                  }
+                  setTextEditor(null);
+                  setParaEditor({
+                    pageIdx: pageMeta.index,
+                    para,
+                    objIndices: para.obj_indices,
+                    columnWidthPt: para.column_width_pt,
+                    origNormRect: para.norm_rect,
+                    angleDeg: para.angle_deg ?? 0,
+                    firstBaselineNorm: para.first_baseline_norm ?? null,
+                    text: runsToPlainText(runs),
+                    font: dom?.font_family ?? matchFontFamily(para.font_name, fonts),
+                    bold: dom?.bold ?? para.bold,
+                    italic: dom?.italic ?? para.italic,
+                    size: dom?.font_size ?? Math.round((para.font_size || 12) * 10) / 10,
+                    color: rgbaToHex(dom?.fill_rgba ?? para.fill_rgba),
+                    runs,
+                    align: ((para.align as "left" | "center" | "right" | "justify") || "left"),
+                    lineSpacingPt: para.line_spacing_pt || (para.font_size || 12) * 1.26,
+                    pushBelow: para.line_count > 1,
+                  });
+                }}
+              />
+            );
+          })}
+
+        {/* Floating Join Text Boxes Action Pill when multiple text boxes Shift-selected */}
+        {isActive &&
+          (mode === "edit_text" || mode === "edit_paragraph") &&
+          selectedParaIds.length >= 2 &&
+          (() => {
+            const chosen = paragraphs.filter((p) => selectedParaIds.includes(p.id));
+            const ub = computeGroupBounds(chosen.map((p) => p.norm_rect));
+            if (chosen.length < 2 || !ub) return null;
+            return (
+              <button
+                type="button"
+                className="join-para-pill"
+                data-tool="join-textboxes-btn"
+                style={{
+                  left: `${(ub.x + ub.w * 0.5) * 100}%`,
+                  top: `${Math.max(0.03, ub.y) * 100}%`,
+                }}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onJoinSelectedParas(pageMeta.index, chosen);
+                }}
+              >
+                <Scissors size={13} />
+                <span>{strings[lang].joinTextBoxesBtn} ({chosen.length})</span>
+              </button>
+            );
+          })()}
+
+        {/* Real PDF Object & Fallback Text Overlays (Edit Objects, Edit Text fallback) */}
+        {isActive &&
+          (mode === "edit_object" || (mode === "edit_text" && paragraphs.length === 0)) &&
           objects
-            .filter((o) => {
-              if (mode === "edit_text") return o.obj_type === "text";
-              if (mode === "edit_object") return o.obj_type !== "text";
-              // edit_all: show all non-text objects + fallback text objects when paragraphs unavailable
-              return paragraphs.length > 0 ? o.obj_type !== "text" : true;
-            })
+            .filter((o) => (mode === "edit_text" ? o.obj_type === "text" : true))
             .map((obj) => {
               const isTextObj = obj.obj_type === "text";
-              const canEditObj = mode === "edit_object" || mode === "edit_all";
-              const canEditTxt = mode === "edit_text" || mode === "edit_all";
-              const isSel = !isTextObj && selectedObjIndex === obj.index;
-              const isDraggingThis = !isTextObj && dragState?.objIdx === obj.index;
-              const liveRect =
-                isDraggingThis && dragState
-                  ? computePreviewRect(
-                      dragState.origRect,
-                      dragState.kind,
-                      dragState.dxNorm,
-                      dragState.dyNorm
-                    )
-                  : obj.norm_rect;
+              const canEditObj = mode === "edit_object";
+              const canEditTxt = mode === "edit_text";
+              const isSel = canEditObj && activeSelectedIndices.includes(obj.index);
+              const isGrouped = activeSelectedIndices.length >= 2 && isSel;
+              const isObjInDrag =
+                canEditObj &&
+                !!dragState &&
+                ((dragState.objIndices?.includes(obj.index) ?? false) ||
+                  dragState.objIdx === obj.index);
+              const isDraggingThis =
+                isObjInDrag &&
+                (dragState?.kind === "move_obj" || dragState?.kind.startsWith("resize_obj_"));
+              const isRotatingThis = isObjInDrag && dragState?.kind === "rotate_obj";
+
+              const baseObjRect = dragState?.origRectsByIdx?.[obj.index] ?? obj.norm_rect;
+              let liveRect = obj.norm_rect;
+              if (isRotatingThis) {
+                liveRect = baseObjRect;
+              } else if (isDraggingThis && dragState) {
+                const dragRes = computeObjectDragResult(
+                  dragState.origRect,
+                  dragState.kind,
+                  dragState.dxNorm,
+                  dragState.dyNorm,
+                  dragState.stageW || stageW,
+                  dragState.stageH || stageH,
+                  dragState.altKey,
+                  !!dragState.shiftKey,
+                  snapContext,
+                  objects,
+                  dragState.objIndices ?? [dragState.objIdx]
+                );
+                if (isGrouped && dragState.kind.startsWith("resize_obj_")) {
+                  const sxG = dragRes.rect.w / Math.max(0.001, dragState.origRect.w);
+                  const syG = dragRes.rect.h / Math.max(0.001, dragState.origRect.h);
+                  liveRect = {
+                    x: dragRes.rect.x + (baseObjRect.x - dragState.origRect.x) * sxG,
+                    y: dragRes.rect.y + (baseObjRect.y - dragState.origRect.y) * syG,
+                    w: Math.max(0.005, baseObjRect.w * sxG),
+                    h: Math.max(0.005, baseObjRect.h * syG),
+                  };
+                } else if (dragState.kind === "move_obj") {
+                  const ddx = dragRes.rect.x - dragState.origRect.x;
+                  const ddy = dragRes.rect.y - dragState.origRect.y;
+                  liveRect = {
+                    ...baseObjRect,
+                    x: baseObjRect.x + ddx,
+                    y: baseObjRect.y + ddy,
+                  };
+                } else {
+                  liveRect = dragRes.rect;
+                }
+              }
 
               const zIdx = isSel
                 ? 700
@@ -1489,14 +2327,17 @@ const PageSlot: React.FC<PageSlotProps> = memo(
                 <div
                   key={obj.index}
                   className={`obj-box type-${obj.obj_type} ${
-                    isTextObj ? "mode-edit-text" : "mode-edit-object"
-                  } ${isSel ? "selected" : ""} ${isDraggingThis ? "is-dragging" : ""}`}
+                    canEditObj ? "mode-edit-object" : "mode-edit-text"
+                  } ${isSel ? "selected" : ""} ${
+                    canEditObj && hoveredObjIdx === obj.index ? "is-hovered" : ""
+                  } ${isDraggingThis || isRotatingThis ? "is-dragging" : ""}`}
                   style={{
                     left: `${liveRect.x * 100}%`,
                     top: `${liveRect.y * 100}%`,
                     width: `${Math.max(0.01, liveRect.w) * 100}%`,
                     height: `${Math.max(0.01, liveRect.h) * 100}%`,
                     zIndex: zIdx,
+                    transform: isRotatingThis ? `rotate(${dragState?.rotateDeg ?? 0}deg)` : undefined,
                   }}
                   title={
                     isTextObj
@@ -1505,46 +2346,56 @@ const PageSlot: React.FC<PageSlotProps> = memo(
                   }
                   onMouseDown={(e) => {
                     e.stopPropagation();
-                    if (canEditObj && !isTextObj) {
-                      setTextEditor(null);
-                      setParaEditor(null);
-                      onSelectObj(obj.index);
-                      setDragState({
-                        kind: "move_obj",
-                        objIdx: obj.index,
-                        startX: e.clientX,
-                        startY: e.clientY,
-                        dxNorm: 0,
-                        dyNorm: 0,
-                        moved: false,
-                        committing: false,
-                        origRect: obj.norm_rect,
-                      });
+                    if (canEditObj) {
+                      startEditObjectPointerDown(e, obj);
                     }
                   }}
                   onClick={(e) => {
                     e.stopPropagation();
                     if (canEditTxt && isTextObj) {
                       onSelectObj(null);
+                      onSelectObjs([]);
+                      const fam = matchFontFamily(obj.font_name, fonts);
+                      const bold = (obj.font_name ?? "").toLowerCase().includes("bold");
+                      const italic = (obj.font_name ?? "").toLowerCase().includes("italic");
+                      const sz = Math.round((obj.font_size ?? 12) * 10) / 10;
+                      setParaEditor(null);
                       setTextEditor({
                         pageIdx: pageMeta.index,
                         isNew: false,
                         objIdx: obj.index,
                         nx: obj.norm_rect.x,
                         ny: obj.norm_rect.y,
+                        normRect: obj.norm_rect,
+                        columnWidthPt: Math.max(60, obj.norm_rect.w * pageMeta.width_pt),
+                        angleDeg: obj.rotation_deg ?? 0,
                         text: obj.text ?? "",
-                        font: matchFontFamily(obj.font_name, fonts),
-                        bold: (obj.font_name ?? "").toLowerCase().includes("bold"),
-                        italic: (obj.font_name ?? "").toLowerCase().includes("italic"),
-                        size: Math.round((obj.font_size ?? 12) * 10) / 10,
+                        font: fam,
+                        bold,
+                        italic,
+                        size: sz,
                         color: rgbaToHex(obj.fill_rgba),
+                        runs: [
+                          {
+                            text: obj.text ?? "",
+                            font_family: fam,
+                            font_size: sz,
+                            bold,
+                            italic,
+                            fill_rgba: obj.fill_rgba,
+                          },
+                        ],
+                        align: "left",
+                        lineSpacingPt: sz * 1.26,
+                        pushBelow: false,
+                        firstBaselineNorm: null,
                       });
                     }
                   }}
                   onDoubleClick={(e) => {
                     if (canEditObj && obj.obj_type === "path") {
                       e.stopPropagation();
-                      onSelectObj(obj.index);
+                      onSelectObjs([obj.index]);
                       const existing = obj.shape_text;
                       setShapeEditor({
                         pageIdx: pageMeta.index,
@@ -1565,17 +2416,54 @@ const PageSlot: React.FC<PageSlotProps> = memo(
                     }
                   }}
                 >
-                  {isSel && canEditObj && !isTextObj && (
+                  {isSel && canEditObj && activeSelectedIndices.length === 1 && (
                     <>
-                      {(["nw", "ne", "sw", "se"] as const).map((corner) => (
+                      <div
+                        className="obj-rotate-handle"
+                        data-tool="obj-rotate-handle"
+                        onMouseDown={(e) => {
+                          e.stopPropagation();
+                          const boxEl = e.currentTarget.parentElement;
+                          const br = boxEl?.getBoundingClientRect();
+                          const centerPx = br
+                            ? { x: br.left + br.width * 0.5, y: br.top + br.height * 0.5 }
+                            : { x: e.clientX, y: e.clientY };
+                          setDragState({
+                            kind: "rotate_obj",
+                            objIdx: obj.index,
+                            objIndices: [obj.index],
+                            startX: e.clientX,
+                            startY: e.clientY,
+                            dxNorm: 0,
+                            dyNorm: 0,
+                            moved: true,
+                            committing: false,
+                            origRect: obj.norm_rect,
+                            stageW,
+                            stageH,
+                            altKey: e.altKey,
+                            shiftKey: e.shiftKey,
+                            centerPx,
+                            rotateDeg: 0,
+                            origRectsByIdx: { [obj.index]: obj.norm_rect },
+                          });
+                        }}
+                      />
+                      {isRotatingThis && (
+                        <div className="obj-rotate-badge">
+                          {(dragState?.rotateDeg ?? 0).toFixed(1)}°
+                        </div>
+                      )}
+                      {(["nw", "n", "ne", "e", "se", "s", "sw", "w"] as const).map((handle) => (
                         <div
-                          key={corner}
-                          className={`obj-handle ${corner}`}
+                          key={handle}
+                          className={`obj-handle ${handle}`}
                           onMouseDown={(e) => {
                             e.stopPropagation();
                             setDragState({
-                              kind: `resize_obj_${corner}`,
+                              kind: `resize_obj_${handle}`,
                               objIdx: obj.index,
+                              objIndices: [obj.index],
                               startX: e.clientX,
                               startY: e.clientY,
                               dxNorm: 0,
@@ -1583,6 +2471,11 @@ const PageSlot: React.FC<PageSlotProps> = memo(
                               moved: true,
                               committing: false,
                               origRect: obj.norm_rect,
+                              stageW,
+                              stageH,
+                              altKey: e.altKey,
+                              shiftKey: e.shiftKey,
+                              origRectsByIdx: { [obj.index]: obj.norm_rect },
                             });
                           }}
                         />
@@ -1592,6 +2485,184 @@ const PageSlot: React.FC<PageSlotProps> = memo(
                 </div>
               );
             })}
+
+        {/* Multi-Object Unified Selection Bounding Box */}
+        {isActive &&
+          mode === "edit_object" &&
+          activeSelectedIndices.length >= 2 &&
+          (() => {
+            const selList = objects.filter((o) => activeSelectedIndices.includes(o.index));
+            const gBounds = computeGroupBounds(selList.map((o) => o.norm_rect));
+            if (selList.length < 2 || !gBounds) return null;
+            const isGroupDrag =
+              !!dragState &&
+              (dragState.objIndices?.length ?? 0) >= 2 &&
+              (dragState.kind === "move_obj" || dragState.kind.startsWith("resize_obj_"));
+            const isGroupRot =
+              !!dragState && (dragState.objIndices?.length ?? 0) >= 2 && dragState.kind === "rotate_obj";
+            const liveGroup = isGroupRot && dragState
+              ? dragState.origRect
+              : isGroupDrag && dragState
+                ? computeObjectDragResult(
+                    dragState.origRect,
+                    dragState.kind,
+                    dragState.dxNorm,
+                    dragState.dyNorm,
+                    dragState.stageW || stageW,
+                    dragState.stageH || stageH,
+                    dragState.altKey,
+                    !!dragState.shiftKey,
+                    snapContext,
+                    objects,
+                    dragState.objIndices ?? activeSelectedIndices
+                  ).rect
+                : gBounds;
+            return (
+              <div
+                className="obj-group-box"
+                style={{
+                  left: `${liveGroup.x * 100}%`,
+                  top: `${liveGroup.y * 100}%`,
+                  width: `${liveGroup.w * 100}%`,
+                  height: `${liveGroup.h * 100}%`,
+                  transform: isGroupRot ? `rotate(${dragState?.rotateDeg ?? 0}deg)` : undefined,
+                }}
+              >
+                <div
+                  className="obj-rotate-handle"
+                  data-tool="obj-rotate-handle"
+                  onMouseDown={(e) => {
+                    e.stopPropagation();
+                    const boxEl = e.currentTarget.parentElement;
+                    const br = boxEl?.getBoundingClientRect();
+                    const centerPx = br
+                      ? { x: br.left + br.width * 0.5, y: br.top + br.height * 0.5 }
+                      : { x: e.clientX, y: e.clientY };
+                    const origRectsByIdx: Record<number, NormRect> = {};
+                    for (const o of selList) {
+                      origRectsByIdx[o.index] = o.norm_rect;
+                    }
+                    setDragState({
+                      kind: "rotate_obj",
+                      objIdx: activeSelectedIndices[0],
+                      objIndices: activeSelectedIndices,
+                      startX: e.clientX,
+                      startY: e.clientY,
+                      dxNorm: 0,
+                      dyNorm: 0,
+                      moved: true,
+                      committing: false,
+                      origRect: gBounds,
+                      stageW,
+                      stageH,
+                      altKey: e.altKey,
+                      shiftKey: e.shiftKey,
+                      centerPx,
+                      rotateDeg: 0,
+                      origRectsByIdx,
+                    });
+                  }}
+                />
+                {isGroupRot && (
+                  <div className="obj-rotate-badge">{(dragState?.rotateDeg ?? 0).toFixed(1)}°</div>
+                )}
+                {(["nw", "n", "ne", "e", "se", "s", "sw", "w"] as const).map((handle) => (
+                  <div
+                    key={handle}
+                    className={`obj-handle ${handle}`}
+                    onMouseDown={(e) => {
+                      e.stopPropagation();
+                      const origRectsByIdx: Record<number, NormRect> = {};
+                      for (const o of selList) {
+                        origRectsByIdx[o.index] = o.norm_rect;
+                      }
+                      setDragState({
+                        kind: `resize_obj_${handle}`,
+                        objIdx: activeSelectedIndices[0],
+                        objIndices: activeSelectedIndices,
+                        startX: e.clientX,
+                        startY: e.clientY,
+                        dxNorm: 0,
+                        dyNorm: 0,
+                        moved: true,
+                        committing: false,
+                        origRect: gBounds,
+                        stageW,
+                        stageH,
+                        altKey: e.altKey,
+                        shiftKey: e.shiftKey,
+                        origRectsByIdx,
+                      });
+                    }}
+                  />
+                ))}
+              </div>
+            );
+          })()}
+
+        {/* Marquee Multi-Selection Rect */}
+        {isActive && marqueeRect && (
+          <div
+            className="marquee-sel-box"
+            style={{
+              left: `${marqueeRect.x * 100}%`,
+              top: `${marqueeRect.y * 100}%`,
+              width: `${marqueeRect.w * 100}%`,
+              height: `${marqueeRect.h * 100}%`,
+            }}
+          />
+        )}
+
+        {/* True On-Page WYSIWYG Inline Text / Paragraph Editor */}
+        {isActive && !reflowView && textEditor && textEditor.pageIdx === pageMeta.index && (
+          <InlineTextOverlay
+            key={
+              textEditor.isNew
+                ? `new-${textEditor.pageIdx}-${Math.round(textEditor.nx * 1000)}-${Math.round(textEditor.ny * 1000)}`
+                : `txt-${textEditor.pageIdx}-${textEditor.objIdx}`
+            }
+            lang={lang}
+            fonts={fonts}
+            pageWidthPt={pageMeta.width_pt}
+            pageHeightPt={pageMeta.height_pt}
+            stageW={stageW}
+            stageH={stageH}
+            isNew={textEditor.isNew}
+            isParagraph={!textEditor.isNew && textEditor.runs.length > 0 && textEditor.text.includes("\n")}
+            normRect={textEditor.normRect}
+            columnWidthPt={textEditor.columnWidthPt}
+            angleDeg={textEditor.angleDeg}
+            runs={textEditor.runs}
+            align={textEditor.align}
+            lineSpacingPt={textEditor.lineSpacingPt}
+            pushBelow={textEditor.pushBelow}
+            onApply={onCommitInlineText}
+            onCancel={onCancelInlineText}
+          />
+        )}
+        {isActive && !reflowView && paraEditor && paraEditor.pageIdx === pageMeta.index && (
+          <InlineTextOverlay
+            key={`para-${paraEditor.pageIdx}-${paraEditor.objIndices.join(",")}`}
+            lang={lang}
+            fonts={fonts}
+            pageWidthPt={pageMeta.width_pt}
+            pageHeightPt={pageMeta.height_pt}
+            stageW={stageW}
+            stageH={stageH}
+            isNew={false}
+            isParagraph={true}
+            normRect={paraEditor.origNormRect}
+            columnWidthPt={paraEditor.columnWidthPt}
+            angleDeg={paraEditor.angleDeg}
+            runs={paraEditor.runs}
+            align={paraEditor.align}
+            lineSpacingPt={paraEditor.lineSpacingPt}
+            pushBelow={paraEditor.pushBelow}
+            onApply={onCommitInlineText}
+            onSplitAtCursor={onSplitInlinePara}
+            onCancel={onCancelInlineText}
+          />
+        )}
 
         {/* Crop interactive box */}
         {isActive && mode === "crop" && (
@@ -1616,6 +2687,9 @@ const PageSlot: React.FC<PageSlotProps> = memo(
                   moved: true,
                   committing: false,
                   origRect: cropRect,
+                  stageW,
+                  stageH,
+                  altKey: e.altKey,
                 });
               }}
             >
@@ -1635,6 +2709,9 @@ const PageSlot: React.FC<PageSlotProps> = memo(
                       moved: true,
                       committing: false,
                       origRect: cropRect,
+                      stageW,
+                      stageH,
+                      altKey: e.altKey,
                     });
                   }}
                 />
@@ -1642,6 +2719,118 @@ const PageSlot: React.FC<PageSlotProps> = memo(
             </div>
           </div>
         )}
+
+        {/* Magnetic PDF page-edge & guide snap feedback during active drag/resize */}
+        {(() => {
+          const isObjDrag =
+            !!dragState &&
+            (dragState.kind === "move_obj" || dragState.kind.startsWith("resize_obj_"));
+          const snapRes =
+            isActive &&
+            dragState &&
+            dragState.moved &&
+            !dragState.committing &&
+            dragState.kind !== "move_crop" &&
+            !dragState.kind.startsWith("resize_crop_") &&
+            dragState.kind !== "rotate_obj"
+              ? isObjDrag
+                ? computeObjectDragResult(
+                    dragState.origRect,
+                    dragState.kind,
+                    dragState.dxNorm,
+                    dragState.dyNorm,
+                    dragState.stageW || stageW,
+                    dragState.stageH || stageH,
+                    dragState.altKey,
+                    !!dragState.shiftKey,
+                    snapContext,
+                    objects,
+                    dragState.objIndices ?? [dragState.objIdx]
+                  )
+                : {
+                    ...computePreviewRectWithSnap(
+                      dragState.origRect,
+                      dragState.kind,
+                      dragState.dxNorm,
+                      dragState.dyNorm,
+                      dragState.stageW || stageW,
+                      dragState.stageH || stageH,
+                      dragState.altKey,
+                      snapContext
+                    ),
+                    smartGuides: [] as SmartSnapGuide[],
+                  }
+              : null;
+
+          return (
+            <>
+              {pageGuides.map((g) => {
+                const isSnapped =
+                  !!snapRes &&
+                  (g.axis === "v"
+                    ? snapRes.snapGuideXs.some((x) => Math.abs(x - g.posNorm) < 1e-4)
+                    : snapRes.snapGuideYs.some((y) => Math.abs(y - g.posNorm) < 1e-4));
+                const readout = formatGuideReadout(
+                  g.posNorm,
+                  g.axis === "v" ? pageMeta.width_pt : pageMeta.height_pt,
+                  rulerUnit
+                );
+                return (
+                  <div
+                    key={g.id}
+                    className={`user-guide axis-${g.axis} ${isSnapped ? "is-snapped" : ""} ${
+                      draggingGuideId === g.id ? "is-dragging-hidden" : ""
+                    }`}
+                    data-guide-id={g.id}
+                    data-guide-axis={g.axis}
+                    style={
+                      g.axis === "v"
+                        ? { left: `${g.posNorm * 100}%` }
+                        : { top: `${g.posNorm * 100}%` }
+                    }
+                    title={`${readout}${guideTip ? ` · ${guideTip}` : ""}`}
+                    onMouseDown={(e) => {
+                      if (e.button !== 0 || !onStartMoveGuide) return;
+                      e.stopPropagation();
+                      e.preventDefault();
+                      onStartMoveGuide(g, e);
+                    }}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      onDeleteGuide?.(g.id);
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onDeleteGuide?.(g.id);
+                    }}
+                  />
+                );
+              })}
+              {snapRes?.snapLeft && (
+                <div className="page-snap-guide edge-left" data-snap-edge="left" />
+              )}
+              {snapRes?.snapRight && (
+                <div className="page-snap-guide edge-right" data-snap-edge="right" />
+              )}
+              {snapRes?.snapTop && (
+                <div className="page-snap-guide edge-top" data-snap-edge="top" />
+              )}
+              {snapRes?.snapBottom && (
+                <div className="page-snap-guide edge-bottom" data-snap-edge="bottom" />
+              )}
+              {snapRes?.smartGuides.map((g, gi) => (
+                <div
+                  key={`osnap-${gi}`}
+                  className={`page-snap-guide obj-snap-guide axis-${g.axis}`}
+                  style={
+                    g.axis === "v" ? { left: `${g.posNorm * 100}%` } : { top: `${g.posNorm * 100}%` }
+                  }
+                />
+              ))}
+            </>
+          );
+        })()}
       </div>
     );
   }
@@ -1664,12 +2853,15 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
   mode,
   objects,
   selectedObjIndex,
+  selectedObjIndices = [],
   onSelectObj,
+  onSelectObjs,
   searchHighlights,
   fonts,
   cropRect,
   setCropRect,
   onTransformObj,
+  onTransformObjectsBatch,
   onReplaceText,
   onAddText,
   onSetShapeText,
@@ -1698,15 +2890,35 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
   onRemovePendingRedaction,
   paragraphs = [],
   onReplaceParagraph,
+  onJoinParagraphs,
+  onSplitParagraph,
   reflowView = false,
   onExitReflow,
   onOpenOcr,
   signatures = [],
   onInspectSignature,
+  theme = "light",
+  isFullscreen = false,
+  showRulers = false,
+  showGrid = false,
+  snapToGrid = false,
+  rulerUnit = "mm",
+  onCycleRulerUnit,
+  guides = [],
+  onAddGuide,
+  onUpdateGuide,
+  onDeleteGuide,
+  onClearPageGuides,
 }) => {
   const t = strings[lang];
+  const viewportWrapRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const [viewportEl, setViewportEl] = useState<HTMLDivElement | null>(null);
+  const hRulerRef = useRef<HTMLCanvasElement | null>(null);
+  const vRulerRef = useRef<HTMLCanvasElement | null>(null);
+  const gridCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cursorPosRef = useRef<{ x: number; y: number } | null>(null);
+  const overlayRafRef = useRef<number | null>(null);
   const pageRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const programmaticScrollUntilRef = useRef<number>(0);
   const rafRef = useRef<number | null>(null);
@@ -1742,6 +2954,27 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
   );
   const [textEditor, setTextEditor] = useState<TextEditorState | null>(null);
   const [paraEditor, setParaEditor] = useState<ParagraphEditorState | null>(null);
+  const [selectedParaIds, setSelectedParaIds] = useState<number[]>([]);
+  const [marqueeDraft, setMarqueeDraft] = useState<{
+    pageIdx: number;
+    startX: number;
+    startY: number;
+    curX: number;
+    curY: number;
+    additive?: boolean;
+  } | null>(null);
+  const marqueeDraftRef = useRef<typeof marqueeDraft>(null);
+  marqueeDraftRef.current = marqueeDraft;
+  const objectsRef = useRef(objects);
+  objectsRef.current = objects;
+  const activeSelIndicesRef = useRef<number[]>([]);
+  activeSelIndicesRef.current =
+    selectedObjIndices.length > 0
+      ? selectedObjIndices
+      : selectedObjIndex !== null
+        ? [selectedObjIndex]
+        : [];
+  const justDraggedUntilRef = useRef<number>(0);
   const [shapeEditor, setShapeEditor] = useState<ShapeEditorState | null>(null);
   const [textSelection, setTextSelection] = useState<TextSelectionState | null>(null);
   const selDragRef = useRef<{
@@ -1755,6 +2988,16 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
   const [redactDraft, setRedactDraft] = useState<RedactDraftState | null>(null);
   const [noteEditor, setNoteEditor] = useState<NoteEditorState | null>(null);
   const [calibEditor, setCalibEditor] = useState<CalibEditorState | null>(null);
+  const [guideDrag, setGuideDrag] = useState<{
+    id: string | null;
+    axis: "h" | "v";
+    pageIndex: number;
+    posNorm: number;
+    clientPos: number;
+    willDelete: boolean;
+  } | null>(null);
+  const guideDragRef = useRef<typeof guideDrag>(null);
+  guideDragRef.current = guideDrag;
   const [spaceHeld, setSpaceHeld] = useState(false);
   const [isPanning, setIsPanning] = useState(false);
   const panRef = useRef<{
@@ -1764,18 +3007,231 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
     scrollTop: number;
   } | null>(null);
 
-  // Clear temporary drafts when switching documents or modes
+  // Clear temporary drafts when switching documents, pages, or modes
   useEffect(() => {
     setTextSelection(null);
     setTextEditor(null);
     setParaEditor(null);
+    setSelectedParaIds([]);
+    marqueeDraftRef.current = null;
+    setMarqueeDraft(null);
     setShapeEditor(null);
     setAnnotDraft(null);
     setMeasureDraft(null);
     setRedactDraft(null);
     setNoteEditor(null);
     setCalibEditor(null);
-  }, [doc.doc_id, mode]);
+  }, [doc.doc_id, mode, pageIndex]);
+
+  const handleSelectObjs = useCallback(
+    (indices: number[]) => {
+      if (onSelectObjs) {
+        onSelectObjs(indices);
+      } else {
+        onSelectObj(indices.length > 0 ? indices[indices.length - 1] : null);
+      }
+    },
+    [onSelectObjs, onSelectObj]
+  );
+
+  const handleStartMarquee = useCallback(
+    (pIdx: number, nx: number, ny: number, additive: boolean) => {
+      const next = { pageIdx: pIdx, startX: nx, startY: ny, curX: nx, curY: ny, additive };
+      marqueeDraftRef.current = next;
+      setMarqueeDraft(next);
+    },
+    []
+  );
+
+  const hasMarqueeDraft = marqueeDraft !== null;
+  useLayoutEffect(() => {
+    if (!hasMarqueeDraft) return;
+    const onWinMove = (ev: MouseEvent) => {
+      const cur = marqueeDraftRef.current;
+      if (!cur) return;
+      const stageEl = pageRefs.current.get(cur.pageIdx);
+      if (!stageEl) return;
+      const r = stageEl.getBoundingClientRect();
+      const nx = Math.max(-0.25, Math.min(1.25, (ev.clientX - r.left) / Math.max(1, r.width)));
+      const ny = Math.max(-0.25, Math.min(1.25, (ev.clientY - r.top) / Math.max(1, r.height)));
+      const next = { ...cur, curX: nx, curY: ny };
+      marqueeDraftRef.current = next;
+      setMarqueeDraft(next);
+    };
+    const onWinUp = (ev: MouseEvent) => {
+      const cur = marqueeDraftRef.current;
+      marqueeDraftRef.current = null;
+      setMarqueeDraft(null);
+      if (!cur) return;
+      const stageEl = pageRefs.current.get(cur.pageIdx);
+      let nx = cur.curX;
+      let ny = cur.curY;
+      if (stageEl) {
+        const r = stageEl.getBoundingClientRect();
+        nx = Math.max(-0.25, Math.min(1.25, (ev.clientX - r.left) / Math.max(1, r.width)));
+        ny = Math.max(-0.25, Math.min(1.25, (ev.clientY - r.top) / Math.max(1, r.height)));
+      }
+      const mx0 = Math.min(cur.startX, nx);
+      const my0 = Math.min(cur.startY, ny);
+      const mw = Math.abs(nx - cur.startX);
+      const mh = Math.abs(ny - cur.startY);
+      if (mw >= 0.008 || mh >= 0.008) {
+        justDraggedUntilRef.current = performance.now() + 80;
+        const mx1 = mx0 + mw;
+        const my1 = my0 + mh;
+        const hits = objectsRef.current
+          .filter((o) => marqueeIntersectsObject(mx0, my0, mx1, my1, o))
+          .map((o) => o.index);
+        if (cur.additive) {
+          handleSelectObjs(Array.from(new Set([...activeSelIndicesRef.current, ...hits])));
+        } else {
+          handleSelectObjs(hits);
+        }
+      } else if (!cur.additive) {
+        handleSelectObjs([]);
+      }
+    };
+    window.addEventListener("mousemove", onWinMove);
+    window.addEventListener("mouseup", onWinUp);
+    return () => {
+      window.removeEventListener("mousemove", onWinMove);
+      window.removeEventListener("mouseup", onWinUp);
+    };
+  }, [hasMarqueeDraft, handleSelectObjs]);
+
+  const handleToggleParaSelect = useCallback((paraId: number, multi: boolean) => {
+    setSelectedParaIds((prev) => {
+      if (!multi) return [paraId];
+      return prev.includes(paraId) ? prev.filter((id) => id !== paraId) : [...prev, paraId];
+    });
+  }, []);
+
+  const handleClearParaSelect = useCallback(() => {
+    setSelectedParaIds([]);
+  }, []);
+
+  const handleJoinSelectedParas = useCallback(
+    (pIdx: number, paras: ParagraphInfo[]) => {
+      setSelectedParaIds([]);
+      setTextEditor(null);
+      setParaEditor(null);
+      void onJoinParagraphs?.(pIdx, paras);
+    },
+    [onJoinParagraphs]
+  );
+
+  const handleCommitInlineText = useCallback(
+    (payload: InlineTextApplyPayload) => {
+      if (textEditor) {
+        const rgba = hexToRgba(payload.color);
+        if (textEditor.isNew) {
+          if (payload.text.trim()) {
+            onAddText(
+              textEditor.pageIdx,
+              payload.text,
+              payload.origNormRect.x,
+              payload.origNormRect.y,
+              payload.font,
+              payload.bold,
+              payload.italic,
+              payload.size,
+              rgba
+            );
+          }
+        } else {
+          const needsReflow =
+            payload.widthDirty ||
+            payload.posDirty ||
+            payload.runs.length > 1 ||
+            payload.text.includes("\n") ||
+            payload.align !== "left" ||
+            Math.abs(payload.origNormRect.x - textEditor.normRect.x) >= 1e-4 ||
+            Math.abs(payload.origNormRect.y - textEditor.normRect.y) >= 1e-4;
+          if (!needsReflow) {
+            onReplaceText(
+              textEditor.pageIdx,
+              textEditor.objIdx,
+              payload.text,
+              payload.font,
+              payload.bold,
+              payload.italic,
+              payload.size,
+              rgba
+            );
+          } else {
+            const dx = payload.origNormRect.x - textEditor.normRect.x;
+            const dy = payload.origNormRect.y - textEditor.normRect.y;
+            const shiftedBaseline: [number, number] | null = textEditor.firstBaselineNorm
+              ? [textEditor.firstBaselineNorm[0] + dx, textEditor.firstBaselineNorm[1] + dy]
+              : null;
+            onReplaceParagraph?.({
+              page_index: textEditor.pageIdx,
+              obj_indices: [textEditor.objIdx],
+              column_width_pt: payload.columnWidthPt,
+              orig_norm_rect: payload.origNormRect,
+              new_text: payload.text,
+              font_family: payload.font,
+              bold: payload.bold,
+              italic: payload.italic,
+              font_size: payload.size,
+              fill_rgba: rgba,
+              push_below: payload.pushBelow,
+              align: payload.align,
+              line_spacing_pt: payload.lineSpacingPt,
+              angle_deg: textEditor.angleDeg,
+              first_baseline_norm: shiftedBaseline,
+              runs: payload.runs,
+            });
+          }
+        }
+        setTextEditor(null);
+        return;
+      }
+
+      if (paraEditor) {
+        const rgba = hexToRgba(payload.color);
+        const dx = payload.origNormRect.x - paraEditor.origNormRect.x;
+        const dy = payload.origNormRect.y - paraEditor.origNormRect.y;
+        const shiftedBaseline: [number, number] | null = paraEditor.firstBaselineNorm
+          ? [paraEditor.firstBaselineNorm[0] + dx, paraEditor.firstBaselineNorm[1] + dy]
+          : null;
+        onReplaceParagraph?.({
+          page_index: paraEditor.pageIdx,
+          obj_indices: paraEditor.objIndices,
+          column_width_pt: payload.columnWidthPt,
+          orig_norm_rect: payload.origNormRect,
+          new_text: payload.text,
+          font_family: payload.font,
+          bold: payload.bold,
+          italic: payload.italic,
+          font_size: payload.size,
+          fill_rgba: rgba,
+          push_below: payload.pushBelow,
+          align: payload.align,
+          line_spacing_pt: payload.lineSpacingPt,
+          angle_deg: paraEditor.angleDeg,
+          first_baseline_norm: shiftedBaseline,
+          runs: payload.runs,
+        });
+        setParaEditor(null);
+      }
+    },
+    [textEditor, paraEditor, onAddText, onReplaceText, onReplaceParagraph]
+  );
+
+  const handleSplitInlinePara = useCallback(
+    (beforeRuns: ParagraphRunInput[], afterRuns: ParagraphRunInput[], splitRatioY: number) => {
+      if (!paraEditor) return;
+      void onSplitParagraph?.(paraEditor.pageIdx, paraEditor.para, beforeRuns, afterRuns, splitRatioY);
+      setParaEditor(null);
+    },
+    [paraEditor, onSplitParagraph]
+  );
+
+  const handleCancelInlineText = useCallback(() => {
+    setTextEditor(null);
+    setParaEditor(null);
+  }, []);
 
   // Hold Spacebar for temporary Hand pan mode
   useEffect(() => {
@@ -2005,6 +3461,17 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
         return;
       }
 
+      if (mode === "edit_object" && e.target === e.currentTarget) {
+        setTextEditor(null);
+        setParaEditor(null);
+        const additive = e.shiftKey || e.ctrlKey || e.metaKey;
+        if (!additive) {
+          handleSelectObjs([]);
+        }
+        handleStartMarquee(pIdx, nx, ny, additive);
+        return;
+      }
+
       if (mode === "annotate") {
         if (annotTool === "note") {
           e.stopPropagation();
@@ -2140,6 +3607,8 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
       measureUnit,
       onAddMeasurement,
       commitMeasureDraft,
+      handleSelectObjs,
+      handleStartMarquee,
     ]
   );
 
@@ -2149,6 +3618,8 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
         setRedactDraft((prev) => (prev ? { ...prev, curX: nx, curY: ny } : null));
         return;
       }
+
+      if (marqueeDraftRef.current) return;
 
       if (mode === "view" && selDragRef.current?.active && selDragRef.current.pageIdx === pIdx) {
         const drag = selDragRef.current;
@@ -2187,6 +3658,8 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
 
   const handleStageMouseUp = useCallback(
     async (pIdx: number, nx: number, ny: number) => {
+      if (marqueeDraftRef.current) return;
+
       if (mode === "redact" && redactDraft && redactDraft.pageIdx === pIdx) {
         const draft = redactDraft;
         setRedactDraft(null);
@@ -2271,7 +3744,16 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
         }
       }
     },
-    [mode, annotDraft, redactDraft, onAddPendingRedaction, onAddAnnotation, ensureTextMap, annotColor, annotStrokeWidth]
+    [
+      mode,
+      annotDraft,
+      redactDraft,
+      onAddPendingRedaction,
+      onAddAnnotation,
+      ensureTextMap,
+      annotColor,
+      annotStrokeWidth,
+    ]
   );
 
   const handleStageDoubleClick = useCallback(
@@ -2676,6 +4158,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
       resizeRafRef.current = requestAnimationFrame(() => {
         resizeRafRef.current = null;
         emitViewportSlice();
+        scheduleDrawOverlays();
       });
     });
     ro.observe(viewportEl);
@@ -2754,7 +4237,15 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
           const nx = Math.max(0, Math.min(1 - cur.origRect.w, cur.origRect.x + dxNorm));
           const ny = Math.max(0, Math.min(1 - cur.origRect.h, cur.origRect.y + dyNorm));
           setCropRect({ ...cur.origRect, x: nx, y: ny });
-          const next = { ...cur, moved: true, dxNorm, dyNorm };
+          const next = {
+            ...cur,
+            moved: true,
+            dxNorm,
+            dyNorm,
+            stageW: rect.width,
+            stageH: rect.height,
+            altKey: e.altKey,
+          };
           dragStateRef.current = next;
           return next;
         }
@@ -2777,18 +4268,58 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
             bottom = Math.min(1, Math.max(top + 0.05, o.y + o.h + dyNorm));
           }
           setCropRect({ x: left, y: top, w: right - left, h: bottom - top });
-          const next = { ...cur, moved: true, dxNorm, dyNorm };
+          const next = {
+            ...cur,
+            moved: true,
+            dxNorm,
+            dyNorm,
+            stageW: rect.width,
+            stageH: rect.height,
+            altKey: e.altKey,
+          };
           dragStateRef.current = next;
           return next;
         }
 
-        const next = { ...cur, moved: true, dxNorm, dyNorm };
+        if (cur.kind === "rotate_obj" && cur.centerPx) {
+          const deg = computeRotationDeltaDeg(
+            cur.centerPx.x,
+            cur.centerPx.y,
+            cur.startX,
+            cur.startY,
+            e.clientX,
+            e.clientY,
+            e.shiftKey
+          );
+          const next: DragState = {
+            ...cur,
+            moved: true,
+            stageW: rect.width,
+            stageH: rect.height,
+            altKey: e.altKey,
+            shiftKey: e.shiftKey,
+            rotateDeg: deg,
+          };
+          dragStateRef.current = next;
+          return next;
+        }
+
+        const next: DragState = {
+          ...cur,
+          moved: true,
+          dxNorm,
+          dyNorm,
+          stageW: rect.width,
+          stageH: rect.height,
+          altKey: e.altKey,
+          shiftKey: e.shiftKey,
+        };
         dragStateRef.current = next;
         return next;
       });
     };
 
-    const onWinUp = () => {
+    const onWinUp = (e: MouseEvent) => {
       const cur = dragStateRef.current;
       if (!cur || cur.committing) return;
       if (!cur.moved) {
@@ -2797,8 +4328,33 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
         return;
       }
 
-      if (cur.kind === "move_obj") {
-        if (Math.abs(cur.dxNorm) > 0.002 || Math.abs(cur.dyNorm) > 0.002) {
+      const activeStage = pageRefs.current.get(pageIndex);
+      const stageRect = activeStage?.getBoundingClientRect();
+      const stageWUp = cur.stageW || stageRect?.width || 600;
+      const stageHUp = cur.stageH || stageRect?.height || 800;
+      const altKeyUp = e.altKey ?? cur.altKey;
+      const activeMeta = doc.pages[pageIndex];
+      const gridStep = computeGridSnapStepNorm(
+        activeMeta?.width_pt ?? 595.28,
+        activeMeta?.height_pt ?? 841.89,
+        stageWUp,
+        stageHUp,
+        rulerUnit
+      );
+      const pageGuidesForUp = isFullscreen || reflowView ? [] : guides.filter((g) => g.pageIndex === pageIndex);
+      const snapCtxUp: SnapContext = {
+        snapToGrid: !!snapToGrid,
+        gridStepNormX: gridStep.stepNormX,
+        gridStepNormY: gridStep.stepNormY,
+        vGuides: pageGuidesForUp.filter((g) => g.axis === "v").map((g) => g.posNorm),
+        hGuides: pageGuidesForUp.filter((g) => g.axis === "h").map((g) => g.posNorm),
+      };
+
+      if (cur.kind === "rotate_obj") {
+        const deg = cur.rotateDeg ?? 0;
+        const targetIndices = cur.objIndices && cur.objIndices.length > 0 ? cur.objIndices : [cur.objIdx];
+        if (Math.abs(deg) > 0.2 && onTransformObjectsBatch) {
+          justDraggedUntilRef.current = performance.now() + 80;
           const targetRev = globalRenderRev * 100000 + (pageRevisions[pageIndex] ?? 0) + 1;
           const timer = window.setTimeout(() => {
             pendingCommitRef.current = null;
@@ -2810,8 +4366,56 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
           dragStateRef.current = next;
           setDragState(next);
           void Promise.resolve(
-            onTransformObj(pageIndex, cur.objIdx, cur.dxNorm, cur.dyNorm, 1.0, 1.0)
+            onTransformObjectsBatch(pageIndex, targetIndices, 0, 0, 1.0, 1.0, deg, false, false)
           ).catch(() => {
+            window.clearTimeout(timer);
+            pendingCommitRef.current = null;
+            dragStateRef.current = null;
+            setDragState(null);
+          });
+          return;
+        }
+        dragStateRef.current = null;
+        setDragState(null);
+        return;
+      }
+
+      if (cur.kind === "move_obj") {
+        const dragIndices = cur.objIndices && cur.objIndices.length > 0 ? cur.objIndices : [cur.objIdx];
+        const nextRect = computeObjectDragResult(
+          cur.origRect,
+          cur.kind,
+          cur.dxNorm,
+          cur.dyNorm,
+          stageWUp,
+          stageHUp,
+          altKeyUp,
+          false,
+          snapCtxUp,
+          objects,
+          dragIndices
+        ).rect;
+        const dxFinal = nextRect.x - cur.origRect.x;
+        const dyFinal = nextRect.y - cur.origRect.y;
+        if (Math.abs(dxFinal) > 0.0005 || Math.abs(dyFinal) > 0.0005) {
+          justDraggedUntilRef.current = performance.now() + 80;
+          const targetRev = globalRenderRev * 100000 + (pageRevisions[pageIndex] ?? 0) + 1;
+          const timer = window.setTimeout(() => {
+            pendingCommitRef.current = null;
+            dragStateRef.current = null;
+            setDragState(null);
+          }, 500);
+          pendingCommitRef.current = { pageIdx: pageIndex, targetRev, timer };
+          const next = { ...cur, altKey: altKeyUp, committing: true };
+          dragStateRef.current = next;
+          setDragState(next);
+          const commitPromise =
+            onTransformObjectsBatch && dragIndices.length > 1
+              ? onTransformObjectsBatch(pageIndex, dragIndices, dxFinal, dyFinal, 1.0, 1.0, 0, false, false)
+              : dragIndices.length === 1
+                ? onTransformObj(pageIndex, dragIndices[0], dxFinal, dyFinal, 1.0, 1.0)
+                : onTransformObjectsBatch?.(pageIndex, dragIndices, dxFinal, dyFinal, 1.0, 1.0, 0, false, false);
+          void Promise.resolve(commitPromise).catch(() => {
             window.clearTimeout(timer);
             pendingCommitRef.current = null;
             dragStateRef.current = null;
@@ -2825,14 +4429,36 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
       }
 
       if (cur.kind.startsWith("resize_obj_")) {
-        const nextRect = computePreviewRect(cur.origRect, cur.kind, cur.dxNorm, cur.dyNorm);
-        const sx = Math.max(0.1, nextRect.w / Math.max(0.001, cur.origRect.w));
-        const sy = Math.max(0.1, nextRect.h / Math.max(0.001, cur.origRect.h));
+        const shiftHeld = e.shiftKey ?? !!cur.shiftKey;
+        const dragIndices = cur.objIndices && cur.objIndices.length > 0 ? cur.objIndices : [cur.objIdx];
+        const nextRect = computeObjectDragResult(
+          cur.origRect,
+          cur.kind,
+          cur.dxNorm,
+          cur.dyNorm,
+          stageWUp,
+          stageHUp,
+          altKeyUp,
+          shiftHeld,
+          snapCtxUp,
+          objects,
+          dragIndices
+        ).rect;
+        const sx = Math.max(0.05, nextRect.w / Math.max(0.001, cur.origRect.w));
+        const sy = Math.max(0.05, nextRect.h / Math.max(0.001, cur.origRect.h));
         const dxCenter =
           nextRect.x + nextRect.w * 0.5 - (cur.origRect.x + cur.origRect.w * 0.5);
         const dyCenter =
           nextRect.y + nextRect.h * 0.5 - (cur.origRect.y + cur.origRect.h * 0.5);
-        if (Math.abs(sx - 1.0) > 0.008 || Math.abs(sy - 1.0) > 0.008) {
+        if (
+          Math.abs(sx - 1.0) > 0.001 ||
+          Math.abs(sy - 1.0) > 0.001 ||
+          Math.abs(dxCenter) > 0.0005 ||
+          Math.abs(dyCenter) > 0.0005
+        ) {
+          if (cur.moved) {
+            justDraggedUntilRef.current = performance.now() + 80;
+          }
           const targetRev = globalRenderRev * 100000 + (pageRevisions[pageIndex] ?? 0) + 1;
           const timer = window.setTimeout(() => {
             pendingCommitRef.current = null;
@@ -2840,12 +4466,14 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
             setDragState(null);
           }, 500);
           pendingCommitRef.current = { pageIdx: pageIndex, targetRev, timer };
-          const next = { ...cur, committing: true };
+          const next = { ...cur, altKey: altKeyUp, shiftKey: shiftHeld, committing: true };
           dragStateRef.current = next;
           setDragState(next);
-          void Promise.resolve(
-            onTransformObj(pageIndex, cur.objIdx, dxCenter, dyCenter, sx, sy)
-          ).catch(() => {
+          const commitPromise =
+            onTransformObjectsBatch && dragIndices.length > 1
+              ? onTransformObjectsBatch(pageIndex, dragIndices, dxCenter, dyCenter, sx, sy, 0, false, false)
+              : onTransformObj(pageIndex, dragIndices[0], dxCenter, dyCenter, sx, sy);
+          void Promise.resolve(commitPromise).catch(() => {
             window.clearTimeout(timer);
             pendingCommitRef.current = null;
             dragStateRef.current = null;
@@ -2859,12 +4487,21 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
       }
 
       if (cur.kind === "move_annot" || cur.kind.startsWith("resize_annot_")) {
-        const nextRect = computePreviewRect(cur.origRect, cur.kind, cur.dxNorm, cur.dyNorm);
+        const { rect: nextRect } = computePreviewRectWithSnap(
+          cur.origRect,
+          cur.kind,
+          cur.dxNorm,
+          cur.dyNorm,
+          stageWUp,
+          stageHUp,
+          altKeyUp,
+          snapCtxUp
+        );
         const changed =
-          Math.abs(nextRect.x - cur.origRect.x) > 0.002 ||
-          Math.abs(nextRect.y - cur.origRect.y) > 0.002 ||
-          Math.abs(nextRect.w - cur.origRect.w) > 0.002 ||
-          Math.abs(nextRect.h - cur.origRect.h) > 0.002;
+          Math.abs(nextRect.x - cur.origRect.x) > 0.0005 ||
+          Math.abs(nextRect.y - cur.origRect.y) > 0.0005 ||
+          Math.abs(nextRect.w - cur.origRect.w) > 0.0005 ||
+          Math.abs(nextRect.h - cur.origRect.h) > 0.0005;
         if (changed && onUpdateAnnotation) {
           const targetRev = globalRenderRev * 100000 + (pageRevisions[pageIndex] ?? 0) + 1;
           const timer = window.setTimeout(() => {
@@ -2873,7 +4510,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
             setDragState(null);
           }, 500);
           pendingCommitRef.current = { pageIdx: pageIndex, targetRev, timer };
-          const next = { ...cur, committing: true };
+          const next = { ...cur, altKey: altKeyUp, committing: true };
           dragStateRef.current = next;
           setDragState(next);
           void Promise.resolve(
@@ -2908,12 +4545,468 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
     pageRevisions,
     setCropRect,
     onTransformObj,
+    onTransformObjectsBatch,
     onUpdateAnnotation,
+    objects,
+    doc.pages,
+    rulerUnit,
+    snapToGrid,
+    guides,
+    isFullscreen,
+    reflowView,
+  ]);
+
+  const showRulersActive = !!showRulers && !reflowView && !isFullscreen;
+  const showGridActive = !!showGrid && !reflowView && !isFullscreen;
+
+  const drawOverlays = useCallback(() => {
+    const vp = viewportRef.current;
+    const wrap = viewportWrapRef.current;
+    if (!vp || !wrap) return;
+    const activeStage = pageRefs.current.get(pageIndex);
+    const meta = doc.pages[pageIndex] ?? doc.pages[0];
+    if (!activeStage || !meta) return;
+
+    const vpRect = vp.getBoundingClientRect();
+    const wrapRect = wrap.getBoundingClientRect();
+    const stRect = activeStage.getBoundingClientRect();
+    const originX = stRect.left - vpRect.left;
+    const originY = stRect.top - vpRect.top;
+    const stageW = Math.max(1, stRect.width);
+    const stageH = Math.max(1, stRect.height);
+
+    const ptPerUnit = PT_PER_UNIT[rulerUnit];
+    const pxPerUnitX = (stageW / Math.max(1, meta.width_pt)) * ptPerUnit;
+    const pxPerUnitY = (stageH / Math.max(1, meta.height_pt)) * ptPerUnit;
+    const stepX = chooseRulerStep(pxPerUnitX, rulerUnit);
+    const stepY = chooseRulerStep(pxPerUnitY, rulerUnit);
+
+    const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+    const isDark = theme === "dark";
+    const rulerBg = isDark ? "#20242e" : "#eceae4";
+    const rulerPaperBg = isDark ? "#2a303f" : "#f8f7f4";
+    const rulerBorder = isDark ? "#343a47" : "#d0cbc0";
+    const tickCol = isDark ? "#8892a4" : "#64748b";
+    const textCol = isDark ? "#cbd5e1" : "#334155";
+    const accentCol = isDark ? "#eb6424" : "#d94a27";
+    const rulerThickness = 22;
+
+    if (showRulersActive && hRulerRef.current) {
+      const c = hRulerRef.current;
+      const w = Math.max(1, Math.round(wrapRect.width));
+      const h = rulerThickness;
+      const pw = Math.round(w * dpr);
+      const ph = Math.round(h * dpr);
+      if (c.width !== pw || c.height !== ph) {
+        c.width = pw;
+        c.height = ph;
+        c.style.width = `${w}px`;
+        c.style.height = `${h}px`;
+      }
+      const ctx = c.getContext("2d");
+      if (ctx) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.fillStyle = rulerBg;
+        ctx.fillRect(0, 0, w, h);
+
+        const bandL = Math.max(0, originX);
+        const bandR = Math.min(w, originX + stageW);
+        if (bandR > bandL) {
+          ctx.fillStyle = rulerPaperBg;
+          ctx.fillRect(bandL, 0, bandR - bandL, h);
+        }
+
+        const startMinor = Math.floor((0 - originX) / (stepX.minor * pxPerUnitX)) - 1;
+        const endMinor = Math.ceil((w - originX) / (stepX.minor * pxPerUnitX)) + 1;
+        ctx.strokeStyle = tickCol;
+        ctx.fillStyle = textCol;
+        ctx.lineWidth = 1;
+        ctx.font = "10px system-ui, -apple-system, sans-serif";
+        ctx.textBaseline = "top";
+        ctx.textAlign = "left";
+
+        ctx.beginPath();
+        for (let i = startMinor; i <= endMinor; i++) {
+          const val = i * stepX.minor;
+          const x = originX + val * pxPerUnitX;
+          if (x < -1 || x > w + 1) continue;
+          const px = Math.round(x) + 0.5;
+          const isMajor =
+            ((i % stepX.subdivisions) + stepX.subdivisions) % stepX.subdivisions === 0;
+          const isMid =
+            !isMajor &&
+            stepX.subdivisions >= 4 &&
+            stepX.subdivisions % 2 === 0 &&
+            Math.abs(
+              ((i % stepX.subdivisions) + stepX.subdivisions) % stepX.subdivisions -
+                stepX.subdivisions / 2
+            ) === 0;
+          const tickTop = isMajor ? 2 : isMid ? h - 10 : h - 6;
+          ctx.moveTo(px, tickTop);
+          ctx.lineTo(px, h);
+        }
+        ctx.stroke();
+
+        const startMajor = Math.floor((0 - originX) / (stepX.major * pxPerUnitX)) - 1;
+        const endMajor = Math.ceil((w - originX) / (stepX.major * pxPerUnitX)) + 1;
+        for (let j = startMajor; j <= endMajor; j++) {
+          const val = j * stepX.major;
+          const x = originX + val * pxPerUnitX;
+          if (x < -20 || x > w - 4) continue;
+          ctx.fillText(formatRulerLabel(val, stepX.major), x + 3, 2);
+        }
+
+        ctx.strokeStyle = rulerBorder;
+        ctx.beginPath();
+        ctx.moveTo(0, h - 0.5);
+        ctx.lineTo(w, h - 0.5);
+        ctx.stroke();
+
+        if (cursorPosRef.current) {
+          const cx = Math.round(cursorPosRef.current.x) + 0.5;
+          if (cx >= 0 && cx <= w) {
+            ctx.strokeStyle = accentCol;
+            ctx.beginPath();
+            ctx.moveTo(cx, 0);
+            ctx.lineTo(cx, h);
+            ctx.stroke();
+          }
+        }
+      }
+    }
+
+    if (showRulersActive && vRulerRef.current) {
+      const c = vRulerRef.current;
+      const w = rulerThickness;
+      const h = Math.max(1, Math.round(wrapRect.height));
+      const pw = Math.round(w * dpr);
+      const ph = Math.round(h * dpr);
+      if (c.width !== pw || c.height !== ph) {
+        c.width = pw;
+        c.height = ph;
+        c.style.width = `${w}px`;
+        c.style.height = `${h}px`;
+      }
+      const ctx = c.getContext("2d");
+      if (ctx) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.fillStyle = rulerBg;
+        ctx.fillRect(0, 0, w, h);
+
+        const bandT = Math.max(0, originY);
+        const bandB = Math.min(h, originY + stageH);
+        if (bandB > bandT) {
+          ctx.fillStyle = rulerPaperBg;
+          ctx.fillRect(0, bandT, w, bandB - bandT);
+        }
+
+        const startMinor = Math.floor((0 - originY) / (stepY.minor * pxPerUnitY)) - 1;
+        const endMinor = Math.ceil((h - originY) / (stepY.minor * pxPerUnitY)) + 1;
+        ctx.strokeStyle = tickCol;
+        ctx.fillStyle = textCol;
+        ctx.lineWidth = 1;
+        ctx.font = "10px system-ui, -apple-system, sans-serif";
+        ctx.textBaseline = "top";
+        ctx.textAlign = "left";
+
+        ctx.beginPath();
+        for (let i = startMinor; i <= endMinor; i++) {
+          const val = i * stepY.minor;
+          const y = originY + val * pxPerUnitY;
+          if (y < -1 || y > h + 1) continue;
+          const py = Math.round(y) + 0.5;
+          const isMajor =
+            ((i % stepY.subdivisions) + stepY.subdivisions) % stepY.subdivisions === 0;
+          const isMid =
+            !isMajor &&
+            stepY.subdivisions >= 4 &&
+            stepY.subdivisions % 2 === 0 &&
+            Math.abs(
+              ((i % stepY.subdivisions) + stepY.subdivisions) % stepY.subdivisions -
+                stepY.subdivisions / 2
+            ) === 0;
+          const tickLeft = isMajor ? 2 : isMid ? w - 10 : w - 6;
+          ctx.moveTo(tickLeft, py);
+          ctx.lineTo(w, py);
+        }
+        ctx.stroke();
+
+        const startMajor = Math.floor((0 - originY) / (stepY.major * pxPerUnitY)) - 1;
+        const endMajor = Math.ceil((h - originY) / (stepY.major * pxPerUnitY)) + 1;
+        for (let j = startMajor; j <= endMajor; j++) {
+          const val = j * stepY.major;
+          const y = originY + val * pxPerUnitY;
+          if (y < -20 || y > h - 4) continue;
+          ctx.save();
+          ctx.translate(2, y + 3);
+          ctx.rotate(-Math.PI / 2);
+          ctx.textAlign = "right";
+          ctx.fillText(formatRulerLabel(val, stepY.major), 0, 0);
+          ctx.restore();
+        }
+
+        ctx.strokeStyle = rulerBorder;
+        ctx.beginPath();
+        ctx.moveTo(w - 0.5, 0);
+        ctx.lineTo(w - 0.5, h);
+        ctx.stroke();
+
+        if (cursorPosRef.current) {
+          const cy = Math.round(cursorPosRef.current.y) + 0.5;
+          if (cy >= 0 && cy <= h) {
+            ctx.strokeStyle = accentCol;
+            ctx.beginPath();
+            ctx.moveTo(0, cy);
+            ctx.lineTo(w, cy);
+            ctx.stroke();
+          }
+        }
+      }
+    }
+
+    if (showGridActive && gridCanvasRef.current) {
+      const c = gridCanvasRef.current;
+      const w = Math.max(1, Math.round(vp.clientWidth));
+      const h = Math.max(1, Math.round(vp.clientHeight));
+      const pw = Math.round(w * dpr);
+      const ph = Math.round(h * dpr);
+      if (c.width !== pw || c.height !== ph) {
+        c.width = pw;
+        c.height = ph;
+        c.style.width = `${w}px`;
+        c.style.height = `${h}px`;
+      }
+      const ctx = c.getContext("2d");
+      if (ctx) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+
+        const drawSubX = stepX.minor * pxPerUnitX >= 8;
+        const drawSubY = stepY.minor * pxPerUnitY >= 8;
+
+        const drawGridPass = (minorColor: string, majorColor: string) => {
+          if (drawSubX || drawSubY) {
+            ctx.strokeStyle = minorColor;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            if (drawSubX) {
+              const s = Math.floor((0 - originX) / (stepX.minor * pxPerUnitX)) - 1;
+              const e = Math.ceil((w - originX) / (stepX.minor * pxPerUnitX)) + 1;
+              for (let i = s; i <= e; i++) {
+                if (((i % stepX.subdivisions) + stepX.subdivisions) % stepX.subdivisions === 0) {
+                  continue;
+                }
+                const px = Math.round(originX + i * stepX.minor * pxPerUnitX) + 0.5;
+                if (px >= 0 && px <= w) {
+                  ctx.moveTo(px, 0);
+                  ctx.lineTo(px, h);
+                }
+              }
+            }
+            if (drawSubY) {
+              const s = Math.floor((0 - originY) / (stepY.minor * pxPerUnitY)) - 1;
+              const e = Math.ceil((h - originY) / (stepY.minor * pxPerUnitY)) + 1;
+              for (let i = s; i <= e; i++) {
+                if (((i % stepY.subdivisions) + stepY.subdivisions) % stepY.subdivisions === 0) {
+                  continue;
+                }
+                const py = Math.round(originY + i * stepY.minor * pxPerUnitY) + 0.5;
+                if (py >= 0 && py <= h) {
+                  ctx.moveTo(0, py);
+                  ctx.lineTo(w, py);
+                }
+              }
+            }
+            ctx.stroke();
+          }
+
+          ctx.strokeStyle = majorColor;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          {
+            const s = Math.floor((0 - originX) / (stepX.major * pxPerUnitX)) - 1;
+            const e = Math.ceil((w - originX) / (stepX.major * pxPerUnitX)) + 1;
+            for (let j = s; j <= e; j++) {
+              const px = Math.round(originX + j * stepX.major * pxPerUnitX) + 0.5;
+              if (px >= 0 && px <= w) {
+                ctx.moveTo(px, 0);
+                ctx.lineTo(px, h);
+              }
+            }
+          }
+          {
+            const s = Math.floor((0 - originY) / (stepY.major * pxPerUnitY)) - 1;
+            const e = Math.ceil((h - originY) / (stepY.major * pxPerUnitY)) + 1;
+            for (let j = s; j <= e; j++) {
+              const py = Math.round(originY + j * stepY.major * pxPerUnitY) + 0.5;
+              if (py >= 0 && py <= h) {
+                ctx.moveTo(0, py);
+                ctx.lineTo(w, py);
+              }
+            }
+          }
+          ctx.stroke();
+        };
+
+        // Pasteboard grid across entire viewport (softer)
+        drawGridPass(
+          isDark ? "rgba(148, 163, 184, 0.11)" : "rgba(100, 116, 139, 0.14)",
+          isDark ? "rgba(148, 163, 184, 0.22)" : "rgba(100, 116, 139, 0.25)"
+        );
+
+        // Crisper blueprint grid inside the active PDF sheet bounds
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(originX, originY, stageW, stageH);
+        ctx.clip();
+        ctx.clearRect(originX, originY, stageW, stageH);
+        drawGridPass(
+          isDark ? "rgba(96, 165, 250, 0.15)" : "rgba(37, 99, 235, 0.13)",
+          isDark ? "rgba(96, 165, 250, 0.30)" : "rgba(37, 99, 235, 0.26)"
+        );
+        ctx.restore();
+      }
+    }
+  }, [pageIndex, doc.pages, rulerUnit, theme, showRulersActive, showGridActive]);
+
+  const scheduleDrawOverlays = useCallback(() => {
+    if (!showRulersActive && !showGridActive) return;
+    if (overlayRafRef.current !== null) return;
+    overlayRafRef.current = requestAnimationFrame(() => {
+      overlayRafRef.current = null;
+      drawOverlays();
+    });
+  }, [showRulersActive, showGridActive, drawOverlays]);
+
+  useLayoutEffect(() => {
+    if (showRulersActive || showGridActive) {
+      drawOverlays();
+    }
+  }, [showRulersActive, showGridActive, zoom, scrollMode, doc.doc_id, doc.revision, drawOverlays]);
+
+  const startGuideDrag = (
+    axis: "h" | "v",
+    existingGuide: PageGuide | null,
+    e: React.MouseEvent
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const wrap = viewportWrapRef.current;
+    const targetPage = existingGuide ? existingGuide.pageIndex : pageIndex;
+    const st = pageRefs.current.get(targetPage);
+    if (!wrap || !st) return;
+    const wr = wrap.getBoundingClientRect();
+    const sr = st.getBoundingClientRect();
+    const initPosNorm = existingGuide
+      ? existingGuide.posNorm
+      : axis === "v"
+        ? (e.clientX - sr.left) / Math.max(1, sr.width)
+        : (e.clientY - sr.top) / Math.max(1, sr.height);
+    const clientPos = axis === "v" ? e.clientX - wr.left : e.clientY - wr.top;
+    const initialGuideDrag = {
+      id: existingGuide ? existingGuide.id : null,
+      axis,
+      pageIndex: targetPage,
+      posNorm: initPosNorm,
+      clientPos,
+      willDelete: existingGuide
+        ? false
+        : axis === "v"
+          ? e.clientX <= wr.left + 2
+          : e.clientY <= wr.top + 2,
+    };
+    guideDragRef.current = initialGuideDrag;
+    setGuideDrag(initialGuideDrag);
+  };
+
+  useLayoutEffect(() => {
+    if (!guideDrag) return;
+    const onMove = (e: MouseEvent) => {
+      const cur = guideDragRef.current;
+      if (!cur) return;
+      const wrap = viewportWrapRef.current;
+      const st = pageRefs.current.get(cur.pageIndex);
+      if (!wrap || !st) return;
+      const wr = wrap.getBoundingClientRect();
+      const sr = st.getBoundingClientRect();
+      const dim = Math.max(1, cur.axis === "v" ? sr.width : sr.height);
+      let posNorm =
+        cur.axis === "v"
+          ? (e.clientX - sr.left) / dim
+          : (e.clientY - sr.top) / dim;
+      posNorm = Math.max(-0.35, Math.min(1.35, posNorm));
+
+      if (!e.altKey) {
+        const edgeThresh = 5 / dim;
+        for (const anchor of [0, 0.5, 1]) {
+          if (Math.abs(posNorm - anchor) <= edgeThresh) {
+            posNorm = anchor;
+            break;
+          }
+        }
+        if (snapToGrid) {
+          const meta = doc.pages[cur.pageIndex];
+          const gs = computeGridSnapStepNorm(
+            meta?.width_pt ?? 595.28,
+            meta?.height_pt ?? 841.89,
+            sr.width,
+            sr.height,
+            rulerUnit
+          );
+          const step = cur.axis === "v" ? gs.stepNormX : gs.stepNormY;
+          const gl = findNearestGridLine(posNorm, step, Math.min(6 / dim, step * 0.35));
+          if (gl !== null) posNorm = gl;
+        }
+      }
+
+      const willDelete =
+        cur.axis === "v" ? e.clientX <= wr.left + 2 : e.clientY <= wr.top + 2;
+      const clientPos =
+        cur.axis === "v"
+          ? sr.left + posNorm * sr.width - wr.left
+          : sr.top + posNorm * sr.height - wr.top;
+      const next = { ...cur, posNorm, clientPos, willDelete };
+      guideDragRef.current = next;
+      setGuideDrag(next);
+    };
+
+    const onUp = () => {
+      const cur = guideDragRef.current;
+      if (!cur) return;
+      guideDragRef.current = null;
+      setGuideDrag(null);
+      if (cur.willDelete) {
+        if (cur.id) onDeleteGuide?.(cur.id);
+      } else if (cur.id) {
+        onUpdateGuide?.(cur.id, cur.posNorm);
+      } else {
+        onAddGuide?.({ axis: cur.axis, pageIndex: cur.pageIndex, posNorm: cur.posNorm });
+      }
+    };
+
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [
+    !!guideDrag,
+    guideDrag?.id,
+    guideDrag?.axis,
+    guideDrag?.pageIndex,
+    snapToGrid,
+    rulerUnit,
+    doc.pages,
+    onAddGuide,
+    onUpdateGuide,
+    onDeleteGuide,
   ]);
 
   useEffect(() => {
     return () => {
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      if (overlayRafRef.current !== null) cancelAnimationFrame(overlayRafRef.current);
       if (pendingCommitRef.current) {
         window.clearTimeout(pendingCommitRef.current.timer);
       }
@@ -2928,6 +5021,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
       if (!vp) return;
 
       emitViewportSlice();
+      scheduleDrawOverlays();
 
       if (scrollMode === "single") {
         const el = pageRefs.current.get(pageIndex);
@@ -2986,6 +5080,25 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
     scrollMode === "single" ? doc.pages.filter((p) => p.index === pageIndex) : doc.pages;
   const editableTextCount = objects.filter((o) => o.obj_type === "text").length;
   const handActive = mode === "hand" || spaceHeld;
+  const activeMeta = doc.pages[pageIndex] ?? doc.pages[0];
+  const activeStageW = Math.round((activeMeta?.width_pt ?? 595.28) * zoom * (96 / 72));
+  const activeStageH = Math.round((activeMeta?.height_pt ?? 841.89) * zoom * (96 / 72));
+  const activeGridStep = computeGridSnapStepNorm(
+    activeMeta?.width_pt ?? 595.28,
+    activeMeta?.height_pt ?? 841.89,
+    activeStageW,
+    activeStageH,
+    rulerUnit
+  );
+  const activePageGuides =
+    isFullscreen || reflowView ? [] : guides.filter((g) => g.pageIndex === pageIndex);
+  const activeSnapContext: SnapContext = {
+    snapToGrid: !!snapToGrid,
+    gridStepNormX: activeGridStep.stepNormX,
+    gridStepNormY: activeGridStep.stepNormY,
+    vGuides: activePageGuides.filter((g) => g.axis === "v").map((g) => g.posNorm),
+    hGuides: activePageGuides.filter((g) => g.axis === "h").map((g) => g.posNorm),
+  };
 
   const handleViewportMouseDownCapture = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button === 1 || (e.button === 0 && handActive)) {
@@ -3005,11 +5118,68 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
 
   return (
     <div
-      ref={setViewportRefs}
-      className={`canvas-viewport ${scrollMode === "single" ? "single-page" : ""} ${handActive ? "hand-mode" : ""} ${isPanning ? "is-panning" : ""}`}
-      onScroll={handleScroll}
-      onMouseDownCapture={handleViewportMouseDownCapture}
+      className={`canvas-ruler-shell ${showRulersActive ? "has-rulers" : ""}`}
+      data-rulers={showRulersActive ? "on" : "off"}
+      data-grid={showGridActive ? "on" : "off"}
+      data-snap-grid={snapToGrid ? "on" : "off"}
     >
+      {showRulersActive && (
+        <>
+          <button
+            type="button"
+            className="ruler-corner-btn"
+            data-tool="ruler-unit-btn"
+            title={t.rulerUnitTip}
+            onClick={() => onCycleRulerUnit?.()}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              onClearPageGuides?.(pageIndex);
+            }}
+          >
+            {rulerUnit}
+          </button>
+          <canvas
+            ref={hRulerRef}
+            className="ruler-canvas ruler-h"
+            data-tool="ruler-h"
+            title={t.rulerDragGuideHint}
+            onMouseDown={(e) => {
+              if (e.button === 0) startGuideDrag("h", null, e);
+            }}
+          />
+          <canvas
+            ref={vRulerRef}
+            className="ruler-canvas ruler-v"
+            data-tool="ruler-v"
+            title={t.rulerDragGuideHint}
+            onMouseDown={(e) => {
+              if (e.button === 0) startGuideDrag("v", null, e);
+            }}
+          />
+        </>
+      )}
+
+      <div
+        ref={viewportWrapRef}
+        className="canvas-viewport-wrap"
+        onMouseMove={(e) => {
+          if (!showRulersActive || !viewportWrapRef.current) return;
+          const wr = viewportWrapRef.current.getBoundingClientRect();
+          cursorPosRef.current = { x: e.clientX - wr.left, y: e.clientY - wr.top };
+          scheduleDrawOverlays();
+        }}
+        onMouseLeave={() => {
+          if (!cursorPosRef.current) return;
+          cursorPosRef.current = null;
+          scheduleDrawOverlays();
+        }}
+      >
+        <div
+          ref={setViewportRefs}
+          className={`canvas-viewport ${scrollMode === "single" ? "single-page" : ""} ${handActive ? "hand-mode" : ""} ${isPanning ? "is-panning" : ""}`}
+          onScroll={handleScroll}
+          onMouseDownCapture={handleViewportMouseDownCapture}
+        >
       {!reflowView && mode === "edit_text" && editableTextCount === 0 && (
         <div className="canvas-mode-banner">
           <span>{t.scannedPageNoTextBanner}</span>
@@ -3069,17 +5239,25 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
                 }}
                 onClick={() => {
                   if (!onReplaceParagraph) return;
+                  const runs = paragraphToRuns(para, fonts[0]?.family ?? "Arial");
+                  const dom = runs[0];
                   setParaEditor({
                     pageIdx: pageIndex,
+                    para,
                     objIndices: para.obj_indices,
                     columnWidthPt: para.column_width_pt,
                     origNormRect: para.norm_rect,
-                    text: para.text,
-                    font: matchFontFamily(para.font_name, fonts),
-                    bold: para.bold,
-                    italic: para.italic,
-                    size: Math.round((para.font_size || 12) * 10) / 10,
-                    color: rgbaToHex(para.fill_rgba),
+                    angleDeg: para.angle_deg ?? 0,
+                    firstBaselineNorm: para.first_baseline_norm ?? null,
+                    text: runsToPlainText(runs),
+                    font: dom?.font_family ?? matchFontFamily(para.font_name, fonts),
+                    bold: dom?.bold ?? para.bold,
+                    italic: dom?.italic ?? para.italic,
+                    size: dom?.font_size ?? Math.round((para.font_size || 12) * 10) / 10,
+                    color: rgbaToHex(dom?.fill_rgba ?? para.fill_rgba),
+                    runs,
+                    align: ((para.align as "left" | "center" | "right" | "justify") || "left"),
+                    lineSpacingPt: para.line_spacing_pt || (para.font_size || 12) * 1.26,
                     pushBelow: true,
                   });
                 }}
@@ -3098,6 +5276,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
           return (
             <PageSlot
               key={scrollMode === "single" ? `${doc.doc_id}-single` : `${doc.doc_id}-${p.index}`}
+              lang={lang}
               docId={doc.doc_id}
               pageRev={pRev}
               pageMeta={p}
@@ -3105,15 +5284,31 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
               zoom={zoom}
               isActive={isActive}
               nearActive={isActive || (zoom <= 1.8 && Math.abs(p.index - pageIndex) <= 1)}
+              reflowView={reflowView}
               viewportEl={viewportEl}
               mode={mode}
               objects={isActive ? objects : []}
               selectedObjIndex={isActive ? selectedObjIndex : null}
+              selectedObjIndices={isActive ? selectedObjIndices : []}
               dragState={isActive ? dragState : null}
               cropRect={cropRect}
               pageMatches={pageMatches}
               fonts={fonts}
               textSelection={textSelection}
+              textEditor={isActive && textEditor?.pageIdx === p.index ? textEditor : null}
+              paraEditor={isActive && paraEditor?.pageIdx === p.index ? paraEditor : null}
+              selectedParaIds={isActive ? selectedParaIds : []}
+              marqueeRect={
+                isActive && marqueeDraft && marqueeDraft.pageIdx === p.index
+                  ? {
+                      x: Math.min(marqueeDraft.startX, marqueeDraft.curX),
+                      y: Math.min(marqueeDraft.startY, marqueeDraft.curY),
+                      w: Math.abs(marqueeDraft.curX - marqueeDraft.startX),
+                      h: Math.abs(marqueeDraft.curY - marqueeDraft.startY),
+                    }
+                  : null
+              }
+              justDraggedUntilRef={justDraggedUntilRef}
               annotTool={annotTool}
               annotColor={annotColor}
               annotStrokeWidth={annotStrokeWidth}
@@ -3150,6 +5345,13 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
               registerRef={registerPageRef}
               onActivatePage={onPageChange}
               onSelectObj={onSelectObj}
+              onSelectObjs={handleSelectObjs}
+              onToggleParaSelect={handleToggleParaSelect}
+              onClearParaSelect={handleClearParaSelect}
+              onJoinSelectedParas={handleJoinSelectedParas}
+              onCommitInlineText={handleCommitInlineText}
+              onSplitInlinePara={handleSplitInlinePara}
+              onCancelInlineText={handleCancelInlineText}
               onSelectAnnot={onSelectAnnot}
               onDeleteMeasurement={onDeleteMeasurement}
               onRemovePendingRedaction={onRemovePendingRedaction}
@@ -3158,159 +5360,105 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
               setNoteEditor={setNoteEditor}
               setParaEditor={setParaEditor}
               setShapeEditor={setShapeEditor}
+              onStartMarquee={handleStartMarquee}
               onStageMouseDown={handleStageMouseDown}
               onStageMouseMove={handleStageMouseMove}
               onStageMouseUp={handleStageMouseUp}
               onStageDoubleClick={handleStageDoubleClick}
               onCopySelection={handleCopySelection}
               onQuickAnnotateSelection={handleQuickAnnotateSelection}
+              snapContext={isActive ? activeSnapContext : undefined}
+              pageGuides={
+                isFullscreen || reflowView
+                  ? []
+                  : guides.filter((g) => g.pageIndex === p.index)
+              }
+              rulerUnit={rulerUnit}
+              draggingGuideId={guideDrag?.id ?? null}
+              onStartMoveGuide={(g, ev) => startGuideDrag(g.axis, g, ev)}
+              onDeleteGuide={onDeleteGuide}
+              guideTip={t.guideDoubleClickTip}
             />
           );
         })}
       </div>
       )}
+        </div>
 
-      {/* Inline Real Unicode Text Editor */}
-      {textEditor && (
-        <div className="floating-text-editor" onClick={(e) => e.stopPropagation()}>
-          <div className="floating-row">
-            <strong style={{ fontSize: 12 }}>
-              {textEditor.isNew ? t.addTextTitle : t.editTextTitle}
-            </strong>
-            <select
-              value={textEditor.font}
-              onChange={(e) => setTextEditor({ ...textEditor, font: e.target.value })}
-            >
-              {(fonts.length > 0 ? fonts : [{ family: "Arial", has_bold: true, has_italic: true }]).map(
-                (f) => (
-                  <option key={f.family} value={f.family}>
-                    {f.family}
-                  </option>
-                )
-              )}
-            </select>
-            <input
-              type="number"
-              className="input"
-              style={{ width: 64 }}
-              min={6}
-              max={144}
-              value={textEditor.size}
-              onChange={(e) =>
-                setTextEditor({ ...textEditor, size: Number(e.target.value) || 12 })
-              }
-            />
-            <button
-              type="button"
-              className="icon-btn"
-              style={{ fontWeight: 700, borderColor: textEditor.bold ? "var(--accent)" : undefined }}
-              onClick={() => setTextEditor({ ...textEditor, bold: !textEditor.bold })}
-            >
-              B
-            </button>
-            <button
-              type="button"
-              className="icon-btn"
-              style={{
-                fontStyle: "italic",
-                borderColor: textEditor.italic ? "var(--accent)" : undefined,
-              }}
-              onClick={() => setTextEditor({ ...textEditor, italic: !textEditor.italic })}
-            >
-              I
-            </button>
-            <input
-              type="color"
-              value={textEditor.color}
-              onChange={(e) => setTextEditor({ ...textEditor, color: e.target.value })}
-            />
-          </div>
-
-          <textarea
-            rows={2}
-            value={textEditor.text}
-            placeholder={t.textPlaceholder}
-            onChange={(e) => setTextEditor({ ...textEditor, text: e.target.value })}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                e.stopPropagation();
-                setTextEditor(null);
-              } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-                e.preventDefault();
-                const rgba = hexToRgba(textEditor.color);
-                if (textEditor.isNew) {
-                  if (textEditor.text.trim()) {
-                    onAddText(
-                      textEditor.pageIdx,
-                      textEditor.text,
-                      textEditor.nx,
-                      textEditor.ny,
-                      textEditor.font,
-                      textEditor.bold,
-                      textEditor.italic,
-                      textEditor.size,
-                      rgba
-                    );
-                  }
-                } else {
-                  onReplaceText(
-                    textEditor.pageIdx,
-                    textEditor.objIdx,
-                    textEditor.text,
-                    textEditor.font,
-                    textEditor.bold,
-                    textEditor.italic,
-                    textEditor.size,
-                    rgba
-                  );
-                }
-                setTextEditor(null);
-              }
-            }}
-            autoFocus
+        {showGridActive && (
+          <canvas
+            ref={gridCanvasRef}
+            className="viewport-grid-canvas"
+            data-tool="viewport-grid"
           />
+        )}
 
-          <div className="floating-row" style={{ justifyContent: "flex-end" }}>
-            <button type="button" className="secondary-btn" onClick={() => setTextEditor(null)}>
-              {t.cancel}
-            </button>
-            <button
-              type="button"
-              className="primary-btn"
-              onClick={() => {
-                const rgba = hexToRgba(textEditor.color);
-                if (textEditor.isNew) {
-                  if (textEditor.text.trim()) {
-                    onAddText(
-                      textEditor.pageIdx,
-                      textEditor.text,
-                      textEditor.nx,
-                      textEditor.ny,
-                      textEditor.font,
-                      textEditor.bold,
-                      textEditor.italic,
-                      textEditor.size,
-                      rgba
-                    );
-                  }
-                } else {
-                  onReplaceText(
-                    textEditor.pageIdx,
-                    textEditor.objIdx,
-                    textEditor.text,
-                    textEditor.font,
-                    textEditor.bold,
-                    textEditor.italic,
-                    textEditor.size,
-                    rgba
-                  );
-                }
-                setTextEditor(null);
-              }}
+        {guideDrag && (
+          <>
+            <div
+              className={`guide-drag-ghost axis-${guideDrag.axis} ${guideDrag.willDelete ? "will-delete" : ""}`}
+              style={
+                guideDrag.axis === "v"
+                  ? { left: `${guideDrag.clientPos}px` }
+                  : { top: `${guideDrag.clientPos}px` }
+              }
+            />
+            <div
+              className={`guide-drag-badge ${guideDrag.willDelete ? "will-delete" : ""}`}
+              style={
+                guideDrag.axis === "v"
+                  ? { left: `${Math.max(8, guideDrag.clientPos + 8)}px`, top: "10px" }
+                  : { left: "10px", top: `${Math.max(8, guideDrag.clientPos + 8)}px` }
+              }
             >
-              {t.apply}
-            </button>
-          </div>
+              {guideDrag.willDelete
+                ? t.guideDeleteHint
+                : `${guideDrag.axis === "v" ? "X" : "Y"}: ${formatGuideReadout(
+                    guideDrag.posNorm,
+                    guideDrag.axis === "v"
+                      ? (doc.pages[guideDrag.pageIndex]?.width_pt ?? 595.28)
+                      : (doc.pages[guideDrag.pageIndex]?.height_pt ?? 841.89),
+                    rulerUnit
+                  )}`}
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* Reflow Reader Mode inline edit fallback */}
+      {reflowView && paraEditor && (
+        <div
+          style={{
+            position: "fixed",
+            left: "50%",
+            bottom: 48,
+            transform: "translateX(-50%)",
+            width: "min(620px, 92vw)",
+            height: 210,
+            zIndex: 900,
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <InlineTextOverlay
+            key={`reflow-para-${paraEditor.pageIdx}-${paraEditor.objIndices.join(",")}`}
+            lang={lang}
+            fonts={fonts}
+            pageWidthPt={doc.pages[paraEditor.pageIdx]?.width_pt ?? 595.28}
+            pageHeightPt={doc.pages[paraEditor.pageIdx]?.height_pt ?? 841.89}
+            stageW={600}
+            stageH={848}
+            isNew={false}
+            isParagraph={true}
+            normRect={REFLOW_INLINE_NORM_RECT}
+            columnWidthPt={paraEditor.columnWidthPt}
+            angleDeg={0}
+            runs={paraEditor.runs}
+            align={paraEditor.align}
+            lineSpacingPt={paraEditor.lineSpacingPt}
+            pushBelow={paraEditor.pushBelow}
+            onApply={handleCommitInlineText}
+            onCancel={handleCancelInlineText}
+          />
         </div>
       )}
 
@@ -3521,130 +5669,6 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
             >
               {t.apply}
             </button>
-          </div>
-        </div>
-      )}
-
-      {/* Inline Reflow Paragraph Editor */}
-      {paraEditor && (
-        <div className="floating-text-editor" onClick={(e) => e.stopPropagation()}>
-          <div className="floating-row">
-            <strong style={{ fontSize: 12 }}>{t.editParagraphTitle}</strong>
-            <select
-              value={paraEditor.font}
-              onChange={(e) => setParaEditor({ ...paraEditor, font: e.target.value })}
-            >
-              {(fonts.length > 0 ? fonts : [{ family: "Arial", has_bold: true, has_italic: true }]).map(
-                (f) => (
-                  <option key={f.family} value={f.family}>
-                    {f.family}
-                  </option>
-                )
-              )}
-            </select>
-            <input
-              type="number"
-              className="input"
-              style={{ width: 64 }}
-              min={6}
-              max={144}
-              value={paraEditor.size}
-              onChange={(e) =>
-                setParaEditor({ ...paraEditor, size: Number(e.target.value) || 12 })
-              }
-            />
-            <button
-              type="button"
-              className="icon-btn"
-              style={{ fontWeight: 700, borderColor: paraEditor.bold ? "var(--accent)" : undefined }}
-              onClick={() => setParaEditor({ ...paraEditor, bold: !paraEditor.bold })}
-            >
-              B
-            </button>
-            <button
-              type="button"
-              className="icon-btn"
-              style={{
-                fontStyle: "italic",
-                borderColor: paraEditor.italic ? "var(--accent)" : undefined,
-              }}
-              onClick={() => setParaEditor({ ...paraEditor, italic: !paraEditor.italic })}
-            >
-              I
-            </button>
-            <input
-              type="color"
-              value={paraEditor.color}
-              onChange={(e) => setParaEditor({ ...paraEditor, color: e.target.value })}
-            />
-          </div>
-
-          <textarea
-            rows={4}
-            value={paraEditor.text}
-            placeholder={t.textPlaceholder}
-            onChange={(e) => setParaEditor({ ...paraEditor, text: e.target.value })}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                e.stopPropagation();
-                setParaEditor(null);
-              } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-                e.preventDefault();
-                onReplaceParagraph?.({
-                  page_index: paraEditor.pageIdx,
-                  obj_indices: paraEditor.objIndices,
-                  column_width_pt: paraEditor.columnWidthPt,
-                  orig_norm_rect: paraEditor.origNormRect,
-                  new_text: paraEditor.text,
-                  font_family: paraEditor.font,
-                  bold: paraEditor.bold,
-                  italic: paraEditor.italic,
-                  font_size: paraEditor.size,
-                  fill_rgba: hexToRgba(paraEditor.color),
-                  push_below: paraEditor.pushBelow,
-                });
-                setParaEditor(null);
-              }
-            }}
-            autoFocus
-          />
-
-          <div className="floating-row" style={{ justifyContent: "space-between", alignItems: "center" }}>
-            <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12 }}>
-              <input
-                type="checkbox"
-                checked={paraEditor.pushBelow}
-                onChange={(e) => setParaEditor({ ...paraEditor, pushBelow: e.target.checked })}
-              />
-              <span>{t.pushBelowLabel}</span>
-            </label>
-            <div style={{ display: "flex", gap: 8 }}>
-              <button type="button" className="secondary-btn" onClick={() => setParaEditor(null)}>
-                {t.cancel}
-              </button>
-              <button
-                type="button"
-                className="primary-btn"
-                onClick={() => {
-                  onReplaceParagraph?.({
-                    page_index: paraEditor.pageIdx,
-                    obj_indices: paraEditor.objIndices,
-                    column_width_pt: paraEditor.columnWidthPt,
-                    orig_norm_rect: paraEditor.origNormRect,
-                    new_text: paraEditor.text,
-                    font_family: paraEditor.font,
-                    bold: paraEditor.bold,
-                    italic: paraEditor.italic,
-                    font_size: paraEditor.size,
-                    fill_rgba: hexToRgba(paraEditor.color),
-                    push_below: paraEditor.pushBelow,
-                  });
-                  setParaEditor(null);
-                }}
-              >
-                {t.apply}
-              </button>
-            </div>
           </div>
         </div>
       )}

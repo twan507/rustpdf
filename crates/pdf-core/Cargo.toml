@@ -1,6 +1,6 @@
 [package]
 name = "pdf-core"
-version = "0.3.0"
+version = "0.2.2"
 edition = "2021"
 license = "MIT"
 description = "Core PDF rendering, editing, target-size compression, CAD markup, OCR, digital signing, and printing engine powered by PDFium and lopdf"

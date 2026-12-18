@@ -103,6 +103,21 @@ pub fn replace_text_object(
     unsafe {
         (api.fpdf_page_obj_get_bounds)(old_obj, &mut l, &mut b, &mut r, &mut t);
     }
+    let old_render_mode = unsafe { (api.fpdf_text_obj_get_text_render_mode)(old_obj) };
+    let (mut old_sr, mut old_sg, mut old_sb, mut old_sa) = (0u32, 0u32, 0u32, 0u32);
+    unsafe {
+        (api.fpdf_page_obj_get_stroke_color)(
+            old_obj,
+            &mut old_sr,
+            &mut old_sg,
+            &mut old_sb,
+            &mut old_sa,
+        );
+    }
+    let mut old_sw = 0.0f32;
+    unsafe {
+        (api.fpdf_page_obj_get_stroke_width)(old_obj, &mut old_sw);
+    }
 
     if new_text.trim().is_empty() {
         unsafe {
@@ -199,7 +214,7 @@ pub fn replace_text_object(
     }
 
     let line_step = size * 1.25;
-    let (ux_a, ux_b, uy_c, uy_d, base_e, base_f) = if has_mat {
+    let (ux_a, ux_b, uy_c, uy_d, base_e, base_f, horiz_scale) = if has_mat {
         let sx = (old_mat.a * old_mat.a + old_mat.b * old_mat.b).sqrt().max(0.001);
         let sy = (old_mat.c * old_mat.c + old_mat.d * old_mat.d).sqrt().max(0.001);
         (
@@ -209,9 +224,10 @@ pub fn replace_text_object(
             old_mat.d / sy,
             old_mat.e,
             old_mat.f,
+            (sx / sy).clamp(0.4, 2.5),
         )
     } else {
-        (1.0, 0.0, 0.0, 1.0, l, b + (t - b) * 0.2)
+        (1.0, 0.0, 0.0, 1.0, l, b + (t - b) * 0.2, 1.0)
     };
 
     let lines: Vec<&str> = new_text.split('\n').collect();
@@ -245,11 +261,16 @@ pub fn replace_text_object(
                 fill_rgba[2] as c_uint,
                 fill_rgba[3] as c_uint,
             );
+            if old_render_mode == 1 || old_render_mode == 2 {
+                (api.fpdf_text_obj_set_text_render_mode)(new_obj, old_render_mode);
+                (api.fpdf_page_obj_set_stroke_color)(new_obj, old_sr, old_sg, old_sb, old_sa);
+                (api.fpdf_page_obj_set_stroke_width)(new_obj, old_sw.max(0.25));
+            }
 
             let line_offset = (i as f32) * line_step;
             let target_mat = FsMatrix {
-                a: ux_a,
-                b: ux_b,
+                a: ux_a * horiz_scale,
+                b: ux_b * horiz_scale,
                 c: uy_c,
                 d: uy_d,
                 e: base_e - line_offset * uy_c,

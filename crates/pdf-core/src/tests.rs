@@ -1740,6 +1740,11 @@ fn test_paragraph_clustering_reflow_wrap_and_push_below() {
             font_size: 12.0,
             fill_rgba: [20, 20, 20, 255],
             push_below: true,
+            align: None,
+            line_spacing_pt: None,
+            angle_deg: None,
+            first_baseline_norm: None,
+            runs: None,
         },
     )
     .expect("replace_paragraph_text");
@@ -3383,4 +3388,469 @@ fn test_verify_multi_signature_incremental_permitted_vs_tampered() {
             }
         }
     }
+}
+
+#[test]
+fn transform_object_outside_page_bounds_remains_listed() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(400.0, 600.0).expect("blank pdf");
+    mgr.insert_rect_object(
+        &info.doc_id,
+        0,
+        NormRect {
+            x: 0.1,
+            y: 0.1,
+            w: 0.8,
+            h: 0.8,
+        },
+        [20, 120, 220, 255],
+        [0, 0, 0, 255],
+        1.0,
+    )
+    .expect("insert rect");
+
+    let initial = mgr.list_page_objects(&info.doc_id, 0).expect("initial objs");
+    assert_eq!(initial.len(), 1);
+    let idx = initial[0].index;
+
+    // Stretch object beyond all four page edges (bleed: x < 0, y < 0, right > 1, bottom > 1)
+    mgr.transform_object(&info.doc_id, 0, idx, 0.0, 0.0, 1.5, 1.5, 0.0)
+        .expect("bleed scale transform");
+
+    let bled = mgr.list_page_objects(&info.doc_id, 0).expect("bled objs");
+    assert_eq!(bled.len(), 1);
+    let r = bled[0].norm_rect;
+    assert!(r.x < -0.05, "Expected left outside page (< 0), got {}", r.x);
+    assert!(r.y < -0.05, "Expected top outside page (< 0), got {}", r.y);
+    assert!(
+        r.x + r.w > 1.05,
+        "Expected right outside page (> 1), got {}",
+        r.x + r.w
+    );
+    assert!(
+        r.y + r.h > 1.05,
+        "Expected bottom outside page (> 1), got {}",
+        r.y + r.h
+    );
+
+    // Move object past the right edge (starting completely outside x = 1.05, still within 1.5 pasteboard margin)
+    let shift_x = 1.15 - r.x;
+    mgr.transform_object(&info.doc_id, 0, bled[0].index, shift_x, 0.0, 1.0, 1.0, 0.0)
+        .expect("move past right edge");
+    let shifted = mgr
+        .list_page_objects(&info.doc_id, 0)
+        .expect("shifted objs in pasteboard");
+    assert_eq!(
+        shifted.len(),
+        1,
+        "Off-page object inside pasteboard margin must remain listed"
+    );
+    assert!(
+        shifted[0].norm_rect.x > 1.02,
+        "Expected x > 1.02, got {}",
+        shifted[0].norm_rect.x
+    );
+}
+
+#[test]
+fn test_dynamic_system_font_catalog_and_matcher() {
+    let list = crate::fonts::list_available_fonts();
+    assert!(
+        list.len() > 8,
+        "Expected > 8 dynamic system fonts on Windows, got {}",
+        list.len()
+    );
+    assert_eq!(list[0].family, "Arial", "Core fonts must stay first for deterministic fallback");
+
+    let (fam, bold, italic) = crate::fonts::match_system_font(
+        "ABCDEF+TimesNewRomanPS-BoldItalicMT",
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(
+        fam.to_ascii_lowercase().contains("times"),
+        "Expected Times family, got {}",
+        fam
+    );
+    assert!(bold, "Bold flag should be detected");
+    assert!(italic, "Italic flag should be detected");
+
+    let (_fam2, bold2, _italic2) =
+        crate::fonts::match_system_font("CustomEmbed", Some("Arial"), Some(700), Some(false), None);
+    assert!(bold2, "Font weight >= 600 hint should resolve bold=true");
+
+    let measured = crate::fonts::measure_text_width_pt("Arial", false, false, 12.0, "Hello World");
+    assert!(measured.is_some(), "Arial TTF metrics should measure text width directly");
+    let w = measured.unwrap();
+    assert!(w > 40.0 && w < 100.0, "Unexpected Hello World 12pt width: {}", w);
+}
+
+#[test]
+fn test_two_column_paragraph_clustering_and_rich_runs_reflow() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank A4");
+
+    // Vertical column separator line down center of page
+    mgr.insert_shape_object(
+        &info.doc_id,
+        0,
+        &crate::types::InsertShapeReq {
+            kind: "line".to_string(),
+            norm_rect: NormRect {
+                x: 0.50,
+                y: 0.08,
+                w: 0.002,
+                h: 0.50,
+            },
+            fill_rgba: [0, 0, 0, 0],
+            stroke_rgba: [80, 80, 80, 255],
+            stroke_width: 1.5,
+            dash_pattern: vec![],
+            line_cap: 0,
+            line_join: 0,
+        },
+    )
+    .expect("column divider line");
+
+    // Two-column interleaved lines at identical Y positions
+    mgr.add_text_object(&info.doc_id, 0, "Cot trai dong 1", 0.08, 0.14, "Arial", false, false, 12.0, [0, 0, 0, 255]).unwrap();
+    mgr.add_text_object(&info.doc_id, 0, "Cot phai dong 1", 0.56, 0.14, "Arial", false, false, 12.0, [0, 0, 0, 255]).unwrap();
+    mgr.add_text_object(&info.doc_id, 0, "Cot trai dong 2", 0.08, 0.16, "Arial", false, false, 12.0, [0, 0, 0, 255]).unwrap();
+    mgr.add_text_object(&info.doc_id, 0, "Cot phai dong 2", 0.56, 0.16, "Arial", false, false, 12.0, [0, 0, 0, 255]).unwrap();
+
+    let paras = mgr.list_page_paragraphs(&info.doc_id, 0).expect("list 2-col paragraphs");
+    assert_eq!(paras.len(), 2, "2D clustering must separate left and right columns: {:?}", paras);
+    assert!(paras[0].text.contains("Cot trai"));
+    assert!(!paras[0].text.contains("Cot phai"));
+    assert!(paras[1].text.contains("Cot phai"));
+
+    // Replace left paragraph with mixed rich runs & center alignment
+    mgr.replace_paragraph_text(
+        &info.doc_id,
+        &crate::types::ReplaceParagraphReq {
+            page_index: 0,
+            obj_indices: paras[0].obj_indices.clone(),
+            column_width_pt: 200.0,
+            orig_norm_rect: paras[0].norm_rect,
+            new_text: "Tieu de noi dung tieng Viet".to_string(),
+            font_family: "Arial".to_string(),
+            bold: false,
+            italic: false,
+            font_size: 13.0,
+            fill_rgba: [15, 25, 40, 255],
+            push_below: false,
+            align: Some("center".to_string()),
+            line_spacing_pt: None,
+            angle_deg: None,
+            first_baseline_norm: paras[0].first_baseline_norm,
+            runs: Some(vec![
+                crate::types::ParagraphRunInput {
+                    text: "Tieu de ".to_string(),
+                    font_family: "Arial".to_string(),
+                    font_size: 13.0,
+                    bold: true,
+                    italic: false,
+                    fill_rgba: [200, 20, 20, 255],
+                },
+                crate::types::ParagraphRunInput {
+                    text: "noi dung tieng Viet".to_string(),
+                    font_family: "Arial".to_string(),
+                    font_size: 13.0,
+                    bold: false,
+                    italic: true,
+                    fill_rgba: [15, 25, 40, 255],
+                },
+            ]),
+        },
+    )
+    .expect("replace rich runs paragraph");
+
+    let paras_after = mgr.list_page_paragraphs(&info.doc_id, 0).expect("after rich reflow");
+    assert_eq!(paras_after.len(), 2, "Columns must stay separate after edit");
+    assert!(paras_after[0].has_mixed_styles, "Mixed bold/color runs must survive roundtrip");
+    assert!(paras_after[0].text.contains("Tieu de") && paras_after[0].text.contains("tieng Viet"));
+    assert!(paras_after[1].text.contains("Cot phai dong 1") && paras_after[1].text.contains("Cot phai dong 2"));
+}
+
+#[test]
+fn test_render_page_masked_hides_only_target_text_without_mutating_doc() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank A4");
+    mgr.add_text_object(&info.doc_id, 0, "TOP HIDDEN", 0.15, 0.20, "Arial", true, false, 28.0, [0, 0, 0, 255]).unwrap();
+    mgr.add_text_object(&info.doc_id, 0, "BOTTOM KEEP", 0.15, 0.55, "Arial", true, false, 28.0, [0, 0, 0, 255]).unwrap();
+
+    let objs = mgr.list_page_objects(&info.doc_id, 0).expect("list objs");
+    assert_eq!(objs.len(), 2);
+    let top_rect = objs[0].norm_rect;
+    let bot_rect = objs[1].norm_rect;
+
+    let count_dark = |bmp: &[u8], nr: NormRect| -> usize {
+        let img = image::load_from_memory(bmp).expect("decode bmp").to_rgb8();
+        let (w, h) = (img.width() as f32, img.height() as f32);
+        let x0 = ((nr.x - 0.01).max(0.0) * w) as u32;
+        let y0 = ((nr.y - 0.01).max(0.0) * h) as u32;
+        let x1 = (((nr.x + nr.w + 0.01).min(1.0)) * w).ceil() as u32;
+        let y1 = (((nr.y + nr.h + 0.01).min(1.0)) * h).ceil() as u32;
+        let mut cnt = 0usize;
+        for py in y0..y1.min(img.height()) {
+            for px in x0..x1.min(img.width()) {
+                let p = img.get_pixel(px, py);
+                if p[0] < 120 && p[1] < 120 && p[2] < 120 {
+                    cnt += 1;
+                }
+            }
+        }
+        cnt
+    };
+
+    let full = mgr.render_page_bmp(&info.doc_id, 0, 1.0).expect("full bmp");
+    assert!(count_dark(&full, top_rect) > 25);
+    assert!(count_dark(&full, bot_rect) > 25);
+
+    let masked = mgr
+        .render_page_masked_bmp(&info.doc_id, 0, 1.0, &[objs[0].index])
+        .expect("masked bmp");
+    assert_eq!(count_dark(&masked, top_rect), 0, "Hidden object must not render in masked pass");
+    assert!(count_dark(&masked, bot_rect) > 25, "Unmasked object must still render");
+
+    let after = mgr.render_page_bmp(&info.doc_id, 0, 1.0).expect("unmutated full bmp");
+    assert!(count_dark(&after, top_rect) > 25, "Masked render must not mutate stored document");
+}
+
+#[test]
+fn test_transform_objects_batch_align_duplicate_shapes_and_clip_path() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank A4");
+
+    for (kind, y) in [("ellipse", 0.12), ("round_rect", 0.30), ("arrow", 0.50), ("line", 0.65)] {
+        mgr.insert_shape_object(
+            &info.doc_id,
+            0,
+            &crate::types::InsertShapeReq {
+                kind: kind.to_string(),
+                norm_rect: NormRect { x: 0.15 + y * 0.2, y, w: 0.25, h: 0.08 },
+                fill_rgba: [255, 255, 255, 0],
+                stroke_rgba: [37, 99, 235, 255],
+                stroke_width: 2.0,
+                dash_pattern: vec![],
+                line_cap: 0,
+                line_join: 0,
+            },
+        )
+        .expect("insert shape");
+    }
+
+    let objs = mgr.list_page_objects(&info.doc_id, 0).expect("list shapes");
+    assert_eq!(objs.len(), 4);
+    assert!(objs[0].is_stroke_only_path);
+
+    let (_dup_info, new_indices) = mgr
+        .duplicate_objects(&info.doc_id, 0, &[0], 0.02, 0.02)
+        .expect("duplicate");
+    assert_eq!(new_indices.len(), 1);
+    assert_eq!(mgr.list_page_objects(&info.doc_id, 0).unwrap().len(), 5);
+
+    mgr.align_objects(&info.doc_id, 0, &[0, 1, 2], "left").expect("align left");
+    let aligned = mgr.list_page_objects(&info.doc_id, 0).unwrap();
+    let x0 = aligned[0].norm_rect.x;
+    assert!((aligned[1].norm_rect.x - x0).abs() < 0.015);
+    assert!((aligned[2].norm_rect.x - x0).abs() < 0.015);
+
+    mgr.set_object_style_ext(
+        &info.doc_id,
+        0,
+        &crate::types::ObjectStyleExtReq {
+            obj_indices: vec![0],
+            fill_rgba: None,
+            stroke_rgba: None,
+            stroke_width: None,
+            opacity: Some(0.5),
+            dash_pattern: Some(vec![6.0, 3.0]),
+            line_cap: Some(1),
+            line_join: Some(2),
+            blend_mode: None,
+        },
+    )
+    .expect("style ext");
+
+    let styled = mgr.list_page_objects(&info.doc_id, 0).unwrap();
+    assert_eq!(styled[0].dash_pattern, vec![6.0, 3.0]);
+    assert_eq!(styled[0].line_cap, 1);
+    assert_eq!(styled[0].line_join, 2);
+    assert!((styled[0].opacity - 0.5).abs() < 0.05);
+
+    mgr.reorder_object_z_step(&info.doc_id, 0, 0, "forward").expect("reorder forward");
+    mgr.transform_objects_batch(&info.doc_id, 0, &[0, 1], 0.05, 0.04, 1.0, 1.0, 15.0, true, false)
+        .expect("batch transform");
+    let final_objs = mgr.list_page_objects(&info.doc_id, 0).unwrap();
+    assert_eq!(final_objs.len(), 5);
+}
+
+#[test]
+fn test_reorder_z_step_with_shape_text_children() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank A4");
+    mgr.insert_rect_object(
+        &info.doc_id,
+        0,
+        NormRect { x: 0.1, y: 0.1, w: 0.2, h: 0.1 },
+        [255, 0, 0, 255],
+        [0, 0, 0, 255],
+        1.0,
+    )
+    .expect("rect 0");
+    mgr.insert_rect_object(
+        &info.doc_id,
+        0,
+        NormRect { x: 0.2, y: 0.12, w: 0.2, h: 0.1 },
+        [0, 0, 255, 255],
+        [0, 0, 0, 255],
+        1.0,
+    )
+    .expect("rect 1");
+
+    // Attach shape text to rect 0 so its child text object is appended AFTER rect 1 in flat order
+    mgr.set_shape_text(
+        &info.doc_id,
+        0,
+        0,
+        crate::types::ShapeTextSpec {
+            text: "First Box".to_string(),
+            font_family: "Arial".to_string(),
+            font_size: 12.0,
+            bold: false,
+            italic: false,
+            color_rgba: [255, 255, 255, 255],
+            h_align: "center".to_string(),
+            v_align: "middle".to_string(),
+        },
+    )
+    .expect("set shape text");
+
+    let objs0 = mgr.list_page_objects(&info.doc_id, 0).unwrap();
+    assert_eq!(objs0.len(), 2);
+    assert_eq!(objs0[0].fill_rgba, [255, 0, 0, 255]);
+    assert_eq!(objs0[1].fill_rgba, [0, 0, 255, 255]);
+
+    mgr.reorder_object_z_step(&info.doc_id, 0, objs0[0].index, "forward")
+        .expect("forward step");
+    let objs1 = mgr.list_page_objects(&info.doc_id, 0).unwrap();
+    assert_eq!(objs1.len(), 2);
+    assert_eq!(objs1[0].fill_rgba, [0, 0, 255, 255], "Blue rect should now be behind red rect");
+    assert_eq!(objs1[1].fill_rgba, [255, 0, 0, 255], "Red rect + child should now be in front");
+
+    mgr.reorder_object_z_step(&info.doc_id, 0, objs1[1].index, "backward")
+        .expect("backward step");
+    let objs2 = mgr.list_page_objects(&info.doc_id, 0).unwrap();
+    assert_eq!(objs2[0].fill_rgba, [255, 0, 0, 255]);
+    assert_eq!(objs2[1].fill_rgba, [0, 0, 255, 255]);
+}
+
+#[test]
+fn test_split_paragraph_atomic_single_undo() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank A4");
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "First paragraph line\nSecond paragraph line",
+        0.12,
+        0.20,
+        "Arial",
+        false,
+        false,
+        12.0,
+        [0, 0, 0, 255],
+    )
+    .expect("add 2-line text");
+
+    let paras0 = mgr.list_page_paragraphs(&info.doc_id, 0).expect("initial paras");
+    assert_eq!(paras0.len(), 1);
+    let p = &paras0[0];
+
+    let first_req = crate::types::ReplaceParagraphReq {
+        page_index: 0,
+        obj_indices: p.obj_indices.clone(),
+        column_width_pt: p.column_width_pt,
+        orig_norm_rect: p.norm_rect,
+        new_text: "First paragraph line".to_string(),
+        font_family: "Arial".to_string(),
+        bold: false,
+        italic: false,
+        font_size: 12.0,
+        fill_rgba: [0, 0, 0, 255],
+        push_below: false,
+        align: Some("left".to_string()),
+        line_spacing_pt: None,
+        angle_deg: Some(0.0),
+        first_baseline_norm: p.first_baseline_norm,
+        runs: None,
+    };
+    let second_req = crate::types::ReplaceParagraphReq {
+        page_index: 0,
+        obj_indices: Vec::new(),
+        column_width_pt: p.column_width_pt,
+        orig_norm_rect: NormRect {
+            x: p.norm_rect.x,
+            y: p.norm_rect.y + 0.12,
+            w: p.norm_rect.w,
+            h: p.norm_rect.h.max(0.04),
+        },
+        new_text: "Second paragraph line".to_string(),
+        font_family: "Arial".to_string(),
+        bold: false,
+        italic: false,
+        font_size: 12.0,
+        fill_rgba: [0, 0, 0, 255],
+        push_below: false,
+        align: Some("left".to_string()),
+        line_spacing_pt: None,
+        angle_deg: Some(0.0),
+        first_baseline_norm: None,
+        runs: None,
+    };
+
+    mgr.split_paragraph_text(&info.doc_id, &first_req, Some(&second_req))
+        .expect("atomic split");
+    let paras1 = mgr.list_page_paragraphs(&info.doc_id, 0).expect("split paras");
+    assert_eq!(paras1.len(), 2, "Expected 2 paragraphs after atomic split");
+
+    // A single undo must restore the original single paragraph completely
+    mgr.undo(&info.doc_id).expect("single undo");
+    let paras2 = mgr.list_page_paragraphs(&info.doc_id, 0).expect("undone paras");
+    assert_eq!(paras2.len(), 1, "Single undo must restore original single paragraph");
+    assert!(paras2[0].text.contains("First paragraph line"));
+    assert!(paras2[0].text.contains("Second paragraph line"));
+}
+
+#[test]
+fn test_insert_open_shape_alpha_fallback() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank A4");
+    mgr.insert_shape_object(
+        &info.doc_id,
+        0,
+        &crate::types::InsertShapeReq {
+            kind: "line".to_string(),
+            norm_rect: NormRect { x: 0.2, y: 0.2, w: 0.3, h: 0.1 },
+            fill_rgba: [10, 20, 30, 128],
+            stroke_rgba: [0, 0, 0, 0],
+            stroke_width: 2.0,
+            dash_pattern: vec![],
+            line_cap: 0,
+            line_join: 0,
+        },
+    )
+    .expect("insert line");
+
+    let objs = mgr.list_page_objects(&info.doc_id, 0).unwrap();
+    assert_eq!(objs.len(), 1);
+    assert_eq!(objs[0].stroke_rgba[..3], [10, 20, 30]);
+    assert!(
+        (objs[0].opacity - (128.0 / 255.0)).abs() < 0.03,
+        "Expected preserved alpha ~0.5 on open-path fill fallback, got {}",
+        objs[0].opacity
+    );
 }

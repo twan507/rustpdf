@@ -8,9 +8,9 @@
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?logo=windows&logoColor=white" alt="Nền tảng: Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Core-Rust%20%2B%20PDFium-EA580C?logo=rust&logoColor=white" alt="Lõi: Rust + PDFium" />
     <img src="https://img.shields.io/badge/Framework-Tauri%20v2-24C8DB?logo=tauri&logoColor=white" alt="Khung ứng dụng: Tauri v2" />
-    <a href="https://github.com/twan507/rustpdf/releases/latest"><img src="https://img.shields.io/badge/Download-v0.3.0%20Setup-16A34A?logo=github&logoColor=white" alt="Tải về v0.3.0" /></a>
+    <a href="https://github.com/twan507/rustpdf/releases/latest"><img src="https://img.shields.io/badge/Download-v0.2.2%20Setup-16A34A?logo=github&logoColor=white" alt="Tải về v0.2.2" /></a>
     <img src="https://img.shields.io/badge/Installer-~18%20MB-16A34A" alt="Bộ cài: ~18 MB" />
-    <img src="https://img.shields.io/badge/Tests-57%20Rust%20%C2%B7%2028%20E2E-10B981" alt="Kiểm thử: 57 Rust · 28 E2E" />
+    <img src="https://img.shields.io/badge/Tests-65%20Rust%20%C2%B7%2030%20E2E-10B981" alt="Kiểm thử: 65 Rust · 30 E2E" />
   </p>
 
   <p>
@@ -63,7 +63,7 @@ Phần lớn công cụ PDF trên desktop hiện nay hoặc quá nặng nề do 
 
 | Ưu điểm cốt lõi | Giá trị mang lại |
 | :--- | :--- |
-| **Bộ cài độc lập chỉ ~18 MB** | Một tệp cài đặt NSIS duy nhất (`RustPDF_0.3.0_x64-setup.exe`) chứa đầy đủ nhân Rust, `pdfium.dll`, bộ OCR Tesseract 5.5 Tiếng Việt + Tiếng Anh tích hợp sẵn, nén chặt `< X` dung lượng (`mozjpeg-rs`, `fax`, `zopfli`), đọc/sửa/xuất PDF cho `.md` và tiện ích xem trước Explorer — hoàn toàn không cần Electron, `PDF.js`, Python hay .NET. |
+| **Bộ cài độc lập chỉ ~18 MB** | Một tệp cài đặt NSIS duy nhất (`RustPDF_0.2.2_x64-setup.exe`) chứa đầy đủ nhân Rust, `pdfium.dll`, bộ OCR Tesseract 5.5 Tiếng Việt + Tiếng Anh tích hợp sẵn, nén chặt `< X` dung lượng (`mozjpeg-rs`, `fax`, `zopfli`), đọc/sửa/xuất PDF cho `.md` và tiện ích xem trước Explorer — hoàn toàn không cần Electron, `PDF.js`, Python hay .NET. |
 | **100% Rust thuần + PDFium FFI** | Kết nối trực tiếp Google PDFium qua `libloading` FFI, tuần tự hóa an toàn bằng `PDFIUM_LOCK`, bộ nhớ đệm LRU `OwnedDoc`, xử lý bất đồng bộ `spawn_blocking`, giải mã ảnh đa định dạng thuần Rust (gồm cả **AVIF** qua `av1oxide`) và truyền ảnh nhị phân không qua Base64. |
 | **Lõi chỉnh sửa & bảo mật thật** | Chỉnh sửa đối tượng chữ thật hỗ trợ tiếng Việt Unicode bằng phông CID TrueType (không vẽ hộp trắng che chữ), xóa mật phá hủy hoàn toàn văn bản & điểm ảnh, ký số chuẩn PKCS#7 / X.509. |
 | **OCR Tiếng Việt & Tiếng Anh tích hợp sẵn** | Đóng gói sẵn **Tesseract 5.5** (`vie.traineddata` + `eng.traineddata`) chạy 100% ngoại tuyến ngay khi cài xong (kèm tự động dự phòng `Windows.Media.Ocr`) — không cần cài thêm gói ngôn ngữ Windows. |
@@ -84,8 +84,10 @@ Phần lớn công cụ PDF trên desktop hiện nay hoặc quá nặng nề do 
 - **Song ngữ 100% & Đồng bộ giao diện Windows 11:** Chuyển đổi mượt mà giữa **Tiếng Anh / Tiếng Việt** (`src/i18n/vi.ts`) cùng hai chế độ **Sáng / Tối** (mặc định **Sáng + Tiếng Anh**, tự lưu lựa chọn cuối vào `%APPDATA%\RustPDF\preferences.json` và `localStorage`), đồng bộ bo góc & viền cửa sổ Windows 11 qua Win32 DWM ngay từ khung hình đầu tiên.
 - **Kéo thả thẻ xuyên cửa sổ & An toàn đa thẻ:** Kéo thả sắp xếp lại thứ tự thẻ, kéo tách ra cửa sổ mới, kéo thẻ sang cửa sổ RustPDF khác để nhập thẻ, hoặc **kéo cả cửa sổ thả vào thanh thẻ của cửa sổ kia** để gộp toàn bộ thẻ không mất dữ liệu qua Named Pipe IPC; tự thêm thẻ khi mở từ Explorer (single-instance), menu chuột phải trên thẻ, chống mở trùng và cảnh báo chưa lưu đầy đủ.
 
+- **Thước kẻ, Lưới khung nhìn & Đường dẫn căn lề:** Bật/tắt thước kẻ mép trang (`Ctrl+R`, hỗ trợ đơn vị `mm`, `cm`, `in`, `pt`) và lưới trên khung nhìn (`Ctrl+U`), kéo đường dẫn dọc/ngang trực tiếp từ thước và tự động bắt dính (snap) vào lưới, đường dẫn cũng như mép trang khi kéo/co giãn đối tượng.
+
 ### 2. Chỉnh sửa nội dung PDF thật
-- **3 chế độ «Sửa tất cả», «Sửa đối tượng», «Sửa văn bản» & Con trỏ thông minh:** Linh hoạt chuyển đổi giữa **Sửa tất cả** (chỉnh cả chữ lẫn hình vẽ/ảnh cùng lúc), **Sửa đối tượng**, **Sửa văn bản** (nhận diện liền mạch theo dòng/đoạn tiếng Việt) và **Sửa đoạn văn** — con trỏ tự biến đổi đúng ngữ cảnh khi di chuột (mũi tên `default` trên nền trắng, I-beam `text` trên chữ, `pointer` trên hình vẽ, `grab` trên ảnh, `move`/`grabbing` khi chọn & kéo, mũi tên kéo giãn chéo tại 4 góc).
+- **«Sửa đối tượng» hợp nhất & Trình sửa chữ WYSIWYG tại chỗ:** Chọn, rê chuột, kéo thả, co giãn, xoay, lật và khoanh chọn nhiều đối tượng cùng lúc cho **mọi loại đối tượng (gồm cả chữ)** trong **Sửa đối tượng** với viền chọn `1px` sắc nét, tay nắm `7×7px`, kéo ra ngoài mép trang + tự bắt dính mép, hình khối mở rộng (chữ nhật bo góc, elip, đường thẳng, mũi tên, nét đứt/đầu mút/góc nối) và đổi thứ tự lớp; trong khi **Sửa văn bản** và **Sửa đoạn văn** tập trung sửa chữ trực tiếp có mặt nạ che chữ gốc với 8 tay nắm co giãn khung xuống dòng và 4 cạnh viền kéo di chuyển khung, kèm con trỏ thông minh theo ngữ cảnh.
 - **Sửa chữ tiếng Việt Unicode thật & Đổi màu chữ không phình tệp:** Xóa hoàn toàn đối tượng văn bản cũ và tạo đối tượng Unicode mới từ phông `.ttf` hệ thống (hỗ trợ đầy đủ dấu tiếng Việt, xuống dòng nhiều dòng `\n`, xóa sạch khi bỏ trống — **tuyệt đối không dùng hộp chữ nhật trắng che chữ cũ**); khi chỉ đổi màu chữ sẽ cập nhật trực tiếp tại chỗ với **0 KB phình phông chữ**.
 - **Tự động dàn đoạn văn (Paragraph Reflow):** Tự ghép liền các mảnh âm tiết tiếng Việt sát nhau không chèn khoảng trắng thừa, gom nhóm thành đoạn văn hoàn chỉnh, tự xuống dòng theo bề rộng cột khi chỉnh sửa và tùy chọn tự đẩy nội dung phía dưới xuống (`push_below`) khi đoạn văn dài ra.
 - **Nhận diện trang ảnh quét (Scan) thông minh:** Tự động lọc bỏ lớp chữ OCR ẩn (`3 Tr`) hoặc chữ bị ảnh che khỏi chế độ *Sửa văn bản* (kèm thanh thông báo trực quan) trong khi vẫn cho phép bôi đen, sao chép và tìm kiếm bình thường.
@@ -202,7 +204,7 @@ pnpm tauri dev
 
 ### Đóng gói bản phát hành (Một lệnh duy nhất)
 
-Tự động biên dịch `rustpdf_shell_preview.dll`, tải PDFium + Tesseract OCR nếu chưa có, đóng gói giao diện, biên dịch `rustpdf.exe` tối ưu và tạo bộ cài đặt NSIS độc lập (`target/release/bundle/nsis/RustPDF_0.3.0_x64-setup.exe`):
+Tự động biên dịch `rustpdf_shell_preview.dll`, tải PDFium + Tesseract OCR nếu chưa có, đóng gói giao diện, biên dịch `rustpdf.exe` tối ưu và tạo bộ cài đặt NSIS độc lập (`target/release/bundle/nsis/RustPDF_0.2.2_x64-setup.exe`):
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1
@@ -214,11 +216,11 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1
 # Kiểm tra kiểu TypeScript & đóng gói giao diện
 pnpm exec tsc --noEmit && pnpm run build
 
-# Chạy toàn bộ kiểm thử Rust trên cả 3 crate (57 bài kiểm thử: 47 pdf-core + 9 rustpdf_lib + 1 shell-preview)
+# Chạy toàn bộ kiểm thử Rust trên cả 3 crate (65 bài kiểm thử: 55 pdf-core + 9 rustpdf_lib + 1 shell-preview)
 # Lưu ý: chạy trong VS 2022 x64 Native Tools Command Prompt hoặc nạp vcvars64.bat trước
 cargo test --workspace -- --nocapture
 
-# Chạy bộ kiểm thử E2E toàn diện qua Edge CDP không giao diện (28 bộ kiểm thử, 0 lỗi JS)
+# Chạy bộ kiểm thử E2E toàn diện qua Edge CDP không giao diện (30 bộ kiểm thử, 0 lỗi JS)
 pnpm run test:e2e
 ```
 
@@ -230,7 +232,8 @@ pnpm run test:e2e
 | :--- | :--- |
 | `Ctrl + S` | Lưu tài liệu đang mở |
 | `Ctrl + W` | Đóng thẻ hiện tại (hỏi lưu nếu có chỉnh sửa) |
-| `Ctrl + P` | Mở hộp thoại In ấn có xem trước trực tiếp |
+| `Ctrl + P` (`Enter` trong hộp thoại) | Mở hộp thoại In ấn có xem trước trực tiếp (nhấn `Enter` để in ngay) |
+| `Ctrl + R` / `Ctrl + U` | Bật/tắt Thước kẻ mép trang / Lưới khung nhìn |
 | `Ctrl + Z` / `Ctrl + Y` | Hoàn tác / Làm lại (tối đa 20 bước) |
 | `Ctrl + C` | Sao chép văn bản đang chọn vào khay nhớ tạm |
 | `Ctrl + Cuộn chuột` | Phóng to / Thu nhỏ mượt mà |
@@ -243,7 +246,7 @@ pnpm run test:e2e
 | `Delete` | Xóa đối tượng hoặc chú thích đang chọn |
 | `Enter` / `Backspace` | Chốt hình đo Diện tích/Chu vi CAD / lùi 1 đỉnh khi đang vẽ |
 | `Ctrl + Nhấp` / `Shift + Nhấp` | Chọn nhiều trang / chọn dải trang trong Tổ chức trang |
-| `Nhấp đúp` | Mở trình sửa chữ nhanh trên khối chữ hoặc trên hình khối |
+| `Nhấp đúp` | Mở trình sửa chữ nhanh trên khối chữ (Sửa văn bản / Sửa đoạn) hoặc trên hình khối (Sửa đối tượng) |
 | `Ctrl + Enter` | Áp dụng nhanh nội dung trong khung nhập văn bản / chữ trong hình |
 
 ---

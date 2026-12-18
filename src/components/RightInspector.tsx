@@ -17,9 +17,12 @@ import {
   FoldVertical,
   Hand,
   Highlighter,
+  ImagePlus,
   Layers,
   MousePointerClick,
   PenTool,
+  RotateCcw,
+  RotateCw,
   Ruler,
   ScanText,
   Search,
@@ -42,6 +45,7 @@ import type {
   MeasurementItem,
   ModalKind,
   NormRect,
+  ObjectStyleExtReq,
   PageObjectInfo,
   PdfSignatureStatus,
   SearchMatch,
@@ -52,22 +56,44 @@ import type {
   TextVAlign,
 } from "../types";
 
+function toCwAngle(ccwDeg: number): number {
+  const n = (((-ccwDeg + 180) % 360) + 360) % 360 - 180;
+  return Math.abs(n) < 0.05 ? 0 : n;
+}
+
 interface RightInspectorProps {
   lang: Lang;
   doc: DocInfo;
   currentPage: number;
   mode: InteractionMode;
   selectedObj: PageObjectInfo | null;
+  selectedObjs?: PageObjectInfo[];
   cropRect: NormRect;
   setCropRect: (r: NormRect) => void;
   onApplyCrop: (pages: number[]) => void;
   onDeleteObj: () => void;
   onReorderZ: (toFront: boolean) => void;
+  onReorderZStep?: (mode: "front" | "forward" | "backward" | "back") => void;
+  onTransformBatch?: (
+    indices: number[],
+    dx: number,
+    dy: number,
+    sx: number,
+    sy: number,
+    rotateDeg: number,
+    flipH: boolean,
+    flipV: boolean
+  ) => void;
+  onAlignObjects?: (op: string) => void;
+  onDuplicateObjs?: () => void;
+  onReplaceImage?: () => void;
+  onUngroupForm?: () => void;
   onStyleObj: (
     fill: [number, number, number, number] | null,
     stroke: [number, number, number, number] | null,
     strokeWidth: number | null
   ) => void;
+  onStyleObjExt?: (req: ObjectStyleExtReq) => void;
   fonts?: FontFamilyInfo[];
   onSetShapeText?: (spec: ShapeTextSpec) => Promise<void> | void;
   searchMatches: SearchMatch[];
@@ -190,8 +216,16 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((p) => {
   const [stHAlign, setStHAlign] = useState<TextHAlign>("center");
   const [stVAlign, setStVAlign] = useState<TextVAlign>("middle");
   const [draftAnnotNote, setDraftAnnotNote] = useState("");
+  const [draftXPt, setDraftXPt] = useState("0");
+  const [draftYPt, setDraftYPt] = useState("0");
+  const [draftWPt, setDraftWPt] = useState("0");
+  const [draftHPt, setDraftHPt] = useState("0");
+  const [draftRotDeg, setDraftRotDeg] = useState("0");
+  const [draftOpacity, setDraftOpacity] = useState(100);
   const styleTimerRef = useRef<number | null>(null);
   const selectedObjIdx = selectedObj?.index ?? null;
+  const selectedObjsList = p.selectedObjs ?? (selectedObj ? [selectedObj] : []);
+  const isMultiSelect = selectedObjsList.length >= 2;
   const selectedAnnot =
     p.selectedAnnotIndex != null
       ? p.pageAnnotations.find((a) => a.index === p.selectedAnnotIndex) ?? null
@@ -295,6 +329,72 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((p) => {
   const pageMeta = doc.pages[currentPage] ?? { width_pt: 595.28, height_pt: 841.89 };
   const ptToMm = 25.4 / 72;
 
+  useEffect(() => {
+    if (!selectedObj) return;
+    setDraftXPt((selectedObj.norm_rect.x * pageMeta.width_pt).toFixed(1));
+    setDraftYPt((selectedObj.norm_rect.y * pageMeta.height_pt).toFixed(1));
+    setDraftWPt((selectedObj.norm_rect.w * pageMeta.width_pt).toFixed(1));
+    setDraftHPt((selectedObj.norm_rect.h * pageMeta.height_pt).toFixed(1));
+    setDraftRotDeg(toCwAngle(selectedObj.rotation_deg ?? 0).toFixed(1));
+    setDraftOpacity(Math.round((selectedObj.opacity ?? 1) * 100));
+  }, [selectedObj, pageMeta.width_pt, pageMeta.height_pt]);
+
+  const commitTransformInputs = () => {
+    if (!selectedObj || !p.onTransformBatch) return;
+    const oldXPt = selectedObj.norm_rect.x * pageMeta.width_pt;
+    const oldYPt = selectedObj.norm_rect.y * pageMeta.height_pt;
+    const oldWPt = Math.max(1, selectedObj.norm_rect.w * pageMeta.width_pt);
+    const oldHPt = Math.max(1, selectedObj.norm_rect.h * pageMeta.height_pt);
+    const newXPt = Number.isFinite(Number(draftXPt)) ? Number(draftXPt) : oldXPt;
+    const newYPt = Number.isFinite(Number(draftYPt)) ? Number(draftYPt) : oldYPt;
+    const newWPt = Math.max(2, Number.isFinite(Number(draftWPt)) ? Number(draftWPt) : oldWPt);
+    const newHPt = Math.max(2, Number.isFinite(Number(draftHPt)) ? Number(draftHPt) : oldHPt);
+    const curCw = toCwAngle(selectedObj.rotation_deg ?? 0);
+    const newCw = Number.isFinite(Number(draftRotDeg)) ? Number(draftRotDeg) : curCw;
+    const deltaCw = newCw - curCw;
+
+    const oldCx = selectedObj.norm_rect.x + selectedObj.norm_rect.w * 0.5;
+    const oldCy = selectedObj.norm_rect.y + selectedObj.norm_rect.h * 0.5;
+    const newX = newXPt / pageMeta.width_pt;
+    const newY = newYPt / pageMeta.height_pt;
+    const newW = newWPt / pageMeta.width_pt;
+    const newH = newHPt / pageMeta.height_pt;
+    const dx = newX + newW * 0.5 - oldCx;
+    const dy = newY + newH * 0.5 - oldCy;
+    const sx = newWPt / oldWPt;
+    const sy = newHPt / oldHPt;
+
+    if (
+      Math.abs(dx) > 1e-4 ||
+      Math.abs(dy) > 1e-4 ||
+      Math.abs(sx - 1) > 1e-3 ||
+      Math.abs(sy - 1) > 1e-3 ||
+      Math.abs(deltaCw) > 0.1
+    ) {
+      p.onTransformBatch([selectedObj.index], dx, dy, sx, sy, deltaCw, false, false);
+    }
+  };
+
+  const dashPresetValue = (pat?: number[]): string => {
+    if (!pat || pat.length === 0) return "solid";
+    if (pat.length >= 4) return "dashdot";
+    if (pat[0] <= 2.5) return "dotted";
+    return "dashed";
+  };
+
+  const applyDashPreset = (preset: string) => {
+    if (!selectedObj || !p.onStyleObjExt) return;
+    const pattern =
+      preset === "dashed"
+        ? [6, 3]
+        : preset === "dotted"
+        ? [1.5, 2.5]
+        : preset === "dashdot"
+        ? [8, 3, 2, 3]
+        : [];
+    p.onStyleObjExt({ obj_indices: [selectedObj.index], dash_pattern: pattern });
+  };
+
   const searchScope = p.searchScope ?? "current";
   const searchAllResults = p.searchAllResults ?? [];
   const searchSuggestions = p.searchSuggestions ?? [];
@@ -320,7 +420,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((p) => {
       ? t.measureHeader
       : selectedAnnot
       ? t.selectedAnnotHeader
-      : hasSearchPanelContent && !selectedObj
+      : hasSearchPanelContent && !selectedObj && !isMultiSelect
       ? t.searchResultsHeader
       : t.inspector;
 
@@ -364,8 +464,6 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((p) => {
         ? t.inspectorHandHint
         : mode === "view"
         ? t.inspectorViewHint
-        : mode === "edit_all"
-        ? t.inspectorEditAllHint
         : mode === "edit_text"
         ? (p.editableTextCount ?? 1) === 0
           ? t.scannedPageNoTextBanner
@@ -954,34 +1052,343 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((p) => {
         </>
       )}
 
-      {mode !== "crop" && mode !== "redact" && mode !== "annotate" && mode !== "measure" && selectedObj && (
+      {mode !== "crop" && mode !== "redact" && mode !== "annotate" && mode !== "measure" && isMultiSelect && (
+        <>
+          <div className="inspector-card" data-tool="multi-select-card">
+            <div className="inspector-card-title">
+              <Layers size={14} />
+              <span>{t.multiSelectHeader(selectedObjsList.length)}</span>
+            </div>
+
+            {p.onAlignObjects && (
+              <>
+                <div className="field-label">{t.alignSection}</div>
+                <div className="inspector-align-grid">
+                  <button
+                    type="button"
+                    data-tool="inspector-align-left"
+                    className="secondary-btn"
+                    onClick={() => p.onAlignObjects?.("left")}
+                  >
+                    {t.alignObjLeft}
+                  </button>
+                  <button type="button" className="secondary-btn" onClick={() => p.onAlignObjects?.("center_h")}>
+                    {t.alignObjCenterH}
+                  </button>
+                  <button type="button" className="secondary-btn" onClick={() => p.onAlignObjects?.("right")}>
+                    {t.alignObjRight}
+                  </button>
+                  <button type="button" className="secondary-btn" onClick={() => p.onAlignObjects?.("top")}>
+                    {t.alignObjTop}
+                  </button>
+                  <button type="button" className="secondary-btn" onClick={() => p.onAlignObjects?.("center_v")}>
+                    {t.alignObjCenterV}
+                  </button>
+                  <button type="button" className="secondary-btn" onClick={() => p.onAlignObjects?.("bottom")}>
+                    {t.alignObjBottom}
+                  </button>
+                </div>
+                {selectedObjsList.length >= 3 && (
+                  <div className="inspector-btn-grid" style={{ marginTop: 6 }}>
+                    <button
+                      type="button"
+                      data-tool="inspector-dist-h"
+                      className="secondary-btn"
+                      onClick={() => p.onAlignObjects?.("distribute_h")}
+                    >
+                      {t.distHorizBtn}
+                    </button>
+                    <button
+                      type="button"
+                      data-tool="inspector-dist-v"
+                      className="secondary-btn"
+                      onClick={() => p.onAlignObjects?.("distribute_v")}
+                    >
+                      {t.distVertBtn}
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+
+            {p.onTransformBatch && (
+              <div className="inspector-btn-grid" style={{ marginTop: 8 }}>
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  onClick={() =>
+                    p.onTransformBatch?.(
+                      selectedObjsList.map((o) => o.index),
+                      0,
+                      0,
+                      1,
+                      1,
+                      -90,
+                      false,
+                      false
+                    )
+                  }
+                >
+                  <RotateCcw size={13} />
+                  <span>{t.rotateCcw90}</span>
+                </button>
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  onClick={() =>
+                    p.onTransformBatch?.(
+                      selectedObjsList.map((o) => o.index),
+                      0,
+                      0,
+                      1,
+                      1,
+                      90,
+                      false,
+                      false
+                    )
+                  }
+                >
+                  <RotateCw size={13} />
+                  <span>{t.rotateCw90}</span>
+                </button>
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  onClick={() =>
+                    p.onTransformBatch?.(
+                      selectedObjsList.map((o) => o.index),
+                      0,
+                      0,
+                      1,
+                      1,
+                      0,
+                      true,
+                      false
+                    )
+                  }
+                >
+                  <span>{t.flipHBtn}</span>
+                </button>
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  onClick={() =>
+                    p.onTransformBatch?.(
+                      selectedObjsList.map((o) => o.index),
+                      0,
+                      0,
+                      1,
+                      1,
+                      0,
+                      false,
+                      true
+                    )
+                  }
+                >
+                  <span>{t.flipVBtn}</span>
+                </button>
+              </div>
+            )}
+
+            <div className="inspector-btn-grid" style={{ marginTop: 8 }}>
+              {p.onDuplicateObjs && (
+                <button type="button" className="secondary-btn" onClick={p.onDuplicateObjs}>
+                  <Copy size={13} />
+                  <span>{t.duplicateObjBtn}</span>
+                </button>
+              )}
+              <button type="button" className="danger-btn" onClick={onDeleteObj}>
+                <Trash2 size={13} />
+                <span>{t.deleteSelectedMulti}</span>
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+
+      {mode !== "crop" && mode !== "redact" && mode !== "annotate" && mode !== "measure" && selectedObj && !isMultiSelect && (
         <>
           <div className="inspector-card">
             <div className="inspector-card-title">
               <span>{t.objectHeader(selectedObj.index, formatObjType(selectedObj.obj_type))}</span>
             </div>
-            <div className="inspector-grid-2">
-              <div className="inspector-metric">
+            <div className="field-label">{t.transformSection}</div>
+            <div className="inspector-xywh-grid">
+              <label className="inspector-xywh-item">
                 <span>{t.posXLabel}</span>
-                <strong>{(selectedObj.norm_rect.x * pageMeta.width_pt * ptToMm).toFixed(1)} mm</strong>
-              </div>
-              <div className="inspector-metric">
+                <input
+                  type="number"
+                  className="input"
+                  step={0.5}
+                  value={draftXPt}
+                  onChange={(e) => setDraftXPt(e.target.value)}
+                  onBlur={commitTransformInputs}
+                  onKeyDown={(e) => e.key === "Enter" && commitTransformInputs()}
+                />
+              </label>
+              <label className="inspector-xywh-item">
                 <span>{t.posYLabel}</span>
-                <strong>{(selectedObj.norm_rect.y * pageMeta.height_pt * ptToMm).toFixed(1)} mm</strong>
-              </div>
-              <div className="inspector-metric">
+                <input
+                  type="number"
+                  className="input"
+                  step={0.5}
+                  value={draftYPt}
+                  onChange={(e) => setDraftYPt(e.target.value)}
+                  onBlur={commitTransformInputs}
+                  onKeyDown={(e) => e.key === "Enter" && commitTransformInputs()}
+                />
+              </label>
+              <label className="inspector-xywh-item">
                 <span>{t.sizeWLabel}</span>
-                <strong>{(selectedObj.norm_rect.w * pageMeta.width_pt * ptToMm).toFixed(1)} mm</strong>
-              </div>
-              <div className="inspector-metric">
+                <input
+                  type="number"
+                  className="input"
+                  min={1}
+                  step={0.5}
+                  value={draftWPt}
+                  onChange={(e) => setDraftWPt(e.target.value)}
+                  onBlur={commitTransformInputs}
+                  onKeyDown={(e) => e.key === "Enter" && commitTransformInputs()}
+                />
+              </label>
+              <label className="inspector-xywh-item">
                 <span>{t.sizeHLabel}</span>
-                <strong>{(selectedObj.norm_rect.h * pageMeta.height_pt * ptToMm).toFixed(1)} mm</strong>
-              </div>
+                <input
+                  type="number"
+                  className="input"
+                  min={1}
+                  step={0.5}
+                  value={draftHPt}
+                  onChange={(e) => setDraftHPt(e.target.value)}
+                  onBlur={commitTransformInputs}
+                  onKeyDown={(e) => e.key === "Enter" && commitTransformInputs()}
+                />
+              </label>
+              <label className="inspector-xywh-item" style={{ gridColumn: "1 / -1" }}>
+                <span>{t.rotationLabel}</span>
+                <input
+                  type="number"
+                  data-tool="inspector-rot-input"
+                  className="input"
+                  step={1}
+                  value={draftRotDeg}
+                  onChange={(e) => setDraftRotDeg(e.target.value)}
+                  onBlur={commitTransformInputs}
+                  onKeyDown={(e) => e.key === "Enter" && commitTransformInputs()}
+                />
+              </label>
             </div>
+
+            {p.onTransformBatch && (
+              <div className="inspector-btn-grid" style={{ marginTop: 8 }}>
+                <button
+                  type="button"
+                  data-tool="inspector-rotate-ccw"
+                  className="secondary-btn"
+                  onClick={() =>
+                    p.onTransformBatch?.([selectedObj.index], 0, 0, 1, 1, -90, false, false)
+                  }
+                >
+                  <RotateCcw size={13} />
+                  <span>{t.rotateCcw90}</span>
+                </button>
+                <button
+                  type="button"
+                  data-tool="inspector-rotate-cw"
+                  className="secondary-btn"
+                  onClick={() =>
+                    p.onTransformBatch?.([selectedObj.index], 0, 0, 1, 1, 90, false, false)
+                  }
+                >
+                  <RotateCw size={13} />
+                  <span>{t.rotateCw90}</span>
+                </button>
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  onClick={() =>
+                    p.onTransformBatch?.([selectedObj.index], 0, 0, 1, 1, 0, true, false)
+                  }
+                >
+                  <span>{t.flipHBtn}</span>
+                </button>
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  onClick={() =>
+                    p.onTransformBatch?.([selectedObj.index], 0, 0, 1, 1, 0, false, true)
+                  }
+                >
+                  <span>{t.flipVBtn}</span>
+                </button>
+              </div>
+            )}
+
             {selectedObj.obj_type === "image" && (
-              <div className="inspector-hint-banner">{t.imageMoveResizeHint}</div>
+              <>
+                <div className="inspector-hint-banner" style={{ marginTop: 6 }}>
+                  {t.imageMoveResizeHint}
+                </div>
+                {p.onReplaceImage && (
+                  <button
+                    type="button"
+                    data-tool="replace-image-btn"
+                    className="secondary-btn inspector-action-btn"
+                    style={{ width: "100%", marginTop: 6 }}
+                    onClick={p.onReplaceImage}
+                  >
+                    <ImagePlus size={14} />
+                    <span>{t.replaceImageBtn}</span>
+                  </button>
+                )}
+              </>
+            )}
+
+            {selectedObj.obj_type === "form" && (
+              <>
+                <div className="inspector-hint-banner" style={{ marginTop: 6 }}>
+                  {t.formChildCountLabel(selectedObj.form_child_count ?? 0)}
+                </div>
+                {p.onUngroupForm && (
+                  <button
+                    type="button"
+                    data-tool="ungroup-form-btn"
+                    className="secondary-btn inspector-action-btn"
+                    style={{ width: "100%", marginTop: 6 }}
+                    onClick={p.onUngroupForm}
+                  >
+                    <Layers size={14} />
+                    <span>{t.ungroupFormBtn}</span>
+                  </button>
+                )}
+              </>
             )}
           </div>
+
+          {selectedObj.obj_type !== "path" && p.onStyleObjExt && (
+            <div className="inspector-card">
+              <div className="field-row">
+                <label>
+                  {t.opacityLabel}: {draftOpacity}%
+                </label>
+                <input
+                  type="range"
+                  min={5}
+                  max={100}
+                  step={5}
+                  value={draftOpacity}
+                  onChange={(e) => {
+                    const pct = Number(e.target.value);
+                    setDraftOpacity(pct);
+                    p.onStyleObjExt?.({
+                      obj_indices: [selectedObj.index],
+                      opacity: pct / 100,
+                    });
+                  }}
+                />
+              </div>
+            </div>
+          )}
 
           {selectedObj.obj_type === "path" && (
             <>
@@ -1110,6 +1517,78 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((p) => {
                     }}
                   />
                 </div>
+
+                {p.onStyleObjExt && (
+                  <>
+                    <div className="field-row">
+                      <label>
+                        {t.opacityLabel}: {draftOpacity}%
+                      </label>
+                      <input
+                        type="range"
+                        min={5}
+                        max={100}
+                        step={5}
+                        value={draftOpacity}
+                        onChange={(e) => {
+                          const pct = Number(e.target.value);
+                          setDraftOpacity(pct);
+                          p.onStyleObjExt?.({
+                            obj_indices: [selectedObj.index],
+                            opacity: pct / 100,
+                          });
+                        }}
+                      />
+                    </div>
+                    <div className="field-row">
+                      <label>{t.lineStyleLabel}</label>
+                      <select
+                        data-tool="inspector-dash-select"
+                        value={dashPresetValue(selectedObj.dash_pattern)}
+                        onChange={(e) => applyDashPreset(e.target.value)}
+                      >
+                        <option value="solid">{t.dashSolid}</option>
+                        <option value="dashed">{t.dashDashed}</option>
+                        <option value="dotted">{t.dashDotted}</option>
+                        <option value="dashdot">{t.dashDashDot}</option>
+                      </select>
+                    </div>
+                    <div className="inspector-grid-2">
+                      <div className="field-row">
+                        <label>{t.lineCapLabel}</label>
+                        <select
+                          value={selectedObj.line_cap ?? 0}
+                          onChange={(e) =>
+                            p.onStyleObjExt?.({
+                              obj_indices: [selectedObj.index],
+                              line_cap: Number(e.target.value),
+                            })
+                          }
+                        >
+                          <option value={0}>{t.capButt}</option>
+                          <option value={1}>{t.capRound}</option>
+                          <option value={2}>{t.capSquare}</option>
+                        </select>
+                      </div>
+                      <div className="field-row">
+                        <label>{t.lineJoinLabel}</label>
+                        <select
+                          value={selectedObj.line_join ?? 0}
+                          onChange={(e) =>
+                            p.onStyleObjExt?.({
+                              obj_indices: [selectedObj.index],
+                              line_join: Number(e.target.value),
+                            })
+                          }
+                        >
+                          <option value={0}>{t.joinMiter}</option>
+                          <option value={1}>{t.joinRound}</option>
+                          <option value={2}>{t.joinBevel}</option>
+                        </select>
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
 
               <div className="inspector-card">
@@ -1339,7 +1818,40 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((p) => {
                 <ArrowDown size={14} />
                 <span>{t.sendBack}</span>
               </button>
+              {p.onReorderZStep && (
+                <>
+                  <button
+                    type="button"
+                    data-tool="inspector-z-forward"
+                    className="secondary-btn inspector-action-btn"
+                    onClick={() => p.onReorderZStep?.("forward")}
+                  >
+                    <ArrowUp size={13} />
+                    <span>{t.bringForward}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-tool="inspector-z-backward"
+                    className="secondary-btn inspector-action-btn"
+                    onClick={() => p.onReorderZStep?.("backward")}
+                  >
+                    <ArrowDown size={13} />
+                    <span>{t.sendBackward}</span>
+                  </button>
+                </>
+              )}
             </div>
+            {p.onDuplicateObjs && (
+              <button
+                type="button"
+                className="secondary-btn inspector-action-btn"
+                style={{ width: "100%", marginTop: 6 }}
+                onClick={p.onDuplicateObjs}
+              >
+                <Copy size={14} />
+                <span>{t.duplicateObjBtn}</span>
+              </button>
+            )}
             <button
               type="button"
               className="danger-btn inspector-danger-btn"
@@ -1531,6 +2043,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((p) => {
         mode !== "annotate" &&
         mode !== "measure" &&
         !selectedObj &&
+        !isMultiSelect &&
         !selectedAnnot &&
         !hasSearchPanelContent &&
         renderEmptyState()}

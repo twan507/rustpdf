@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { FileCode2, FileDown, FileOutput, X } from "lucide-react";
 import { mdApi } from "../api/mdApi";
 import { pdfApi } from "../api/pdfApi";
@@ -43,6 +43,12 @@ export const MarkdownExportModal: React.FC<MarkdownExportModalProps> = ({
   const [showHeaderFooter, setShowHeaderFooter] = useState<boolean>(false);
   const [openAfterSave, setOpenAfterSave] = useState<boolean>(true);
   const [busy, setBusy] = useState<boolean>(false);
+  const modalCardRef = useRef<HTMLDivElement | null>(null);
+  const runExportPdfRef = useRef<() => Promise<void>>(async () => {});
+
+  useEffect(() => {
+    modalCardRef.current?.focus();
+  }, []);
 
   const buildPayload = async (): Promise<{ html: string; config: MdPdfExportConfig }> => {
     const built = await buildPrintHtml({
@@ -102,6 +108,40 @@ export const MarkdownExportModal: React.FC<MarkdownExportModalProps> = ({
       setBusy(false);
     }
   };
+  runExportPdfRef.current = runExportPdf;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        return;
+      }
+      if (
+        e.key !== "Enter" ||
+        e.isComposing ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.altKey ||
+        e.shiftKey
+      ) {
+        return;
+      }
+      const activeEl = document.activeElement as HTMLElement | null;
+      const inModal = !!(activeEl && modalCardRef.current?.contains(activeEl));
+      if (
+        inModal &&
+        activeEl?.tagName === "BUTTON" &&
+        !activeEl.matches('[data-tool="md-export-submit"]')
+      ) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      void runExportPdfRef.current();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, []);
 
   const runOpenAsPdfTab = async () => {
     if (busy) return;
@@ -145,6 +185,8 @@ export const MarkdownExportModal: React.FC<MarkdownExportModalProps> = ({
   return (
     <div className="modal-backdrop" onClick={() => !busy && onClose()}>
       <div
+        ref={modalCardRef}
+        tabIndex={-1}
         className="modal-card"
         style={{ width: "min(620px, 95vw)" }}
         onClick={(e) => e.stopPropagation()}
@@ -318,6 +360,7 @@ export const MarkdownExportModal: React.FC<MarkdownExportModalProps> = ({
             <button
               type="button"
               className="primary-btn"
+              data-tool="md-export-submit"
               disabled={busy}
               onClick={() => void runExportPdf()}
             >

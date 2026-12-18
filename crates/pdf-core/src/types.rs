@@ -125,6 +125,38 @@ pub struct PageObjectInfo {
     pub matrix: [f32; 6],
     #[serde(default)]
     pub shape_text: Option<ShapeTextSpec>,
+    #[serde(default)]
+    pub quad: Option<[f32; 8]>,
+    #[serde(default)]
+    pub rotation_deg: f32,
+    #[serde(default)]
+    pub font_family: Option<String>,
+    #[serde(default)]
+    pub font_weight: Option<i32>,
+    #[serde(default)]
+    pub font_italic: Option<bool>,
+    #[serde(default = "default_opacity_one")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub dash_pattern: Vec<f32>,
+    #[serde(default)]
+    pub line_cap: i32,
+    #[serde(default)]
+    pub line_join: i32,
+    #[serde(default)]
+    pub is_stroke_only_path: bool,
+    #[serde(default)]
+    pub path_hit_segments: Option<Vec<[f32; 4]>>,
+    #[serde(default)]
+    pub form_child_count: usize,
+}
+
+fn default_opacity_one() -> f32 {
+    1.0
+}
+
+fn default_align_left() -> String {
+    "left".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -504,6 +536,34 @@ pub struct OcrPagesResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParagraphRunInfo {
+    pub text: String,
+    pub font_family: String,
+    pub font_size: f32,
+    pub bold: bool,
+    pub italic: bool,
+    pub fill_rgba: [u8; 4],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParagraphRunInput {
+    pub text: String,
+    pub font_family: String,
+    pub font_size: f32,
+    pub bold: bool,
+    pub italic: bool,
+    pub fill_rgba: [u8; 4],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParagraphLineInfo {
+    pub text: String,
+    pub norm_rect: NormRect,
+    pub baseline_norm: [f32; 2],
+    pub runs: Vec<ParagraphRunInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParagraphInfo {
     pub id: usize,
     pub obj_indices: Vec<usize>,
@@ -517,6 +577,18 @@ pub struct ParagraphInfo {
     pub italic: bool,
     pub fill_rgba: [u8; 4],
     pub line_count: usize,
+    #[serde(default)]
+    pub line_spacing_pt: f32,
+    #[serde(default = "default_align_left")]
+    pub align: String,
+    #[serde(default)]
+    pub angle_deg: f32,
+    #[serde(default)]
+    pub first_baseline_norm: Option<[f32; 2]>,
+    #[serde(default)]
+    pub lines: Vec<ParagraphLineInfo>,
+    #[serde(default)]
+    pub has_mixed_styles: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -532,6 +604,44 @@ pub struct ReplaceParagraphReq {
     pub font_size: f32,
     pub fill_rgba: [u8; 4],
     pub push_below: bool,
+    #[serde(default)]
+    pub align: Option<String>,
+    #[serde(default)]
+    pub line_spacing_pt: Option<f32>,
+    #[serde(default)]
+    pub angle_deg: Option<f32>,
+    #[serde(default)]
+    pub first_baseline_norm: Option<[f32; 2]>,
+    #[serde(default)]
+    pub runs: Option<Vec<ParagraphRunInput>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsertShapeReq {
+    pub kind: String,
+    pub norm_rect: NormRect,
+    pub fill_rgba: [u8; 4],
+    pub stroke_rgba: [u8; 4],
+    pub stroke_width: f32,
+    #[serde(default)]
+    pub dash_pattern: Vec<f32>,
+    #[serde(default)]
+    pub line_cap: i32,
+    #[serde(default)]
+    pub line_join: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObjectStyleExtReq {
+    pub obj_indices: Vec<usize>,
+    pub fill_rgba: Option<[u8; 4]>,
+    pub stroke_rgba: Option<[u8; 4]>,
+    pub stroke_width: Option<f32>,
+    pub opacity: Option<f32>,
+    pub dash_pattern: Option<Vec<f32>>,
+    pub line_cap: Option<i32>,
+    pub line_join: Option<i32>,
+    pub blend_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

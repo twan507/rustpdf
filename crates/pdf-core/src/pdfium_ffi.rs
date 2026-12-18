@@ -18,6 +18,7 @@ pub type FpdfAnnotation = *mut c_void;
 pub type FpdfPageObjectMark = *mut c_void;
 pub type FpdfFormHandle = *mut c_void;
 pub type FpdfSignature = *mut c_void;
+pub type FpdfPathSegment = *mut c_void;
 pub type FpdfBool = c_int;
 
 pub const FPDF_ANNOT_WIDGET: c_int = 20;
@@ -73,6 +74,19 @@ pub const FPDFANNOT_COLORTYPE_COLOR: c_int = 0;
 
 pub const FPDF_TEXTRENDERMODE_INVISIBLE: c_int = 3;
 pub const FPDF_TEXTRENDERMODE_CLIP: c_int = 7;
+
+pub const FPDF_LINECAP_BUTT: c_int = 0;
+pub const FPDF_LINECAP_ROUND: c_int = 1;
+pub const FPDF_LINECAP_PROJECTING_SQUARE: c_int = 2;
+
+pub const FPDF_LINEJOIN_MITER: c_int = 0;
+pub const FPDF_LINEJOIN_ROUND: c_int = 1;
+pub const FPDF_LINEJOIN_BEVEL: c_int = 2;
+
+pub const FPDF_SEGMENT_UNKNOWN: c_int = -1;
+pub const FPDF_SEGMENT_LINETO: c_int = 0;
+pub const FPDF_SEGMENT_BEZIERTO: c_int = 1;
+pub const FPDF_SEGMENT_MOVETO: c_int = 2;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -488,6 +502,67 @@ pub struct PdfiumApi {
         Option<unsafe extern "C" fn(FpdfSignature, *mut c_char, c_ulong) -> c_ulong>,
     pub fpdf_signature_obj_get_doc_mdp_permission:
         Option<unsafe extern "C" fn(FpdfSignature) -> c_uint>,
+
+    // Extended PageObject, Path, Font, Form, and Text APIs
+    pub fpdf_page_obj_get_rotated_bounds:
+        Option<unsafe extern "C" fn(FpdfPageObject, *mut FsQuadPointsF) -> FpdfBool>,
+    pub fpdf_page_obj_transform_clip_path: Option<
+        unsafe extern "C" fn(
+            FpdfPageObject,
+            c_double,
+            c_double,
+            c_double,
+            c_double,
+            c_double,
+            c_double,
+        ),
+    >,
+    pub fpdf_page_obj_set_is_active:
+        Option<unsafe extern "C" fn(FpdfPageObject, FpdfBool) -> FpdfBool>,
+    pub fpdf_page_obj_get_dash_count: Option<unsafe extern "C" fn(FpdfPageObject) -> c_int>,
+    pub fpdf_page_obj_get_dash_array:
+        Option<unsafe extern "C" fn(FpdfPageObject, *mut c_float, usize) -> FpdfBool>,
+    pub fpdf_page_obj_get_line_cap: Option<unsafe extern "C" fn(FpdfPageObject) -> c_int>,
+    pub fpdf_page_obj_set_line_cap:
+        Option<unsafe extern "C" fn(FpdfPageObject, c_int) -> FpdfBool>,
+    pub fpdf_page_obj_get_line_join: Option<unsafe extern "C" fn(FpdfPageObject) -> c_int>,
+    pub fpdf_page_obj_set_line_join:
+        Option<unsafe extern "C" fn(FpdfPageObject, c_int) -> FpdfBool>,
+    pub fpdf_page_obj_set_blend_mode:
+        Option<unsafe extern "C" fn(FpdfPageObject, *const c_char)>,
+    pub fpdf_font_get_family_name:
+        Option<unsafe extern "C" fn(FpdfFont, *mut c_char, usize) -> usize>,
+    pub fpdf_font_get_weight: Option<unsafe extern "C" fn(FpdfFont) -> c_int>,
+    pub fpdf_font_get_italic_angle: Option<unsafe extern "C" fn(FpdfFont, *mut c_int) -> FpdfBool>,
+    pub fpdf_font_get_flags: Option<unsafe extern "C" fn(FpdfFont) -> c_int>,
+    pub fpdf_font_get_ascent:
+        Option<unsafe extern "C" fn(FpdfFont, c_float, *mut c_float) -> FpdfBool>,
+    pub fpdf_font_get_descent:
+        Option<unsafe extern "C" fn(FpdfFont, c_float, *mut c_float) -> FpdfBool>,
+    pub fpdf_font_get_is_embedded: Option<unsafe extern "C" fn(FpdfFont) -> c_int>,
+    pub fpdf_path_count_segments: Option<unsafe extern "C" fn(FpdfPageObject) -> c_int>,
+    pub fpdf_path_get_path_segment:
+        Option<unsafe extern "C" fn(FpdfPageObject, c_int) -> FpdfPathSegment>,
+    pub fpdf_path_segment_get_point:
+        Option<unsafe extern "C" fn(FpdfPathSegment, *mut c_float, *mut c_float) -> FpdfBool>,
+    pub fpdf_path_segment_get_type: Option<unsafe extern "C" fn(FpdfPathSegment) -> c_int>,
+    pub fpdf_path_segment_get_close: Option<unsafe extern "C" fn(FpdfPathSegment) -> FpdfBool>,
+    pub fpdf_path_bezier_to: Option<
+        unsafe extern "C" fn(
+            FpdfPageObject,
+            c_float,
+            c_float,
+            c_float,
+            c_float,
+            c_float,
+            c_float,
+        ) -> FpdfBool,
+    >,
+    pub fpdf_form_obj_count_objects: Option<unsafe extern "C" fn(FpdfPageObject) -> c_int>,
+    pub fpdf_form_obj_get_object:
+        Option<unsafe extern "C" fn(FpdfPageObject, c_ulong) -> FpdfPageObject>,
+    pub fpdf_text_get_char_origin:
+        Option<unsafe extern "C" fn(FpdfTextPage, c_int, *mut c_double, *mut c_double) -> FpdfBool>,
 }
 
 // SAFETY: All PDFium calls are serialized by `PDFIUM_LOCK`.
@@ -786,6 +861,95 @@ impl PdfiumApi {
                     .get(b"FPDFSignatureObj_GetDocMDPPermission\0")
                     .ok()
                     .map(|s| *s),
+                fpdf_page_obj_get_rotated_bounds: lib
+                    .get(b"FPDFPageObj_GetRotatedBounds\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_page_obj_transform_clip_path: lib
+                    .get(b"FPDFPageObj_TransformClipPath\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_page_obj_set_is_active: lib
+                    .get(b"FPDFPageObj_SetIsActive\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_page_obj_get_dash_count: lib
+                    .get(b"FPDFPageObj_GetDashCount\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_page_obj_get_dash_array: lib
+                    .get(b"FPDFPageObj_GetDashArray\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_page_obj_get_line_cap: lib
+                    .get(b"FPDFPageObj_GetLineCap\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_page_obj_set_line_cap: lib
+                    .get(b"FPDFPageObj_SetLineCap\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_page_obj_get_line_join: lib
+                    .get(b"FPDFPageObj_GetLineJoin\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_page_obj_set_line_join: lib
+                    .get(b"FPDFPageObj_SetLineJoin\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_page_obj_set_blend_mode: lib
+                    .get(b"FPDFPageObj_SetBlendMode\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_font_get_family_name: lib
+                    .get(b"FPDFFont_GetFamilyName\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_font_get_weight: lib.get(b"FPDFFont_GetWeight\0").ok().map(|s| *s),
+                fpdf_font_get_italic_angle: lib
+                    .get(b"FPDFFont_GetItalicAngle\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_font_get_flags: lib.get(b"FPDFFont_GetFlags\0").ok().map(|s| *s),
+                fpdf_font_get_ascent: lib.get(b"FPDFFont_GetAscent\0").ok().map(|s| *s),
+                fpdf_font_get_descent: lib.get(b"FPDFFont_GetDescent\0").ok().map(|s| *s),
+                fpdf_font_get_is_embedded: lib
+                    .get(b"FPDFFont_GetIsEmbedded\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_path_count_segments: lib
+                    .get(b"FPDFPath_CountSegments\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_path_get_path_segment: lib
+                    .get(b"FPDFPath_GetPathSegment\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_path_segment_get_point: lib
+                    .get(b"FPDFPathSegment_GetPoint\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_path_segment_get_type: lib
+                    .get(b"FPDFPathSegment_GetType\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_path_segment_get_close: lib
+                    .get(b"FPDFPathSegment_GetClose\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_path_bezier_to: lib.get(b"FPDFPath_BezierTo\0").ok().map(|s| *s),
+                fpdf_form_obj_count_objects: lib
+                    .get(b"FPDFFormObj_CountObjects\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_form_obj_get_object: lib
+                    .get(b"FPDFFormObj_GetObject\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_text_get_char_origin: lib
+                    .get(b"FPDFText_GetCharOrigin\0")
+                    .ok()
+                    .map(|s| *s),
                 _lib: lib,
             };
 
@@ -997,6 +1161,7 @@ pub struct OwnedPage<'a> {
 }
 
 impl<'a> OwnedPage<'a> {
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn load(api: &'a PdfiumApi, doc: FpdfDocument, page_index: usize) -> PdfResult<Self> {
         let count = unsafe { (api.fpdf_get_page_count)(doc) }.max(0) as usize;
         if page_index >= count {

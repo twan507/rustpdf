@@ -104,6 +104,18 @@ export interface PageObjectInfo {
   font_size: number | null;
   matrix: [number, number, number, number, number, number];
   shape_text?: ShapeTextSpec | null;
+  quad?: number[] | null;
+  rotation_deg?: number;
+  font_family?: string | null;
+  font_weight?: number | null;
+  font_italic?: boolean | null;
+  opacity?: number;
+  dash_pattern?: number[];
+  line_cap?: number;
+  line_join?: number;
+  is_stroke_only_path?: boolean;
+  path_hit_segments?: number[][] | null;
+  form_child_count?: number;
 }
 
 export interface FontFamilyInfo {
@@ -153,7 +165,6 @@ export interface WatermarkConfig {
 export type InteractionMode =
   | "hand"
   | "view"
-  | "edit_all"
   | "edit_object"
   | "edit_text"
   | "edit_paragraph"
@@ -475,6 +486,31 @@ export interface OcrPagesResult {
   used_lang: string;
 }
 
+export interface ParagraphRunInfo {
+  text: string;
+  font_family: string;
+  font_size: number;
+  bold: boolean;
+  italic: boolean;
+  fill_rgba: [number, number, number, number];
+}
+
+export interface ParagraphRunInput {
+  text: string;
+  font_family: string;
+  font_size: number;
+  bold: boolean;
+  italic: boolean;
+  fill_rgba: [number, number, number, number];
+}
+
+export interface ParagraphLineInfo {
+  text: string;
+  norm_rect: NormRect;
+  baseline_norm: [number, number];
+  runs: ParagraphRunInfo[];
+}
+
 export interface ParagraphInfo {
   id: number;
   obj_indices: number[];
@@ -488,6 +524,12 @@ export interface ParagraphInfo {
   italic: boolean;
   fill_rgba: [number, number, number, number];
   line_count: number;
+  line_spacing_pt?: number;
+  align?: "left" | "center" | "right" | "justify" | string;
+  angle_deg?: number;
+  first_baseline_norm?: [number, number] | null;
+  lines?: ParagraphLineInfo[];
+  has_mixed_styles?: boolean;
 }
 
 export interface ReplaceParagraphReq {
@@ -502,6 +544,34 @@ export interface ReplaceParagraphReq {
   font_size: number;
   fill_rgba: [number, number, number, number];
   push_below: boolean;
+  align?: "left" | "center" | "right" | "justify" | string | null;
+  line_spacing_pt?: number | null;
+  angle_deg?: number | null;
+  first_baseline_norm?: [number, number] | null;
+  runs?: ParagraphRunInput[] | null;
+}
+
+export interface InsertShapeReq {
+  kind: "rect" | "round_rect" | "ellipse" | "line" | "arrow" | string;
+  norm_rect: NormRect;
+  fill_rgba: [number, number, number, number];
+  stroke_rgba: [number, number, number, number];
+  stroke_width: number;
+  dash_pattern?: number[];
+  line_cap?: number;
+  line_join?: number;
+}
+
+export interface ObjectStyleExtReq {
+  obj_indices: number[];
+  fill_rgba?: [number, number, number, number] | null;
+  stroke_rgba?: [number, number, number, number] | null;
+  stroke_width?: number | null;
+  opacity?: number | null;
+  dash_pattern?: number[] | null;
+  line_cap?: number | null;
+  line_join?: number | null;
+  blend_mode?: string | null;
 }
 
 export interface ShellPreviewStatus {
@@ -520,4 +590,13 @@ export interface DefaultPdfAppStatus {
 export interface UserPreferences {
   theme: "light" | "dark";
   lang: "en" | "vi";
+}
+
+export type RulerUnit = "mm" | "cm" | "in" | "pt";
+
+export interface PageGuide {
+  id: string;
+  axis: "h" | "v";
+  pageIndex: number;
+  posNorm: number;
 }

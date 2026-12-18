@@ -15,8 +15,10 @@ import {
   Files,
   FolderOpen,
   GalleryVertical,
+  Grid3x3,
   Highlighter,
   LayoutGrid,
+  Magnet,
   Maximize,
   Maximize2,
   Minimize2,
@@ -27,6 +29,7 @@ import {
   Plus,
   Printer,
   Redo2,
+  Ruler,
   Save,
   SaveAll,
   Search,
@@ -40,6 +43,8 @@ import {
 import { pdfApi } from "./api/pdfApi";
 import { isMarkdownPath, isSupportedDocPath, mdApi } from "./api/mdApi";
 import { evictDocRenderCache } from "./api/renderCache";
+import { computeGroupBounds } from "./utils/editorGeometry";
+import { paragraphToRuns, runsToPlainText } from "./utils/richTextRuns";
 import { FileBackstage } from "./components/FileBackstage";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { OrganizeStudio } from "./components/OrganizeStudio";
@@ -57,6 +62,7 @@ import { buildPrintHtml } from "./markdown/mdPrintTemplate";
 import { MarkdownRibbon } from "./markdown/MarkdownRibbon";
 import { MarkdownWorkspace } from "./markdown/MarkdownWorkspace";
 import "./markdown/markdown.css";
+import { nextRulerUnit } from "./utils/rulerMath";
 import type {
   AnnotationInfo,
   AnnotTool,
@@ -68,6 +74,7 @@ import type {
   DocSearchResult,
   FontFamilyInfo,
   ImportedTabPayload,
+  InsertShapeReq,
   InteractionMode,
   MdDocInfo,
   MdHeadingItem,
@@ -77,13 +84,17 @@ import type {
   MeasureUnit,
   ModalKind,
   NormRect,
+  ObjectStyleExtReq,
+  PageGuide,
   PageObjectInfo,
   ParagraphInfo,
+  ParagraphRunInput,
   PdfSignatureStatus,
   PeerWindowTarget,
   RecentFileEntry,
   ReplaceParagraphReq,
   RibbonTab,
+  RulerUnit,
   ScrollMode,
   SearchMatch,
   SearchScope,
@@ -112,6 +123,7 @@ interface TabState {
   mdMeta?: Record<string, string>;
   mdDiskChanged?: boolean;
   mdActiveHeadingId?: string | null;
+  guides?: PageGuide[];
 }
 
 function mdInfoToDocShim(info: MdDocInfo, prev?: DocInfo): DocInfo {
@@ -158,9 +170,25 @@ export const App: React.FC = () => {
   const [paragraphs, setParagraphs] = useState<ParagraphInfo[]>([]);
   const [reflowView, setReflowView] = useState(false);
   const [selectedObjIndex, setSelectedObjIndex] = useState<number | null>(null);
+  const [selectedObjIndices, setSelectedObjIndices] = useState<number[]>([]);
   const selectedObjIndexRef = useRef<number | null>(null);
   selectedObjIndexRef.current = selectedObjIndex;
-  const pendingObjSelectRef = useRef<"last_path" | "front" | "back" | null>(null);
+  const selectedObjIndicesRef = useRef<number[]>([]);
+  selectedObjIndicesRef.current = selectedObjIndices;
+  const pendingObjSelectRef = useRef<"last_path" | "front" | "back" | { slot: number } | null>(null);
+
+  const selectObjects = useCallback((indices: number[]) => {
+    const uniq = Array.from(new Set(indices)).sort((a, b) => a - b);
+    setSelectedObjIndices(uniq);
+    setSelectedObjIndex(uniq.length > 0 ? uniq[uniq.length - 1] : null);
+  }, []);
+
+  const selectSingleObj = useCallback(
+    (idx: number | null) => {
+      selectObjects(idx === null ? [] : [idx]);
+    },
+    [selectObjects]
+  );
   const [cropRect, setCropRect] = useState<NormRect>({ x: 0.06, y: 0.06, w: 0.88, h: 0.88 });
   const [toast, setToast] = useState<string | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
@@ -205,6 +233,112 @@ export const App: React.FC = () => {
   const [fitRequest, setFitRequest] = useState<{ kind: "page" | "width"; seq: number } | null>(null);
 
   const [scrollMode, setScrollMode] = useState<ScrollMode>("continuous");
+  const [showRulers, setShowRulers] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("rustpdf.showRulers") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [showGrid, setShowGrid] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("rustpdf.showGrid") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [snapToGrid, setSnapToGrid] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("rustpdf.snapToGrid") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [rulerUnit, setRulerUnit] = useState<RulerUnit>(() => {
+    try {
+      const saved = localStorage.getItem("rustpdf.rulerUnit");
+      if (saved === "mm" || saved === "cm" || saved === "in" || saved === "pt") {
+        return saved;
+      }
+    } catch {}
+    return "mm";
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("rustpdf.showRulers", showRulers ? "1" : "0");
+    } catch {}
+  }, [showRulers]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("rustpdf.showGrid", showGrid ? "1" : "0");
+    } catch {}
+  }, [showGrid]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("rustpdf.snapToGrid", snapToGrid ? "1" : "0");
+    } catch {}
+  }, [snapToGrid]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("rustpdf.rulerUnit", rulerUnit);
+    } catch {}
+  }, [rulerUnit]);
+
+  const handleAddGuide = useCallback((guide: Omit<PageGuide, "id">) => {
+    const docId = activeTabRef.current?.doc.doc_id;
+    if (!docId) return;
+    const id = `guide-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setTabs((prev) =>
+      prev.map((tb) =>
+        tb.doc.doc_id === docId
+          ? { ...tb, guides: [...(tb.guides ?? []), { ...guide, id }] }
+          : tb
+      )
+    );
+  }, []);
+
+  const handleUpdateGuide = useCallback((id: string, posNorm: number) => {
+    const docId = activeTabRef.current?.doc.doc_id;
+    if (!docId) return;
+    setTabs((prev) =>
+      prev.map((tb) =>
+        tb.doc.doc_id === docId
+          ? {
+              ...tb,
+              guides: (tb.guides ?? []).map((g) => (g.id === id ? { ...g, posNorm } : g)),
+            }
+          : tb
+      )
+    );
+  }, []);
+
+  const handleDeleteGuide = useCallback((id: string) => {
+    const docId = activeTabRef.current?.doc.doc_id;
+    if (!docId) return;
+    setTabs((prev) =>
+      prev.map((tb) =>
+        tb.doc.doc_id === docId
+          ? { ...tb, guides: (tb.guides ?? []).filter((g) => g.id !== id) }
+          : tb
+      )
+    );
+  }, []);
+
+  const handleClearPageGuides = useCallback((pIdx: number) => {
+    const docId = activeTabRef.current?.doc.doc_id;
+    if (!docId) return;
+    setTabs((prev) =>
+      prev.map((tb) =>
+        tb.doc.doc_id === docId
+          ? { ...tb, guides: (tb.guides ?? []).filter((g) => g.pageIndex !== pIdx) }
+          : tb
+      )
+    );
+  }, []);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [presentHudVisible, setPresentHudVisible] = useState(true);
   const preFullscreenRef = useRef<{
@@ -1398,7 +1532,6 @@ export const App: React.FC = () => {
       selectedObjIndex !== null ||
       selectedAnnotIndex !== null ||
       mode === "edit_object" ||
-      mode === "edit_all" ||
       mode === "crop" ||
       mode === "annotate" ||
       mode === "measure" ||
@@ -1500,7 +1633,7 @@ export const App: React.FC = () => {
       setObjects([]);
       return;
     }
-    if (mode === "edit_object" || mode === "edit_text" || mode === "edit_all") {
+    if (mode === "edit_object" || mode === "edit_text") {
       pdfApi
         .listPageObjects(activeDocId, activeCurrentPage)
         .then((list) => {
@@ -1511,14 +1644,27 @@ export const App: React.FC = () => {
             pendingObjSelectRef.current = null;
             if (want === "last_path") {
               const lastPath = [...list].reverse().find((o) => o.obj_type === "path");
-              if (lastPath) setSelectedObjIndex(lastPath.index);
+              if (lastPath) selectSingleObj(lastPath.index);
             } else if (want === "front") {
               const last = list[list.length - 1];
-              if (last) setSelectedObjIndex(last.index);
+              if (last) selectSingleObj(last.index);
             } else if (want === "back") {
               const first = list[0];
-              if (first) setSelectedObjIndex(first.index);
+              if (first) selectSingleObj(first.index);
+            } else if (typeof want === "object" && "slot" in want) {
+              const target = list[Math.max(0, Math.min(list.length - 1, want.slot))];
+              if (target) selectSingleObj(target.index);
             }
+          } else {
+            const validSet = new Set(list.map((o) => o.index));
+            setSelectedObjIndices((prev) => {
+              const filtered = prev.filter((i) => validSet.has(i));
+              if (filtered.length !== prev.length) {
+                setSelectedObjIndex(filtered.length > 0 ? filtered[filtered.length - 1] : null);
+                return filtered;
+              }
+              return prev;
+            });
           }
         })
         .catch(() => {
@@ -1526,12 +1672,12 @@ export const App: React.FC = () => {
         });
     } else {
       setObjects([]);
-      setSelectedObjIndex(null);
+      selectObjects([]);
     }
     return () => {
       cancelled = true;
     };
-  }, [activeDocId, activeDocKind, activeDocRevision, activeCurrentPage, mode]);
+  }, [activeDocId, activeDocKind, activeDocRevision, activeCurrentPage, mode, selectObjects, selectSingleObj]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1539,7 +1685,7 @@ export const App: React.FC = () => {
       setParagraphs([]);
       return;
     }
-    if (mode === "edit_text" || mode === "edit_all" || mode === "edit_paragraph" || reflowView) {
+    if (mode === "edit_text" || mode === "edit_paragraph" || reflowView) {
       pdfApi
         .listPageParagraphs(activeDocId, activeCurrentPage)
         .then((list) => {
@@ -1678,8 +1824,8 @@ export const App: React.FC = () => {
         } else if (isFullscreen) {
           e.preventDefault();
           void exitFullscreen();
-        } else if (selectedObjIndex !== null) {
-          setSelectedObjIndex(null);
+        } else if (selectedObjIndices.length > 0 || selectedObjIndex !== null) {
+          selectObjects([]);
         } else if (selectedAnnotIndex !== null) {
           setSelectedAnnotIndex(null);
         } else if (!isEditable && mode !== "view") {
@@ -1753,6 +1899,22 @@ export const App: React.FC = () => {
         return;
       }
 
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "r" && activeTab?.kind === "pdf") {
+        e.preventDefault();
+        setShowRulers((v) => !v);
+        return;
+      }
+
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        (e.key.toLowerCase() === "u" || e.key === "'") &&
+        activeTab?.kind === "pdf"
+      ) {
+        e.preventDefault();
+        setShowGrid((v) => !v);
+        return;
+      }
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && activeTab) {
         e.preventDefault();
         if (activeTab.kind === "markdown") {
@@ -1789,22 +1951,44 @@ export const App: React.FC = () => {
           })
           .catch((err) => notify(tRef.current.errAnnot(String(err))));
       } else if (
-        e.key === "Delete" &&
-        (mode === "edit_object" || mode === "edit_all") &&
-        selectedObjIndex !== null &&
+        (e.key === "Delete" || e.key === "Backspace") &&
+        mode === "edit_object" &&
+        selectedObjIndices.length > 0 &&
         activeTab
       ) {
+        e.preventDefault();
         const pg = activeTab.currentPage;
-        void pdfApi
-          .deleteObject(activeTab.doc.doc_id, pg, selectedObjIndex)
+        const targets = [...selectedObjIndices];
+        const op =
+          targets.length === 1
+            ? pdfApi.deleteObject(activeTab.doc.doc_id, pg, targets[0])
+            : pdfApi.deleteObjectsBatch(activeTab.doc.doc_id, pg, targets);
+        void op
           .then((d) => {
-            setSelectedObjIndex(null);
+            selectObjects([]);
             updateActiveDoc(d, tRef.current.toastObjectDeleted, pg);
           })
           .catch((err) => notify(tRef.current.errDeleteObj(String(err))));
       } else if (
-        (mode === "edit_object" || mode === "edit_all") &&
-        selectedObjIndex !== null &&
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === "d" &&
+        mode === "edit_object" &&
+        selectedObjIndices.length > 0 &&
+        activeTab
+      ) {
+        e.preventDefault();
+        const pg = activeTab.currentPage;
+        const targets = [...selectedObjIndices];
+        void pdfApi
+          .duplicateObjects(activeTab.doc.doc_id, pg, targets, 0.02, 0.02)
+          .then(([d, newIdxs]) => {
+            selectObjects(newIdxs);
+            updateActiveDoc(d, tRef.current.toastDuplicated, pg);
+          })
+          .catch((err) => notify(tRef.current.errTransformObj(String(err))));
+      } else if (
+        mode === "edit_object" &&
+        selectedObjIndices.length > 0 &&
         activeTab &&
         (e.key === "ArrowLeft" ||
           e.key === "ArrowRight" ||
@@ -1812,12 +1996,19 @@ export const App: React.FC = () => {
           e.key === "ArrowDown")
       ) {
         e.preventDefault();
-        const step = e.shiftKey ? 0.002 : 0.01;
-        const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
-        const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
         const pg = activeTab.currentPage;
-        void pdfApi
-          .transformObject(activeTab.doc.doc_id, pg, selectedObjIndex, dx, dy, 1.0, 1.0, 0)
+        const pMeta = activeTab.doc.pages[pg];
+        const stepPt = e.shiftKey ? 10 : 1;
+        const stepX = stepPt / Math.max(1, pMeta?.width_pt ?? 595.28);
+        const stepY = stepPt / Math.max(1, pMeta?.height_pt ?? 841.89);
+        const dx = e.key === "ArrowLeft" ? -stepX : e.key === "ArrowRight" ? stepX : 0;
+        const dy = e.key === "ArrowUp" ? -stepY : e.key === "ArrowDown" ? stepY : 0;
+        const targets = [...selectedObjIndices];
+        const op =
+          targets.length === 1
+            ? pdfApi.transformObject(activeTab.doc.doc_id, pg, targets[0], dx, dy, 1.0, 1.0, 0)
+            : pdfApi.transformObjectsBatch(activeTab.doc.doc_id, pg, targets, dx, dy, 1.0, 1.0, 0, false, false);
+        void op
           .then((d) => updateActiveDoc(d, undefined, pg))
           .catch((err) => notify(tRef.current.errTransformObj(String(err))));
       } else if (e.key === "PageDown" && activeTab) {
@@ -1834,7 +2025,9 @@ export const App: React.FC = () => {
     activeTab,
     mode,
     selectedObjIndex,
+    selectedObjIndices,
     selectedAnnotIndex,
+    selectObjects,
     modal,
     passwordPrompt,
     fileMenuOpen,
@@ -2151,6 +2344,348 @@ export const App: React.FC = () => {
     [updateActiveDoc, notify]
   );
 
+  const handleTransformObjectsBatch = useCallback(
+    async (
+      targetPage: number,
+      objIndices: number[],
+      dx: number,
+      dy: number,
+      sx: number,
+      sy: number,
+      rotDeg: number,
+      flipH: boolean,
+      flipV: boolean
+    ) => {
+      const tb = activeTabRef.current;
+      if (!tb || objIndices.length === 0) return;
+      try {
+        const updated =
+          objIndices.length === 1 && !flipH && !flipV
+            ? await pdfApi.transformObject(
+                tb.doc.doc_id,
+                targetPage,
+                objIndices[0],
+                dx,
+                dy,
+                sx,
+                sy,
+                rotDeg
+              )
+            : await pdfApi.transformObjectsBatch(
+                tb.doc.doc_id,
+                targetPage,
+                objIndices,
+                dx,
+                dy,
+                sx,
+                sy,
+                rotDeg,
+                flipH,
+                flipV
+              );
+        updateActiveDoc(updated, undefined, targetPage);
+      } catch (err) {
+        notify(tRef.current.errTransformObj(String(err)));
+        throw err;
+      }
+    },
+    [updateActiveDoc, notify]
+  );
+
+  const handleStyleObjExt = useCallback(
+    async (req: ObjectStyleExtReq) => {
+      const tb = activeTabRef.current;
+      if (!tb || req.obj_indices.length === 0) return;
+      const pg = tb.currentPage;
+      try {
+        const updated = await pdfApi.setObjectStyleExt(tb.doc.doc_id, pg, req);
+        updateActiveDoc(updated, undefined, pg);
+      } catch (err) {
+        notify(tRef.current.errStyleObj(String(err)));
+      }
+    },
+    [updateActiveDoc, notify]
+  );
+
+  const handleReorderZStep = useCallback(
+    async (zMode: "front" | "forward" | "backward" | "back") => {
+      const tb = activeTabRef.current;
+      const curIdx = selectedObjIndexRef.current;
+      if (!tb || curIdx === null) return;
+      const pg = tb.currentPage;
+      try {
+        if (zMode === "front" || zMode === "back") {
+          const toFront = zMode === "front";
+          const optimisticIdx = toFront ? Math.max(0, objects.length - 1) : 0;
+          selectedObjIndexRef.current = optimisticIdx;
+          pendingObjSelectRef.current = zMode;
+          const updated = await pdfApi.reorderObjectZ(tb.doc.doc_id, pg, curIdx, toFront);
+          selectSingleObj(optimisticIdx);
+          updateActiveDoc(updated, undefined, pg);
+        } else {
+          const curPos = objects.findIndex((o) => o.index === curIdx);
+          const targetSlot =
+            curPos >= 0
+              ? zMode === "forward"
+                ? Math.min(objects.length - 1, curPos + 1)
+                : Math.max(0, curPos - 1)
+              : 0;
+          pendingObjSelectRef.current = { slot: targetSlot };
+          const updated = await pdfApi.reorderObjectZStep(tb.doc.doc_id, pg, curIdx, zMode);
+          updateActiveDoc(updated, undefined, pg);
+        }
+      } catch (err) {
+        pendingObjSelectRef.current = null;
+        notify(tRef.current.errReorderZ(String(err)));
+      }
+    },
+    [objects, selectSingleObj, updateActiveDoc, notify]
+  );
+
+  const handleAlignObjects = useCallback(
+    async (op: string) => {
+      const tb = activeTabRef.current;
+      const targets = selectedObjIndicesRef.current;
+      if (!tb || targets.length < 2) return;
+      const pg = tb.currentPage;
+      try {
+        const updated = await pdfApi.alignObjects(tb.doc.doc_id, pg, targets, op);
+        updateActiveDoc(updated, undefined, pg);
+      } catch (err) {
+        notify(tRef.current.errTransformObj(String(err)));
+      }
+    },
+    [updateActiveDoc, notify]
+  );
+
+  const handleDuplicateObjects = useCallback(async () => {
+    const tb = activeTabRef.current;
+    const targets = selectedObjIndicesRef.current;
+    if (!tb || targets.length === 0) return;
+    const pg = tb.currentPage;
+    try {
+      const [updated, newIndices] = await pdfApi.duplicateObjects(tb.doc.doc_id, pg, targets, 0.02, 0.02);
+      selectObjects(newIndices);
+      updateActiveDoc(updated, tRef.current.toastDuplicated, pg);
+    } catch (err) {
+      notify(tRef.current.errTransformObj(String(err)));
+    }
+  }, [selectObjects, updateActiveDoc, notify]);
+
+  const handleDeleteSelectedObjs = useCallback(async () => {
+    const tb = activeTabRef.current;
+    const targets = selectedObjIndicesRef.current;
+    if (!tb || targets.length === 0) return;
+    const pg = tb.currentPage;
+    try {
+      const updated =
+        targets.length === 1
+          ? await pdfApi.deleteObject(tb.doc.doc_id, pg, targets[0])
+          : await pdfApi.deleteObjectsBatch(tb.doc.doc_id, pg, targets);
+      selectObjects([]);
+      updateActiveDoc(updated, tRef.current.toastObjectDeleted, pg);
+    } catch (err) {
+      notify(tRef.current.errDeleteObj(String(err)));
+    }
+  }, [selectObjects, updateActiveDoc, notify]);
+
+  const handleInsertShape = useCallback(
+    async (kind: "rect" | "round_rect" | "ellipse" | "line" | "arrow") => {
+      const tb = activeTabRef.current;
+      if (!tb) return;
+      const pg = tb.currentPage;
+      try {
+        pendingObjSelectRef.current = "last_path";
+        let updated: DocInfo;
+        if (kind === "rect") {
+          updated = await pdfApi.insertRectObject(
+            tb.doc.doc_id,
+            pg,
+            { x: 0.2, y: 0.2, w: 0.3, h: 0.15 },
+            [255, 255, 255, 0],
+            [217, 74, 39, 255],
+            2.0
+          );
+        } else {
+          const isSeg = kind === "line" || kind === "arrow";
+          const req: InsertShapeReq = {
+            kind,
+            norm_rect: isSeg
+              ? { x: 0.24, y: 0.35, w: 0.34, h: 0.08 }
+              : { x: 0.24, y: 0.24, w: 0.28, h: 0.16 },
+            fill_rgba: [255, 255, 255, 0],
+            stroke_rgba: [37, 99, 235, 255],
+            stroke_width: 2.0,
+          };
+          updated = await pdfApi.insertShapeObject(tb.doc.doc_id, pg, req);
+        }
+        setMode("edit_object");
+        updateActiveDoc(
+          updated,
+          kind === "rect" ? tRef.current.toastRectInserted : tRef.current.toastShapeInserted,
+          pg
+        );
+      } catch (err) {
+        pendingObjSelectRef.current = null;
+        notify(tRef.current.errInsertRect(String(err)));
+      }
+    },
+    [updateActiveDoc, notify]
+  );
+
+  const handleReplaceImage = useCallback(async () => {
+    const tb = activeTabRef.current;
+    const curIdx = selectedObjIndexRef.current;
+    if (!tb || curIdx === null) return;
+    const img = await pdfApi.pickImageFile();
+    if (!img || Array.isArray(img)) return;
+    const pg = tb.currentPage;
+    try {
+      const updated = await pdfApi.replaceImageObject(tb.doc.doc_id, pg, curIdx, img);
+      updateActiveDoc(updated, tRef.current.toastImageReplaced, pg);
+    } catch (err) {
+      notify(tRef.current.errInsertImage(String(err)));
+    }
+  }, [updateActiveDoc, notify]);
+
+  const handleUngroupForm = useCallback(async () => {
+    const tb = activeTabRef.current;
+    const curIdx = selectedObjIndexRef.current;
+    if (!tb || curIdx === null) return;
+    const pg = tb.currentPage;
+    try {
+      const updated = await pdfApi.ungroupFormObject(tb.doc.doc_id, pg, curIdx);
+      selectObjects([]);
+      updateActiveDoc(updated, tRef.current.toastFormUngrouped, pg);
+    } catch (err) {
+      notify(tRef.current.errTransformObj(String(err)));
+    }
+  }, [selectObjects, updateActiveDoc, notify]);
+
+  const handleJoinParagraphs = useCallback(
+    async (pageIdx: number, paras: ParagraphInfo[]) => {
+      const tb = activeTabRef.current;
+      if (!tb || paras.length < 2) return;
+      const sorted = [...paras].sort(
+        (a, b) => a.norm_rect.y - b.norm_rect.y || a.norm_rect.x - b.norm_rect.x
+      );
+      const unionRect = computeGroupBounds(sorted.map((p) => p.norm_rect));
+      if (!unionRect) return;
+      const objIndices = Array.from(new Set(sorted.flatMap((p) => p.obj_indices)));
+      const fallbackFont = fonts[0]?.family ?? "Arial";
+      const joinedRuns: ParagraphRunInput[] = [];
+      for (let i = 0; i < sorted.length; i++) {
+        const pRuns = paragraphToRuns(sorted[i], fallbackFont);
+        joinedRuns.push(...pRuns);
+        if (i < sorted.length - 1) {
+          const last = joinedRuns[joinedRuns.length - 1];
+          joinedRuns.push({
+            text: "\n",
+            font_family: last?.font_family ?? fallbackFont,
+            font_size: last?.font_size ?? 12,
+            bold: last?.bold ?? false,
+            italic: last?.italic ?? false,
+            fill_rgba: last?.fill_rgba ?? [0, 0, 0, 255],
+          });
+        }
+      }
+      const p0 = sorted[0];
+      const r0 = joinedRuns[0];
+      const pageMeta = tb.doc.pages[pageIdx];
+      const colW = Math.max(60, unionRect.w * (pageMeta?.width_pt ?? 595.28));
+      try {
+        const updated = await pdfApi.replaceParagraphText(tb.doc.doc_id, {
+          page_index: pageIdx,
+          obj_indices: objIndices,
+          column_width_pt: colW,
+          orig_norm_rect: unionRect,
+          new_text: runsToPlainText(joinedRuns),
+          font_family: r0?.font_family ?? p0.font_name,
+          bold: r0?.bold ?? p0.bold,
+          italic: r0?.italic ?? p0.italic,
+          font_size: r0?.font_size ?? p0.font_size,
+          fill_rgba: r0?.fill_rgba ?? p0.fill_rgba,
+          push_below: false,
+          align: p0.align ?? "left",
+          line_spacing_pt: p0.line_spacing_pt ?? null,
+          angle_deg: p0.angle_deg ?? 0,
+          first_baseline_norm: p0.first_baseline_norm ?? null,
+          runs: joinedRuns,
+        });
+        updateActiveDoc(updated, tRef.current.toastJoinedText, pageIdx);
+      } catch (err) {
+        notify(tRef.current.errReplaceText(String(err)));
+      }
+    },
+    [fonts, updateActiveDoc, notify]
+  );
+
+  const handleSplitParagraph = useCallback(
+    async (
+      pageIdx: number,
+      para: ParagraphInfo,
+      beforeRuns: ParagraphRunInput[],
+      afterRuns: ParagraphRunInput[],
+      splitRatioY: number
+    ) => {
+      const tb = activeTabRef.current;
+      if (!tb) return;
+      const r0 = beforeRuns[0];
+      const r1 = afterRuns[0];
+      try {
+        const firstReq: ReplaceParagraphReq = {
+          page_index: pageIdx,
+          obj_indices: para.obj_indices,
+          column_width_pt: para.column_width_pt,
+          orig_norm_rect: para.norm_rect,
+          new_text: runsToPlainText(beforeRuns),
+          font_family: r0?.font_family ?? para.font_name,
+          bold: r0?.bold ?? para.bold,
+          italic: r0?.italic ?? para.italic,
+          font_size: r0?.font_size ?? para.font_size,
+          fill_rgba: r0?.fill_rgba ?? para.fill_rgba,
+          push_below: false,
+          align: para.align ?? "left",
+          line_spacing_pt: para.line_spacing_pt ?? null,
+          angle_deg: para.angle_deg ?? 0,
+          first_baseline_norm: para.first_baseline_norm ?? null,
+          runs: beforeRuns,
+        };
+        let secondReq: ReplaceParagraphReq | null = null;
+        if (runsToPlainText(afterRuns).trim().length > 0) {
+          const nextY = Math.min(0.92, para.norm_rect.y + para.norm_rect.h * splitRatioY + 0.015);
+          secondReq = {
+            page_index: pageIdx,
+            obj_indices: [],
+            column_width_pt: para.column_width_pt,
+            orig_norm_rect: {
+              ...para.norm_rect,
+              y: nextY,
+              h: Math.max(0.02, para.norm_rect.h * (1 - splitRatioY)),
+            },
+            new_text: runsToPlainText(afterRuns),
+            font_family: r1?.font_family ?? para.font_name,
+            bold: r1?.bold ?? para.bold,
+            italic: r1?.italic ?? para.italic,
+            font_size: r1?.font_size ?? para.font_size,
+            fill_rgba: r1?.fill_rgba ?? para.fill_rgba,
+            push_below: false,
+            align: para.align ?? "left",
+            line_spacing_pt: para.line_spacing_pt ?? null,
+            angle_deg: para.angle_deg ?? 0,
+            first_baseline_norm: null,
+            runs: afterRuns,
+          };
+        }
+        const updated = await pdfApi.splitParagraphText(tb.doc.doc_id, firstReq, secondReq);
+        updateActiveDoc(updated, tRef.current.toastSplitText, pageIdx);
+      } catch (err) {
+        notify(tRef.current.errReplaceText(String(err)));
+      }
+    },
+    [updateActiveDoc, notify]
+  );
+
   const handleReplaceText = useCallback(
     async (
       targetPage: number,
@@ -2248,6 +2783,7 @@ export const App: React.FC = () => {
   );
 
   const selectedObj = objects.find((o) => o.index === selectedObjIndex) ?? null;
+  const selectedObjs = objects.filter((o) => selectedObjIndices.includes(o.index));
 
   const handleOpenFiles = async () => {
     const picked = await mdApi.pickOpenDocuments(true);
@@ -3102,63 +3638,11 @@ export const App: React.FC = () => {
             notify(t.errInsertImage(String(err)));
           }
         }}
-        onInsertRect={async () => {
-          if (!activeTab) return;
-          const pg = activeTab.currentPage;
-          try {
-            pendingObjSelectRef.current = "last_path";
-            const updated = await pdfApi.insertRectObject(
-              activeTab.doc.doc_id,
-              pg,
-              { x: 0.2, y: 0.2, w: 0.3, h: 0.15 },
-              [255, 255, 255, 0],
-              [217, 74, 39, 255],
-              2.0
-            );
-            setMode("edit_object");
-            updateActiveDoc(updated, t.toastRectInserted, pg);
-          } catch (err) {
-            pendingObjSelectRef.current = null;
-            notify(t.errInsertRect(String(err)));
-          }
-        }}
-        onDeleteSelectedObj={async () => {
-          if (!activeTab || selectedObjIndex === null) return;
-          const pg = activeTab.currentPage;
-          try {
-            const updated = await pdfApi.deleteObject(
-              activeTab.doc.doc_id,
-              pg,
-              selectedObjIndex
-            );
-            setSelectedObjIndex(null);
-            updateActiveDoc(updated, t.toastObjectDeleted, pg);
-          } catch (err) {
-            notify(t.errDeleteObj(String(err)));
-          }
-        }}
-        onReorderObjZ={async (toFront) => {
-          const curIdx = selectedObjIndexRef.current;
-          if (!activeTab || curIdx === null) return;
-          const pg = activeTab.currentPage;
-          try {
-            const optimisticIdx = toFront ? Math.max(0, objects.length - 1) : 0;
-            selectedObjIndexRef.current = optimisticIdx;
-            pendingObjSelectRef.current = toFront ? "front" : "back";
-            const updated = await pdfApi.reorderObjectZ(
-              activeTab.doc.doc_id,
-              pg,
-              curIdx,
-              toFront
-            );
-            setSelectedObjIndex(optimisticIdx);
-            updateActiveDoc(updated, undefined, pg);
-          } catch (err) {
-            pendingObjSelectRef.current = null;
-            notify(t.errReorderZ(String(err)));
-          }
-        }}
-        hasSelectedObj={selectedObjIndex !== null}
+        onInsertRect={() => void handleInsertShape("rect")}
+        onInsertShape={(kind) => void handleInsertShape(kind)}
+        onDeleteSelectedObj={() => void handleDeleteSelectedObjs()}
+        onReorderObjZ={(toFront) => void handleReorderZStep(toFront ? "front" : "back")}
+        hasSelectedObj={selectedObjIndices.length > 0}
         onOpenModal={setModal}
         annotTool={annotTool}
         onSelectAnnotTool={(tool) => {
@@ -3187,6 +3671,22 @@ export const App: React.FC = () => {
         onFlattenCurrent={() => void handleFlattenAnnotations(false)}
         reflowView={reflowView}
         onToggleReflowView={() => setReflowView((v) => !v)}
+        showRulers={showRulers}
+        onToggleRulers={() => setShowRulers((v) => !v)}
+        showGrid={showGrid}
+        onToggleGrid={() => setShowGrid((v) => !v)}
+        snapToGrid={snapToGrid}
+        onToggleSnapGrid={() => setSnapToGrid((v) => !v)}
+        guideCount={
+          activeTab?.kind === "pdf"
+            ? (activeTab.guides ?? []).filter((g) => g.pageIndex === activeTab.currentPage).length
+            : 0
+        }
+        onClearPageGuides={() => {
+          if (activeTab?.kind === "pdf") {
+            handleClearPageGuides(activeTab.currentPage);
+          }
+        }}
       />
       ) : null}
 
@@ -3479,12 +3979,15 @@ export const App: React.FC = () => {
             mode={mode}
             objects={objects}
             selectedObjIndex={selectedObjIndex}
-            onSelectObj={setSelectedObjIndex}
+            selectedObjIndices={selectedObjIndices}
+            onSelectObj={selectSingleObj}
+            onSelectObjs={selectObjects}
             searchHighlights={activeSearchMatches}
             fonts={fonts}
             cropRect={cropRect}
             setCropRect={setCropRect}
             onTransformObj={handleTransformObj}
+            onTransformObjectsBatch={handleTransformObjectsBatch}
             onReplaceText={handleReplaceText}
             onAddText={handleAddText}
             onSetShapeText={handleSetShapeText}
@@ -3519,11 +4022,25 @@ export const App: React.FC = () => {
             }
             paragraphs={paragraphs}
             onReplaceParagraph={handleReplaceParagraph}
+            onJoinParagraphs={handleJoinParagraphs}
+            onSplitParagraph={handleSplitParagraph}
             reflowView={reflowView}
             onExitReflow={() => setReflowView(false)}
             onOpenOcr={() => setModal("ocr")}
             signatures={activeTab.signatures}
             onInspectSignature={handleInspectSignature}
+            theme={theme}
+            isFullscreen={isFullscreen}
+            showRulers={showRulers}
+            showGrid={showGrid}
+            snapToGrid={snapToGrid}
+            rulerUnit={rulerUnit}
+            onCycleRulerUnit={() => setRulerUnit((u) => nextRulerUnit(u))}
+            guides={activeTab.guides ?? []}
+            onAddGuide={handleAddGuide}
+            onUpdateGuide={handleUpdateGuide}
+            onDeleteGuide={handleDeleteGuide}
+            onClearPageGuides={handleClearPageGuides}
           />
           )}
 
@@ -3542,6 +4059,7 @@ export const App: React.FC = () => {
                 currentPage={activeTab.currentPage}
                 mode={mode}
                 selectedObj={selectedObj}
+                selectedObjs={selectedObjs}
                 cropRect={cropRect}
                 setCropRect={setCropRect}
                 onApplyCrop={async (pages) => {
@@ -3553,42 +4071,16 @@ export const App: React.FC = () => {
                     notify(t.errCrop(String(err)));
                   }
                 }}
-                onDeleteObj={async () => {
-                  if (selectedObjIndex === null) return;
-                  const pg = activeTab.currentPage;
-                  try {
-                    const updated = await pdfApi.deleteObject(
-                      activeTab.doc.doc_id,
-                      pg,
-                      selectedObjIndex
-                    );
-                    setSelectedObjIndex(null);
-                    updateActiveDoc(updated, t.toastObjectDeleted, pg);
-                  } catch (err) {
-                    notify(t.errDeleteObj(String(err)));
-                  }
-                }}
-                onReorderZ={async (toFront) => {
-                  const curIdx = selectedObjIndexRef.current;
-                  if (curIdx === null) return;
-                  const pg = activeTab.currentPage;
-                  try {
-                    const optimisticIdx = toFront ? Math.max(0, objects.length - 1) : 0;
-                    selectedObjIndexRef.current = optimisticIdx;
-                    pendingObjSelectRef.current = toFront ? "front" : "back";
-                    const updated = await pdfApi.reorderObjectZ(
-                      activeTab.doc.doc_id,
-                      pg,
-                      curIdx,
-                      toFront
-                    );
-                    setSelectedObjIndex(optimisticIdx);
-                    updateActiveDoc(updated, undefined, pg);
-                  } catch (err) {
-                    pendingObjSelectRef.current = null;
-                    notify(t.errReorderZ(String(err)));
-                  }
-                }}
+                onDeleteObj={() => void handleDeleteSelectedObjs()}
+                onReorderZ={(toFront) => void handleReorderZStep(toFront ? "front" : "back")}
+                onReorderZStep={(zm) => void handleReorderZStep(zm)}
+                onTransformBatch={(indices, dx, dy, sx, sy, rot, fh, fv) =>
+                  void handleTransformObjectsBatch(activeTab.currentPage, indices, dx, dy, sx, sy, rot, fh, fv)
+                }
+                onAlignObjects={(op) => void handleAlignObjects(op)}
+                onDuplicateObjs={() => void handleDuplicateObjects()}
+                onReplaceImage={() => void handleReplaceImage()}
+                onUngroupForm={() => void handleUngroupForm()}
                 onStyleObj={async (fill, stroke, sw) => {
                   if (selectedObjIndex === null) return;
                   const pg = activeTab.currentPage;
@@ -3606,6 +4098,7 @@ export const App: React.FC = () => {
                     notify(t.errStyleObj(String(err)));
                   }
                 }}
+                onStyleObjExt={(req) => void handleStyleObjExt(req)}
                 fonts={fonts}
                 onSetShapeText={(spec) => {
                   if (selectedObjIndex === null) return;
@@ -4099,6 +4592,42 @@ export const App: React.FC = () => {
                   )}
                   <span>{scrollMode === "continuous" ? t.scrollContinuous : t.scrollSingle}</span>
                 </button>
+              )}
+              {activeTab.kind === "pdf" && (
+                <>
+                  <button
+                    type="button"
+                    data-tool="status-rulers"
+                    className={`status-pill-btn ${showRulers ? "active" : ""}`}
+                    onClick={() => setShowRulers((v) => !v)}
+                    title={t.rulersTip}
+                  >
+                    <Ruler size={12} />
+                    <span>{t.rulersBtn}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-tool="status-grid"
+                    className={`status-pill-btn ${showGrid ? "active" : ""}`}
+                    onClick={() => setShowGrid((v) => !v)}
+                    title={t.gridTip}
+                  >
+                    <Grid3x3 size={12} />
+                    <span>{t.gridBtn}</span>
+                  </button>
+                  {(showGrid || snapToGrid) && (
+                    <button
+                      type="button"
+                      data-tool="status-snap-grid"
+                      className={`status-pill-btn ${snapToGrid ? "active" : ""}`}
+                      onClick={() => setSnapToGrid((v) => !v)}
+                      title={t.snapGridTip}
+                    >
+                      <Magnet size={12} />
+                      <span>{t.snapGridBtn}</span>
+                    </button>
+                  )}
+                </>
               )}
               <div className="status-zoom-group">
                 <button
