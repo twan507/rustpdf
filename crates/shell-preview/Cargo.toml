@@ -13,7 +13,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 pdf-core = { path = "../pdf-core" }
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
   "Win32_Foundation",
   "Win32_Security",
   "Win32_System_Com",
@@ -27,5 +27,5 @@ windows = { version = "0.62.2", features = [
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Input_KeyboardAndMouse",
 ] }
-windows-core = "0.62.2"
-windows-implement = "0.60.2"
+windows-core = "0.101.0"
+windows-implement = "0.101.0"
