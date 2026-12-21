@@ -1,0 +1,1410 @@
+use crate::ocr::OcrWordBox;
+use crate::types::PageTextMap;
+
+/// Normalized glyph entry extracted from a `PageTextMap` while keeping its
+/// original character index so partial selections and full-page extraction
+/// share identical geometry.
+#[derive(Debug, Clone)]
+struct GlyphChar {
+    ch: char,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+#[derive(Debug, Clone)]
+struct VisualLine {
+    text: String,
+    left: f32,
+    right: f32,
+    center_y: f32,
+    ref_h: f32,
+    first_word_width: f32,
+    ends_with_soft_hyphen: bool,
+    has_tabular_gap: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ColumnGroup {
+    col_left: f32,
+    col_right: f32,
+    col_width: f32,
+    normal_step: f32,
+    has_normal_step: bool,
+}
+
+#[inline]
+fn is_newline_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\r' | '\n' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+#[inline]
+fn is_ignorable_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\0' | '\u{FEFF}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}'
+    )
+}
+
+#[inline]
+fn is_soft_hyphen_char(ch: char) -> bool {
+    matches!(ch, '\u{00AD}' | '\u{FFFE}' | '\u{0002}')
+}
+
+#[inline]
+fn is_horizontal_space(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '\t'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+    )
+}
+
+#[inline]
+fn is_combining_mark(ch: char) -> bool {
+    let c = ch as u32;
+    (0x0300..=0x036F).contains(&c)
+        || (0x1AB0..=0x1AFF).contains(&c)
+        || (0x1DC0..=0x1DFF).contains(&c)
+        || (0x20D0..=0x20FF).contains(&c)
+        || (0xFE20..=0xFE2F).contains(&c)
+}
+
+#[inline]
+fn is_cjk_char(ch: char) -> bool {
+    let c = ch as u32;
+    (0x3040..=0x30FF).contains(&c)
+        || (0x3400..=0x4DBF).contains(&c)
+        || (0x4E00..=0x9FFF).contains(&c)
+        || (0xF900..=0xFAFF).contains(&c)
+        || (0xAC00..=0xD7AF).contains(&c)
+}
+
+fn push_expanded_ligature(out: &mut String, ch: char) {
+    match ch {
+        '\u{FB00}' => out.push_str("ff"),
+        '\u{FB01}' => out.push_str("fi"),
+        '\u{FB02}' => out.push_str("fl"),
+        '\u{FB03}' => out.push_str("ffi"),
+        '\u{FB04}' => out.push_str("ffl"),
+        '\u{FB05}' | '\u{FB06}' => out.push_str("st"),
+        _ => out.push(ch),
+    }
+}
+
+fn median_f32(vals: &mut [f32]) -> f32 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    vals[vals.len() / 2]
+}
+
+fn percentile_f32(vals: &mut [f32], p: f32) -> f32 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let idx = (((vals.len() - 1) as f32) * p.clamp(0.0, 1.0)).floor() as usize;
+    vals[idx.min(vals.len() - 1)]
+}
+
+#[inline]
+fn no_space_after_char(ch: char) -> bool {
+    matches!(ch, '(' | '[' | '{' | '“' | '‘' | '/' | '«')
+}
+
+#[inline]
+fn no_space_before_char(ch: char) -> bool {
+    matches!(
+        ch,
+        ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '”' | '’' | '»' | '%' | '…'
+    )
+}
+
+struct LineBuilder {
+    text: String,
+    left: f32,
+    right: f32,
+    top: f32,
+    bottom: f32,
+    tail_top: f32,
+    tail_bottom: f32,
+    tail_cy: f32,
+    ref_h: f32,
+    last_x: f32,
+    last_right: f32,
+    heights: Vec<f32>,
+    centers_y: Vec<f32>,
+    first_word_left: Option<f32>,
+    first_word_right: Option<f32>,
+    first_word_done: bool,
+    pending_space: bool,
+    ends_with_soft_hyphen: bool,
+    has_tabular_gap: bool,
+    has_visible_glyph: bool,
+}
+
+impl LineBuilder {
+    fn new(g: &GlyphChar) -> Self {
+        let mut lb = Self {
+            text: String::new(),
+            left: g.x,
+            right: g.x + g.w,
+            top: g.y,
+            bottom: g.y + g.h,
+            tail_top: g.y,
+            tail_bottom: g.y + g.h,
+            tail_cy: g.y + g.h * 0.5,
+            ref_h: g.h.max(0.004),
+            last_x: g.x,
+            last_right: g.x + g.w,
+            heights: vec![g.h],
+            centers_y: vec![g.y + g.h * 0.5],
+            first_word_left: Some(g.x),
+            first_word_right: Some(g.x + g.w),
+            first_word_done: false,
+            pending_space: false,
+            ends_with_soft_hyphen: false,
+            has_tabular_gap: false,
+            has_visible_glyph: true,
+        };
+        if is_soft_hyphen_char(g.ch) {
+            lb.text.push('\u{00AD}');
+            lb.ends_with_soft_hyphen = true;
+        } else {
+            push_expanded_ligature(&mut lb.text, g.ch);
+        }
+        lb
+    }
+
+    fn same_visual_line(&self, g: &GlyphChar, aspect: f32) -> bool {
+        let cur_top = g.y;
+        let cur_bottom = g.y + g.h;
+        let cur_cy = g.y + g.h * 0.5;
+        let max_h = g.h.max(self.ref_h);
+        let min_h = g.h.min(self.ref_h);
+        let em_w = self.ref_h * aspect;
+
+        let wrapped_left = g.x < self.last_x - (em_w * 1.2).max(0.012);
+        if wrapped_left {
+            if (cur_cy - self.tail_cy).abs() > self.ref_h * 0.35 {
+                return false;
+            }
+            // Same Y band jumping far backwards -> separate visual segment/line
+            return false;
+        }
+
+        let overlap = cur_bottom.min(self.tail_bottom) - cur_top.max(self.tail_top);
+        if overlap >= min_h * 0.25 && (cur_cy - self.tail_cy).abs() <= max_h * 0.65 {
+            return true;
+        }
+
+        // Superscript / subscript / small punctuation close to previous glyph
+        if g.h < self.ref_h * 0.85
+            && (g.x - self.last_right) <= em_w * 1.5
+            && cur_bottom >= self.tail_top - self.ref_h * 0.25
+            && cur_top <= self.tail_bottom + self.ref_h * 0.25
+        {
+            return true;
+        }
+
+        // Inline larger glyph sharing the same baseline
+        if self.ref_h < g.h * 0.85
+            && (g.x - self.last_right) <= max_h * aspect * 2.0
+            && ((cur_bottom - self.tail_bottom).abs() <= max_h * 0.45 || overlap >= min_h * 0.4)
+        {
+            return true;
+        }
+
+        false
+    }
+
+    fn push_glyph(&mut self, g: &GlyphChar, aspect: f32) {
+        let ch = if is_soft_hyphen_char(g.ch) {
+            '\u{00AD}'
+        } else {
+            g.ch
+        };
+
+        if is_combining_mark(ch) {
+            self.text.push(ch);
+            self.ends_with_soft_hyphen = false;
+            return;
+        }
+
+        let em_w = self.ref_h * aspect;
+        let gap = g.x - self.last_right;
+
+        let last_ch = self.text.chars().last();
+        let explicit_space = self.pending_space && gap > -em_w * 0.12;
+        let geometric_space = !self.pending_space
+            && gap > (em_w * 0.16).max(0.0012)
+            && !last_ch.map(no_space_after_char).unwrap_or(false)
+            && !no_space_before_char(ch)
+            && !(last_ch.map(is_cjk_char).unwrap_or(false) && is_cjk_char(ch));
+
+        let inserted_space = (explicit_space || geometric_space)
+            && !self.text.is_empty()
+            && !self.text.ends_with(' ');
+
+        if inserted_space {
+            self.text.push(' ');
+            if !self.first_word_done && self.first_word_left.is_some() {
+                self.first_word_done = true;
+            }
+        }
+        if gap >= (em_w * 3.5).max(0.045) {
+            self.has_tabular_gap = true;
+        }
+
+        if ch == '\u{00AD}' {
+            self.text.push('\u{00AD}');
+            self.ends_with_soft_hyphen = true;
+        } else {
+            push_expanded_ligature(&mut self.text, ch);
+            self.ends_with_soft_hyphen = false;
+        }
+        self.pending_space = false;
+
+        if !self.first_word_done {
+            self.first_word_left = Some(
+                self.first_word_left
+                    .map(|l| l.min(g.x))
+                    .unwrap_or(g.x),
+            );
+            self.first_word_right = Some(
+                self.first_word_right
+                    .map(|r| r.max(g.x + g.w))
+                    .unwrap_or(g.x + g.w),
+            );
+        }
+
+        self.left = self.left.min(g.x);
+        self.right = self.right.max(g.x + g.w);
+        self.top = self.top.min(g.y);
+        self.bottom = self.bottom.max(g.y + g.h);
+        self.last_x = g.x;
+        self.last_right = self.last_right.max(g.x + g.w);
+
+        // Smoothly track line vertical band using normal-sized glyphs (ignoring tiny punctuation/superscripts)
+        if g.h >= self.ref_h * 0.55 && g.h <= self.ref_h * 1.85 {
+            self.tail_top = self.tail_top * 0.65 + g.y * 0.35;
+            self.tail_bottom = self.tail_bottom * 0.65 + (g.y + g.h) * 0.35;
+            self.tail_cy = (self.tail_top + self.tail_bottom) * 0.5;
+            self.ref_h = (self.ref_h * 0.7 + g.h * 0.3).max(0.004);
+            self.heights.push(g.h);
+            self.centers_y.push(g.y + g.h * 0.5);
+        } else if self.heights.len() < 2 && g.h > self.ref_h {
+            self.tail_top = g.y;
+            self.tail_bottom = g.y + g.h;
+            self.tail_cy = g.y + g.h * 0.5;
+            self.ref_h = g.h.max(0.004);
+            self.heights.push(g.h);
+            self.centers_y.push(g.y + g.h * 0.5);
+        }
+        self.has_visible_glyph = true;
+    }
+
+    fn finish(mut self) -> VisualLine {
+        let med_h = median_f32(&mut self.heights).max(0.004);
+        let med_cy = median_f32(&mut self.centers_y);
+        let first_word_width = match (self.first_word_left, self.first_word_right) {
+            (Some(l), Some(r)) => (r - l).max(0.0),
+            _ => 0.0,
+        };
+        let trimmed = self.text.trim().to_string();
+        VisualLine {
+            text: trimmed,
+            left: self.left,
+            right: self.right,
+            center_y: med_cy,
+            ref_h: med_h,
+            first_word_width,
+            ends_with_soft_hyphen: self.ends_with_soft_hyphen,
+            has_tabular_gap: self.has_tabular_gap,
+        }
+    }
+}
+
+fn build_visual_lines(map: &PageTextMap, aspect: f32) -> Vec<VisualLine> {
+    let chars: Vec<char> = map.text.chars().collect();
+    let len = chars.len().min(map.rects.len());
+    let mut lines: Vec<VisualLine> = Vec::new();
+    let mut current: Option<LineBuilder> = None;
+
+    for i in 0..len {
+        let raw = chars[i];
+        if is_ignorable_char(raw) {
+            continue;
+        }
+        if is_newline_char(raw) {
+            // Completely ignore PDFium's synthetic CR/LF; geometry determines visual lines.
+            continue;
+        }
+        if is_horizontal_space(raw) {
+            if let Some(ref mut cur) = current {
+                cur.pending_space = true;
+            }
+            continue;
+        }
+
+        let r = map.rects[i];
+        let has_box = r[2] > 0.0001 && r[3] > 0.0001;
+        if !has_box {
+            if is_combining_mark(raw) {
+                if let Some(ref mut cur) = current {
+                    cur.text.push(raw);
+                }
+            } else if is_soft_hyphen_char(raw) {
+                if let Some(ref mut cur) = current {
+                    cur.text.push('\u{00AD}');
+                    cur.ends_with_soft_hyphen = true;
+                }
+            }
+            continue;
+        }
+
+        let g = GlyphChar {
+            ch: raw,
+            x: r[0],
+            y: r[1],
+            w: r[2],
+            h: r[3],
+        };
+
+        match current {
+            Some(ref mut cur) if cur.same_visual_line(&g, aspect) => {
+                cur.push_glyph(&g, aspect);
+            }
+            Some(cur) => {
+                let finished = cur.finish();
+                if !finished.text.is_empty() {
+                    lines.push(finished);
+                }
+                current = Some(LineBuilder::new(&g));
+            }
+            None => {
+                current = Some(LineBuilder::new(&g));
+            }
+        }
+    }
+
+    if let Some(cur) = current {
+        let finished = cur.finish();
+        if !finished.text.is_empty() {
+            lines.push(finished);
+        }
+    }
+
+    lines
+}
+
+fn build_column_groups(lines: &[VisualLine], aspect: f32) -> (Vec<ColumnGroup>, Vec<usize>) {
+    let mut groups: Vec<ColumnGroup> = Vec::new();
+    let mut line_to_group = vec![0usize; lines.len()];
+    if lines.is_empty() {
+        return (groups, line_to_group);
+    }
+
+    let mut cur_indices: Vec<usize> = vec![0];
+    for idx in 1..lines.len() {
+        let prev = &lines[idx - 1];
+        let cur = &lines[idx];
+        let avg_h = (prev.ref_h + cur.ref_h) * 0.5;
+        let em_w = avg_h * aspect;
+        let dy = cur.center_y - prev.center_y;
+        let h_ratio = prev.ref_h.max(cur.ref_h) / prev.ref_h.min(cur.ref_h).max(0.0005);
+        let horiz_overlap = prev.right.min(cur.right) - prev.left.max(cur.left);
+
+        let same_group = dy >= -avg_h * 0.3
+            && dy <= avg_h * 4.5
+            && h_ratio <= 1.45
+            && horiz_overlap > -em_w * 0.5;
+
+        if same_group {
+            cur_indices.push(idx);
+        } else {
+            let g_idx = groups.len();
+            for &li in &cur_indices {
+                line_to_group[li] = g_idx;
+            }
+            groups.push(finalize_column_group(lines, cur_indices));
+            cur_indices = vec![idx];
+        }
+    }
+
+    let g_idx = groups.len();
+    for &li in &cur_indices {
+        line_to_group[li] = g_idx;
+    }
+    groups.push(finalize_column_group(lines, cur_indices));
+
+    (groups, line_to_group)
+}
+
+fn finalize_column_group(lines: &[VisualLine], indices: Vec<usize>) -> ColumnGroup {
+    let mut lefts: Vec<f32> = indices.iter().map(|&i| lines[i].left).collect();
+    let mut rights: Vec<f32> = indices.iter().map(|&i| lines[i].right).collect();
+    let col_left = if lefts.len() <= 3 {
+        lefts.iter().copied().fold(f32::INFINITY, f32::min)
+    } else {
+        percentile_f32(&mut lefts, 0.20)
+    };
+    let col_right = if rights.len() <= 3 {
+        rights.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+    } else {
+        percentile_f32(&mut rights, 0.85)
+    };
+
+    let mut steps: Vec<f32> = Vec::new();
+    for w in indices.windows(2) {
+        let a = &lines[w[0]];
+        let b = &lines[w[1]];
+        let avg_h = (a.ref_h + b.ref_h) * 0.5;
+        let dy = b.center_y - a.center_y;
+        if dy >= avg_h * 0.85 && dy <= avg_h * 2.6 {
+            steps.push(dy);
+        }
+    }
+    let has_normal_step = steps.len() >= 2;
+    let avg_h_group =
+        indices.iter().map(|&i| lines[i].ref_h).sum::<f32>() / (indices.len().max(1) as f32);
+    let normal_step = if !steps.is_empty() {
+        percentile_f32(&mut steps, 0.35)
+    } else {
+        avg_h_group * 1.25
+    };
+
+    ColumnGroup {
+        col_left,
+        col_right,
+        col_width: (col_right - col_left).max(0.0),
+        normal_step,
+        has_normal_step,
+    }
+}
+
+fn is_all_caps_heading(s: &str) -> bool {
+    let mut letters = 0usize;
+    for ch in s.chars() {
+        if ch.is_alphabetic() {
+            if ch.is_lowercase() {
+                return false;
+            }
+            letters += 1;
+        }
+    }
+    letters >= 4
+}
+
+fn has_lowercase(s: &str) -> bool {
+    s.chars().any(|c| c.is_lowercase())
+}
+
+fn first_letter(s: &str) -> Option<char> {
+    s.chars().find(|c| c.is_alphabetic())
+}
+
+fn ends_with_terminal_punct(s: &str) -> bool {
+    let trimmed = s.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '”' | '’' | ')' | ']' | '»')
+    });
+    matches!(
+        trimmed.chars().last(),
+        Some('.' | '!' | '?' | ';' | '\u{037E}' | '…')
+    )
+}
+
+fn starts_unconditional_bullet(s: &str) -> bool {
+    let mut chars = s.trim_start().chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let is_bullet = matches!(
+        first,
+        '-' | '•'
+            | '●'
+            | '○'
+            | '▪'
+            | '▫'
+            | '■'
+            | '□'
+            | '▸'
+            | '▹'
+            | '►'
+            | '◆'
+            | '◇'
+            | '❖'
+            | '✓'
+            | '✔'
+            | '✗'
+            | '✘'
+            | '–'
+            | '—'
+            | '*'
+            | '+'
+    );
+    if !is_bullet {
+        return false;
+    }
+    chars.next().map(|c| c.is_whitespace()).unwrap_or(false)
+}
+
+fn starts_numbered_list(s: &str) -> bool {
+    let t = s.trim_start();
+    let t = t.strip_prefix('(').unwrap_or(t);
+    let bytes = t.as_bytes();
+    let mut i = 0usize;
+    let mut seg_digits = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        seg_digits += 1;
+        i += 1;
+    }
+    if !(1..=3).contains(&seg_digits) {
+        return false;
+    }
+    // Optional hierarchical segments like 1.2.3
+    while i < bytes.len() && bytes[i] == b'.' {
+        let j = i + 1;
+        let mut d = 0usize;
+        while j + d < bytes.len() && bytes[j + d].is_ascii_digit() {
+            d += 1;
+        }
+        if (1..=3).contains(&d) {
+            i = j + d;
+        } else {
+            break;
+        }
+    }
+    if i >= bytes.len() {
+        return false;
+    }
+    let sep = bytes[i];
+    if sep == b'.' || sep == b')' {
+        return bytes
+            .get(i + 1)
+            .map(|&b| b == b' ' || b == b'\t')
+            .unwrap_or(false);
+    }
+    false
+}
+
+fn starts_lettered_list(s: &str, allow_upper_dot: bool) -> bool {
+    let t = s.trim_start();
+    let has_open = t.starts_with('(');
+    let mut chars = if has_open {
+        t[1..].chars()
+    } else {
+        t.chars()
+    };
+    let Some(letter) = chars.next() else {
+        return false;
+    };
+    let is_single_latin = letter.is_ascii_alphabetic() || letter == 'đ' || letter == 'Đ';
+    if !is_single_latin {
+        return false;
+    }
+    let Some(sep) = chars.next() else {
+        return false;
+    };
+    let Some(ws) = chars.next() else {
+        return false;
+    };
+    if !ws.is_whitespace() {
+        return false;
+    }
+    if sep == ')' {
+        return true;
+    }
+    if sep == '.' && !has_open && letter.is_uppercase() && allow_upper_dot {
+        return true;
+    }
+    false
+}
+
+fn starts_roman_list(s: &str) -> bool {
+    let t = s.trim_start();
+    let Some(pos) = t.find(|c: char| c == '.' || c == ')') else {
+        return false;
+    };
+    if pos == 0 || pos > 4 {
+        return false;
+    }
+    let prefix = &t[..pos];
+    let rest = &t[pos + 1..];
+    if !rest.starts_with(char::is_whitespace) {
+        return false;
+    }
+    matches!(
+        prefix,
+        "I" | "II" | "III" | "IV" | "V" | "VI" | "VII" | "VIII" | "IX" | "X" | "XI" | "XII"
+    )
+}
+
+fn starts_structural_heading(s: &str) -> bool {
+    let t = s.trim_start();
+    let lower = t.to_lowercase();
+    const PREFIXES: &[&str] = &[
+        "điều ",
+        "chương ",
+        "mục ",
+        "khoản ",
+        "phần ",
+        "phụ lục ",
+        "bảng ",
+        "hình ",
+        "chapter ",
+        "section ",
+        "article ",
+        "appendix ",
+        "table ",
+        "figure ",
+    ];
+    for p in PREFIXES {
+        if let Some(rest) = lower.strip_prefix(p) {
+            let first = rest.trim_start().chars().next();
+            if let Some(c) = first {
+                if c.is_ascii_digit() || matches!(c, 'i' | 'v' | 'x' | 'l' | 'c') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn starts_any_list_marker(s: &str) -> bool {
+    starts_unconditional_bullet(s)
+        || starts_numbered_list(s)
+        || starts_lettered_list(s, true)
+        || starts_roman_list(s)
+}
+
+fn looks_like_key_value_line(s: &str) -> bool {
+    let t = s.trim();
+    let Some(colon) = t.find(':') else {
+        return false;
+    };
+    if colon < 2 || colon > 38 {
+        return false;
+    }
+    let key = &t[..colon];
+    let val = &t[colon + 1..];
+    if val.is_empty() || !val.starts_with(char::is_whitespace) || val.trim().is_empty() {
+        return false;
+    }
+    // Key should not contain sentence punctuation
+    !key.contains('.') && !key.contains(';') && !key.contains('?') && !key.contains('!')
+}
+
+fn should_join_lines(a: &VisualLine, b: &VisualLine, group: &ColumnGroup, aspect: f32) -> bool {
+    let avg_h = (a.ref_h + b.ref_h) * 0.5;
+    let em_w = avg_h * aspect;
+    let dy = b.center_y - a.center_y;
+
+    // 1. Side-by-side segment at same vertical level or non-downward column jump
+    if dy <= avg_h * 0.25 {
+        return false;
+    }
+
+    // 2. Different horizontal columns
+    if a.right.min(b.right) <= a.left.max(b.left) - em_w * 0.5 {
+        return false;
+    }
+
+    // 3. Major font-size shift (heading <-> body, body <-> footnote)
+    let h_ratio = a.ref_h.max(b.ref_h) / a.ref_h.min(b.ref_h).max(0.0005);
+    if h_ratio > 1.32 {
+        return false;
+    }
+
+    // 4. Vertical paragraph gap
+    if group.has_normal_step {
+        if dy > group.normal_step * 1.32 && (dy - group.normal_step) > avg_h * 0.25 {
+            return false;
+        }
+        if dy > avg_h * 2.8 {
+            return false;
+        }
+    } else if dy > avg_h * 1.95 {
+        return false;
+    }
+
+    // 5. Table rows / multi-column headers / TOC dotted leaders
+    if a.has_tabular_gap && b.has_tabular_gap {
+        return false;
+    }
+    if a.text.contains("....")
+        || b.text.contains("....")
+        || a.text.contains(". . .")
+        || b.text.contains(". . .")
+    {
+        return false;
+    }
+
+    // 6. List / bullet / numbered / section markers on line B
+    if starts_unconditional_bullet(&b.text)
+        || starts_numbered_list(&b.text)
+        || starts_roman_list(&b.text)
+    {
+        return false;
+    }
+    let a_term = ends_with_terminal_punct(&a.text) || a.text.ends_with(':');
+    let a_is_list = starts_any_list_marker(&a.text);
+    let spare_right = group.col_right - a.right;
+    let col_is_wide = group.col_width >= em_w * 10.0;
+    let first_word_fits = col_is_wide && spare_right >= b.first_word_width + em_w * 1.2;
+
+    if starts_lettered_list(&b.text, a_term || a_is_list || first_word_fits) {
+        return false;
+    }
+    if starts_structural_heading(&b.text) && (a_term || first_word_fits || b.left > a.left + em_w)
+    {
+        return false;
+    }
+
+    // 7. Colon ending on line A (e.g., "Nơi nhận:", "Bao gồm:")
+    if a.text.ends_with(':') {
+        let b_starts_lower = first_letter(&b.text).map(|c| c.is_lowercase()).unwrap_or(false);
+        if first_word_fits || !b_starts_lower {
+            return false;
+        }
+    }
+
+    // 8. ALL-CAPS heading followed by Mixed-Case line (e.g., "CỘNG HÒA..." / "Độc lập...")
+    if is_all_caps_heading(&a.text)
+        && has_lowercase(&b.text)
+        && first_letter(&b.text).map(|c| c.is_uppercase()).unwrap_or(false)
+    {
+        return false;
+    }
+
+    // 9. Consecutive key-value form lines ("Họ và tên: ..." / "Ngày sinh: ...")
+    if looks_like_key_value_line(&a.text) && looks_like_key_value_line(&b.text) {
+        return false;
+    }
+
+    // 10. First-line paragraph indent on line B (excluding centered text and hanging list indents)
+    let indent_delta = b.left - a.left;
+    let a_center = (a.left + a.right) * 0.5;
+    let b_center = (b.left + b.right) * 0.5;
+    let a_width = a.right - a.left;
+    let b_width = b.right - b.left;
+    let is_centered_pair = (a_center - b_center).abs() <= em_w * 1.2
+        && ((b.right < a.right - em_w * 0.6 && b.left > a.left + em_w * 0.6)
+            || (a.right < b.right - em_w * 0.6 && a.left > b.left + em_w * 0.6));
+
+    if is_centered_pair && a_width < b_width - b.first_word_width - em_w {
+        // Short centered heading above a much wider centered line (e.g., "CHƯƠNG I" / "QUY ĐỊNH CHUNG")
+        return false;
+    }
+
+    let is_hanging_list_continuation = a_is_list
+        && !starts_any_list_marker(&b.text)
+        && indent_delta > 0.0
+        && indent_delta <= em_w * 4.5;
+
+    if !is_centered_pair
+        && !is_hanging_list_continuation
+        && indent_delta >= em_w * 1.1
+        && b.left > group.col_left + em_w * 0.9
+    {
+        return false;
+    }
+
+    // 11. Short line A ("first-word fit" test for flush-left paragraph endings & headings)
+    if first_word_fits {
+        if a_term {
+            return false;
+        }
+        let b_starts_lower = first_letter(&b.text).map(|c| c.is_lowercase()).unwrap_or(false);
+        let a_ends_mid_clause = matches!(a.text.chars().last(), Some(',' | '(' | '–' | '—' | '-'));
+        let much_shorter = spare_right >= b.first_word_width + em_w * 2.5
+            && a.right < group.col_right - group.col_width * 0.18;
+
+        if much_shorter && !is_centered_pair && !a_ends_mid_clause {
+            if !b_starts_lower || a_width < group.col_width * 0.35 {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+fn finalize_output_text(s: &str) -> String {
+    let has_greek = s.chars().any(|c| {
+        let u = c as u32;
+        ((0x0370..=0x03FF).contains(&u) && u != 0x037E) || (0x1F00..=0x1FFF).contains(&u)
+    });
+    if !s.contains('\u{00AD}') && (has_greek || !s.contains('\u{037E}')) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch == '\u{00AD}' {
+            // Intra-line U+00AD (commonly emitted by PDFium for Arial/Times CID '-' glyphs)
+            // is a visible hyphen once line-break de-hyphenation has already run.
+            out.push('-');
+        } else if ch == '\u{037E}' && !has_greek {
+            // Windows Arial/Times CID cmap maps ';' glyph to Greek Question Mark U+037E.
+            out.push(';');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn join_two_line_texts(acc: &mut String, next_raw: &str, prev_ends_soft_hyphen: bool) {
+    let next = next_raw.trim();
+    if next.is_empty() {
+        return;
+    }
+    if acc.is_empty() {
+        acc.push_str(next);
+        return;
+    }
+
+    let prev_trimmed = acc.trim_end();
+    if prev_trimmed.len() != acc.len() {
+        acc.truncate(prev_trimmed.len());
+    }
+
+    let next_first = next.chars().next();
+    let mut rev_chars = acc.chars().rev();
+    let last_ch = rev_chars.next();
+    let prev_last_ch = rev_chars.next();
+
+    // 1. Soft hyphen (\u00AD) or literal hyphen ('-' / '\u2010') at end of previous line
+    if prev_ends_soft_hyphen || matches!(last_ch, Some('\u{00AD}' | '-' | '\u{2010}')) {
+        let is_shy = last_ch == Some('\u{00AD}');
+        let is_hyphen = is_shy || matches!(last_ch, Some('-' | '\u{2010}'));
+        if is_hyphen {
+            let before_is_ws = prev_last_ch.map(|c| c.is_whitespace()).unwrap_or(true);
+            if !before_is_ws {
+                let before_ascii_lower =
+                    prev_last_ch.map(|c| c.is_ascii_lowercase()).unwrap_or(false);
+                let next_ascii_lower = next_first.map(|c| c.is_ascii_lowercase()).unwrap_or(false);
+                if before_ascii_lower && next_ascii_lower {
+                    // English word-wrap hyphenation: "docu-" + "ment" -> "document"
+                    acc.pop();
+                    acc.push_str(next);
+                    return;
+                }
+                // Compound/code hyphen: "NĐ-" + "CP" -> "NĐ-CP", "UTF-" + "8" -> "UTF-8"
+                if is_shy {
+                    acc.pop();
+                    acc.push('-');
+                }
+                acc.push_str(next);
+                return;
+            }
+            if is_shy {
+                acc.pop();
+                acc.push('-');
+                acc.push(' ');
+                acc.push_str(next);
+                return;
+            }
+        }
+    }
+
+    // 2. Trailing slash (URLs or document codes like "30/2020/" + "NĐ-CP")
+    if last_ch == Some('/') && !prev_last_ch.map(|c| c.is_whitespace()).unwrap_or(true) {
+        acc.push_str(next);
+        return;
+    }
+
+    // 3. CJK joins without space
+    if last_ch.map(is_cjk_char).unwrap_or(false) && next_first.map(is_cjk_char).unwrap_or(false) {
+        acc.push_str(next);
+        return;
+    }
+
+    // 4. Standard continuous prose join
+    acc.push(' ');
+    acc.push_str(next);
+}
+
+fn assemble_flowing_lines(lines: &[VisualLine], aspect: f32) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let (groups, line_to_group) = build_column_groups(lines, aspect);
+    let mut out = String::new();
+
+    for i in 0..lines.len() {
+        let cur = &lines[i];
+        if i == 0 {
+            out.push_str(&cur.text);
+            continue;
+        }
+        let prev = &lines[i - 1];
+        let g_prev = line_to_group[i - 1];
+        let g_cur = line_to_group[i];
+
+        let avg_h = (prev.ref_h + cur.ref_h) * 0.5;
+        let same_row_side_by_side = (cur.center_y - prev.center_y).abs() <= avg_h * 0.5
+            && cur.left >= prev.right - avg_h * aspect * 0.2;
+
+        if same_row_side_by_side {
+            out.push(' ');
+            out.push_str(&cur.text);
+        } else if g_prev == g_cur && should_join_lines(prev, cur, &groups[g_cur], aspect) {
+            join_two_line_texts(&mut out, &cur.text, prev.ends_with_soft_hyphen);
+        } else {
+            out.push('\n');
+            out.push_str(&cur.text);
+        }
+    }
+
+    finalize_output_text(out.trim())
+}
+
+/// Reconstruct continuous, paragraph-aware flowing text from a `PageTextMap`.
+///
+/// `aspect` is `page_height_pt / page_width_pt` (e.g. `1.414` for portrait A4).
+pub fn reconstruct_flowing_text(map: &PageTextMap, aspect: f32) -> String {
+    let safe_aspect = if aspect.is_finite() && aspect > 0.1 && aspect < 10.0 {
+        aspect
+    } else {
+        1.414
+    };
+    let lines = build_visual_lines(map, safe_aspect);
+    if !lines.is_empty() {
+        return assemble_flowing_lines(&lines, safe_aspect);
+    }
+
+    // Fallback when a PDF exposes Unicode text without valid character bounding boxes
+    let mut fallback = String::with_capacity(map.text.len());
+    let mut prev_nl = false;
+    for ch in map.text.chars() {
+        if is_ignorable_char(ch) {
+            continue;
+        }
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\n' {
+            if !prev_nl && !fallback.is_empty() {
+                fallback.push('\n');
+                prev_nl = true;
+            }
+            continue;
+        }
+        prev_nl = false;
+        if is_horizontal_space(ch) {
+            if !fallback.ends_with(' ') && !fallback.ends_with('\n') {
+                fallback.push(' ');
+            }
+        } else if is_soft_hyphen_char(ch) {
+            fallback.push('\u{00AD}');
+        } else {
+            push_expanded_ligature(&mut fallback, ch);
+        }
+    }
+    finalize_output_text(fallback.trim())
+}
+
+/// Group OCR word boxes into reading-order visual lines (returning indices into `words`).
+///
+/// Used both to align baselines when embedding invisible searchable OCR text layers
+/// and to reconstruct continuous flowing paragraphs for OCR text copy.
+pub fn group_ocr_words_into_lines(words: &[OcrWordBox]) -> Vec<Vec<usize>> {
+    if words.is_empty() {
+        return Vec::new();
+    }
+
+    struct OcrLineAccum {
+        indices: Vec<usize>,
+        tail_top: f32,
+        tail_bottom: f32,
+        tail_cy: f32,
+        ref_h: f32,
+        last_x: f32,
+    }
+
+    let mut groups: Vec<OcrLineAccum> = Vec::new();
+    for (idx, wb) in words.iter().enumerate() {
+        let r = wb.norm_rect;
+        let top = r.y;
+        let bottom = r.y + r.h;
+        let cy = r.y + r.h * 0.5;
+        let h = r.h.max(0.004);
+
+        let mut matched = false;
+        if let Some(last) = groups.last_mut() {
+            let max_h = h.max(last.ref_h);
+            let min_h = h.min(last.ref_h);
+            let overlap = bottom.min(last.tail_bottom) - top.max(last.tail_top);
+            let advancing_x = r.x >= last.last_x - max_h * 0.5;
+            if advancing_x
+                && (overlap >= min_h * 0.30 || (cy - last.tail_cy).abs() <= max_h * 0.55)
+            {
+                last.indices.push(idx);
+                last.tail_top = last.tail_top * 0.65 + top * 0.35;
+                last.tail_bottom = last.tail_bottom * 0.65 + bottom * 0.35;
+                last.tail_cy = (last.tail_top + last.tail_bottom) * 0.5;
+                last.ref_h = (last.ref_h * 0.7 + h * 0.3).max(0.004);
+                last.last_x = r.x;
+                matched = true;
+            }
+        }
+
+        if !matched {
+            groups.push(OcrLineAccum {
+                indices: vec![idx],
+                tail_top: top,
+                tail_bottom: bottom,
+                tail_cy: cy,
+                ref_h: h,
+                last_x: r.x,
+            });
+        }
+    }
+
+    groups
+        .into_iter()
+        .map(|mut g| {
+            g.indices.sort_by(|&a, &b| {
+                words[a]
+                    .norm_rect
+                    .x
+                    .partial_cmp(&words[b].norm_rect.x)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            g.indices
+        })
+        .collect()
+}
+
+/// Reconstruct continuous flowing paragraphs from OCR word boxes.
+pub fn reconstruct_ocr_words_text(words: &[OcrWordBox], aspect: f32) -> String {
+    let safe_aspect = if aspect.is_finite() && aspect > 0.1 && aspect < 10.0 {
+        aspect
+    } else {
+        1.414
+    };
+    let line_groups = group_ocr_words_into_lines(words);
+    if line_groups.is_empty() {
+        return String::new();
+    }
+
+    let mut visual_lines = Vec::with_capacity(line_groups.len());
+    for idxs in line_groups {
+        if idxs.is_empty() {
+            continue;
+        }
+        let mut text = String::new();
+        let mut left = f32::INFINITY;
+        let mut right = f32::NEG_INFINITY;
+        let mut heights = Vec::with_capacity(idxs.len());
+        let mut centers_y = Vec::with_capacity(idxs.len());
+        let mut has_tabular_gap = false;
+        let mut prev_right: Option<f32> = None;
+
+        for (pos, &wi) in idxs.iter().enumerate() {
+            let wb = &words[wi];
+            let r = wb.norm_rect;
+            let trimmed = wb.text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(pr) = prev_right {
+                let em_w = r.h.max(0.004) * safe_aspect;
+                if r.x - pr >= (em_w * 3.5).max(0.045) {
+                    has_tabular_gap = true;
+                }
+            }
+            if pos > 0 && !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(trimmed);
+            left = left.min(r.x);
+            right = right.max(r.x + r.w);
+            heights.push(r.h.max(0.004));
+            centers_y.push(r.y + r.h * 0.5);
+            prev_right = Some(r.x + r.w);
+        }
+
+        if text.is_empty() {
+            continue;
+        }
+        let ref_h = median_f32(&mut heights).max(0.004);
+        let center_y = median_f32(&mut centers_y);
+        let first_word_width = words[idxs[0]].norm_rect.w.max(0.0);
+        let ends_with_soft_hyphen = text.ends_with('\u{00AD}');
+
+        visual_lines.push(VisualLine {
+            text,
+            left,
+            right,
+            center_y,
+            ref_h,
+            first_word_width,
+            ends_with_soft_hyphen,
+            has_tabular_gap,
+        });
+    }
+
+    assemble_flowing_lines(&visual_lines, safe_aspect)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_synthetic_line(
+        map: &mut PageTextMap,
+        line_text: &str,
+        x_start: f32,
+        y: f32,
+        char_w: f32,
+        char_h: f32,
+        append_crlf: bool,
+    ) {
+        let mut x = x_start;
+        for ch in line_text.chars() {
+            map.text.push(ch);
+            if ch == ' ' {
+                map.rects.push([0.0, 0.0, 0.0, 0.0]);
+            } else {
+                map.rects.push([x, y, char_w, char_h]);
+            }
+            x += char_w;
+        }
+        if append_crlf {
+            map.text.push('\r');
+            map.rects.push([0.0, 0.0, 0.0, 0.0]);
+            map.text.push('\n');
+            map.rects.push([0.0, 0.0, 0.0, 0.0]);
+        }
+    }
+
+    #[test]
+    fn joins_wrapped_vietnamese_paragraphs_and_preserves_paragraph_breaks() {
+        let mut map = PageTextMap {
+            text: String::new(),
+            rects: Vec::new(),
+        };
+        let cw = 0.011;
+        let ch = 0.015;
+        // Paragraph 1 (first-line indent 0.18, wraps to 0.12)
+        push_synthetic_line(
+            &mut map,
+            "Căn cứ Luật Tổ chức chính quyền địa phương ngày 19 tháng 6 năm",
+            0.18,
+            0.200,
+            cw,
+            ch,
+            true,
+        );
+        push_synthetic_line(
+            &mut map,
+            "2015; Luật sửa đổi, bổ sung một số điều của Luật Tổ chức Chính phủ",
+            0.12,
+            0.220,
+            cw,
+            ch,
+            true,
+        );
+        push_synthetic_line(
+            &mut map,
+            "và Luật Tổ chức chính quyền địa phương ngày 22 tháng 11 năm 2019;",
+            0.12,
+            0.240,
+            cw,
+            ch,
+            true,
+        );
+        // Paragraph 2 (first-line indent 0.18)
+        push_synthetic_line(
+            &mut map,
+            "Căn cứ Nghị định số 30/2020/NĐ-CP ngày 05 tháng 3 năm 2020 của",
+            0.18,
+            0.260,
+            cw,
+            ch,
+            true,
+        );
+        push_synthetic_line(
+            &mut map,
+            "Chính phủ về công tác văn thư;",
+            0.12,
+            0.280,
+            cw,
+            ch,
+            false,
+        );
+
+        let out = reconstruct_flowing_text(&map, 1.414);
+        assert_eq!(
+            out,
+            "Căn cứ Luật Tổ chức chính quyền địa phương ngày 19 tháng 6 năm 2015; Luật sửa đổi, bổ sung một số điều của Luật Tổ chức Chính phủ và Luật Tổ chức chính quyền địa phương ngày 22 tháng 11 năm 2019;\nCăn cứ Nghị định số 30/2020/NĐ-CP ngày 05 tháng 3 năm 2020 của Chính phủ về công tác văn thư;"
+        );
+    }
+
+    #[test]
+    fn eliminates_mid_line_pdfium_crlf_and_ocr_baseline_jitter() {
+        let mut map = PageTextMap {
+            text: String::new(),
+            rects: Vec::new(),
+        };
+        let words = [
+            ("Cộng", 0.12, 0.200, 0.018),
+            ("hòa", 0.21, 0.203, 0.014),
+            ("xã", 0.28, 0.205, 0.012),
+            ("hội", 0.34, 0.201, 0.016),
+            ("chủ", 0.41, 0.202, 0.015),
+            ("nghĩa", 0.48, 0.200, 0.018),
+        ];
+        for (w, x0, y0, h0) in words {
+            push_synthetic_line(&mut map, w, x0, y0, 0.014, h0, true);
+        }
+
+        let out = reconstruct_flowing_text(&map, 1.414);
+        assert_eq!(out, "Cộng hòa xã hội chủ nghĩa");
+    }
+
+    #[test]
+    fn preserves_list_items_and_joins_hanging_indent_continuations() {
+        let mut map = PageTextMap {
+            text: String::new(),
+            rects: Vec::new(),
+        };
+        let cw = 0.011;
+        let ch = 0.015;
+        push_synthetic_line(
+            &mut map,
+            "1. Các cơ quan, tổ chức có trách nhiệm triển khai thực hiện nghiêm",
+            0.12,
+            0.200,
+            cw,
+            ch,
+            true,
+        );
+        push_synthetic_line(
+            &mut map,
+            "túc quyết định này kể từ ngày ký ban hành.",
+            0.155,
+            0.220,
+            cw,
+            ch,
+            true,
+        );
+        push_synthetic_line(
+            &mut map,
+            "2. Chánh Văn phòng UBND tỉnh chịu trách nhiệm thi hành.",
+            0.12,
+            0.240,
+            cw,
+            ch,
+            true,
+        );
+        push_synthetic_line(&mut map, "- Như trên;", 0.12, 0.260, cw, ch, true);
+        push_synthetic_line(&mut map, "- Lưu: VT.", 0.12, 0.280, cw, ch, false);
+
+        let out = reconstruct_flowing_text(&map, 1.414);
+        assert_eq!(
+            out,
+            "1. Các cơ quan, tổ chức có trách nhiệm triển khai thực hiện nghiêm túc quyết định này kể từ ngày ký ban hành.\n2. Chánh Văn phòng UBND tỉnh chịu trách nhiệm thi hành.\n- Như trên;\n- Lưu: VT."
+        );
+    }
+
+    #[test]
+    fn dehyphenates_english_words_and_preserves_vietnamese_document_codes() {
+        let mut map = PageTextMap {
+            text: String::new(),
+            rects: Vec::new(),
+        };
+        let cw = 0.012;
+        let ch = 0.015;
+        push_synthetic_line(
+            &mut map,
+            "High-performance PDF render-",
+            0.12,
+            0.200,
+            cw,
+            ch,
+            true,
+        );
+        push_synthetic_line(
+            &mut map,
+            "ing per Nghị định 30/2020/NĐ-",
+            0.12,
+            0.220,
+            cw,
+            ch,
+            true,
+        );
+        push_synthetic_line(&mut map, "CP and UTF-", 0.12, 0.240, cw, ch, true);
+        push_synthetic_line(&mut map, "8 encoding.", 0.12, 0.260, cw, ch, false);
+
+        let out = reconstruct_flowing_text(&map, 1.414);
+        assert_eq!(
+            out,
+            "High-performance PDF rendering per Nghị định 30/2020/NĐ-CP and UTF-8 encoding."
+        );
+    }
+
+    #[test]
+    fn keeps_all_caps_heading_separate_from_mixed_case_motto() {
+        let mut map = PageTextMap {
+            text: String::new(),
+            rects: Vec::new(),
+        };
+        let cw = 0.012;
+        let ch = 0.014;
+        push_synthetic_line(
+            &mut map,
+            "CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM",
+            0.44,
+            0.100,
+            cw,
+            ch,
+            true,
+        );
+        push_synthetic_line(
+            &mut map,
+            "Độc lập - Tự do - Hạnh phúc",
+            0.49,
+            0.118,
+            cw,
+            ch,
+            false,
+        );
+
+        let out = reconstruct_flowing_text(&map, 1.414);
+        assert_eq!(
+            out,
+            "CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM\nĐộc lập - Tự do - Hạnh phúc"
+        );
+    }
+
+    #[test]
+    fn preserves_mid_word_vietnamese_split_without_inserting_space() {
+        let mut map = PageTextMap {
+            text: String::new(),
+            rects: Vec::new(),
+        };
+        // Simulate font fallback splitting "chính" into "ch" + CRLF + "í" + CRLF + "nh" at adjacent x
+        push_synthetic_line(&mut map, "ch", 0.120, 0.200, 0.012, 0.015, true);
+        push_synthetic_line(&mut map, "í", 0.144, 0.200, 0.008, 0.015, true);
+        push_synthetic_line(&mut map, "nh", 0.152, 0.200, 0.012, 0.015, true);
+        push_synthetic_line(&mut map, "sách", 0.190, 0.200, 0.012, 0.015, false);
+
+        let out = reconstruct_flowing_text(&map, 1.414);
+        assert_eq!(out, "chính sách");
+    }
+}

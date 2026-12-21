@@ -4,7 +4,7 @@ use pdf_core::types::{
     MergeInput, NormRect, ObjectStyleExtReq, OcrLangInfo, OcrPagesReq, OcrPagesResult,
     OrganizeStep, PageNumberConfig, PageObjectInfo, PageTextMap, ParagraphInfo, PdfMetadataInfo,
     PdfMetadataUpdate, PdfSignatureStatus, PdfSpaceAudit, PrintConfig, PrinterInfo,
-    ReplaceParagraphReq, SearchMatch, ShapeTextSpec, ShellPreviewStatus, SignPdfReq,
+    ReplaceParagraphReq, ScanCleanOptions, ScanCleanResult, ScanPageInfo, SearchMatch, ShapeTextSpec, ShellPreviewStatus, SignPdfReq,
     SigningCertInfo, SmartSearchResponse, WatermarkConfig,
 };
 use crate::markdown::{MarkdownManager, MdDiskChangeInfo, MdDocInfo};
@@ -186,6 +186,7 @@ pub struct AppState {
     pub window_ipc: Arc<WindowIpcState>,
     pub detached_manifest: Mutex<Option<String>>,
     pub compress_cancel: Arc<AtomicBool>,
+    pub scan_clean_cancel: Arc<AtomicBool>,
     pub _instance_guard: Option<InstanceMutexGuard>,
 }
 
@@ -1583,6 +1584,61 @@ pub async fn compress_pdf_advanced(
 #[tauri::command]
 pub fn cancel_compress_pdf(state: State<'_, AppState>) {
     state.compress_cancel.store(true, Ordering::Relaxed);
+}
+
+#[tauri::command]
+pub async fn detect_scanned_pages(
+    state: State<'_, AppState>,
+    doc_id: String,
+) -> Result<Vec<ScanPageInfo>, String> {
+    run_blocking(&state, move |mgr| mgr.detect_scanned_pages(&doc_id).map_err(err_str)).await
+}
+
+/// Binary payload: `[u32 LE json_len][report json][u32 LE before_len][before JPEG][after PNG]`.
+#[tauri::command]
+pub async fn preview_scan_clean(
+    state: State<'_, AppState>,
+    doc_id: String,
+    page_index: usize,
+    opts: ScanCleanOptions,
+) -> Result<Response, String> {
+    let (report, before, after) = run_blocking(&state, move |mgr| {
+        mgr.preview_scan_clean(&doc_id, page_index, &opts).map_err(err_str)
+    })
+    .await?;
+    let json = serde_json::to_vec(&report).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(8 + json.len() + before.len() + after.len());
+    out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    out.extend_from_slice(&json);
+    out.extend_from_slice(&(before.len() as u32).to_le_bytes());
+    out.extend_from_slice(&before);
+    out.extend_from_slice(&after);
+    Ok(Response::new(out))
+}
+
+#[tauri::command]
+pub async fn clean_scanned_pages(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    doc_id: String,
+    opts: ScanCleanOptions,
+) -> Result<ScanCleanResult, String> {
+    let cancel = Arc::clone(&state.scan_clean_cancel);
+    cancel.store(false, Ordering::Relaxed);
+    let mgr = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || {
+        mgr.clean_scanned_pages(&doc_id, &opts, &cancel, |progress| {
+            let _ = app.emit("scan-clean-progress", &progress);
+        })
+        .map_err(err_str)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+pub fn cancel_clean_scanned_pages(state: State<'_, AppState>) {
+    state.scan_clean_cancel.store(true, Ordering::Relaxed);
 }
 
 #[tauri::command]

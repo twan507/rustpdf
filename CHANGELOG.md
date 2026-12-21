@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [Unreleased]
+
+---
+
+## [0.2.3] - 2026-12-21
+
+### Added
+- **Print-Like Scan Clean Restoration (`crates/pdf-core/src/scan_clean.rs`, `src/components/ScanCleanModal.tsx`):** Detects full-page raster scans and restores them in-place as a crisp 600 dpi 1-bit CCITT G4 `/ImageMask` text layer combined with an optional 300 dpi JPEG background preserving red stamps, signatures, and greyscale elements—with auto-orientation, deskew, per-region dewarp, live before/after preview, cancellation, and Form XObject replacement that leaves existing invisible OCR layers intact.
+- **Triple-Click Paragraph Selection & `Ctrl+A` Page Text Selection (`src/utils/pdfTextCopy.ts`, `PageCanvas.tsx`):** Triple-click selects an entire continuous paragraph in View mode; `Ctrl+A` selects all text on the current page ready for `Ctrl+C`.
+
+### Fixed
+- **Continuous, Paragraph-Aware PDF Text Copy & Extraction (`src/utils/pdfTextCopy.ts`, `crates/pdf-core/src/text_flow.rs`, `render.rs`, `pdfium_ffi.rs`, `PageCanvas.tsx`):** Eliminated fragmented line breaks when copying PDF text to Word, chat apps, or editors. Reconstructs visual lines geometrically across page aspect ratios (ignoring synthetic PDFium `\r\n`, handling baseline jitter, superscripts/subscripts, mid-word font splits, ligatures, and Windows Arial/Times CID `U+00AD`/`U+037E` CMap quirks), joins soft-wrapped prose lines and hyphenated words seamlessly, and preserves genuine paragraph, list, heading, key-value, multi-column, and table breaks. Also adds `FPDFText_GetCharBox` fallback, fixes `[0,0,0,0]` rect snapping during drag selection, and upgrades Export to Text (`extract_page_text`).
+- **Aligned OCR Searchable Layer & Flowing OCR Copy (`crates/pdf-core/src/ocr.rs`):** Groups OCR word boxes by visual line so embedded invisible text layers share consistent baselines and font sizes (preventing word-by-word line breaks in both RustPDF and external PDF readers) and returns continuous paragraphs in the OCR results dialog.
+
+---
+
 ## [0.2.2] - 2026-12-18
 
 ### Added

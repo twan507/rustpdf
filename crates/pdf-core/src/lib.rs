@@ -12,10 +12,12 @@ pub mod printing;
 pub mod redact;
 pub mod reflow;
 pub mod render;
+pub mod scan_clean;
 pub mod search;
 pub mod security;
 pub mod signing;
 pub mod text_edit;
+pub mod text_flow;
 pub mod types;
 
 pub use security::enrich_pdf_metadata_and_outlines;
@@ -34,7 +36,8 @@ use types::{
     InsertShapeReq, MergeInput, NormRect, ObjectStyleExtReq, OcrLangInfo, OcrPagesReq,
     OcrPagesResult, OrganizeStep, PageDimensionInfo, PageNumberConfig, PageObjectInfo,
     PageTextMap, ParagraphInfo, PdfError, PdfMetadataInfo, PdfMetadataUpdate, PdfResult,
-    PdfSignatureStatus, PdfSpaceAudit, PrintConfig, PrinterInfo, ReplaceParagraphReq, SearchMatch,
+    PdfSignatureStatus, PdfSpaceAudit, PrintConfig, PrinterInfo, ReplaceParagraphReq, ScanCleanOptions,
+    ScanCleanPageReport, ScanCleanProgress, ScanCleanResult, ScanPageInfo, SearchMatch,
     ShapeTextSpec, SignPdfReq, SigningCertInfo, SmartSearchResponse, WatermarkConfig,
 };
 use uuid::Uuid;
@@ -1927,6 +1930,73 @@ impl DocumentManager {
         })?;
         std::fs::write(output_path, &rev_bytes)?;
         Ok(())
+    }
+
+    /// Decrypted working bytes (for lopdf-based passes) plus the password to re-apply.
+    fn plain_snapshot(&self, doc_id: &str) -> PdfResult<(Vec<u8>, Option<String>)> {
+        let (bytes, pw) = self.read_snapshot(doc_id)?;
+        if pw.is_some() {
+            let plain = with_pdfium(|api| {
+                let doc = OwnedDoc::from_bytes(api, bytes, pw.as_deref())?;
+                doc.save_to_bytes()
+            })?;
+            Ok((plain, pw))
+        } else {
+            Ok((bytes, None))
+        }
+    }
+
+    /// Pages whose visible content is a single scanned image.
+    pub fn detect_scanned_pages(&self, doc_id: &str) -> PdfResult<Vec<ScanPageInfo>> {
+        let (bytes, _) = self.plain_snapshot(doc_id)?;
+        scan_clean::detect_scanned_pages(&bytes)
+    }
+
+    /// Before/after PNG preview of cleaning one scanned page (document unchanged).
+    pub fn preview_scan_clean(
+        &self,
+        doc_id: &str,
+        page_index: usize,
+        opts: &ScanCleanOptions,
+    ) -> PdfResult<(ScanCleanPageReport, Vec<u8>, Vec<u8>)> {
+        let (bytes, _) = self.plain_snapshot(doc_id)?;
+        scan_clean::preview_scan_clean(&bytes, page_index, opts)
+    }
+
+    /// Clean scanned pages into crisp print-like pages (undoable).
+    pub fn clean_scanned_pages<F>(
+        &self,
+        doc_id: &str,
+        opts: &ScanCleanOptions,
+        cancel: &AtomicBool,
+        mut on_progress: F,
+    ) -> PdfResult<ScanCleanResult>
+    where
+        F: FnMut(ScanCleanProgress),
+    {
+        let original_bytes = self.read_snapshot_arc(doc_id)?.0.len();
+        let (plain, pw) = self.plain_snapshot(doc_id)?;
+        let (out, pages) = scan_clean::clean_scanned_pages(&plain, opts, cancel, |done, total, page_index| {
+            on_progress(ScanCleanProgress { done, total, page_index })
+        })?;
+        let final_bytes = match pw {
+            Some(ref p) => security::encrypt_pdf_bytes(&out, p, p)?,
+            None => out,
+        };
+        let new_bytes = final_bytes.len();
+        let updated_pages = Self::compute_pages(&final_bytes, pw.as_deref())?;
+        let mut guard = self.sessions.lock().unwrap();
+        let s = guard
+            .get_mut(doc_id)
+            .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
+        let old = std::mem::replace(&mut s.bytes, Arc::new(final_bytes));
+        s.push_undo(old);
+        s.cached_pages = updated_pages;
+        s.dirty = true;
+        s.revision += 1;
+        drop(guard);
+        self.invalidate_doc_caches(doc_id);
+        Ok(ScanCleanResult { doc_info: self.get_doc_info(doc_id)?, pages, original_bytes, new_bytes })
     }
 
     pub fn apply_redactions(

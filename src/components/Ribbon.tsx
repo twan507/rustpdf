@@ -37,6 +37,7 @@ import {
   RotateCw,
   Ruler,
   Scaling,
+  ScanLine,
   ScanText,
   Scissors,
   ShieldCheck,
@@ -312,6 +313,17 @@ export const Ribbon: React.FC<RibbonProps> = React.memo((p) => {
               >
                 <ScanText size={17} />
                 <span>{t.ocrBtn}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="open-scan-clean"
+                className="tool-btn"
+                disabled={!hasDoc}
+                title={t.scanCleanTip}
+                onClick={() => p.onOpenModal("scan_clean")}
+              >
+                <ScanLine size={17} />
+                <span>{t.scanCleanBtn}</span>
               </button>
               <button
                 type="button"
@@ -753,6 +765,17 @@ export const Ribbon: React.FC<RibbonProps> = React.memo((p) => {
               >
                 <Scaling size={17} />
                 <span>{t.resizePage}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="page-scan-clean"
+                className="tool-btn"
+                disabled={!hasDoc}
+                title={t.scanCleanTip}
+                onClick={() => p.onOpenModal("scan_clean")}
+              >
+                <ScanLine size={17} />
+                <span>{t.scanCleanBtn}</span>
               </button>
             </div>
 

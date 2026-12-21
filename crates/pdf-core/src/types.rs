@@ -658,3 +658,74 @@ pub struct DefaultPdfAppStatus {
     pub current_prog_id: String,
     pub opened_system_settings: bool,
 }
+
+// ── Scan cleanup (print-like restoration of scanned pages) ──────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanCleanOptions {
+    /// Page indexes to clean; `None` = every detected scanned page.
+    #[serde(default)]
+    pub pages: Option<Vec<usize>>,
+    /// Deskew + per-region dewarp so text lines are perfectly straight.
+    #[serde(default = "default_true")]
+    pub straighten: bool,
+    /// Remove specks, dust and faint dirt.
+    #[serde(default = "default_true")]
+    pub despeckle: bool,
+    /// Remove scanner borders / shadows outside the paper.
+    #[serde(default = "default_true")]
+    pub remove_borders: bool,
+    /// Keep coloured ink (stamps, signatures) in colour; otherwise everything becomes black text.
+    #[serde(default = "default_true")]
+    pub keep_color: bool,
+    /// Text stroke weight, -2 (thin) ..= 2 (bold).
+    #[serde(default)]
+    pub text_weight: i32,
+}
+
+impl Default for ScanCleanOptions {
+    fn default() -> Self {
+        Self {
+            pages: None,
+            straighten: true,
+            despeckle: true,
+            remove_borders: true,
+            keep_color: true,
+            text_weight: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanPageInfo {
+    pub page_index: usize,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub dpi: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanCleanPageReport {
+    pub page_index: usize,
+    pub skew_deg: f32,
+    /// Largest line correction applied by the dewarp field, in 300-dpi pixels.
+    pub warp_px: f32,
+    pub specks_removed: usize,
+    /// "text", "text+gray" or "text+color".
+    pub layers: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanCleanProgress {
+    pub done: usize,
+    pub total: usize,
+    pub page_index: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanCleanResult {
+    pub doc_info: DocInfo,
+    pub pages: Vec<ScanCleanPageReport>,
+    pub original_bytes: usize,
+    pub new_bytes: usize,
+}

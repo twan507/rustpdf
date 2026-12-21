@@ -309,7 +309,7 @@ export const ToolModals: React.FC<ToolModalsProps> = ({
     };
   }, [modal, docId, docRevision, docPageCount, nupMode, bkRtl]);
 
-  if (!modal || modal === "print" || modal === "digital_sign" || modal === "verify_sig") return null;
+  if (!modal || modal === "print" || modal === "digital_sign" || modal === "verify_sig" || modal === "scan_clean") return null;
   const allPages = doc ? Array.from({ length: doc.page_count }, (_, i) => i) : [];
   const isWidePreviewModal = modal === "nup" || modal === "booklet";
   const isPnModal = modal === "page_numbers";

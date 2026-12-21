@@ -563,6 +563,16 @@ pub struct PdfiumApi {
         Option<unsafe extern "C" fn(FpdfPageObject, c_ulong) -> FpdfPageObject>,
     pub fpdf_text_get_char_origin:
         Option<unsafe extern "C" fn(FpdfTextPage, c_int, *mut c_double, *mut c_double) -> FpdfBool>,
+    pub fpdf_text_get_char_box: Option<
+        unsafe extern "C" fn(
+            FpdfTextPage,
+            c_int,
+            *mut c_double,
+            *mut c_double,
+            *mut c_double,
+            *mut c_double,
+        ) -> FpdfBool,
+    >,
 }
 
 // SAFETY: All PDFium calls are serialized by `PDFIUM_LOCK`.
@@ -948,6 +958,10 @@ impl PdfiumApi {
                     .map(|s| *s),
                 fpdf_text_get_char_origin: lib
                     .get(b"FPDFText_GetCharOrigin\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_text_get_char_box: lib
+                    .get(b"FPDFText_GetCharBox\0")
                     .ok()
                     .map(|s| *s),
                 _lib: lib,

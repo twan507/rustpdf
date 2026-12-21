@@ -21,7 +21,7 @@ use std::io::{Read, Write};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const MAX_DECOMPRESS_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_DECOMPRESS_BYTES: usize = 128 * 1024 * 1024;
 const FORM_RECURSION_LIMIT: usize = 8;
 
 #[derive(Debug, Clone)]
@@ -867,7 +867,7 @@ fn collect_xobject_map_from_dict(doc: &Document, dict: &Dictionary) -> HashMap<V
     map
 }
 
-fn collect_page_xobjects(doc: &Document, page_id: ObjectId) -> HashMap<Vec<u8>, ObjectId> {
+pub(crate) fn collect_page_xobjects(doc: &Document, page_id: ObjectId) -> HashMap<Vec<u8>, ObjectId> {
     let mut map = HashMap::new();
     if let Ok((opt_dict, res_ids)) = doc.get_page_resources(page_id) {
         for rid in res_ids {
@@ -1011,7 +1011,7 @@ fn compute_image_display_inches(doc: &Document) -> HashMap<ObjectId, (f32, f32)>
 }
 
 #[derive(Clone)]
-enum ResolvedColorSpace {
+pub(crate) enum ResolvedColorSpace {
     Rgb { preserved_cs: Option<Object> },
     Gray { preserved_cs: Option<Object> },
     IndexedRgb(Vec<[u8; 3]>),
@@ -1053,7 +1053,7 @@ fn resolve_base_channels(doc: &Document, obj: &Object) -> Option<(usize, Option<
     }
 }
 
-fn resolve_colorspace(doc: &Document, dict: &Dictionary) -> Option<ResolvedColorSpace> {
+pub(crate) fn resolve_colorspace(doc: &Document, dict: &Dictionary) -> Option<ResolvedColorSpace> {
     let cs_obj = dict.get(b"ColorSpace").ok()?;
     if let Some((ch, preserved_cs)) = resolve_base_channels(doc, cs_obj) {
         return match ch {
@@ -1108,7 +1108,7 @@ fn resolve_colorspace(doc: &Document, dict: &Dictionary) -> Option<ResolvedColor
     }
 }
 
-fn has_non_default_decode(dict: &Dictionary) -> bool {
+pub(crate) fn has_non_default_decode(dict: &Dictionary) -> bool {
     let Ok(dec) = dict.get(b"Decode") else {
         return false;
     };
@@ -1136,7 +1136,7 @@ fn has_non_default_decode(dict: &Dictionary) -> bool {
 }
 
 #[derive(Clone)]
-enum DecodedPixels {
+pub(crate) enum DecodedPixels {
     Rgb(Vec<u8>),
     Gray(Vec<u8>),
 }
@@ -1152,7 +1152,7 @@ fn filter_list(dict: &Dictionary) -> Vec<Vec<u8>> {
     }
 }
 
-fn decode_image_stream(
+pub(crate) fn decode_image_stream(
     _doc: &Document,
     stream: &Stream,
     w: u32,

@@ -33,6 +33,10 @@ import type {
   PrinterInfo,
   RecentFileEntry,
   ReplaceParagraphReq,
+  ScanCleanOptions,
+  ScanCleanPageReport,
+  ScanCleanResult,
+  ScanPageInfo,
   SearchMatch,
   ShapeTextSpec,
   ShellPreviewStatus,
@@ -505,6 +509,29 @@ export const pdfApi = {
   compressPdfAdvanced: (docId: string, req: CompressPdfReq) =>
     invoke<CompressResult>("compress_pdf_advanced", { docId, req }),
   cancelCompressPdf: () => invoke<void>("cancel_compress_pdf"),
+  detectScannedPages: (docId: string) =>
+    invoke<ScanPageInfo[]>("detect_scanned_pages", { docId }),
+  /** Before (JPEG) / after (PNG) object URLs for one page; caller revokes them. */
+  previewScanClean: async (
+    docId: string,
+    pageIndex: number,
+    opts: ScanCleanOptions,
+  ): Promise<{ report: ScanCleanPageReport; beforeUrl: string; afterUrl: string }> => {
+    const buf = await invoke<ArrayBuffer>("preview_scan_clean", { docId, pageIndex, opts });
+    const view = new DataView(buf);
+    const jsonLen = view.getUint32(0, true);
+    const report = JSON.parse(
+      new TextDecoder().decode(new Uint8Array(buf, 4, jsonLen)),
+    ) as ScanCleanPageReport;
+    const beforeLen = view.getUint32(4 + jsonLen, true);
+    const beforeStart = 8 + jsonLen;
+    const before = new Blob([new Uint8Array(buf, beforeStart, beforeLen)], { type: "image/jpeg" });
+    const after = new Blob([new Uint8Array(buf, beforeStart + beforeLen)], { type: "image/png" });
+    return { report, beforeUrl: URL.createObjectURL(before), afterUrl: URL.createObjectURL(after) };
+  },
+  cleanScannedPages: (docId: string, opts: ScanCleanOptions) =>
+    invoke<ScanCleanResult>("clean_scanned_pages", { docId, opts }),
+  cancelCleanScannedPages: () => invoke<void>("cancel_clean_scanned_pages"),
 
   // Save Variants, Digital Signing & Permanent Redaction
   saveDocVariant: (

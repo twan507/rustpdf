@@ -682,8 +682,19 @@ pub fn ocr_pages(
             used_lang = lang_used;
         }
         total_words += words.len();
-        if !page_text.trim().is_empty() {
-            page_texts.push(page_text);
+        let page_aspect = (h.max(1) as f32 / w.max(1) as f32).clamp(0.2, 5.0);
+        let flowing_ocr_text = if !words.is_empty() {
+            crate::text_flow::reconstruct_ocr_words_text(&words, page_aspect)
+        } else {
+            page_text.clone()
+        };
+        let display_text = if !flowing_ocr_text.trim().is_empty() {
+            flowing_ocr_text
+        } else {
+            page_text
+        };
+        if !display_text.trim().is_empty() {
+            page_texts.push(display_text);
         }
 
         if embed_searchable_layer && !words.is_empty() {
@@ -701,59 +712,101 @@ pub fn ocr_pages(
                 };
                 if !fnt.is_null() {
                     let mut inserted_any = false;
-                    for wb in &words {
-                        let pdf_box = geom.norm_ui_rect_to_pdf(wb.norm_rect);
-                        let box_w = (pdf_box[2] - pdf_box[0]).abs().max(2.0);
-                        let box_h = (pdf_box[3] - pdf_box[1]).abs().max(4.0);
-                        let font_size = (box_h * 0.85).clamp(4.0, 96.0);
+                    // Align baselines & font sizes across words on the same visual OCR line
+                    // so PDFium and external PDF viewers select lines continuously instead of
+                    // inserting spurious line breaks between individual words.
+                    let ocr_lines = crate::text_flow::group_ocr_words_into_lines(&words);
+                    for line_idxs in &ocr_lines {
+                        if line_idxs.is_empty() {
+                            continue;
+                        }
+                        let mut line_heights: Vec<f32> = line_idxs
+                            .iter()
+                            .map(|&wi| {
+                                let pb = geom.norm_ui_rect_to_pdf(words[wi].norm_rect);
+                                (pb[3] - pb[1]).abs().max(4.0)
+                            })
+                            .collect();
+                        line_heights.sort_by(|a, b| {
+                            a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        let med_box_h = line_heights[line_heights.len() / 2];
+                        let line_font_size = (med_box_h * 0.85).clamp(4.0, 96.0);
 
-                        unsafe {
-                            let tobj = (api.fpdf_page_obj_create_text_obj)(doc.doc, fnt, font_size);
-                            if tobj.is_null() {
-                                continue;
+                        let mut baselines: Vec<f32> = line_idxs
+                            .iter()
+                            .map(|&wi| {
+                                let nr = words[wi].norm_rect;
+                                (nr.y + nr.h * 0.85).min(0.995)
+                            })
+                            .collect();
+                        baselines.sort_by(|a, b| {
+                            a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        let line_baseline_ny = baselines[baselines.len() / 2];
+
+                        for (pos, &wi) in line_idxs.iter().enumerate() {
+                            let wb = &words[wi];
+                            let pdf_box = geom.norm_ui_rect_to_pdf(wb.norm_rect);
+                            let box_w = (pdf_box[2] - pdf_box[0]).abs().max(2.0);
+                            let is_last_on_line = pos + 1 == line_idxs.len();
+
+                            unsafe {
+                                let tobj = (api.fpdf_page_obj_create_text_obj)(
+                                    doc.doc,
+                                    fnt,
+                                    line_font_size,
+                                );
+                                if tobj.is_null() {
+                                    continue;
+                                }
+                                let word_txt = if is_last_on_line {
+                                    wb.text.clone()
+                                } else {
+                                    format!("{} ", wb.text)
+                                };
+                                let u16s = to_utf16_null(&word_txt);
+                                if (api.fpdf_text_set_text)(tobj, u16s.as_ptr()) == 0 {
+                                    (api.fpdf_page_obj_destroy)(tobj);
+                                    continue;
+                                }
+
+                                let (mut l, mut b, mut r, mut t) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                                let sx = if (api.fpdf_page_obj_get_bounds)(
+                                    tobj, &mut l, &mut b, &mut r, &mut t,
+                                ) != 0
+                                {
+                                    let nat_w = (r - l).abs().max(1.0);
+                                    (box_w / nat_w).clamp(0.4, 2.5)
+                                } else {
+                                    1.0
+                                };
+
+                                (api.fpdf_text_obj_set_text_render_mode)(
+                                    tobj,
+                                    FPDF_TEXTRENDERMODE_INVISIBLE,
+                                );
+                                (api.fpdf_page_obj_set_fill_color)(tobj, 0, 0, 0, 0);
+
+                                let m = geom.upright_text_matrix(
+                                    wb.norm_rect.x,
+                                    line_baseline_ny,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                );
+                                let mat = FsMatrix {
+                                    a: m[0] * sx,
+                                    b: m[1] * sx,
+                                    c: m[2],
+                                    d: m[3],
+                                    e: m[4],
+                                    f: m[5],
+                                };
+                                (api.fpdf_page_obj_set_matrix)(tobj, &mat);
+                                (api.fpdf_page_insert_object)(page.page, tobj);
+                                inserted_any = true;
                             }
-                            let word_with_space = format!("{} ", wb.text);
-                            let u16s = to_utf16_null(&word_with_space);
-                            if (api.fpdf_text_set_text)(tobj, u16s.as_ptr()) == 0 {
-                                (api.fpdf_page_obj_destroy)(tobj);
-                                continue;
-                            }
-
-                            let (mut l, mut b, mut r, mut t) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-                            let sx = if (api.fpdf_page_obj_get_bounds)(
-                                tobj, &mut l, &mut b, &mut r, &mut t,
-                            ) != 0
-                            {
-                                let nat_w = (r - l).abs().max(1.0);
-                                (box_w / nat_w).clamp(0.4, 2.5)
-                            } else {
-                                1.0
-                            };
-
-                            (api.fpdf_text_obj_set_text_render_mode)(
-                                tobj,
-                                FPDF_TEXTRENDERMODE_INVISIBLE,
-                            );
-                            (api.fpdf_page_obj_set_fill_color)(tobj, 0, 0, 0, 0);
-
-                            let m = geom.upright_text_matrix(
-                                wb.norm_rect.x,
-                                (wb.norm_rect.y + wb.norm_rect.h * 0.85).min(0.995),
-                                0.0,
-                                0.0,
-                                0.0,
-                            );
-                            let mat = FsMatrix {
-                                a: m[0] * sx,
-                                b: m[1] * sx,
-                                c: m[2],
-                                d: m[3],
-                                e: m[4],
-                                f: m[5],
-                            };
-                            (api.fpdf_page_obj_set_matrix)(tobj, &mat);
-                            (api.fpdf_page_insert_object)(page.page, tobj);
-                            inserted_any = true;
                         }
                     }
                     unsafe {

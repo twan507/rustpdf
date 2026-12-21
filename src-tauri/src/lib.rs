@@ -79,6 +79,7 @@ pub fn run() {
         window_ipc,
         detached_manifest: Mutex::new(cli.detach_manifest),
         compress_cancel: Arc::new(AtomicBool::new(false)),
+        scan_clean_cancel: Arc::new(AtomicBool::new(false)),
         _instance_guard: instance_guard,
     };
 
@@ -244,6 +245,10 @@ pub fn run() {
             commands::compress_pdf,
             commands::compress_pdf_advanced,
             commands::cancel_compress_pdf,
+            commands::detect_scanned_pages,
+            commands::preview_scan_clean,
+            commands::clean_scanned_pages,
+            commands::cancel_clean_scanned_pages,
             commands::list_signing_certs,
             commands::sign_pdf,
             commands::verify_pdf_signatures,

@@ -266,6 +266,7 @@ export type ModalKind =
   | "digital_sign"
   | "verify_sig"
   | "ocr"
+  | "scan_clean"
   | "md_export";
 
 export interface RecentFileEntry {
@@ -599,4 +600,42 @@ export interface PageGuide {
   axis: "h" | "v";
   pageIndex: number;
   posNorm: number;
+}
+
+// ── Scan cleanup ──────────────────────────────────────────────
+export interface ScanCleanOptions {
+  pages: number[] | null;
+  straighten: boolean;
+  despeckle: boolean;
+  remove_borders: boolean;
+  keep_color: boolean;
+  text_weight: number;
+}
+
+export interface ScanPageInfo {
+  page_index: number;
+  width_px: number;
+  height_px: number;
+  dpi: number;
+}
+
+export interface ScanCleanPageReport {
+  page_index: number;
+  skew_deg: number;
+  warp_px: number;
+  specks_removed: number;
+  layers: "text" | "text+gray" | "text+color";
+}
+
+export interface ScanCleanProgress {
+  done: number;
+  total: number;
+  page_index: number;
+}
+
+export interface ScanCleanResult {
+  doc_info: DocInfo;
+  pages: ScanCleanPageReport[];
+  original_bytes: number;
+  new_bytes: number;
 }

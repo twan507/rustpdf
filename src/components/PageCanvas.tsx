@@ -25,6 +25,12 @@ import {
 } from "../utils/editorGeometry";
 import { paragraphToRuns, runsToPlainText } from "../utils/richTextRuns";
 import {
+  buildTextSelection,
+  findNearestCharIndex,
+  findParagraphBoundsAt,
+  findWordBoundsAt,
+} from "../utils/pdfTextCopy";
+import {
   computePageRenderScale,
   fetchCachedPageUrl,
   fetchCachedTileUrl,
@@ -775,84 +781,6 @@ interface CalibEditorState {
 function annotRgba(hex: string, alpha = 255): [number, number, number, number] {
   const [r, g, b] = hexToRgba(hex);
   return [r, g, b, alpha];
-}
-
-function findNearestCharIndex(tm: PageTextMap, nx: number, ny: number): number {
-  const len = tm.rects.length;
-  if (len === 0) return -1;
-  let bestIdx = 0;
-  let bestDist = Infinity;
-  for (let i = 0; i < len; i++) {
-    const [rx, ry, rw, rh] = tm.rects[i];
-    const cx = rx + rw * 0.5;
-    const cy = ry + rh * 0.5;
-    const dx = cx - nx;
-    const dy = (cy - ny) * 2.2;
-    const d = dx * dx + dy * dy;
-    if (d < bestDist) {
-      bestDist = d;
-      bestIdx = i;
-    }
-  }
-  return bestIdx;
-}
-
-function buildTextSelection(
-  tm: PageTextMap,
-  a: number,
-  b: number
-): { rects: NormRect[]; text: string } {
-  const codePoints = Array.from(tm.text);
-  const len = Math.min(codePoints.length, tm.rects.length);
-  if (len === 0 || a < 0 || b < 0) return { rects: [], text: "" };
-  const lo = Math.max(0, Math.min(a, b));
-  const hi = Math.min(len - 1, Math.max(a, b));
-
-  const rects: NormRect[] = [];
-  let text = "";
-  let curLine: NormRect | null = null;
-  let prevBox: { x: number; y: number; w: number; h: number } | null = null;
-
-  for (let i = lo; i <= hi; i++) {
-    const ch = codePoints[i] ?? "";
-    const [cx, cy, cw, chh] = tm.rects[i];
-    const hasBox = cw > 0.0005 && chh > 0.0005;
-    if (prevBox && hasBox && prevBox.h > 0.0005) {
-      const sameLine = Math.abs(cy - prevBox.y) < Math.max(chh, prevBox.h, 0.008) * 0.7;
-      if (!sameLine && !text.endsWith("\n")) {
-        text += "\n";
-      } else if (
-        sameLine &&
-        cx - (prevBox.x + prevBox.w) > Math.max(prevBox.w, 0.004) * 0.45 &&
-        !/\s$/.test(text) &&
-        !/^\s/.test(ch)
-      ) {
-        text += " ";
-      }
-    }
-    text += ch;
-    if (hasBox) {
-      if (!curLine) {
-        curLine = { x: cx, y: cy, w: cw, h: chh };
-      } else {
-        const sameLine = Math.abs(cy - curLine.y) < Math.max(chh, curLine.h, 0.008) * 0.7;
-        const closeX = cx <= curLine.x + curLine.w + 0.025 && cx >= curLine.x - 0.01;
-        if (sameLine && closeX) {
-          const left = Math.min(curLine.x, cx);
-          const top = Math.min(curLine.y, cy);
-          const right = Math.max(curLine.x + curLine.w, cx + cw);
-          const bottom = Math.max(curLine.y + curLine.h, cy + chh);
-          curLine = { x: left, y: top, w: right - left, h: bottom - top };
-        } else {
-          rects.push(curLine);
-          curLine = { x: cx, y: cy, w: cw, h: chh };
-        }
-      }
-      prevBox = { x: cx, y: cy, w: cw, h: chh };
-    }
-  }
-  if (curLine) rects.push(curLine);
-  return { rects, text: text.trim() };
 }
 
 function computeMeasureResult(
@@ -3359,7 +3287,16 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
     onAddMeasurement,
   ]);
 
-  // Keyboard shortcuts: Ctrl+C copy, Enter commit CAD polygon, Backspace undo vertex, Escape cancel
+  const getPageAspect = useCallback(
+    (pIdx: number): number => {
+      const pm = doc.pages[pIdx];
+      if (!pm || pm.width_pt <= 1) return 1.414;
+      return pm.height_pt / pm.width_pt;
+    },
+    [doc.pages]
+  );
+
+  // Keyboard shortcuts: Ctrl+C copy, Ctrl+A select page text, Enter commit CAD polygon, Backspace undo vertex, Escape cancel
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const el = document.activeElement as HTMLElement | null;
@@ -3374,9 +3311,24 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
         if (isTextInput) return;
         if (textSelection && textSelection.text) {
           e.preventDefault();
-          navigator.clipboard?.writeText(textSelection.text).catch(() => {});
-          onCopyText?.(textSelection.text);
+          if (onCopyText) {
+            onCopyText(textSelection.text);
+          } else {
+            navigator.clipboard?.writeText(textSelection.text).catch(() => {});
+          }
         }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
+        if (isTextInput || mode !== "view" || reflowView) return;
+        e.preventDefault();
+        const targetPage = pageIndex;
+        void ensureTextMap(targetPage).then((tm) => {
+          if (!tm || tm.rects.length === 0) return;
+          const endIdx = tm.rects.length - 1;
+          const { rects, text } = buildTextSelection(tm, 0, endIdx, getPageAspect(targetPage));
+          if (text.length > 0) {
+            setTextSelection({ pageIdx: targetPage, startIdx: 0, endIdx, rects, text });
+          }
+        });
       } else if (e.key === "Enter") {
         if (isTextInput) return;
         if (
@@ -3416,6 +3368,10 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [
     mode,
+    reflowView,
+    pageIndex,
+    ensureTextMap,
+    getPageAspect,
     measureTool,
     textSelection,
     onCopyText,
@@ -3427,8 +3383,11 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
 
   const handleCopySelection = useCallback(() => {
     if (!textSelection || !textSelection.text) return;
-    navigator.clipboard?.writeText(textSelection.text).catch(() => {});
-    onCopyText?.(textSelection.text);
+    if (onCopyText) {
+      onCopyText(textSelection.text);
+    } else {
+      navigator.clipboard?.writeText(textSelection.text).catch(() => {});
+    }
   }, [textSelection, onCopyText]);
 
   const handleQuickAnnotateSelection = useCallback(
@@ -3448,8 +3407,25 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
   const handleStageMouseDown = useCallback(
     (pIdx: number, nx: number, ny: number, e: React.MouseEvent<HTMLDivElement>) => {
       if (mode === "view") {
-        setTextSelection(null);
         onSelectAnnot?.(null);
+        if (e.detail >= 3) {
+          selDragRef.current = null;
+          void ensureTextMap(pIdx).then((tm) => {
+            if (!tm || tm.rects.length === 0) return;
+            const idx = findNearestCharIndex(tm, nx, ny);
+            if (idx < 0) return;
+            const aspect = getPageAspect(pIdx);
+            const bounds = findParagraphBoundsAt(tm, idx, aspect);
+            if (!bounds) return;
+            const [lo, hi] = bounds;
+            const { rects, text } = buildTextSelection(tm, lo, hi, aspect);
+            if (text.length > 0) {
+              setTextSelection({ pageIdx: pIdx, startIdx: lo, endIdx: hi, rects, text });
+            }
+          });
+          return;
+        }
+        setTextSelection(null);
         selDragRef.current = { pageIdx: pIdx, startNx: nx, startNy: ny, active: true };
         void ensureTextMap(pIdx);
         return;
@@ -3596,6 +3572,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
       mode,
       onSelectAnnot,
       ensureTextMap,
+      getPageAspect,
       annotTool,
       onAddAnnotation,
       calibratingScale,
@@ -3630,7 +3607,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
         const i1 = findNearestCharIndex(tm, drag.startNx, drag.startNy);
         const i2 = findNearestCharIndex(tm, nx, ny);
         if (i1 >= 0 && i2 >= 0) {
-          const { rects, text } = buildTextSelection(tm, i1, i2);
+          const { rects, text } = buildTextSelection(tm, i1, i2, getPageAspect(pIdx));
           setTextSelection({ pageIdx: pIdx, startIdx: i1, endIdx: i2, rects, text });
         }
         return;
@@ -3653,7 +3630,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
         setMeasureDraft((prev) => (prev ? { ...prev, cursor: [nx, ny] } : null));
       }
     },
-    [mode, globalRenderRev, pageRevisions, doc.doc_id, annotDraft, measureDraft, redactDraft]
+    [mode, globalRenderRev, pageRevisions, doc.doc_id, annotDraft, measureDraft, redactDraft, getPageAspect]
   );
 
   const handleStageMouseUp = useCallback(
@@ -3682,7 +3659,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
             const i1 = findNearestCharIndex(tm, drag.startNx, drag.startNy);
             const i2 = findNearestCharIndex(tm, nx, ny);
             if (i1 >= 0 && i2 >= 0) {
-              const { rects, text } = buildTextSelection(tm, i1, i2);
+              const { rects, text } = buildTextSelection(tm, i1, i2, getPageAspect(pIdx));
               setTextSelection({ pageIdx: pIdx, startIdx: i1, endIdx: i2, rects, text });
             }
           }
@@ -3704,7 +3681,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
             const i1 = findNearestCharIndex(tm, draft.startX, draft.startY);
             const i2 = findNearestCharIndex(tm, nx, ny);
             if (i1 >= 0 && i2 >= 0) {
-              rects = buildTextSelection(tm, i1, i2).rects;
+              rects = buildTextSelection(tm, i1, i2, getPageAspect(pIdx)).rects;
             }
           }
           if (rects.length === 0) {
@@ -3751,6 +3728,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
       onAddPendingRedaction,
       onAddAnnotation,
       ensureTextMap,
+      getPageAspect,
       annotColor,
       annotStrokeWidth,
     ]
@@ -3761,16 +3739,16 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
       if (mode === "view") {
         const tm = await ensureTextMap(pIdx);
         if (!tm || tm.rects.length === 0) return;
-        const codePoints = Array.from(tm.text);
-        const len = Math.min(codePoints.length, tm.rects.length);
         const idx = findNearestCharIndex(tm, nx, ny);
-        if (idx < 0 || idx >= len || !/\S/.test(codePoints[idx])) return;
-        let lo = idx;
-        let hi = idx;
-        while (lo > 0 && /\S/.test(codePoints[lo - 1])) lo--;
-        while (hi < len - 1 && /\S/.test(codePoints[hi + 1])) hi++;
-        const { rects, text } = buildTextSelection(tm, lo, hi);
-        setTextSelection({ pageIdx: pIdx, startIdx: lo, endIdx: hi, rects, text });
+        if (idx < 0) return;
+        const aspect = getPageAspect(pIdx);
+        const bounds = findWordBoundsAt(tm, idx, aspect);
+        if (!bounds) return;
+        const [lo, hi] = bounds;
+        const { rects, text } = buildTextSelection(tm, lo, hi, aspect);
+        if (text.length > 0) {
+          setTextSelection({ pageIdx: pIdx, startIdx: lo, endIdx: hi, rects, text });
+        }
         return;
       }
 
@@ -3784,7 +3762,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
         commitMeasureDraft();
       }
     },
-    [mode, ensureTextMap, calibratingScale, measureTool, measureDraft, commitMeasureDraft]
+    [mode, ensureTextMap, getPageAspect, calibratingScale, measureTool, measureDraft, commitMeasureDraft]
   );
 
   const fetchPageUrl = useCallback(

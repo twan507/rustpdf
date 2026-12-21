@@ -54,6 +54,7 @@ import { Ribbon } from "./components/Ribbon";
 import { RightInspector } from "./components/RightInspector";
 import { SignSecurityModal } from "./components/SignSecurityModal";
 import { ToolModals } from "./components/ToolModals";
+import { ScanCleanModal } from "./components/ScanCleanModal";
 import { strings, type Lang } from "./i18n/vi";
 import type { MarkdownEditorHandle, MdFormatKind } from "./markdown/MarkdownEditor";
 import { MarkdownExportModal } from "./markdown/MarkdownExportModal";
@@ -4727,6 +4728,17 @@ export const App: React.FC = () => {
           onNotify={notify}
           onOpenPdfPath={(path) => openPath(path)}
           onOpenPdfTab={(doc, msg) => handleOpenGeneratedPdfTab(doc, msg)}
+        />
+      )}
+
+      {modal === "scan_clean" && activeTab && activeTab.kind !== "markdown" && (
+        <ScanCleanModal
+          lang={lang}
+          doc={activeTab.doc}
+          currentPage={activeTab.currentPage}
+          onClose={() => setModal(null)}
+          onDocUpdated={updateActiveDoc}
+          onNotify={notify}
         />
       )}
 

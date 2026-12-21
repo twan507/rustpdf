@@ -8,9 +8,9 @@
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?logo=windows&logoColor=white" alt="Platform: Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Core-Rust%20%2B%20PDFium-EA580C?logo=rust&logoColor=white" alt="Core: Rust + PDFium" />
     <img src="https://img.shields.io/badge/Framework-Tauri%20v2-24C8DB?logo=tauri&logoColor=white" alt="Framework: Tauri v2" />
-    <a href="https://github.com/twan507/rustpdf/releases/latest"><img src="https://img.shields.io/badge/Download-v0.2.2%20Setup-16A34A?logo=github&logoColor=white" alt="Download v0.2.2" /></a>
+    <a href="https://github.com/twan507/rustpdf/releases/latest"><img src="https://img.shields.io/badge/Download-v0.2.3%20Setup-16A34A?logo=github&logoColor=white" alt="Download v0.2.3" /></a>
     <img src="https://img.shields.io/badge/Installer-~18%20MB-16A34A" alt="Installer: ~18 MB" />
-    <img src="https://img.shields.io/badge/Tests-65%20Rust%20%C2%B7%2030%20E2E-10B981" alt="Tests: 65 Rust · 30 E2E" />
+    <img src="https://img.shields.io/badge/Tests-75%20Rust%20%C2%B7%2030%20E2E-10B981" alt="Tests: 75 Rust · 30 E2E" />
   </p>
 
   <p>
@@ -63,7 +63,7 @@ Most desktop PDF tools either bundle hundreds of megabytes of Electron and JavaS
 
 | Pillar | What RustPDF Delivers |
 | :--- | :--- |
-| **~18 MB Standalone Installer** | Ships as a single lightweight NSIS installer (`RustPDF_0.2.2_x64-setup.exe`) bundling native Rust binaries, `pdfium.dll`, Tesseract 5.5 Vietnamese/English OCR, pure-Rust `< X` target-size compression (`mozjpeg-rs`, `fax`, `zopfli`), Markdown reader/editor/export, and the Explorer shell extension—no Electron, `PDF.js`, Python, or .NET runtime bloat. |
+| **~18 MB Standalone Installer** | Ships as a single lightweight NSIS installer (`RustPDF_0.2.3_x64-setup.exe`) bundling native Rust binaries, `pdfium.dll`, Tesseract 5.5 Vietnamese/English OCR, pure-Rust `< X` target-size compression (`mozjpeg-rs`, `fax`, `zopfli`), Markdown reader/editor/export, and the Explorer shell extension—no Electron, `PDF.js`, Python, or .NET runtime bloat. |
 | **100% Pure Rust + PDFium FFI** | Direct `libloading` FFI to Google PDFium with thread-safe `PDFIUM_LOCK` serialization, LRU `OwnedDoc` caching, async `spawn_blocking`, universal pure-Rust image decoding (including **AVIF** via `av1oxide`), and zero-Base64 binary PNG/JPEG IPC. |
 | **True PDF Content Engine** | Edits real `FPDF_PAGEOBJ_TEXT` objects with full Unicode CID TrueType fonts (never whiteout patches), burns true object/pixel redactions, and signs ISO 32000 PKCS#7 detached envelopes. |
 | **Bundled Offline Vietnamese & English OCR** | Ships with **Tesseract 5.5** (`vie.traineddata` + `eng.traineddata`) dynamically loaded via C API (with automatic Windows `Windows.Media.Ocr` fallback) — zero extra OS language packs required, 100% offline. |
@@ -204,7 +204,7 @@ pnpm tauri dev
 
 ### Production Release Build (One Command)
 
-Builds `rustpdf_shell_preview.dll`, fetches PDFium + Tesseract OCR if missing, bundles the frontend, compiles `rustpdf.exe`, and packages the standalone NSIS installer (`target/release/bundle/nsis/RustPDF_0.2.2_x64-setup.exe`):
+Builds `rustpdf_shell_preview.dll`, fetches PDFium + Tesseract OCR if missing, bundles the frontend, compiles `rustpdf.exe`, and packages the standalone NSIS installer (`target/release/bundle/nsis/RustPDF_0.2.3_x64-setup.exe`):
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1

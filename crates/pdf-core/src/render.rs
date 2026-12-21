@@ -466,22 +466,10 @@ pub fn render_thumbnail_png(
 
 pub fn extract_page_text(api: &PdfiumApi, doc: &OwnedDoc, page_index: usize) -> PdfResult<String> {
     let page = OwnedPage::load(api, doc.doc, page_index)?;
-    let text_page = unsafe { (api.fpdf_text_load_page)(page.page) };
-    if text_page.is_null() {
-        return Ok(String::new());
-    }
-    let count = unsafe { (api.fpdf_text_count_chars)(text_page) }.max(0);
-    let mut units = Vec::with_capacity(count as usize);
-    for i in 0..count {
-        let u = unsafe { (api.fpdf_text_get_unicode)(text_page, i) };
-        if u == 0x00A0 {
-            units.push(' ' as u16);
-        } else if u != 0 && u <= 0xFFFF {
-            units.push(u as u16);
-        }
-    }
-    unsafe { (api.fpdf_text_close_page)(text_page) };
-    Ok(String::from_utf16_lossy(&units))
+    let (disp_w, disp_h) = page.geometry().display_size();
+    let aspect = (disp_h / disp_w.max(1.0)).clamp(0.2, 5.0);
+    let map = build_page_text_map(api, &page);
+    Ok(crate::text_flow::reconstruct_flowing_text(&map, aspect))
 }
 
 pub fn search_document_range(
@@ -633,19 +621,14 @@ pub fn extract_bookmarks(api: &PdfiumApi, doc: &OwnedDoc) -> Vec<BookmarkNode> {
     walk(api, doc.doc, root, 0)
 }
 
-pub fn get_page_text_map(
-    api: &PdfiumApi,
-    doc: &OwnedDoc,
-    page_index: usize,
-) -> PdfResult<PageTextMap> {
-    let page = OwnedPage::load(api, doc.doc, page_index)?;
+fn build_page_text_map(api: &PdfiumApi, page: &OwnedPage) -> PageTextMap {
     let geom = page.geometry();
     let text_page = unsafe { (api.fpdf_text_load_page)(page.page) };
     if text_page.is_null() {
-        return Ok(PageTextMap {
+        return PageTextMap {
             text: String::new(),
             rects: Vec::new(),
-        });
+        };
     }
     let count = unsafe { (api.fpdf_text_count_chars)(text_page) }.max(0);
     let mut text = String::with_capacity(count as usize);
@@ -653,16 +636,25 @@ pub fn get_page_text_map(
 
     for i in 0..count {
         let mut u = unsafe { (api.fpdf_text_get_unicode)(text_page, i) };
-        if u == 0x00A0 {
+        // Normalize non-breaking / typographic spaces to regular space
+        if matches!(u, 0x00A0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000) {
             u = b' ' as u32;
+        } else if u == 0xFFFE || u == 0x0002 {
+            // PDFium's generated soft-hyphen marker -> standard U+00AD soft hyphen
+            u = 0x00AD;
+        }
+        // Skip NUL and invisible zero-width / BOM markers
+        if matches!(u, 0 | 0xFEFF | 0x200B | 0x200C | 0x200D | 0x2060) {
+            continue;
         }
         let ch = char::from_u32(u).unwrap_or(' ');
         if ch == '\0' {
             continue;
         }
+
         let mut r = FsRectF::default();
         let ok = unsafe { (api.fpdf_text_get_loose_char_box)(text_page, i, &mut r) };
-        let norm = if ok != 0 {
+        let mut norm = if ok != 0 {
             let min_x = r.left.min(r.right);
             let max_x = r.left.max(r.right);
             let min_y = r.bottom.min(r.top);
@@ -672,10 +664,40 @@ pub fn get_page_text_map(
         } else {
             [0.0, 0.0, 0.0, 0.0]
         };
+
+        // Fall back to tight FPDFText_GetCharBox when loose box fails for visible glyphs
+        if (norm[2] <= 0.0001 || norm[3] <= 0.0001)
+            && !matches!(ch, '\r' | '\n' | '\t' | ' ')
+        {
+            if let Some(get_char_box) = api.fpdf_text_get_char_box {
+                let (mut l, mut ri, mut b, mut t) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                let ok2 = unsafe { get_char_box(text_page, i, &mut l, &mut ri, &mut b, &mut t) };
+                if ok2 != 0 {
+                    let min_x = (l as f32).min(ri as f32);
+                    let max_x = (l as f32).max(ri as f32);
+                    let min_y = (b as f32).min(t as f32);
+                    let max_y = (b as f32).max(t as f32);
+                    let nr = geom.pdf_rect_to_norm_ui([min_x, min_y, max_x, max_y]);
+                    if nr.w > 0.0001 && nr.h > 0.0001 {
+                        norm = [nr.x, nr.y, nr.w, nr.h];
+                    }
+                }
+            }
+        }
+
         text.push(ch);
         rects.push(norm);
     }
 
     unsafe { (api.fpdf_text_close_page)(text_page) };
-    Ok(PageTextMap { text, rects })
+    PageTextMap { text, rects }
+}
+
+pub fn get_page_text_map(
+    api: &PdfiumApi,
+    doc: &OwnedDoc,
+    page_index: usize,
+) -> PdfResult<PageTextMap> {
+    let page = OwnedPage::load(api, doc.doc, page_index)?;
+    Ok(build_page_text_map(api, &page))
 }

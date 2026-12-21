@@ -3854,3 +3854,229 @@ fn test_insert_open_shape_alpha_fallback() {
         objs[0].opacity
     );
 }
+
+#[test]
+fn test_extract_flowing_text_from_real_pdfium_multiline_and_jittered_ocr() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank A4");
+
+    // 1. ALL-CAPS header + mixed-case motto (must remain 2 separate lines)
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM",
+        0.38,
+        0.08,
+        "Arial",
+        true,
+        false,
+        12.0,
+        [0, 0, 0, 255],
+    )
+    .expect("header");
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "Độc lập - Tự do - Hạnh phúc",
+        0.46,
+        0.10,
+        "Arial",
+        true,
+        false,
+        12.0,
+        [0, 0, 0, 255],
+    )
+    .expect("motto");
+
+    // 2. Wrapped 3-line Vietnamese paragraph (first-line indent 0.16, wraps to 0.10)
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "Căn cứ Luật Tổ chức chính quyền địa phương ngày 19 tháng 6 năm",
+        0.16,
+        0.18,
+        "Arial",
+        false,
+        false,
+        12.0,
+        [0, 0, 0, 255],
+    )
+    .expect("p1 l1");
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "2015; Luật sửa đổi, bổ sung một số điều của Luật Tổ chức Chính phủ và",
+        0.10,
+        0.20,
+        "Arial",
+        false,
+        false,
+        12.0,
+        [0, 0, 0, 255],
+    )
+    .expect("p1 l2");
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "Luật Tổ chức chính quyền địa phương ngày 22 tháng 11 năm 2019;",
+        0.10,
+        0.22,
+        "Arial",
+        false,
+        false,
+        12.0,
+        [0, 0, 0, 255],
+    )
+    .expect("p1 l3");
+
+    // 3. Second indented paragraph (must start on a new line, its 2 lines joined continuously)
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "Căn cứ Nghị định số 30/2020/NĐ-CP ngày 05 tháng 3 năm 2020 của",
+        0.16,
+        0.24,
+        "Arial",
+        false,
+        false,
+        12.0,
+        [0, 0, 0, 255],
+    )
+    .expect("p2 l1");
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "Chính phủ về công tác văn thư;",
+        0.10,
+        0.26,
+        "Arial",
+        false,
+        false,
+        12.0,
+        [0, 0, 0, 255],
+    )
+    .expect("p2 l2");
+
+    // 4. Bullet list items (must stay on separate lines)
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "- Như trên;",
+        0.10,
+        0.31,
+        "Arial",
+        false,
+        false,
+        12.0,
+        [0, 0, 0, 255],
+    )
+    .expect("b1");
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "- Lưu: VT.",
+        0.10,
+        0.33,
+        "Arial",
+        false,
+        false,
+        12.0,
+        [0, 0, 0, 255],
+    )
+    .expect("b2");
+
+    // 5. Simulated jittered OCR words on a single visual line (separate text objects with +/- 1.5pt baseline jitter)
+    for (word, nx, ny, sz) in [
+        ("Văn", 0.10, 0.400, 12.0),
+        ("bản", 0.16, 0.402, 11.2),
+        ("liên", 0.22, 0.399, 12.5),
+        ("mạch", 0.28, 0.401, 11.8),
+        ("không", 0.36, 0.400, 12.0),
+        ("vỡ", 0.45, 0.402, 11.4),
+        ("dòng.", 0.50, 0.400, 12.0),
+    ] {
+        mgr.add_text_object(
+            &info.doc_id,
+            0,
+            word,
+            nx,
+            ny,
+            "Arial",
+            false,
+            false,
+            sz,
+            [0, 0, 0, 255],
+        )
+        .expect("ocr word");
+    }
+
+    let extracted = mgr.extract_page_text(&info.doc_id, 0).expect("extract");
+    let lines: Vec<&str> = extracted.lines().collect();
+
+    assert!(
+        extracted.contains("CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM\nĐộc lập - Tự do - Hạnh phúc"),
+        "Header and motto should remain on separate lines, got:\n{extracted}"
+    );
+    assert!(
+        extracted.contains("Căn cứ Luật Tổ chức chính quyền địa phương ngày 19 tháng 6 năm 2015; Luật sửa đổi, bổ sung một số điều của Luật Tổ chức Chính phủ và Luật Tổ chức chính quyền địa phương ngày 22 tháng 11 năm 2019;"),
+        "Wrapped 3-line paragraph must flow continuously without mid-paragraph newlines, got:\n{extracted}"
+    );
+    assert!(
+        extracted.contains("2019;\nCăn cứ Nghị định số 30/2020/NĐ-CP ngày 05 tháng 3 năm 2020 của Chính phủ về công tác văn thư;"),
+        "Second indented paragraph must start on a new line and flow continuously, got:\n{extracted}"
+    );
+    assert!(
+        extracted.contains("- Như trên;\n- Lưu: VT."),
+        "Bullet items must remain on separate lines, got:\n{extracted}"
+    );
+    assert!(
+        extracted.contains("Văn bản liên mạch không vỡ dòng."),
+        "Jittered OCR words on same line must join cleanly without spurious newlines, got:\n{extracted}"
+    );
+    assert_eq!(
+        lines.len(),
+        7,
+        "Expected exactly 7 logical lines/paragraphs, got {}:\n{extracted}",
+        lines.len()
+    );
+}
+
+#[test]
+fn test_extract_flowing_text_preserves_continuity_on_rotated_page() {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank A4");
+    mgr.rotate_pages(&info.doc_id, &[0], 90).expect("rotate 90");
+
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "Đây là dòng thứ nhất của đoạn văn bản dài trên trang xoay ngang",
+        0.10,
+        0.20,
+        "Arial",
+        false,
+        false,
+        12.0,
+        [0, 0, 0, 255],
+    )
+    .expect("rot l1");
+    mgr.add_text_object(
+        &info.doc_id,
+        0,
+        "và tiếp nối liên mạch sang dòng thứ hai không bị ngắt.",
+        0.10,
+        0.23,
+        "Arial",
+        false,
+        false,
+        12.0,
+        [0, 0, 0, 255],
+    )
+    .expect("rot l2");
+
+    let extracted = mgr.extract_page_text(&info.doc_id, 0).expect("extract rot");
+    assert_eq!(
+        extracted,
+        "Đây là dòng thứ nhất của đoạn văn bản dài trên trang xoay ngang và tiếp nối liên mạch sang dòng thứ hai không bị ngắt."
+    );
+}
