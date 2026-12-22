@@ -2562,6 +2562,184 @@ fn rotate_about_centre(img: &RgbImage, deg: f32) -> RgbImage {
 
 // ───────────────────────────── geometry ─────────────────────────────
 
+/// Returns `true` ONLY when text-sized glyph clusters genuinely align into vertical text lines
+/// (ignoring solid fills, chart bars, axes, long straight rules, and box frames). Defaults to
+/// `false` (horizontal) whenever evidence is ambiguous or insufficient.
+fn is_vertical_text_page(img: &RgbImage, diag: f32, nb: usize) -> bool {
+    let (w, h) = img.dimensions();
+    let sw = (w as usize).div_ceil(2);
+    let sh = (h as usize).div_ceil(2);
+    if sw < 16 || sh < 16 {
+        return false;
+    }
+    let page_long = sw.max(sh) as u32;
+    let max_glyph_side = ((page_long as f32 * 0.055) as u32).clamp(36, 96);
+    let max_glyph_short = ((page_long as f32 * 0.032) as u32).clamp(24, 56);
+
+    let raw = img.as_raw();
+    let w_us = w as usize;
+    let mut dark = vec![0u8; sw * sh];
+    for sy in 0..sh {
+        let row = (sy * 2) * w_us * 3;
+        let drow = sy * sw;
+        for sx in 0..sw {
+            let o = row + (sx * 2) * 3;
+            let l = (299 * raw[o] as u32 + 587 * raw[o + 1] as u32 + 114 * raw[o + 2] as u32) / 1000;
+            if l < 128 {
+                dark[drow + sx] = 1;
+            }
+        }
+    }
+
+    let mut visited = vec![false; sw * sh];
+    let mut stack = Vec::new();
+    let mut comp_pts = Vec::new();
+    let mut glyph_boxes: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut glyph_pts: Vec<(f32, f32)> = Vec::new();
+    let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
+
+    for idx in 0..(sw * sh) {
+        if dark[idx] == 0 || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        stack.push(idx);
+        comp_pts.clear();
+        let (mut x0, mut y0, mut x1, mut y1) = (sw as u32, sh as u32, 0u32, 0u32);
+        while let Some(u) = stack.pop() {
+            let (ux, uy) = ((u % sw) as u32, (u / sw) as u32);
+            x0 = x0.min(ux);
+            y0 = y0.min(uy);
+            x1 = x1.max(ux);
+            y1 = y1.max(uy);
+            comp_pts.push((ux, uy));
+            for dy in -1i32..=1 {
+                let ny = uy as i32 + dy;
+                if ny < 0 || ny >= sh as i32 {
+                    continue;
+                }
+                let nrow = ny as usize * sw;
+                for dx in -1i32..=1 {
+                    let nx = ux as i32 + dx;
+                    if nx < 0 || nx >= sw as i32 {
+                        continue;
+                    }
+                    let j = nrow + nx as usize;
+                    if dark[j] != 0 && !visited[j] {
+                        visited[j] = true;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        let area = comp_pts.len() as u32;
+        let bw = x1 - x0 + 1;
+        let bh = y1 - y0 + 1;
+        let long = bw.max(bh);
+        let short = bw.min(bh);
+        if area < 4
+            || long < 3
+            || bw > max_glyph_side
+            || bh > max_glyph_side
+            || short > max_glyph_short
+            || (long >= short * 5 && long >= 24)
+            || (bw >= 36 && bh >= 36 && area * 100 >= bw * bh * 70)
+        {
+            continue;
+        }
+        glyph_boxes.push((x0, y0, x1, y1));
+        for &(ux, uy) in &comp_pts {
+            glyph_pts.push(((ux * 2) as f32 - cx, (uy * 2) as f32 - cy));
+        }
+    }
+
+    if glyph_boxes.len() < 40 || glyph_pts.len() < 400 {
+        return false;
+    }
+
+    // Count tight intra-word glyph pairs (horizontal vs vertical) via spatial hash grid.
+    let mut minor_sizes: Vec<u32> = glyph_boxes
+        .iter()
+        .map(|&(x0, y0, x1, y1)| (x1 - x0 + 1).min(y1 - y0 + 1))
+        .collect();
+    minor_sizes.sort_unstable();
+    let med_sz = minor_sizes[minor_sizes.len() / 2].clamp(5, 36);
+    let max_gap = ((med_sz as f32 * 1.1).round() as i32).max(5);
+    let cell = (med_sz as usize * 2).max(16);
+    let gw = sw.div_ceil(cell);
+    let gh = sh.div_ceil(cell);
+    let mut grid: Vec<Vec<usize>> = vec![Vec::new(); gw * gh];
+    for (i, &(x0, y0, x1, y1)) in glyph_boxes.iter().enumerate() {
+        let gx = (((x0 + x1) / 2) as usize / cell).min(gw - 1);
+        let gy = (((y0 + y1) / 2) as usize / cell).min(gh - 1);
+        grid[gy * gw + gx].push(i);
+    }
+
+    let mut h_pairs = 0usize;
+    let mut v_pairs = 0usize;
+    for (i, &(ax0, ay0, ax1, ay1)) in glyph_boxes.iter().enumerate() {
+        let abw = (ax1 - ax0 + 1) as i32;
+        let abh = (ay1 - ay0 + 1) as i32;
+        let gx = (((ax0 + ax1) / 2) as usize / cell).min(gw - 1);
+        let gy = (((ay0 + ay1) / 2) as usize / cell).min(gh - 1);
+        for ny in gy.saturating_sub(1)..=(gy + 1).min(gh - 1) {
+            for nx in gx.saturating_sub(1)..=(gx + 1).min(gw - 1) {
+                for &j in &grid[ny * gw + nx] {
+                    if j == i {
+                        continue;
+                    }
+                    let (bx0, by0, bx1, by1) = glyph_boxes[j];
+                    let bbw = (bx1 - bx0 + 1) as i32;
+                    let bbh = (by1 - by0 + 1) as i32;
+                    let dx = bx0 as i32 - ax1 as i32;
+                    if (-2..=max_gap).contains(&dx) {
+                        let y_ov = ay1.min(by1) as i32 - ay0.max(by0) as i32 + 1;
+                        if y_ov * 100 >= abh.min(bbh) * 45 {
+                            h_pairs += 1;
+                        }
+                    }
+                    let dy = by0 as i32 - ay1 as i32;
+                    if (-2..=max_gap).contains(&dy) {
+                        let x_ov = ax1.min(bx1) as i32 - ax0.max(bx0) as i32 + 1;
+                        if x_ov * 100 >= abw.min(bbw) * 45 {
+                            v_pairs += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if v_pairs < 25 || v_pairs * 10 <= h_pairs * 15 {
+        return false;
+    }
+
+    // Confirm on text-only projection profile that vertical text lines strongly beat horizontal.
+    let score_glyphs = |a: f32| -> (f64, f64) {
+        let (sn, cs) = a.to_radians().sin_cos();
+        let mut hu = vec![0u32; nb];
+        let mut hv = vec![0u32; nb];
+        for &(x, y) in &glyph_pts {
+            let iu = (((x * cs + y * sn + diag / 2.0) / 2.0) as usize).min(nb - 1);
+            let iv = (((-x * sn + y * cs + diag / 2.0) / 2.0) as usize).min(nb - 1);
+            hu[iu] += 1;
+            hv[iv] += 1;
+        }
+        let sq = |h: &[u32]| h.iter().map(|&c| (c as f64) * (c as f64)).sum::<f64>();
+        (sq(&hu), sq(&hv))
+    };
+    let coarse: Vec<(f64, f64)> = (-40..=40)
+        .into_par_iter()
+        .map(|i| score_glyphs(i as f32 * 0.1))
+        .collect();
+    let peak = |sel: fn(&(f64, f64)) -> f64| {
+        let max = coarse.iter().map(sel).fold(f64::MIN, f64::max);
+        let min = coarse.iter().map(sel).fold(f64::MAX, f64::min);
+        max / min.max(1.0)
+    };
+    let (pv_t, ph_t) = (peak(|s| s.0), peak(|s| s.1));
+    pv_t >= 1.25 && pv_t > ph_t * 1.30
+}
+
 /// Skew angle (degrees) by projection profile; `true` when text lines run vertically.
 fn skew_angle(img: &RgbImage) -> (f32, bool) {
     let (w, h) = img.dimensions();
@@ -2579,6 +2757,7 @@ fn skew_angle(img: &RgbImage) -> (f32, bool) {
     }
     let diag = (((w as u64) * (w as u64) + (h as u64) * (h as u64)) as f64).sqrt() as f32;
     let nb = (diag / 2.0) as usize + 4;
+    let vertical = is_vertical_text_page(img, diag, nb);
     let score = |a: f32| -> (f64, f64) {
         let (sn, cs) = a.to_radians().sin_cos();
         let mut hu = vec![0u32; nb];
@@ -2599,11 +2778,11 @@ fn skew_angle(img: &RgbImage) -> (f32, bool) {
         max / min.max(1.0)
     };
     let (pv, ph) = (peak(|s| s.0), peak(|s| s.1));
-    if pv.max(ph) < 1.12 {
+    let active_peak = if vertical { pv } else { ph };
+    if active_peak < 1.12 {
         // Projection profile is flat across ±4° (e.g. only a round stamp or sparse handwriting).
-        return (0.0, false);
+        return (0.0, vertical);
     }
-    let vertical = pv > ph;
     let pick = |s: &(f64, f64)| if vertical { s.0 } else { s.1 };
     let zero_score = pick(&coarse[40].1);
     let mut coarse_scores: Vec<f64> = coarse.iter().map(|c| pick(&c.1)).collect();
@@ -2673,7 +2852,7 @@ fn skew_angle(img: &RgbImage) -> (f32, bool) {
     if confident {
         (best_angle, vertical)
     } else {
-        (0.0, vertical && pv > ph * 1.12)
+        (0.0, vertical)
     }
 }
 
@@ -2773,8 +2952,41 @@ fn dewarp_field(img: &RgbImage) -> Field {
                 .collect()
         })
         .collect();
+    // Verify the page contains enough horizontal text-line bands across multiple strips
+    // (rejects bar charts, org charts, flowcharts, sparse tables, and photo-only pages).
+    let min_band_h = ((h as f32 * 0.0014).round() as usize).max(4);
+    let max_band_h = ((h as f32 * 0.035).round() as usize).max(32);
+    let band_thr = (sw as f32 * 0.03).max(2.0);
+    let mut total_strip_bands = 0usize;
+    let mut active_strips = 0usize;
+    for p in &prof {
+        let mut bands = 0usize;
+        let mut run = 0usize;
+        for &v in p {
+            if v >= band_thr {
+                run += 1;
+            } else if run > 0 {
+                if run >= min_band_h && run <= max_band_h {
+                    bands += 1;
+                }
+                run = 0;
+            }
+        }
+        if run >= min_band_h && run <= max_band_h {
+            bands += 1;
+        }
+        if bands >= 4 {
+            active_strips += 1;
+        }
+        total_strip_bands += bands;
+    }
+    if active_strips < 4 || total_strip_bands < 30 {
+        return Field::flat(xc);
+    }
+
     let mut centers = Vec::with_capacity(nr);
     let mut fits: Vec<Option<(f32, f32)>> = Vec::with_capacity(nr);
+    let mut total_pts = 0usize;
     for r in 0..nr {
         let c0 = ((r as f32 + 0.5) * h as f32 / nr as f32) as usize;
         let (y0, y1) = (c0.saturating_sub(win / 2), (c0 + win / 2).min(h as usize));
@@ -2820,31 +3032,42 @@ fn dewarp_field(img: &RgbImage) -> Field {
             pts.push((((c + 1) * sw) as f32, d / sw as f32, bs));
         }
         centers.push(c0 as f32);
-        fits.push(match pts.len() {
-            0 => None,
-            1 | 2 => Some((pts.iter().map(|p| p.1 * p.2).sum::<f32>() / pts.iter().map(|p| p.2).sum::<f32>(), 0.0)),
-            _ => {
-                let (mut sw_, mut sx, mut sy, mut sxx, mut sxy) = (0f32, 0f32, 0f32, 0f32, 0f32);
-                for &(x, s, wt) in &pts {
-                    let dx = x - xc;
-                    sw_ += wt;
-                    sx += wt * dx;
-                    sy += wt * s;
-                    sxx += wt * dx * dx;
-                    sxy += wt * dx * s;
-                }
-                let det = sw_ * sxx - sx * sx;
-                if det.abs() < 1e-3 {
-                    Some((sy / sw_, 0.0))
-                } else {
-                    let s1 = (sw_ * sxy - sx * sy) / det;
-                    Some(((sy - s1 * sx) / sw_, s1))
-                }
+        // Require >= 3 consistent strip-pair matches per row so isolated chart boxes/rules
+        // cannot invent a row slope.
+        let fit = if pts.len() < 3 {
+            None
+        } else {
+            let (mut sw_, mut sx, mut sy, mut sxx, mut sxy) = (0f32, 0f32, 0f32, 0f32, 0f32);
+            for &(x, s, wt) in &pts {
+                let dx = x - xc;
+                sw_ += wt;
+                sx += wt * dx;
+                sy += wt * s;
+                sxx += wt * dx * dx;
+                sxy += wt * dx * s;
             }
-        });
+            let det = sw_ * sxx - sx * sx;
+            let (fa, fb) = if det.abs() < 1e-3 {
+                (sy / sw_, 0.0)
+            } else {
+                let s1 = (sw_ * sxy - sx * sy) / det;
+                ((sy - s1 * sx) / sw_, s1)
+            };
+            let inliers = pts
+                .iter()
+                .filter(|&&(x, s, _)| ((fa + fb * (x - xc)) - s).abs() * sw as f32 <= 2.5)
+                .count();
+            if inliers >= 3 && inliers * 5 >= pts.len() * 3 {
+                total_pts += inliers;
+                Some((fa, fb))
+            } else {
+                None
+            }
+        };
+        fits.push(fit);
     }
     let known: Vec<usize> = (0..nr).filter(|&i| fits[i].is_some()).collect();
-    if known.len() < 2 {
+    if known.len() < 4 || total_pts < 16 {
         return Field::flat(xc);
     }
     let (mut s0, mut s1) = (vec![0f32; nr], vec![0f32; nr]);
@@ -2870,7 +3093,104 @@ fn dewarp_field(img: &RgbImage) -> Field {
     let smooth = |v: &[f32]| -> Vec<f32> {
         (0..v.len()).map(|i| 0.25 * v[i.saturating_sub(1)] + 0.5 * v[i] + 0.25 * v[(i + 1).min(v.len() - 1)]).collect()
     };
-    Field { centers, s0: smooth(&s0), s1: smooth(&s1), xc, maxd: 30.0 }
+    let s0_sm = smooth(&s0);
+    let s1_sm = smooth(&s1);
+
+    // Reject fields that hit/approach the 30 px saturation clamp or only produce sub-pixel jitter.
+    let mut max_unclamped = 0.0f32;
+    for i in 0..nr {
+        for u in [0.0f32, w as f32] {
+            let dx = u - xc;
+            let raw_d = (s0_sm[i] * dx + 0.5 * s1_sm[i] * dx * dx).abs();
+            max_unclamped = max_unclamped.max(raw_d);
+        }
+    }
+    if max_unclamped < 1.2 || max_unclamped >= 28.0 {
+        return Field::flat(xc);
+    }
+
+    let field = Field { centers, s0: s0_sm, s1: s1_sm, xc, maxd: 30.0 };
+
+    // Self-verification: measure horizontal projection sharpness of non-vertical ink pixels
+    // BEFORE vs AFTER applying `field` (`y_after = y - field.d(x, y)`). Keep `field` ONLY when
+    // text lines become measurably straighter globally and across a majority of active bands.
+    let w_us = w as usize;
+    let h_us = h as usize;
+    let nb_y = h_us / 2 + 4;
+    let nbands = 6usize;
+    let mut h_before = vec![0u32; nb_y];
+    let mut h_after = vec![0u32; nb_y];
+    let mut band_before = vec![0u32; nbands * nb_y];
+    let mut band_after = vec![0u32; nbands * nb_y];
+    let mut band_cnt = [0usize; 6];
+    let mut total_sampled = 0usize;
+    let v_check = 10usize;
+    for y in (0..h_us).step_by(2) {
+        let (a0, a1) = field.row_coeffs(y as f32);
+        let row_off = y * w_us;
+        let b_idx = (y * nbands / h_us).min(nbands - 1);
+        let b_base = b_idx * nb_y;
+        let bin_b = (y / 2).min(nb_y - 1);
+        let can_vcheck = y >= v_check && y + v_check < h_us;
+        for x in (0..w_us).step_by(2) {
+            if lum[row_off + x] >= 160 {
+                continue;
+            }
+            // Skip tall continuous vertical strokes (axes, grid lines, bar borders) so straightness
+            // is measured strictly on text lines.
+            if can_vcheck
+                && lum[(y - v_check) * w_us + x] < 160
+                && lum[(y - v_check / 2) * w_us + x] < 160
+                && lum[(y + v_check / 2) * w_us + x] < 160
+                && lum[(y + v_check) * w_us + x] < 160
+            {
+                continue;
+            }
+            let d = field.d_with_coeffs(x as f32, a0, a1);
+            let ya = (y as f32 - d).round() as i32;
+            let bin_a = if ya < 0 {
+                0
+            } else {
+                ((ya as usize) / 2).min(nb_y - 1)
+            };
+            h_before[bin_b] += 1;
+            h_after[bin_a] += 1;
+            band_before[b_base + bin_b] += 1;
+            band_after[b_base + bin_a] += 1;
+            band_cnt[b_idx] += 1;
+            total_sampled += 1;
+        }
+    }
+    if total_sampled < 1000 {
+        return Field::flat(xc);
+    }
+    let sq_sum = |s: &[u32]| s.iter().map(|&c| (c as f64) * (c as f64)).sum::<f64>();
+    let score_before = sq_sum(&h_before).max(1.0);
+    let score_after = sq_sum(&h_after);
+    if score_after < score_before * 1.05 {
+        return Field::flat(xc);
+    }
+    let mut improved_bands = 0usize;
+    let mut degraded_bands = 0usize;
+    for b in 0..nbands {
+        if band_cnt[b] < 200 {
+            continue;
+        }
+        let sb = sq_sum(&band_before[b * nb_y..(b + 1) * nb_y]).max(1.0);
+        let sa = sq_sum(&band_after[b * nb_y..(b + 1) * nb_y]);
+        if sa < sb * 0.92 {
+            return Field::flat(xc);
+        }
+        if sa >= sb * 1.015 {
+            improved_bands += 1;
+        } else if sa < sb * 0.99 {
+            degraded_bands += 1;
+        }
+    }
+    if improved_bands < 2 || improved_bands <= degraded_bands {
+        return Field::flat(xc);
+    }
+    field
 }
 
 /// Maps corrected 300-dpi work coordinates back to source pixel coordinates.
@@ -9529,6 +9849,281 @@ mod tests {
         assert!(
             crease_dirty <= 25,
             "tilted vertical fold crease on dark noisy paper survived in bottom margin ({crease_dirty} dirty px)"
+        );
+    }
+
+    /// Measure the angle (degrees clockwise from vertical: `dx / dy` in degrees) of a tall dark
+    /// vertical line inside `x_lo..x_hi, y_lo..y_hi` via linear regression on row centroids.
+    fn measure_vertical_line_angle_deg(img: &RgbImage, x_lo: u32, x_hi: u32, y_lo: u32, y_hi: u32) -> f32 {
+        let (w, h) = img.dimensions();
+        let (x0, x1) = (x_lo.min(w), x_hi.min(w));
+        let (y0, y1) = (y_lo.min(h), y_hi.min(h));
+        let mut pts: Vec<(f64, f64)> = Vec::new();
+        for y in y0..y1 {
+            let mut sx = 0.0f64;
+            let mut cnt = 0.0f64;
+            for x in x0..x1 {
+                if luma(img.get_pixel(x, y)) < 140 {
+                    sx += x as f64;
+                    cnt += 1.0;
+                }
+            }
+            if cnt >= 1.0 && cnt <= 24.0 {
+                pts.push((y as f64, sx / cnt));
+            }
+        }
+        assert!(pts.len() >= 100, "vertical reference line too short ({} rows)", pts.len());
+        let n = pts.len() as f64;
+        let my = pts.iter().map(|p| p.0).sum::<f64>() / n;
+        let mx = pts.iter().map(|p| p.1).sum::<f64>() / n;
+        let mut sxy = 0.0f64;
+        let mut syy = 0.0f64;
+        for &(y, x) in &pts {
+            let dy = y - my;
+            sxy += dy * (x - mx);
+            syy += dy * dy;
+        }
+        (sxy / syy.max(1e-9)).atan().to_degrees() as f32
+    }
+
+    #[test]
+    fn bar_chart_org_chart_cad_sparse_table_and_photo_do_not_warp_vertical_lines() {
+        let draw_rect = |img: &mut RgbImage, x0: u32, y0: u32, x1: u32, y1: u32, fill: Option<[u8; 3]>, outline: Option<([u8; 3], u32)>| {
+            let (w, h) = img.dimensions();
+            if let Some(c) = fill {
+                for y in y0.min(h)..y1.min(h) {
+                    for x in x0.min(w)..x1.min(w) {
+                        img.put_pixel(x, y, Rgb(c));
+                    }
+                }
+            }
+            if let Some((c, t)) = outline {
+                for y in y0.min(h)..y1.min(h) {
+                    for x in x0.min(w)..x1.min(w) {
+                        if x < x0 + t || x + t >= x1 || y < y0 + t || y + t >= y1 {
+                            img.put_pixel(x, y, Rgb(c));
+                        }
+                    }
+                }
+            }
+        };
+        let draw_text_bars = |img: &mut RgbImage, x0: u32, y0: u32, glyphs: u32, gw: u32, gh: u32, gap: u32| {
+            let (w, h) = img.dimensions();
+            for g in 0..glyphs {
+                let gx = x0 + g * (gw + gap);
+                for dy in 0..gh {
+                    for dx in 0..gw {
+                        let stroke = dx < 2 || dx + 2 >= gw || dy < 2 || dy == gh / 2;
+                        if stroke && gx + dx < w && y0 + dy < h {
+                            img.put_pixel(gx + dx, y0 + dy, Rgb([28, 28, 30]));
+                        }
+                    }
+                }
+            }
+        };
+
+        // Helper: verify vertical reference line deviates <= 0.1° from reported skew_deg,
+        // skew_angle never flips to vertical=true, and dewarp_field stays flat (warp_px == 0.0).
+        let check_case = |label: &str, src: RgbImage, rx0: u32, rx1: u32, ry0: u32, ry1: u32| {
+            let orig_v_deg = measure_vertical_line_angle_deg(&src, rx0, rx1, ry0, ry1);
+            let (_, vert) = skew_angle(&src);
+            assert!(!vert, "{label}: skew_angle falsely returned vertical=true");
+            let page = clean_page(src, 300.0, 0, &ScanCleanOptions::default());
+            assert_eq!(
+                page.report.warp_px, 0.0,
+                "{label}: dewarp_field wrongly warped non-prose page (warp_px={:.2}, skew={:.2}°)",
+                page.report.warp_px, page.report.skew_deg
+            );
+            let comp = composite_for_display(&page, 0);
+            let out_v_deg = measure_vertical_line_angle_deg(&comp, rx0, rx1, ry0, ry1);
+            // Note: Geo::map_row maps x_src = du*cs - dv*sn -> output vertical angle shifts by +skew_deg.
+            let expected_out_deg = orig_v_deg + page.report.skew_deg;
+            let err = (out_v_deg - expected_out_deg).abs();
+            assert!(
+                err <= 0.10,
+                "{label}: vertical line tilted by {err:.3}° vs reported skew (orig={orig_v_deg:.3}°, out={out_v_deg:.3}°, skew_deg={:.3}°, expected={expected_out_deg:.3}°)",
+                page.report.skew_deg
+            );
+        };
+
+        // (1) Bar chart + org chart (mirrors cong-van-4/mau3.pdf: white text inside coloured
+        //     org boxes + tall bars + black axes + sparse labels, tilted 0.2°)
+        {
+            let (w, h) = (1860u32, 2630u32);
+            let mut im = RgbImage::from_pixel(w, h, Rgb([244, 242, 238]));
+            // Title
+            draw_text_bars(&mut im, 350, 140, 22, 20, 32, 8);
+            // 4 coloured org boxes with dark borders + white text (so toned_s masks box interiors!)
+            let boxes = [
+                (680, 290, 1180, 410, [40, 100, 180]),
+                (170, 560, 670, 680, [45, 140, 90]),
+                (680, 560, 1180, 680, [215, 130, 35]),
+                (1190, 560, 1690, 680, [180, 55, 65]),
+            ];
+            for (x0, y0, x1, y1, col) in boxes {
+                draw_rect(&mut im, x0, y0, x1, y1, Some(col), Some(([30, 30, 35], 4)));
+            }
+            // Axes (tall 900-px vertical y-axis at x=260; horizontal x-axis at y=1950)
+            draw_rect(&mut im, 260, 1050, 265, 1950, Some([30, 30, 35]), None);
+            draw_rect(&mut im, 260, 1948, 1620, 1953, Some([30, 30, 35]), None);
+            // 8 tall coloured bars with black outlines + small labels
+            let cols = [
+                [50, 120, 200], [60, 160, 100], [220, 140, 40], [190, 60, 70],
+                [130, 80, 175], [50, 160, 170], [210, 100, 140], [110, 130, 60],
+            ];
+            let vals = [240u32, 390, 310, 540, 460, 640, 530, 760];
+            for (k, (&v, &col)) in vals.iter().zip(cols.iter()).enumerate() {
+                let bx = 330 + k as u32 * 155;
+                draw_rect(&mut im, bx, 1948 - v, bx + 98, 1948, Some(col), Some(([35, 35, 38], 3)));
+                draw_text_bars(&mut im, bx + 16, 1948 - v - 36, 3, 12, 20, 4);
+                draw_text_bars(&mut im, bx + 24, 1966, 2, 14, 22, 4);
+            }
+            let tilted = rotate_about_centre(&im, 0.2);
+            check_case("bar_chart_org_chart", tilted, 230, 295, 1100, 1900);
+        }
+
+        // (2) Block diagram / flowchart (vertical + horizontal connectors, sparse box labels, tilted 0.4°)
+        {
+            let (w, h) = (1800u32, 2400u32);
+            let mut im = RgbImage::from_pixel(w, h, Rgb([246, 245, 242]));
+            for row in 0..4 {
+                let y0 = 260 + row * 480;
+                draw_rect(&mut im, 520, y0, 1280, y0 + 200, Some([220, 232, 244]), Some(([30, 30, 35], 4)));
+                draw_text_bars(&mut im, 680, y0 + 80, 12, 18, 28, 6);
+                if row < 3 {
+                    draw_rect(&mut im, 898, y0 + 200, 903, y0 + 480, Some([30, 30, 35]), None);
+                }
+            }
+            // Side vertical feedback arrow
+            draw_rect(&mut im, 260, 360, 265, 1800, Some([30, 30, 35]), None);
+            draw_rect(&mut im, 260, 360, 520, 365, Some([30, 30, 35]), None);
+            draw_rect(&mut im, 260, 1796, 520, 1801, Some([30, 30, 35]), None);
+            let tilted = rotate_about_centre(&im, 0.4);
+            check_case("block_diagram", tilted, 220, 310, 420, 1740);
+        }
+
+        // (3) CAD drawing (outer border, 8 vertical grid lines, 10 horizontal grid lines, tiny labels)
+        {
+            let (w, h) = (1860u32, 2630u32);
+            let mut im = RgbImage::from_pixel(w, h, Rgb([245, 244, 241]));
+            draw_rect(&mut im, 50, 50, w - 50, h - 50, None, Some(([20, 20, 20], 4)));
+            draw_rect(&mut im, 1120, 2280, w - 50, h - 50, None, Some(([20, 20, 20], 3)));
+            for k in 0..8 {
+                let x = 180 + k * 210;
+                draw_rect(&mut im, x, 240, x + 3, 2100, Some([30, 30, 30]), None);
+            }
+            for k in 0..10 {
+                let y = 300 + k * 190;
+                draw_rect(&mut im, 180, y, 1660, y + 2, Some([30, 30, 30]), None);
+            }
+            draw_text_bars(&mut im, 1180, 2380, 14, 16, 26, 6);
+            check_case("cad_drawing", im, 155, 210, 340, 2040);
+        }
+
+        // (4) Sparse-text table (tall vertical column dividers, only 4 short rows)
+        {
+            let (w, h) = (1800u32, 2400u32);
+            let mut im = RgbImage::from_pixel(w, h, Rgb([246, 245, 240]));
+            let xs = [200u32, 420, 1020, 1340, 1620];
+            for &x in &xs {
+                draw_rect(&mut im, x, 300, x + 4, 2000, Some([25, 25, 28]), None);
+            }
+            for r in 0..5 {
+                let y = 300 + r * 425;
+                draw_rect(&mut im, 200, y, 1624, y + 4, Some([25, 25, 28]), None);
+                if r < 4 {
+                    draw_text_bars(&mut im, 460, y + 40, 10, 14, 22, 5);
+                    draw_text_bars(&mut im, 1380, y + 40, 5, 14, 22, 5);
+                }
+            }
+            check_case("sparse_text_table", im, 180, 230, 360, 1940);
+        }
+
+        // (5) Photo-only page (large gradient/textured photo with dark vertical pole/frame + short caption)
+        {
+            let (w, h) = (1600u32, 2200u32);
+            let mut im = RgbImage::from_pixel(w, h, Rgb([246, 245, 242]));
+            for y in 260..1860 {
+                for x in 200..1400 {
+                    let r = (70 + ((x - 200) * 120 / 1200)) as u8;
+                    let g = (140 - ((y - 260) * 70 / 1600)) as u8;
+                    let b = (195 - ((x - 200) * 80 / 1200)) as u8;
+                    im.put_pixel(x, y, Rgb([r, g, b]));
+                }
+            }
+            // Vertical dark architectural border beside the photo
+            draw_rect(&mut im, 180, 260, 186, 1860, Some([28, 28, 30]), None);
+            draw_text_bars(&mut im, 560, 1930, 12, 16, 24, 5);
+            check_case("photo_only_page", im, 155, 215, 320, 1800);
+        }
+    }
+
+    #[test]
+    fn true_90deg_vertical_text_and_curved_book_page_still_detect_and_dewarp() {
+        // (1) Genuine 90°-rotated multi-line text page rendered via PDFium -> skew_angle MUST
+        //     return vertical = true and recover the tilt angle accurately.
+        let mut lines = Vec::new();
+        for i in 0..22 {
+            lines.push((
+                13.0f32,
+                740.0 - i as f32 * 26.0,
+                [25u8, 25, 28],
+                "Cộng hòa xã hội chủ nghĩa Việt Nam Độc lập Tự do Hạnh phúc",
+            ));
+        }
+        let horiz = render_times_bold_vietnamese_pdfium(&lines, None);
+        let (hw, hh) = horiz.dimensions();
+        // Rotate 90° clockwise so text lines genuinely run vertically down the page
+        let mut vert_img = RgbImage::from_pixel(hh, hw, Rgb([255, 255, 255]));
+        for y in 0..hh {
+            for x in 0..hw {
+                vert_img.put_pixel(hh - 1 - y, x, *horiz.get_pixel(x, y));
+            }
+        }
+        let vert_tilted = rotate_about_centre(&vert_img, 0.8);
+        let (ang_v, is_vert) = skew_angle(&vert_tilted);
+        assert!(
+            is_vert,
+            "genuine 90°-rotated multi-line Vietnamese document failed to detect vertical=true (ang={ang_v:.2}°)"
+        );
+        assert!(
+            (ang_v.abs() - 0.8).abs() <= 0.20,
+            "genuine 90°-rotated document wrong skew angle {ang_v:.2}° (expected ~±0.8°)"
+        );
+
+        // (2) Genuine curved open-book page: 22 horizontal text lines with realistic spine curl
+        //     (top rows curving up + bottom rows curving down toward left binding + quadratic bow)
+        //     -> dewarp_field MUST prove straightness gain and dewarp smoothly without saturating!
+        let (bw, bh) = (1800u32, 2400u32);
+        let mut curved = RgbImage::from_pixel(bw, bh, Rgb([255, 255, 255]));
+        let xc = bw as f32 * 0.5;
+        for row in 0..22 {
+            let y0 = 160.0 + row as f32 * 96.0;
+            let row_frac = (row as f32 / 21.0) * 2.0 - 1.0; // -1 at top .. +1 at bottom
+            for x in 140..(bw - 140) {
+                if ((x - 140) / 14) % 9 == 8 {
+                    continue;
+                }
+                let t = (x as f32 - xc) / xc;
+                // Smooth open-book perspective curl + bow (~14 px at corners, symmetric so global skew=0°)
+                let dy_curve = 11.0 * row_frac * t + 4.0 * t * t;
+                let yc = (y0 + dy_curve).round() as i32;
+                let char_phase = (x - 140) % 14;
+                if char_phase < 10 {
+                    for dy in 0..18i32 {
+                        let yy = yc + dy;
+                        if yy >= 0 && (yy as u32) < bh && (dy < 3 || dy > 14 || char_phase < 3 || char_phase > 6) {
+                            curved.put_pixel(x, yy as u32, Rgb([20, 20, 22]));
+                        }
+                    }
+                }
+            }
+        }
+        let f = dewarp_field(&curved);
+        let max_d = f.max_abs(bw as f32, bh as f32);
+        assert!(
+            (6.0..28.0).contains(&max_d),
+            "genuine curved book page should be dewarped smoothly without hitting clamp (max_d={max_d:.2})"
         );
     }
 }
