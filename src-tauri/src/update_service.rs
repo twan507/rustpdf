@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const CLEAN_SETTLE_AGE: Duration = Duration::from_secs(10 * 60);
 const MAX_INSTALL_REQUEST_SKEW_SECS: u64 = 10 * 60;
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
@@ -157,24 +156,11 @@ fn is_plain_file(path: &Path) -> bool {
     }
 }
 
-/// Removes `rustpdf.exe.old*` and `bin\*.dll.old*` once `rustpdf.exe` has settled for `min_age`.
-pub fn clean_replaced(install_dir: &Path, min_age: Duration) {
+/// Removes `rustpdf.exe.old*` and `bin\*.dll.old*` once `rustpdf.exe` is in place;
+/// files still held open by running processes are skipped until a later run.
+pub fn clean_replaced(install_dir: &Path) {
     let exe_path = install_dir.join("rustpdf.exe");
-    let Ok(meta) = fs::symlink_metadata(&exe_path) else {
-        return;
-    };
     if !is_plain_file(&exe_path) {
-        return;
-    }
-    let settled = if min_age.is_zero() {
-        true
-    } else {
-        meta.modified()
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age >= min_age)
-    };
-    if !settled {
         return;
     }
 
@@ -397,7 +383,7 @@ pub fn run_once(opts: &ServiceOpts, installer: &dyn Installer) -> Result<Report,
         }
     }
 
-    clean_replaced(&opts.install_dir, CLEAN_SETTLE_AGE);
+    clean_replaced(&opts.install_dir);
 
     let Some(updater) = Updater::new(&opts.base_url, opts.dirs.updates(), &opts.current) else {
         append_log(&opts.dirs, opts.now, "invalid update url");
@@ -974,26 +960,42 @@ mod tests {
     }
 
     #[test]
-    fn replaced_files_are_cleaned_after_settling() {
+    fn replaced_files_are_cleaned_when_not_held() {
         let env = TempEnv::new("clean-replaced");
-        let old_exe = env.install_dir.join("rustpdf.exe.old1");
+        let held_exe = env.install_dir.join("rustpdf.exe.old1");
+        let free_exe = env.install_dir.join("rustpdf.exe.old2");
         let old_dll = env.install_dir.join("bin").join("pdfium.dll.old1");
         let active_dll = env.install_dir.join("bin").join("pdfium.dll");
-        fs::write(&old_exe, b"old-exe").unwrap();
+        fs::write(&held_exe, b"held-exe").unwrap();
+        fs::write(&free_exe, b"free-exe").unwrap();
         fs::write(&old_dll, b"old-dll").unwrap();
 
-        // Exe was just written, so a 10-minute settle window keeps .old1 files.
-        clean_replaced(&env.install_dir, Duration::from_secs(10 * 60));
-        assert!(old_exe.exists());
-        assert!(old_dll.exists());
-        assert!(active_dll.exists());
+        // Simulate a running process holding rustpdf.exe.old1 without FILE_SHARE_DELETE.
+        #[cfg(windows)]
+        let held_handle = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&held_exe)
+                .unwrap()
+        };
 
-        // With min_age == 0, .old1 files are removed while active files stay.
-        clean_replaced(&env.install_dir, Duration::ZERO);
-        assert!(!old_exe.exists());
-        assert!(!old_dll.exists());
+        clean_replaced(&env.install_dir);
+        #[cfg(windows)]
+        assert!(held_exe.exists(), "held .old1 must remain until process exits");
+        assert!(!free_exe.exists(), "unused .old2 must be deleted");
+        assert!(!old_dll.exists(), "unused DLL .old1 must be deleted");
         assert!(env.install_dir.join("rustpdf.exe").exists());
         assert!(active_dll.exists());
+
+        #[cfg(windows)]
+        {
+            drop(held_handle);
+            clean_replaced(&env.install_dir);
+            assert!(!held_exe.exists(), "released .old1 must be deleted");
+        }
     }
 
     #[test]
