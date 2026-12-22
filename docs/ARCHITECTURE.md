@@ -1,6 +1,6 @@
 # RustPDF Engineering Architecture
 
-RustPDF is a standalone, native Windows x64 PDF viewer, editor, imposition suite, and document security workstation built in **Rust**, **Google PDFium**, **Tauri v2**, and **React + TypeScript**. It operates completely offline with zero dependency on Electron, JavaScript PDF runtimes, Python, or external office suites.
+RustPDF is a standalone, native Windows x64 PDF viewer, editor, imposition suite, and document security workstation built in **Rust**, **Google PDFium**, **Tauri v2**, and **React + TypeScript**. Every document operation runs locally with zero dependency on Electron, JavaScript PDF runtimes, Python, or external office suites.
 
 ---
 
@@ -192,3 +192,20 @@ Unlike editors that paint white masking rectangles over existing text, RustPDF e
 - **60fps Resizable Panels:** Left and right sidebars resize via CSS custom properties (`--left-sidebar-w`, `--right-sidebar-w`) directly on the DOM root without triggering React re-renders during drag, paired with `React.memo` and rAF-throttled `ResizeObserver`.
 - **Win11 DWM Titlebar Sync (`src-tauri/src/commands.rs`):** Light and Dark themes synchronize the native Win32 caption bar via `DwmSetWindowAttribute` (`DWMWA_USE_IMMERSIVE_DARK_MODE`, `DWMWA_CAPTION_COLOR`, `DWMWA_TEXT_COLOR`) and `WebviewWindow::set_theme`.
 - **Multi-Tab & Unsaved-Changes Guardrails:** `src-tauri/src/lib.rs` intercepts `WindowEvent::CloseRequested` whenever any tab has unsaved edits (`dirty`) or multiple tabs are open, emitting `app-close-requested` so the UI prompts cleanly (`Save & Close` / `Don't Save` / `Cancel`, or `Close All Tabs` / `Close Current Tab`) before invoking `force_exit_app`. Opening an already-open document focuses the existing tab (or asks whether to switch vs. reload from disk when unsaved edits exist).
+
+---
+
+## 13. Automatic Updates
+
+`src-tauri/src/updater.rs` replaces the "download the new installer yourself" step. It uses the same file format as the other apps on the download server instead of the Tauri updater plugin, so one publishing workflow serves them all.
+
+```json
+{ "active": true, "app": { "version": "1.0.0", "file": "RustPDF_1.0.0_x64-setup.exe", "sha256": "<64 hex>", "size": 19306447 } }
+```
+
+- **Address:** `RUSTPDF_UPDATE_URL` is embedded at build time (`build-release.ps1` and CI set `https://rustpdf.twan.io.vn/`). Builds without it, such as `pnpm tauri dev`, never contact the network. Only `https://` folders are accepted, plus `http://127.0.0.1:<port>/` for tests, and redirects are never followed.
+- **Schedule:** five seconds after launch, every six hours while the app is open, and on **File → Updates → Check for updates**. `auto_update: false` in `preferences.json` (the checkbox on that page) leaves only the manual check.
+- **Download:** into `%LOCALAPPDATA%\RustPDF\updates`, verified by size and SHA-256 before it is offered. At most one installer is kept; it is deleted once that version is running or withdrawn from the server. A lock file keeps several windows from downloading at the same time.
+- **Install:** only after the user confirms, and only when nothing is unsaved and no other RustPDF window is open, because the installer closes every running copy. The file is verified again and held open without write sharing until the installer has started, so it cannot be swapped before Windows asks for administrator permission. The installer runs with `/P /R /UPDATE` and reopens the app.
+- **No remote control:** the app ignores `active`. RustPDF is open source and has no remote switch; the field exists only for the shared publishing tools.
+- **Publishing order:** upload the installer first, then replace `status.json`.

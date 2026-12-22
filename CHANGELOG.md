@@ -10,6 +10,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.0.0] - 2026-12-22
+
+### Added
+- **Automatic Updates (`src-tauri/src/updater.rs`, `src/components/UpdateUi.tsx`):** RustPDF checks `https://rustpdf.twan.io.vn/` shortly after launch and every six hours, downloads a newer installer in the background, verifies its size and SHA-256, and then shows **Version x.y.z available · Update** in the status bar. Nothing is installed until you confirm. The new **File → Updates** page shows the installed version, checks on demand, and turns automatic checks off. Only version information and the installer are downloaded; no user data is sent.
+- **Website:** Installers are now published at [rustpdf.twan.io.vn](https://rustpdf.twan.io.vn/) as well as on GitHub Releases (same file, same SHA-256).
+
+### Fixed
+- **Crash (`0xC0000005`) after printing followed by Windows OCR (`crates/pdf-core/src/lib.rs`):** A printer driver shutting COM down could leave the cached Windows OCR objects dangling. COM now stays loaded for the life of the process.
+- **Freeze when pressing `Ctrl+Z` / `Ctrl+Y` quickly while pages were rendering (`pdfium_ffi.rs`):** Undo and rendering waited for each other's lock.
+- **Redaction no longer reports success for content it cannot remove (`redact.rs`):** When the marked area contains content inside a grouped (Form XObject) object, such as a page restored by Scan Clean or an N-Up sheet, redaction now stops and explains why instead of only drawing a box over it.
+- **Dragging, resizing or rotating an object and releasing quickly (`PageCanvas.tsx`):** The drop could be ignored or use an earlier pointer position.
+- **Scan Clean (`scan_clean.rs`, `ScanCleanModal.tsx`):** Leaves images used by other pages untouched, skips and reports pages whose image format cannot be read instead of discarding the whole run, honours **Cancel** on the last page, warns before cleaning a digitally signed file, and never mixes previews of two documents.
+
+### Changed
+- **Installer updates in place while Explorer shows PDF previews (`src-tauri/nsis/hooks.nsh`):** Loaded preview DLLs are moved aside and removed at the next restart.
+- **Reproducible builds:** PDFium is pinned to build 8193 and verified by SHA-256 (`scripts/fetch-pdfium.ps1`).
+
+---
+
 ## [0.2.3] - 2026-12-21
 
 ### Added

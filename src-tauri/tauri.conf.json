@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "RustPDF",
-  "version": "0.2.3",
+  "version": "1.0.0",
   "identifier": "dev.rustpdf.desktop",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -31,7 +31,7 @@
     "targets": ["nsis"],
     "publisher": "RustPDF Contributors",
     "copyright": "RustPDF • Open Source PDF Suite (MIT)",
-    "homepage": "https://github.com/twan507/rustpdf",
+    "homepage": "https://rustpdf.twan.io.vn/",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
