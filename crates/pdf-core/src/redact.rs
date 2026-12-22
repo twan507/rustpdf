@@ -1337,6 +1337,7 @@ pub(crate) struct RedactionPostInfo {
     pub scrubbed_or_removed_image: bool,
     pub has_overlapping_annots: bool,
     pub pdf_boxes: Vec<[f32; 4]>,
+    pub redacted_only_image_raw_streams: Vec<Vec<u8>>,
 }
 
 pub fn apply_redactions(
@@ -1567,6 +1568,7 @@ pub(crate) fn apply_redactions_with_scrubbed_forms(
     }
     let mut to_remove: Vec<FpdfPageObject> = Vec::new();
     let mut images_to_scrub: Vec<FpdfPageObject> = Vec::new();
+    let mut intact_images: Vec<FpdfPageObject> = Vec::new();
     let mut scrubbed_forms: Vec<FpdfPageObject> = Vec::new();
     let mut removed_text_or_path = false;
     let mut removed_shading = false;
@@ -1679,6 +1681,9 @@ pub(crate) fn apply_redactions_with_scrubbed_forms(
             };
 
             if !pdf_boxes.iter().any(|&rb| rects_overlap(ob, rb)) {
+                if otype == FPDF_PAGEOBJ_IMAGE {
+                    intact_images.push(obj);
+                }
                 continue;
             }
 
@@ -1781,6 +1786,24 @@ pub(crate) fn apply_redactions_with_scrubbed_forms(
         strip_alt_actual_from_obj_marks(api, form_obj, None);
     }
 
+    // Capture raw pre-redaction bytes of redacted-only top-level images so post-redaction cleanup
+    // can distinguish a leaked redacted stream from harmless unreadable unrelated page Forms.
+    let intact_raw_set: HashSet<Vec<u8>> = intact_images
+        .iter()
+        .filter_map(|&o| read_image_data_raw(api, o))
+        .filter(|b| !b.is_empty())
+        .collect();
+    let mut redacted_only_image_raw_streams: Vec<Vec<u8>> = Vec::new();
+    for &img_obj in images_to_scrub.iter().chain(to_remove.iter()) {
+        if unsafe { (api.fpdf_page_obj_get_type)(img_obj) } == FPDF_PAGEOBJ_IMAGE {
+            if let Some(raw) = read_image_data_raw(api, img_obj) {
+                if !raw.is_empty() && !intact_raw_set.contains(&raw) {
+                    redacted_only_image_raw_streams.push(raw);
+                }
+            }
+        }
+    }
+
     for img_obj in images_to_scrub {
         scrub_image_object(api, doc.doc, page.page, img_obj, &pdf_boxes, fill_rgba)?;
     }
@@ -1848,6 +1871,7 @@ pub(crate) fn apply_redactions_with_scrubbed_forms(
         scrubbed_or_removed_image,
         has_overlapping_annots,
         pdf_boxes,
+        redacted_only_image_raw_streams,
     })
 }
 
@@ -2377,6 +2401,18 @@ fn collect_used_resources_and_marks(
         })
         .unwrap_or_default();
 
+    let font_map: HashMap<Vec<u8>, Object> = eff_res
+        .and_then(|res| res.get(b"Font").ok())
+        .and_then(|f| resolve_dict(doc, f))
+        .map(|fd| fd.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+
+    let gs_map: HashMap<Vec<u8>, Object> = eff_res
+        .and_then(|res| res.get(b"ExtGState").ok())
+        .and_then(|g| resolve_dict(doc, g))
+        .map(|gd| gd.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+
     let mut used_xobjs: HashSet<Vec<u8>> = HashSet::new();
     let mut used_pats: HashSet<Vec<u8>> = HashSet::new();
     let mut used_shs: HashSet<Vec<u8>> = HashSet::new();
@@ -2385,6 +2421,84 @@ fn collect_used_resources_and_marks(
 
     let mut worklist: Vec<Content> = vec![ops];
     let mut visited_inherited: HashSet<ObjectId> = HashSet::new();
+
+    // Helper to enqueue a stream that lacks its own `/Resources` (inherits page `/Resources`).
+    let enqueue_inheriting_stream = |stream_obj: &Object,
+                                     visited: &mut HashSet<ObjectId>,
+                                     wl: &mut Vec<Content>|
+     -> Option<()> {
+        let stream = match stream_obj {
+            Object::Reference(id) => {
+                if !visited.insert(*id) {
+                    return Some(());
+                }
+                match doc.get_object(*id).ok()? {
+                    Object::Stream(s) => s,
+                    _ => return Some(()),
+                }
+            }
+            Object::Stream(s) => s,
+            _ => return Some(()),
+        };
+        if stream.dict.has(b"Resources") {
+            return Some(());
+        }
+        let data = if stream.dict.has(b"Filter") {
+            stream
+                .decompressed_content_with_limit(MAX_DECOMPRESS_BYTES)
+                .ok()?
+        } else {
+            stream.content.clone()
+        };
+        let sub = Content::decode(&data).ok()?;
+        wl.push(sub);
+        Some(())
+    };
+
+    // Enqueue `/AP` appearance Form streams of surviving annotations on `page_id` that lack own `/Resources`.
+    if let Ok(pd) = doc.get_dictionary(page_id) {
+        if let Ok(annots_raw) = pd.get(b"Annots") {
+            let arr_opt = match annots_raw {
+                Object::Reference(r) => doc.get_object(*r).ok().and_then(|o| o.as_array().ok()),
+                Object::Array(a) => Some(a),
+                _ => None,
+            };
+            if let Some(arr) = arr_opt {
+                for item in arr {
+                    let Some(ad) = resolve_dict(doc, item) else {
+                        continue;
+                    };
+                    let Some(ap_d) = ad.get(b"AP").ok().and_then(|o| resolve_dict(doc, o)) else {
+                        continue;
+                    };
+                    for ap_key in [b"N".as_slice(), b"R".as_slice(), b"D".as_slice()] {
+                        let Ok(ap_val) = ap_d.get(ap_key) else {
+                            continue;
+                        };
+                        let resolved = match ap_val {
+                            Object::Reference(id) => doc.get_object(*id).ok(),
+                            other => Some(other),
+                        };
+                        match resolved {
+                            Some(Object::Stream(_)) => {
+                                enqueue_inheriting_stream(ap_val, &mut visited_inherited, &mut worklist)?;
+                            }
+                            Some(Object::Dictionary(state_dict)) => {
+                                for (_, st_obj) in state_dict.iter() {
+                                    enqueue_inheriting_stream(
+                                        st_obj,
+                                        &mut visited_inherited,
+                                        &mut worklist,
+                                    )?;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     while let Some(cur) = worklist.pop() {
         for op in &cur.operations {
@@ -2407,6 +2521,55 @@ fn collect_used_resources_and_marks(
                                     };
                                     let sub = Content::decode(&data).ok()?;
                                     worklist.push(sub);
+                                }
+                            }
+                        }
+                    }
+                }
+                "Tf" => {
+                    // Type 3 fonts without their own `/Resources` inherit page `/Resources` (ISO 32000-1 §9.6.5).
+                    if let Some(fname) = op.operands.first().and_then(|o| o.as_name().ok()) {
+                        if let Some(fobj) = font_map.get(fname) {
+                            if let Some(fdict) = resolve_dict(doc, fobj) {
+                                if fdict.get(b"Subtype").and_then(|o| o.as_name()).ok()
+                                    == Some(b"Type3".as_slice())
+                                    && !fdict.has(b"Resources")
+                                {
+                                    if let Some(cp_dict) = fdict
+                                        .get(b"CharProcs")
+                                        .ok()
+                                        .and_then(|o| resolve_dict(doc, o))
+                                    {
+                                        for (_, cp_obj) in cp_dict.iter() {
+                                            enqueue_inheriting_stream(
+                                                cp_obj,
+                                                &mut visited_inherited,
+                                                &mut worklist,
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "gs" => {
+                    // ExtGState `/SMask << /G <Form> >>` without own `/Resources` inherits page `/Resources`.
+                    if let Some(gname) = op.operands.first().and_then(|o| o.as_name().ok()) {
+                        if let Some(gobj) = gs_map.get(gname) {
+                            if let Some(gdict) = resolve_dict(doc, gobj) {
+                                if let Some(sm_dict) = gdict
+                                    .get(b"SMask")
+                                    .ok()
+                                    .and_then(|o| resolve_dict(doc, o))
+                                {
+                                    if let Ok(g_form) = sm_dict.get(b"G") {
+                                        enqueue_inheriting_stream(
+                                            g_form,
+                                            &mut visited_inherited,
+                                            &mut worklist,
+                                        )?;
+                                    }
                                 }
                             }
                         }
@@ -2728,15 +2891,34 @@ pub(crate) fn strip_post_redaction_artifacts(
         None
     };
 
-    if used_info.is_none()
-        && ((has_pat && post.removed_text_or_path)
-            || (has_sh && post.removed_shading)
-            || (has_xobj && post.scrubbed_or_removed_image))
-    {
-        return Err(PdfError::Other(
-            "Cannot verify whether redacted /XObject, /Pattern, or /Shading resources are still referenced"
-                .into(),
-        ));
+    // If we could not reliably parse every inheriting stream on this page, keep page `/Resources`
+    // intact and let redaction succeed — ONLY return an error if a raw image stream that was just
+    // redacted is still lingering inside the page's `/Resources /XObject`.
+    if used_info.is_none() && has_xobj && !post.redacted_only_image_raw_streams.is_empty() {
+        if let Some(xd) = effective_page_resources(&doc, page_id)
+            .and_then(|r| r.get(b"XObject").ok())
+            .and_then(|o| resolve_dict(&doc, o))
+        {
+            for (_, v) in xd.iter() {
+                let s_opt = match v {
+                    Object::Reference(id) => doc.get_object(*id).ok().and_then(|o| o.as_stream().ok()),
+                    Object::Stream(s) => Some(s),
+                    _ => None,
+                };
+                if let Some(s) = s_opt {
+                    if post
+                        .redacted_only_image_raw_streams
+                        .iter()
+                        .any(|raw| raw.as_slice() == s.content.as_slice())
+                    {
+                        return Err(PdfError::Other(
+                            "Redacted image stream could not be verified as removed from /Resources"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     let surviving_mcids_opt = used_info.as_ref().map(|t| t.4.clone());

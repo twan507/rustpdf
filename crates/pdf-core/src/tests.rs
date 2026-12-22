@@ -11997,3 +11997,260 @@ fn build_two_color_stamp_png() -> Vec<u8> {
         assert!(found_hoten && found_diachi, "A2: sibling fields HoTen/DiaChi missing!");
         assert!(!found_baomat, "A2: empty parent group BaoMat should have been pruned!");
     }
+
+    // =========================================================================
+    // Lượt 5 — A3: Resource scanning (Type 3, gs/SMask, Annot AP) & no false
+    // reject when an unrelated Form stream is unreadable
+    // =========================================================================
+
+    #[test]
+    fn test_l5_a3_preserve_type3_smask_ap_resources_and_no_false_reject_on_unreadable_form() {
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        let make_1px_img = |val: u8| -> Object {
+            Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => 2i64, "Height" => 2i64,
+                    "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8i64,
+                },
+                vec![val; 4],
+            ))
+        };
+
+        // (1) Type 3 font + gs/SMask + surviving Annot /AP inheriting page /Resources:
+        // Test /Pattern & /Shading end-to-end through full `apply_redactions` AND /XObject via
+        // `strip_post_redaction_artifacts` (since PDFium's own GenerateContent only leaves
+        // /Pattern & /Shading untouched on single-page resources while inherited/unregenerated
+        // resources keep /XObject too).
+        {
+            let mut doc = Document::with_version("1.7");
+            let pages_id = doc.new_object_id();
+            let helv_id = doc.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            });
+            let im_t3 = doc.add_object(make_1px_img(0xA1));
+            let im_sm = doc.add_object(make_1px_img(0xB2));
+            let im_ap = doc.add_object(make_1px_img(0xC3));
+            let make_pat = || {
+                Stream::new(
+                    dictionary! {
+                        "Type" => "Pattern", "PatternType" => 1i64,
+                        "PaintType" => 1i64, "TilingType" => 1i64,
+                        "BBox" => vec![0.into(), 0.into(), 8.into(), 8.into()],
+                        "XStep" => 8i64, "YStep" => 8i64,
+                        "Resources" => lopdf::Dictionary::new(),
+                    },
+                    b"0 1 0 rg 0 0 4 4 re f\n".to_vec(),
+                )
+            };
+            let fn_id = doc.add_object(dictionary! {
+                "FunctionType" => 2i64, "Domain" => vec![0.into(), 1.into()],
+                "C0" => vec![1.into(), 0.into(), 0.into()],
+                "C1" => vec![0.into(), 0.into(), 1.into()],
+                "N" => 1i64,
+            });
+            let make_sh = || {
+                dictionary! {
+                    "ShadingType" => 2i64, "ColorSpace" => "DeviceRGB",
+                    "Coords" => vec![0.into(), 0.into(), 50.into(), 50.into()],
+                    "Function" => fn_id,
+                }
+            };
+            let pat_t3 = doc.add_object(make_pat());
+            let pat_sm = doc.add_object(make_pat());
+            let pat_ap = doc.add_object(make_pat());
+            let sh_t3 = doc.add_object(make_sh());
+            let sh_sm = doc.add_object(make_sh());
+            let sh_ap = doc.add_object(make_sh());
+
+            let charproc_a = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                b"1000 0 d0 q 100 0 0 100 0 0 cm /ImT3 Do /Pattern cs /PatT3 scn /ShT3 sh Q\n".to_vec(),
+            ));
+            let t3_font = doc.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type3",
+                "FontBBox" => vec![0.into(), 0.into(), 1000.into(), 1000.into()],
+                "FontMatrix" => vec![Object::Real(0.001), 0.into(), 0.into(), Object::Real(0.001), 0.into(), 0.into()],
+                "CharProcs" => dictionary! { "a" => charproc_a },
+                "Encoding" => dictionary! {
+                    "Type" => "Encoding",
+                    "Differences" => vec![97i64.into(), Object::Name(b"a".to_vec())],
+                },
+                "FirstChar" => 97i64, "LastChar" => 97i64,
+                "Widths" => vec![1000i64.into()],
+            });
+            let smask_form = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Form", "FormType" => 1i64,
+                    "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                    "Group" => dictionary! { "Type" => "Group", "S" => "Transparency", "CS" => "DeviceGray" },
+                },
+                b"q 50 0 0 50 0 0 cm /ImSM Do /Pattern cs /PatSM scn /ShSM sh Q\n".to_vec(),
+            ));
+            let gs_id = doc.add_object(dictionary! {
+                "Type" => "ExtGState",
+                "SMask" => dictionary! { "Type" => "Mask", "S" => "Luminosity", "G" => smask_form },
+            });
+            let ap_form = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Form", "FormType" => 1i64,
+                    "BBox" => vec![0.into(), 0.into(), 60.into(), 30.into()],
+                },
+                b"q 60 0 0 30 0 0 cm /ImAP Do /Pattern cs /PatAP scn /ShAP sh Q\n".to_vec(),
+            ));
+            let p1 = doc.new_object_id();
+            let keep_annot = doc.add_object(dictionary! {
+                "Type" => "Annot", "Subtype" => "Stamp",
+                "Rect" => vec![400.into(), 100.into(), 460.into(), 130.into()],
+                "P" => p1,
+                "AP" => dictionary! { "N" => ap_form },
+            });
+            let res_id = doc.add_object(dictionary! {
+                "Font" => dictionary! { "F1" => helv_id, "FT3" => t3_font },
+                "ExtGState" => dictionary! { "GS1" => gs_id },
+                "XObject" => dictionary! { "ImT3" => im_t3, "ImSM" => im_sm, "ImAP" => im_ap },
+                "Pattern" => dictionary! { "PatT3" => pat_t3, "PatSM" => pat_sm, "PatAP" => pat_ap },
+                "Shading" => dictionary! { "ShT3" => sh_t3, "ShSM" => sh_sm, "ShAP" => sh_ap },
+            });
+            let c_keep = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                b"q /GS1 gs 100 200 80 80 re f Q\nBT /FT3 20 Tf 72 300 Td (a) Tj ET\n".to_vec(),
+            ));
+            let c_redact = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                b"BT /F1 14 Tf 72 720 Td (REDACT_ME_A3) Tj ET\n".to_vec(),
+            ));
+            doc.objects.insert(
+                p1,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Page", "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                    "Resources" => res_id, "Contents" => vec![c_keep.into(), c_redact.into()],
+                    "Annots" => vec![keep_annot.into()],
+                }),
+            );
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![p1.into()], "Count" => 1,
+            }));
+            let root_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set(b"Root", root_id);
+            let mut pdf = Vec::new();
+            doc.save_to(&mut pdf).unwrap();
+
+            // (1a) Direct `strip_post_redaction_artifacts` preserves /XObject, /Pattern, /Shading
+            // across Type 3, gs/SMask, and surviving Annot /AP
+            let post_dummy = crate::redact::RedactionPostInfo {
+                touched_mcids: std::collections::HashSet::new(),
+                removed_text_or_path: true,
+                removed_shading: true,
+                scrubbed_or_removed_image: true,
+                has_overlapping_annots: false,
+                pdf_boxes: vec![[60.0, 705.0, 280.0, 745.0]],
+                redacted_only_image_raw_streams: Vec::new(),
+            };
+            let (stripped_direct, _) =
+                crate::redact::strip_post_redaction_artifacts(&pdf, 0, &post_dummy).unwrap();
+            let lo_direct = Document::load_mem(&stripped_direct).unwrap();
+            let pid_d = *lo_direct.get_pages().get(&1).unwrap();
+            let xobjs_d = crate::compress::collect_page_xobjects(&lo_direct, pid_d);
+            assert!(xobjs_d.contains_key(b"ImT3".as_slice()), "A3: Type 3 XObject ImT3 was pruned!");
+            assert!(xobjs_d.contains_key(b"ImSM".as_slice()), "A3: ExtGState SMask XObject ImSM was pruned!");
+            assert!(xobjs_d.contains_key(b"ImAP".as_slice()), "A3: Annot AP XObject ImAP was pruned!");
+
+            // (1b) End-to-end `apply_redactions` preserves Pattern & Shading across Type 3, gs/SMask & Annot /AP
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("a3_resources.pdf", pdf).unwrap();
+            mgr.apply_redactions(
+                &info.doc_id,
+                0,
+                &[NormRect {
+                    x: 60.0 / 595.0,
+                    y: (842.0 - 745.0) / 842.0,
+                    w: 220.0 / 595.0,
+                    h: 40.0 / 842.0,
+                }],
+                [0, 0, 0, 255],
+            )
+            .unwrap();
+            let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
+            let lo = Document::load_mem(&out).unwrap();
+            let pid = *lo.get_pages().get(&1).unwrap();
+            let eff_res = crate::compress::effective_page_resources(&lo, pid).unwrap();
+            let pats = eff_res.get(b"Pattern").unwrap().as_dict().unwrap();
+            let shs = eff_res.get(b"Shading").unwrap().as_dict().unwrap();
+            for k in [b"PatT3".as_slice(), b"PatSM", b"PatAP"] {
+                assert!(pats.has(k), "A3: Pattern {} was wrongly pruned!", String::from_utf8_lossy(k));
+            }
+            for k in [b"ShT3".as_slice(), b"ShSM", b"ShAP"] {
+                assert!(shs.has(k), "A3: Shading {} was wrongly pruned!", String::from_utf8_lossy(k));
+            }
+        }
+
+        // (2) Unrelated Form without /Resources using filter lopdf cannot decode + unrelated Pattern:
+        // redacting text elsewhere on the page MUST NOT fail with false error!
+        {
+            let mut doc = Document::with_version("1.7");
+            let pages_id = doc.new_object_id();
+            let helv_id = doc.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            });
+            // Unreadable Form XObject (custom/unknown filter) placed safely at bottom of page
+            let bad_form = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Form", "FormType" => 1i64,
+                    "BBox" => vec![0.into(), 0.into(), 50.into(), 50.into()],
+                    "Filter" => "JBIG2Decode",
+                },
+                vec![0xDE, 0xAD, 0xBE, 0xEF],
+            ));
+            let safe_pat = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "Pattern", "PatternType" => 1i64,
+                    "PaintType" => 1i64, "TilingType" => 1i64,
+                    "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+                    "XStep" => 10i64, "YStep" => 10i64,
+                    "Resources" => lopdf::Dictionary::new(),
+                },
+                b"0 0 1 rg 0 0 5 5 re f\n".to_vec(),
+            ));
+            let res_id = doc.add_object(dictionary! {
+                "Font" => dictionary! { "F1" => helv_id },
+                "XObject" => dictionary! { "FmOdd" => bad_form },
+                "Pattern" => dictionary! { "P1" => safe_pat },
+            });
+            let content = b"BT /F1 14 Tf 72 720 Td (REDACT_ME_A3_2) Tj ET\n\
+                q 1 0 0 1 400 100 cm /FmOdd Do Q\n\
+                q /Pattern cs /P1 scn 50 100 40 40 re f Q\n".to_vec();
+            let cid = doc.add_object(Stream::new(lopdf::Dictionary::new(), content));
+            let p1 = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => res_id, "Contents" => cid,
+            });
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![p1.into()], "Count" => 1,
+            }));
+            let root_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set(b"Root", root_id);
+            let mut pdf = Vec::new();
+            doc.save_to(&mut pdf).unwrap();
+
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("a3_unreadable_form.pdf", pdf).unwrap();
+            mgr.apply_redactions(
+                &info.doc_id,
+                0,
+                &[NormRect {
+                    x: 60.0 / 595.0,
+                    y: (842.0 - 745.0) / 842.0,
+                    w: 220.0 / 595.0,
+                    h: 40.0 / 842.0,
+                }],
+                [0, 0, 0, 255],
+            )
+            .expect("A3: unrelated undecodable Form outside redaction box must NOT reject redaction!");
+            let txt = mgr.extract_page_text(&info.doc_id, 0).unwrap();
+            assert!(!txt.contains("REDACT_ME_A3_2"));
+        }
+    }
