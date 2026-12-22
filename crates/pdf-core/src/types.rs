@@ -726,6 +726,8 @@ pub struct ScanCleanProgress {
 pub struct ScanCleanResult {
     pub doc_info: DocInfo,
     pub pages: Vec<ScanCleanPageReport>,
+    /// Pages that look like scans but whose image format could not be decoded; left as they were.
+    pub skipped_pages: Vec<usize>,
     pub original_bytes: usize,
     pub new_bytes: usize,
 }

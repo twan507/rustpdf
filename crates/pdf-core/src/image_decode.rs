@@ -50,6 +50,7 @@ fn decode_with_windows_wic(bytes: &[u8]) -> Result<RgbaImage, String> {
     use windows::Security::Cryptography::CryptographicBuffer;
     use windows::Storage::Streams::{Buffer, InMemoryRandomAccessStream};
 
+    crate::keep_com_alive();
     let stream = InMemoryRandomAccessStream::new().map_err(|e| e.to_string())?;
     let ibuf = CryptographicBuffer::CreateFromByteArray(bytes).map_err(|e| e.to_string())?;
     stream

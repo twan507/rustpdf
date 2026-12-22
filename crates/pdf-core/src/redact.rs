@@ -1,12 +1,65 @@
+use crate::objects::mul_fs_matrix;
 use crate::pdfium_ffi::{
     FpdfPage, FpdfPageObject, FsMatrix, OwnedDoc, OwnedPage, PdfiumApi, FPDF_BITMAP_BGRA,
-    FPDF_FILLMODE_WINDING, FPDF_PAGEOBJ_IMAGE, FPDF_PAGEOBJ_PATH, FPDF_PAGEOBJ_TEXT,
+    FPDF_FILLMODE_WINDING, FPDF_PAGEOBJ_FORM, FPDF_PAGEOBJ_IMAGE, FPDF_PAGEOBJ_PATH, FPDF_PAGEOBJ_TEXT,
 };
 use crate::types::{NormRect, PdfError, PdfResult};
-use std::ffi::{c_int, c_uint, c_void};
+use std::ffi::{c_int, c_uint, c_ulong, c_void};
 
 fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
     a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+/// Bounds `[left, bottom, right, top]` of `obj` after applying `m`.
+fn transformed_bounds(api: &PdfiumApi, obj: FpdfPageObject, m: &FsMatrix) -> Option<[f32; 4]> {
+    let (mut l, mut b, mut r, mut t) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    if unsafe { (api.fpdf_page_obj_get_bounds)(obj, &mut l, &mut b, &mut r, &mut t) } == 0 {
+        return None;
+    }
+    let corners = [(l, b), (r, b), (l, t), (r, t)]
+        .map(|(x, y)| (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f));
+    let fold = |f: fn(f32, f32) -> f32, pick: fn((f32, f32)) -> f32| {
+        corners.iter().copied().map(pick).reduce(f).unwrap_or(0.0)
+    };
+    Some([
+        fold(f32::min, |c| c.0),
+        fold(f32::min, |c| c.1),
+        fold(f32::max, |c| c.0),
+        fold(f32::max, |c| c.1),
+    ])
+}
+
+/// Whether anything drawn inside a Form XObject falls under a redaction box. Content that cannot
+/// be inspected counts as a hit, so redaction never claims to have removed it.
+fn form_content_under_boxes(
+    api: &PdfiumApi,
+    form: FpdfPageObject,
+    parent: &FsMatrix,
+    boxes: &[[f32; 4]],
+    depth: usize,
+) -> bool {
+    let (Some(count), Some(get)) = (api.fpdf_form_obj_count_objects, api.fpdf_form_obj_get_object)
+    else {
+        return true;
+    };
+    if depth > 8 {
+        return true;
+    }
+    let mut own = FsMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
+    unsafe { (api.fpdf_page_obj_get_matrix)(form, &mut own) };
+    let total = mul_fs_matrix(parent, &own);
+    let n = unsafe { count(form) }.max(0) as c_ulong;
+    (0..n).any(|i| {
+        let child = unsafe { get(form, i) };
+        if child.is_null() {
+            return true;
+        }
+        if unsafe { (api.fpdf_page_obj_get_type)(child) } == FPDF_PAGEOBJ_FORM {
+            return form_content_under_boxes(api, child, &total, boxes, depth + 1);
+        }
+        transformed_bounds(api, child, &total)
+            .is_none_or(|bounds| boxes.iter().any(|&b| rects_overlap(bounds, b)))
+    })
 }
 
 fn scrub_image_object(
@@ -195,6 +248,15 @@ pub fn apply_redactions(
             to_remove.push(obj);
         } else if otype == FPDF_PAGEOBJ_IMAGE {
             images_to_scrub.push((obj, ob));
+        } else if otype == FPDF_PAGEOBJ_FORM {
+            let identity = FsMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
+            if form_content_under_boxes(api, obj, &identity, &pdf_boxes, 0) {
+                return Err(PdfError::Other(format!(
+                    "REDACT_NESTED: page {} has content inside a grouped object under the marked area; \
+                     it cannot be removed permanently",
+                    page_index + 1
+                )));
+            }
         }
     }
 

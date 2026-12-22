@@ -23,7 +23,7 @@ use image::{GrayImage, ImageBuffer, Luma, Rgb, RgbImage};
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const WORK_DPI: f32 = 300.0;
@@ -105,17 +105,35 @@ fn page_has_visible_text(ops: &Content) -> bool {
 /// Find every page whose only visible content is one decodable raster image covering it.
 pub(crate) fn find_scan_candidates(doc: &Document) -> Vec<ScanCandidate> {
     let mut out = Vec::new();
-    let mut seen_images = HashSet::new();
+    // Cleaning overwrites the image object itself, so an image drawn by a second page is off limits.
+    let mut pages_drawing: HashMap<ObjectId, usize> = HashMap::new();
     for (pno, page_id) in doc.get_pages() {
         let page_index = (pno - 1) as usize;
-        let Ok(content) = doc.get_page_content_with_limit(page_id, MAX_DECOMPRESS_BYTES) else {
-            continue;
-        };
-        let Ok(ops) = Content::decode(&content) else { continue };
+        let xobjs = collect_page_xobjects(doc, page_id);
+        let ops = doc
+            .get_page_content_with_limit(page_id, MAX_DECOMPRESS_BYTES)
+            .ok()
+            .and_then(|content| Content::decode(&content).ok());
+        let mut drawn = HashSet::new();
+        match &ops {
+            Some(ops) => {
+                for op in ops.operations.iter().filter(|op| op.operator == "Do") {
+                    let name = op.operands.first().and_then(|o| o.as_name().ok());
+                    if let Some(&id) = name.and_then(|n| xobjs.get(n)) {
+                        collect_drawn_xobjects(doc, id, &mut drawn);
+                    }
+                }
+            }
+            // Unreadable page: assume it draws everything it lists.
+            None => xobjs.values().for_each(|&id| collect_drawn_xobjects(doc, id, &mut drawn)),
+        }
+        for id in drawn {
+            *pages_drawing.entry(id).or_default() += 1;
+        }
+        let Some(ops) = ops else { continue };
         if page_has_visible_text(&ops) {
             continue;
         }
-        let xobjs = collect_page_xobjects(doc, page_id);
         // collect image Do operations with the CTM in effect (single level, axis-aligned or quarter-turned)
         let mut ctm = [1f32, 0.0, 0.0, 1.0, 0.0, 0.0];
         let mut stack = Vec::new();
@@ -158,9 +176,6 @@ pub(crate) fn find_scan_candidates(doc: &Document) -> Vec<ScanCandidate> {
             continue;
         }
         let (image_id, m) = draws[0];
-        if !seen_images.insert(image_id) {
-            continue; // shared image: leave alone
-        }
         let Ok(Object::Stream(stream)) = doc.get_object(image_id) else { continue };
         let d = &stream.dict;
         let w = d.get(b"Width").and_then(|o| o.as_i64()).unwrap_or(0);
@@ -203,7 +218,33 @@ pub(crate) fn find_scan_candidates(doc: &Document) -> Vec<ScanCandidate> {
             display_quarter_turns: turns,
         });
     }
+    out.retain(|c| pages_drawing.get(&c.image_id) == Some(&1));
     out
+}
+
+/// `id` plus everything reachable through the resources of nested Form XObjects.
+fn collect_drawn_xobjects(doc: &Document, id: ObjectId, out: &mut HashSet<ObjectId>) {
+    if !out.insert(id) {
+        return;
+    }
+    let Ok(Object::Stream(stream)) = doc.get_object(id) else { return };
+    let resolve = |o: &Object| -> Option<Dictionary> {
+        match o {
+            Object::Reference(r) => doc.get_dictionary(*r).ok().cloned(),
+            other => other.as_dict().ok().cloned(),
+        }
+    };
+    let nested = stream
+        .dict
+        .get(b"Resources")
+        .ok()
+        .and_then(resolve)
+        .and_then(|res| res.get(b"XObject").ok().and_then(resolve));
+    for (_, child) in nested.iter().flat_map(|d| d.iter()) {
+        if let Ok(child_id) = child.as_reference() {
+            collect_drawn_xobjects(doc, child_id, out);
+        }
+    }
 }
 
 pub fn detect_scanned_pages(bytes: &[u8]) -> PdfResult<Vec<ScanPageInfo>> {
@@ -1153,13 +1194,14 @@ pub fn preview_scan_clean(
     Ok((page.report, before_jpg, png_bytes(&after)?))
 }
 
-/// Clean every selected scanned page; returns the rewritten PDF and per-page reports.
+/// Clean every selected scanned page; returns the rewritten PDF, per-page reports and the pages
+/// skipped because their image could not be decoded.
 pub fn clean_scanned_pages<F>(
     bytes: &[u8],
     opts: &ScanCleanOptions,
     cancel: &AtomicBool,
     mut on_progress: F,
-) -> PdfResult<(Vec<u8>, Vec<ScanCleanPageReport>)>
+) -> PdfResult<(Vec<u8>, Vec<ScanCleanPageReport>, Vec<usize>)>
 where
     F: FnMut(usize, usize, usize),
 {
@@ -1174,26 +1216,37 @@ where
     }
     let total = cands.len();
     let mut reports = Vec::with_capacity(total);
+    let mut skipped = Vec::new();
     // pages run one after another (each page is already parallel inside) to bound memory
     for (i, c) in cands.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(PdfError::Other("cancelled".into()));
         }
         on_progress(i, total, c.page_index);
-        let src = decode_candidate(&doc, c)?;
+        let Ok(src) = decode_candidate(&doc, c) else {
+            skipped.push(c.page_index);
+            continue;
+        };
         let page = clean_page(src, c.dpi, c.page_index, opts);
         write_cleaned_page(&mut doc, c.image_id, &page)?;
         reports.push(page.report);
     }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(PdfError::Other("cancelled".into()));
+    }
+    if reports.is_empty() {
+        return Err(PdfError::Other("the scan images use a format that cannot be decoded".into()));
+    }
     on_progress(total, total, cands.last().map(|c| c.page_index).unwrap_or(0));
     doc.prune_objects();
     let out = crate::compress::serialize_lopdf_doc(&mut doc)?;
-    Ok((out, reports))
+    Ok((out, reports, skipped))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lopdf::dictionary;
 
     /// Synthetic "scan": grey paper, dark text bars tilted by 1°, a speck and a dark border.
     fn synthetic_scan(w: u32, h: u32, tilt_deg: f32) -> RgbImage {
@@ -1270,6 +1323,100 @@ mod tests {
         assert_ne!(page2.report.layers, "text+color");
     }
 
+    /// One page per entry: the image it draws, plus optional typed text on top.
+    fn scan_pdf(images: Vec<Stream>, pages: &[(usize, bool)]) -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let ids: Vec<ObjectId> = images.into_iter().map(|s| doc.add_object(s)).collect();
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let tree = doc.new_object_id();
+        let kids: Vec<Object> = pages
+            .iter()
+            .map(|&(img, typed)| {
+                let mut ops = String::from("q 360 0 0 360 0 0 cm /Im0 Do Q");
+                if typed {
+                    ops.push_str(" BT /F1 12 Tf 40 300 Td (Typed letter) Tj ET");
+                }
+                let content = doc.add_object(Stream::new(Dictionary::new(), ops.into_bytes()));
+                doc.add_object(dictionary! {
+                    "Type" => "Page", "Parent" => tree, "Contents" => content,
+                    "MediaBox" => vec![0.into(), 0.into(), 360.into(), 360.into()],
+                    "Resources" => dictionary! {
+                        "XObject" => dictionary! { "Im0" => ids[img] },
+                        "Font" => dictionary! { "F1" => font },
+                    },
+                })
+                .into()
+            })
+            .collect();
+        let count = kids.len() as i64;
+        doc.objects.insert(
+            tree,
+            Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => count }),
+        );
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+        doc.trailer.set("Root", root);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    fn jpeg_scan(tilt: f32) -> Stream {
+        let img = synthetic_scan(1200, 1200, tilt);
+        let mut data = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, 85)
+            .encode_image(&img)
+            .unwrap();
+        image_stream("DCTDecode", data)
+    }
+
+    fn image_stream(filter: &str, data: Vec<u8>) -> Stream {
+        let mut s = Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image", "Width" => 1200, "Height" => 1200,
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8, "Filter" => filter,
+            },
+            data,
+        );
+        s.allows_compression = false;
+        s
+    }
+
+    fn clean_all(pdf: &[u8]) -> PdfResult<(Vec<u8>, Vec<ScanCleanPageReport>, Vec<usize>)> {
+        clean_scanned_pages(pdf, &ScanCleanOptions::default(), &AtomicBool::new(false), |_, _, _| {})
+    }
+
+    #[test]
+    fn image_shared_with_another_page_is_left_alone() {
+        // Page 1 is a bare letterhead, page 2 types text over the same image, page 3 is a real scan.
+        let pdf = scan_pdf(vec![jpeg_scan(0.0), jpeg_scan(1.0)], &[(0, false), (0, true), (1, false)]);
+        let found: Vec<usize> = detect_scanned_pages(&pdf).unwrap().iter().map(|p| p.page_index).collect();
+        assert_eq!(found, vec![2]);
+    }
+
+    #[test]
+    fn page_that_cannot_be_decoded_is_skipped_and_reported() {
+        let broken = image_stream("JPXDecode", vec![0u8; 64]);
+        let pdf = scan_pdf(vec![broken, jpeg_scan(0.0)], &[(0, false), (1, false)]);
+        let (_, reports, skipped) = clean_all(&pdf).unwrap();
+        assert_eq!(reports.iter().map(|r| r.page_index).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(skipped, vec![0]);
+
+        let only_broken = scan_pdf(vec![image_stream("JPXDecode", vec![0u8; 64])], &[(0, false)]);
+        assert!(clean_all(&only_broken).is_err());
+    }
+
+    #[test]
+    fn cancel_during_the_last_page_leaves_the_document_unchanged() {
+        let pdf = scan_pdf(vec![jpeg_scan(0.0)], &[(0, false)]);
+        let cancel = AtomicBool::new(false);
+        let res = clean_scanned_pages(&pdf, &ScanCleanOptions::default(), &cancel, |_, _, _| {
+            cancel.store(true, Ordering::Relaxed); // the user presses Cancel while page 1 is running
+        });
+        assert!(res.unwrap_err().to_string().contains("cancelled"));
+    }
+
     /// Manual end-to-end run: SCAN_CLEAN_INPUT=in.pdf SCAN_CLEAN_OUTPUT=out.pdf
     /// cargo test --release --workspace scan_clean_real_file -- --ignored --nocapture
     #[test]
@@ -1287,7 +1434,7 @@ mod tests {
             std::fs::write(format!("{outp}.after.png"), after).unwrap();
         }
         let t = std::time::Instant::now();
-        let (out, reports) =
+        let (out, reports, _) =
             clean_scanned_pages(&bytes, &ScanCleanOptions::default(), &AtomicBool::new(false), |_, _, _| {}).unwrap();
         for r in &reports {
             println!("{r:?}");

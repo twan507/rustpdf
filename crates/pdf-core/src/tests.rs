@@ -4080,3 +4080,60 @@ fn test_extract_flowing_text_preserves_continuity_on_rotated_page() {
         "Đây là dòng thứ nhất của đoạn văn bản dài trên trang xoay ngang và tiếp nối liên mạch sang dòng thứ hai không bị ngắt."
     );
 }
+
+#[test]
+fn test_undo_redo_while_rendering_does_not_deadlock() {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mgr = std::sync::Arc::new(DocumentManager::new());
+        let id = mgr.create_blank_pdf(300.0, 300.0).expect("blank").doc_id;
+        mgr.rotate_pages(&id, &[0], 1).expect("edit");
+        let renderers: Vec<_> = (0..3)
+            .map(|_| {
+                let (mgr, id) = (std::sync::Arc::clone(&mgr), id.clone());
+                std::thread::spawn(move || {
+                    for _ in 0..400 {
+                        let _ = mgr.render_page_bmp(&id, 0, 0.1);
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..400 {
+            mgr.undo(&id).expect("undo");
+            mgr.redo(&id).expect("redo");
+        }
+        for r in renderers {
+            r.join().expect("renderer");
+        }
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("undo/redo and rendering are stuck waiting for each other");
+}
+
+#[test]
+fn test_redaction_refuses_content_nested_in_a_form_object() {
+    let mgr = DocumentManager::new();
+    let src = mgr.create_blank_pdf(595.28, 841.89).expect("blank");
+    mgr.add_text_object(
+        &src.doc_id, 0, "SECRET_IN_FORM", 0.1, 0.15, "Arial", false, false, 14.0, [0, 0, 0, 255],
+    )
+    .expect("text");
+    // N-up sheets hold every source page as one Form XObject.
+    let sheet = mgr
+        .build_nup_to_doc(&src.doc_id, 2, 1, 841.89, 595.28, 18.0, 8.0, false)
+        .expect("n-up");
+    assert!(mgr.extract_page_text(&sheet.doc_id, 0).expect("text").contains("SECRET_IN_FORM"));
+
+    let over_text = NormRect { x: 0.02, y: 0.08, w: 0.35, h: 0.15 };
+    let err = mgr
+        .apply_redactions(&sheet.doc_id, 0, &[over_text], [0, 0, 0, 255])
+        .expect_err("must not claim that nested text was removed");
+    assert!(err.to_string().contains("REDACT_NESTED"), "{err}");
+
+    // The form covers this area too, but nothing in it is drawn here.
+    let empty_area = NormRect { x: 0.05, y: 0.7, w: 0.2, h: 0.1 };
+    mgr.apply_redactions(&sheet.doc_id, 0, &[empty_area], [0, 0, 0, 255])
+        .expect("empty part of a form is safe to redact");
+}

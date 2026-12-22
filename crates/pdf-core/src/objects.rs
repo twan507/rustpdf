@@ -1719,7 +1719,7 @@ pub fn align_objects(
     Ok(())
 }
 
-fn mul_fs_matrix(p: &FsMatrix, c: &FsMatrix) -> FsMatrix {
+pub(crate) fn mul_fs_matrix(p: &FsMatrix, c: &FsMatrix) -> FsMatrix {
     FsMatrix {
         a: p.a * c.a + p.c * c.b,
         b: p.b * c.a + p.d * c.b,

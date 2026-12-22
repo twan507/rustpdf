@@ -997,6 +997,9 @@ where
     L: FnOnce() -> PdfResult<(Arc<Vec<u8>>, Option<String>)>,
     F: FnOnce(&PdfiumApi, &OwnedDoc<'static>) -> PdfResult<R>,
 {
+    // Taken before PDFIUM_LOCK: the snapshot waits for the session lock, and undo/redo hold that
+    // one while waiting for PDFium. It only clones an `Arc`, so a cache hit loses nothing.
+    let snapshot = load_snapshot();
     let mut cache = PDFIUM_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1019,7 +1022,7 @@ where
     }
 
     cache.retain(|c| c.doc_id != doc_id);
-    let (bytes, pw) = load_snapshot()?;
+    let (bytes, pw) = snapshot?;
     let doc = OwnedDoc::from_arc_bytes(api, bytes, pw.as_deref())?;
     while cache.len() >= MAX_READ_CACHE {
         cache.remove(0);

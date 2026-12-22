@@ -376,6 +376,7 @@ mod win_ocr {
     use windows::Security::Cryptography::CryptographicBuffer;
 
     pub fn list_ocr_languages() -> PdfResult<Vec<OcrLangInfo>> {
+        crate::keep_com_alive();
         let langs = OcrEngine::AvailableRecognizerLanguages()
             .map_err(|e| PdfError::Other(format!("AvailableRecognizerLanguages failed: {e}")))?;
         let count = langs.Size().unwrap_or(0);
@@ -411,12 +412,14 @@ mod win_ocr {
     }
 
     pub fn max_image_dimension() -> u32 {
+        crate::keep_com_alive();
         OcrEngine::MaxImageDimension()
             .unwrap_or(2600)
             .clamp(512, 4096)
     }
 
     fn create_engine(lang_tag: Option<&str>) -> PdfResult<(OcrEngine, String)> {
+        crate::keep_com_alive();
         if let Some(tag) = lang_tag.map(str::trim).filter(|s| !s.is_empty()) {
             let h = HSTRING::from(tag);
             if let Ok(lang) = Language::CreateLanguage(&h) {

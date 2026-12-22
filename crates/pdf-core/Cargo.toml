@@ -1,6 +1,6 @@
 [package]
 name = "pdf-core"
-version = "0.2.3"
+version = "1.0.0"
 edition = "2021"
 license = "MIT"
 description = "Core PDF rendering, editing, target-size compression, CAD markup, OCR, digital signing, and printing engine powered by PDFium and lopdf"
@@ -34,4 +34,5 @@ windows = { version = "0.62.2", features = [
     "Security_Cryptography",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_System_Com",
 ] }

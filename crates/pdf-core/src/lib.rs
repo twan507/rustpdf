@@ -28,7 +28,7 @@ mod tests;
 use pdfium_ffi::{evict_cached_doc, with_cached_doc, with_pdfium, OwnedDoc, OwnedPage};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use types::{
     AnnotationInfo, BookmarkNode, CompressMode, CompressPdfReq, CompressPreset, CompressProgress,
@@ -41,6 +41,20 @@ use types::{
     ShapeTextSpec, SignPdfReq, SigningCertInfo, SmartSearchResponse, WatermarkConfig,
 };
 use uuid::Uuid;
+
+/// Keeps Windows COM loaded for the life of the process; call before using any WinRT class.
+///
+/// `windows-rs` caches WinRT class factories in statics. When another thread (a printer driver, for
+/// example) happens to have COM running at that moment, nothing pins it, and the cached pointers
+/// dangle as soon as that thread shuts COM down: the next OCR call dies with 0xC0000005.
+#[cfg(windows)]
+pub(crate) fn keep_com_alive() {
+    static PINNED: std::sync::Once = std::sync::Once::new();
+    PINNED.call_once(|| {
+        // SAFETY: no preconditions. The returned cookie is dropped on purpose, never released.
+        let _ = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() };
+    });
+}
 
 const MAX_UNDO_BYTES: usize = 150 * 1024 * 1024;
 const MAX_UNDO_STEPS: usize = 20;
@@ -1976,7 +1990,7 @@ impl DocumentManager {
     {
         let original_bytes = self.read_snapshot_arc(doc_id)?.0.len();
         let (plain, pw) = self.plain_snapshot(doc_id)?;
-        let (out, pages) = scan_clean::clean_scanned_pages(&plain, opts, cancel, |done, total, page_index| {
+        let (out, pages, skipped_pages) = scan_clean::clean_scanned_pages(&plain, opts, cancel, |done, total, page_index| {
             on_progress(ScanCleanProgress { done, total, page_index })
         })?;
         let final_bytes = match pw {
@@ -1985,6 +1999,9 @@ impl DocumentManager {
         };
         let new_bytes = final_bytes.len();
         let updated_pages = Self::compute_pages(&final_bytes, pw.as_deref())?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PdfError::Other("cancelled".into()));
+        }
         let mut guard = self.sessions.lock().unwrap();
         let s = guard
             .get_mut(doc_id)
@@ -1996,7 +2013,13 @@ impl DocumentManager {
         s.revision += 1;
         drop(guard);
         self.invalidate_doc_caches(doc_id);
-        Ok(ScanCleanResult { doc_info: self.get_doc_info(doc_id)?, pages, original_bytes, new_bytes })
+        Ok(ScanCleanResult {
+            doc_info: self.get_doc_info(doc_id)?,
+            pages,
+            skipped_pages,
+            original_bytes,
+            new_bytes,
+        })
     }
 
     pub fn apply_redactions(
