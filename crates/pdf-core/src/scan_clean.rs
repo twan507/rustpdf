@@ -688,13 +688,86 @@ fn tone_px(c: [f32; 3], t: &Tone, keep_color: bool) -> [u8; 3] {
         lt = 255.0;
     }
     let wcol = if keep_color { smoothstep(28.0, 60.0, sat_of(c)) * (1.0 - smoothstep(235.0, 250.0, l)) } else { 0.0 };
-    let s = ((255.0 - lt) / (255.0 - l).max(1.0)).clamp(0.0, 2.2);
+    // Preserve coloured ink vividness (e.g. faint red stamps) even when adaptive `t.white` drops on noisy paper.
+    let lt_for_col = if wcol > 0.0 && t.white < TONE.white {
+        let tc = ((l - TONE.black) / (TONE.white - TONE.black)).clamp(0.0, 1.0);
+        lt.min(255.0 * tc.powf(TONE.gamma))
+    } else {
+        lt
+    };
+    let s = ((255.0 - lt_for_col) / (255.0 - l).max(1.0)).clamp(0.0, 2.2);
     let mut o = [0u8; 3];
     for k in 0..3 {
         let col = 255.0 - (255.0 - c[k]) * s;
         o[k] = (wcol * col + (1.0 - wcol) * lt).round().clamp(0.0, 255.0) as u8;
     }
     o
+}
+
+/// Estimate an adaptive white threshold from the normalized paper noise floor so heavily noisy
+/// grey paper does not leave mottled grey clouds, while clean paper keeps `TONE.white` unchanged.
+fn estimate_paper_tone(norm: &RgbImage, nlum: &[u8], bg: &Background) -> Tone {
+    let (w, h) = norm.dimensions();
+    let wu = w as usize;
+    let raw = norm.as_raw();
+    let has_content = bg.has_content;
+    let mut hist = [0usize; 256];
+    let mut total_hi = 0usize;
+    for y in (0..h as usize).step_by(4) {
+        let row = y * wu;
+        for x in (0..wu).step_by(4) {
+            let l = nlum[row + x] as usize;
+            if l < 150 {
+                continue;
+            }
+            let o = (row + x) * 3;
+            let (r, g, b) = (raw[o], raw[o + 1], raw[o + 2]);
+            if r.max(g).max(b) - r.min(g).min(b) > 30 {
+                continue;
+            }
+            if has_content && bg.is_content(x as f32, y as f32) {
+                continue;
+            }
+            hist[l] += 1;
+            total_hi += 1;
+        }
+    }
+    if total_hi < 200 {
+        return TONE;
+    }
+    // Locate paper luminance peak in [175..=255] via a 5-bin sliding window.
+    let mut best_bin = 255usize;
+    let mut best_sum = 0usize;
+    for b in 175..=255usize {
+        let lo = b.saturating_sub(2).max(175);
+        let hi = (b + 2).min(255);
+        let sum: usize = hist[lo..=hi].iter().sum();
+        if sum >= best_sum {
+            best_sum = sum;
+            best_bin = b;
+        }
+    }
+    let lo_cut = best_bin.saturating_sub(48).max(150);
+    let band_tot: usize = hist[lo_cut..=255].iter().sum();
+    if band_tot < 200 {
+        return TONE;
+    }
+    let target = (band_tot * 4) / 100; // 4th percentile lower tail of paper noise
+    let mut acc = 0usize;
+    let mut p04 = lo_cut;
+    for b in lo_cut..=255 {
+        acc += hist[b];
+        if acc >= target {
+            p04 = b;
+            break;
+        }
+    }
+    let noise_spread = (best_bin as f32 - p04 as f32).max(0.0);
+    if noise_spread < 10.0 && p04 >= 230 {
+        return TONE;
+    }
+    let white = (p04 as f32 - 0.55 * noise_spread).clamp(196.0, TONE.white);
+    Tone { white, black: TONE.black, gamma: TONE.gamma }
 }
 
 /// Colour handling inside large solid/continuous-tone regions (photos, grey/colour fills):
@@ -1340,16 +1413,206 @@ impl Background {
             }
         }
 
+        // Stage 2b: detect narrow full-span horizontal / vertical fold creases that the 2D max
+        // filter `mx` (40x40 px) bridged over, and restore their exact 1D illumination via `mh`/`mv_g`.
+        let mut crease_h_row = vec![false; gh];
+        let mut crease_v_col = vec![false; gw];
+        {
+            let mut row_med_mh = vec![ref_l; gh];
+            let mut row_is_cand = vec![false; gh];
+            let mut row_valid = vec![false; gh];
+            let mut tmp_mh = Vec::with_capacity(gw);
+            let mut tmp_mx = Vec::with_capacity(gw);
+            for gy in 0..gh {
+                tmp_mh.clear();
+                tmp_mx.clear();
+                let base = gy * gw;
+                for gx in 0..gw {
+                    let i = base + gx;
+                    if is_paper[i] && is_plausible_paper(mh[i]) {
+                        tmp_mh.push(luma_f(mh[i]));
+                        tmp_mx.push(surf_l[i]);
+                    }
+                }
+                if tmp_mh.len() * 100 >= gw * 55 {
+                    let med_h = percentile(&mut tmp_mh, 50, 100);
+                    let med_x = percentile(&mut tmp_mx, 50, 100);
+                    row_med_mh[gy] = med_h;
+                    row_valid[gy] = true;
+                    if med_x - med_h >= 7.0 && med_h >= ref_l * 0.50 {
+                        row_is_cand[gy] = true;
+                    }
+                }
+            }
+            let mut gy = 0usize;
+            while gy < gh {
+                if !row_is_cand[gy] {
+                    gy += 1;
+                    continue;
+                }
+                let gy0 = gy;
+                while gy + 1 < gh && row_is_cand[gy + 1] {
+                    gy += 1;
+                }
+                let gy1 = gy;
+                gy += 1;
+                let band_h = gy1 - gy0 + 1;
+                if band_h > 12 {
+                    continue;
+                }
+                // Verify soft vertical edges, horizontal smoothness, and full-width coverage
+                let mut max_vjump = 0.0f32;
+                let y_lo = gy0.saturating_sub(1);
+                let y_hi = (gy1 + 1).min(gh - 1);
+                for yy in y_lo..y_hi {
+                    if row_valid[yy] && row_valid[yy + 1] {
+                        max_vjump = max_vjump.max((row_med_mh[yy] - row_med_mh[yy + 1]).abs());
+                    }
+                }
+                if max_vjump > 40.0 {
+                    continue;
+                }
+                let mut dipped_cols = 0usize;
+                let mut valid_cols = 0usize;
+                let mut h_steps = Vec::new();
+                for yy in gy0..=gy1 {
+                    let base = yy * gw;
+                    for gx in 0..gw {
+                        let i = base + gx;
+                        if is_paper[i] && is_plausible_paper(mh[i]) {
+                            valid_cols += 1;
+                            let lh = luma_f(mh[i]);
+                            if surf_l[i] - lh >= 5.0 {
+                                dipped_cols += 1;
+                            }
+                            if gx + 1 < gw && is_paper[i + 1] && is_plausible_paper(mh[i + 1]) {
+                                h_steps.push((lh - luma_f(mh[i + 1])).abs());
+                            }
+                        }
+                    }
+                }
+                let med_hstep = percentile(&mut h_steps, 50, 100);
+                if valid_cols > 0 && dipped_cols * 100 >= valid_cols * 55 && med_hstep <= 6.5 {
+                    for yy in y_lo..=y_hi {
+                        crease_h_row[yy] = true;
+                        let base = yy * gw;
+                        let rref = row_med_mh[yy];
+                        for gx in 0..gw {
+                            let i = base + gx;
+                            if is_paper[i] && is_plausible_paper(mh[i]) {
+                                let lh = luma_f(mh[i]);
+                                if lh <= luma_f(surf[i]) && lh + 20.0 >= rref {
+                                    surf[i] = mh[i];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Symmetric vertical fold crease pass using `mv_g`.
+            let mut col_med_mv = vec![ref_l; gw];
+            let mut col_is_cand = vec![false; gw];
+            let mut col_valid = vec![false; gw];
+            let mut tmp_mv = Vec::with_capacity(gh);
+            let mut tmp_mx_c = Vec::with_capacity(gh);
+            for gx in 0..gw {
+                tmp_mv.clear();
+                tmp_mx_c.clear();
+                for gy in 0..gh {
+                    let i = gy * gw + gx;
+                    if is_paper[i] && is_plausible_paper(mv_g[i]) {
+                        tmp_mv.push(luma_f(mv_g[i]));
+                        tmp_mx_c.push(surf_l[i]);
+                    }
+                }
+                if tmp_mv.len() * 100 >= gh * 55 {
+                    let med_v = percentile(&mut tmp_mv, 50, 100);
+                    let med_x = percentile(&mut tmp_mx_c, 50, 100);
+                    col_med_mv[gx] = med_v;
+                    col_valid[gx] = true;
+                    if med_x - med_v >= 7.0 && med_v >= ref_l * 0.50 {
+                        col_is_cand[gx] = true;
+                    }
+                }
+            }
+            let mut gx = 0usize;
+            while gx < gw {
+                if !col_is_cand[gx] {
+                    gx += 1;
+                    continue;
+                }
+                let gx0 = gx;
+                while gx + 1 < gw && col_is_cand[gx + 1] {
+                    gx += 1;
+                }
+                let gx1 = gx;
+                gx += 1;
+                if gx1 - gx0 + 1 > 12 {
+                    continue;
+                }
+                let mut max_hjump = 0.0f32;
+                let x_lo = gx0.saturating_sub(1);
+                let x_hi = (gx1 + 1).min(gw - 1);
+                for xx in x_lo..x_hi {
+                    if col_valid[xx] && col_valid[xx + 1] {
+                        max_hjump = max_hjump.max((col_med_mv[xx] - col_med_mv[xx + 1]).abs());
+                    }
+                }
+                if max_hjump > 40.0 {
+                    continue;
+                }
+                let mut dipped_rows = 0usize;
+                let mut valid_rows = 0usize;
+                let mut v_steps = Vec::new();
+                for xx in gx0..=gx1 {
+                    for gy in 0..gh {
+                        let i = gy * gw + xx;
+                        if is_paper[i] && is_plausible_paper(mv_g[i]) {
+                            valid_rows += 1;
+                            let lv = luma_f(mv_g[i]);
+                            if surf_l[i] - lv >= 5.0 {
+                                dipped_rows += 1;
+                            }
+                            if gy + 1 < gh && is_paper[i + gw] && is_plausible_paper(mv_g[i + gw]) {
+                                v_steps.push((lv - luma_f(mv_g[i + gw])).abs());
+                            }
+                        }
+                    }
+                }
+                let med_vstep = percentile(&mut v_steps, 50, 100);
+                if valid_rows > 0 && dipped_rows * 100 >= valid_rows * 55 && med_vstep <= 6.5 {
+                    for xx in x_lo..=x_hi {
+                        crease_v_col[xx] = true;
+                        let cref = col_med_mv[xx];
+                        for gy in 0..gh {
+                            let i = gy * gw + xx;
+                            if is_paper[i] && is_plausible_paper(mv_g[i]) {
+                                let lv = luma_f(mv_g[i]);
+                                if lv <= luma_f(surf[i]) && lv + 20.0 >= cref {
+                                    surf[i] = mv_g[i];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let has_non_paper = is_paper.iter().any(|&p| !p);
         if has_non_paper {
             interpolate_unknown_cells(&mut surf, &is_paper, gw, gh);
         }
 
-        // Smooth background with a separable 3-tap box pass.
+        // Smooth background with a separable 3-tap box pass (preserving narrow 1D fold-crease cusps).
         let mut tmp = vec![[0f32; 3]; n];
         for gy in 0..gh {
             let row = gy * gw;
             for gx in 0..gw {
+                if crease_v_col[gx] {
+                    tmp[row + gx] = surf[row + gx];
+                    continue;
+                }
                 let a = surf[row + gx.saturating_sub(1)];
                 let b = surf[row + gx];
                 let c = surf[row + (gx + 1).min(gw - 1)];
@@ -1361,6 +1624,11 @@ impl Background {
             }
         }
         for gy in 0..gh {
+            if crease_h_row[gy] {
+                let y1 = gy * gw;
+                surf[y1..y1 + gw].copy_from_slice(&tmp[y1..y1 + gw]);
+                continue;
+            }
             let y0 = gy.saturating_sub(1) * gw;
             let y1 = gy * gw;
             let y2 = (gy + 1).min(gh - 1) * gw;
@@ -1538,6 +1806,74 @@ impl Background {
                 }
                 if total > 0 && (colored + midtone) * 100 >= total * 25 {
                     for &u in &comp {
+                        core[u] = true;
+                    }
+                    // Fill interior holes and 3-sided edge pockets (such as white "LOGO" text
+                    // inside a coloured badge or white highlights inside a photo) so the entire
+                    // continuous-tone box stays consistently in `content` without black mask specks.
+                    let pw = bw + 2;
+                    let ph = bh + 2;
+                    let mut in_comp = vec![false; pw * ph];
+                    for &u in &comp {
+                        let lx = (u % gw) - min_gx + 1;
+                        let ly = (u / gw) - min_gy + 1;
+                        in_comp[ly * pw + lx] = true;
+                    }
+                    let mut ext = vec![false; pw * ph];
+                    let mut hq = vec![0usize];
+                    ext[0] = true;
+                    while let Some(idx) = hq.pop() {
+                        let (lx, ly) = (idx % pw, idx / pw);
+                        let nbrs = [
+                            (lx > 0).then(|| idx - 1),
+                            (lx + 1 < pw).then(|| idx + 1),
+                            (ly > 0).then(|| idx - pw),
+                            (ly + 1 < ph).then(|| idx + pw),
+                        ];
+                        for nb in nbrs.into_iter().flatten() {
+                            if !in_comp[nb] && !ext[nb] {
+                                ext[nb] = true;
+                                hq.push(nb);
+                            }
+                        }
+                    }
+                    for ly in 1..=bh {
+                        for lx in 1..=bw {
+                            let pi = ly * pw + lx;
+                            if !in_comp[pi] && !ext[pi] {
+                                in_comp[pi] = true;
+                                core[(min_gy + ly - 1) * gw + (min_gx + lx - 1)] = true;
+                            }
+                        }
+                    }
+                    // Also fill 3-sided pockets inside the component's bounding box (e.g. a row of
+                    // white letters "LOGO" spanning across a coloured badge and grazing one side).
+                    let max_narrow = 16usize;
+                    let mut pocket_fill = Vec::new();
+                    for ly in 1..=bh {
+                        for lx in 1..=bw {
+                            let pi = ly * pw + lx;
+                            if in_comp[pi] {
+                                continue;
+                            }
+                            let hit_u_near = (1..=max_narrow.min(ly - 1)).any(|d| in_comp[(ly - d) * pw + lx]);
+                            let hit_d_near = (1..=max_narrow.min(bh - ly)).any(|d| in_comp[(ly + d) * pw + lx]);
+                            let hit_l_near = (1..=max_narrow.min(lx - 1)).any(|d| in_comp[ly * pw + (lx - d)]);
+                            let hit_r_near = (1..=max_narrow.min(bw - lx)).any(|d| in_comp[ly * pw + (lx + d)]);
+                            let h_pocket = hit_u_near
+                                && hit_d_near
+                                && ((1..lx).any(|d| in_comp[ly * pw + (lx - d)])
+                                    || (1..=(bw - lx)).any(|d| in_comp[ly * pw + (lx + d)]));
+                            let v_pocket = hit_l_near
+                                && hit_r_near
+                                && ((1..ly).any(|d| in_comp[(ly - d) * pw + lx])
+                                    || (1..=(bh - ly)).any(|d| in_comp[(ly + d) * pw + lx]));
+                            if h_pocket || v_pocket {
+                                pocket_fill.push((min_gy + ly - 1) * gw + (min_gx + lx - 1));
+                            }
+                        }
+                    }
+                    for u in pocket_fill {
                         core[u] = true;
                     }
                 }
@@ -2435,7 +2771,7 @@ fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool) -
             let (x, y) = ((i % w_us) as u32, (i / w_us) as u32);
             c.area += 1;
             c.dark += (lum[i] < 160) as u32;
-            c.mid += (lum[i] < 200) as u32;
+            c.mid += (lum[i] < 190) as u32;
             let p3 = i * 3;
             let sat = sat_of([raw[p3] as f32, raw[p3 + 1] as f32, raw[p3 + 2] as f32]);
             c.colored += (sat > 40.0) as u32;
@@ -2502,9 +2838,9 @@ fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool) -
                 isolated = sum <= c.area + 60;
             }
             let is_faint_long_stroke =
-                !in_band && !isolated && long_side >= 18 && c.area >= 20 && c.mid >= 12;
+                !in_band && !isolated && long_side >= 22 && c.area <= long_side * 6 && c.mid >= 16;
             let tiny = c.dark < 6 && !is_faint_long_stroke;
-            let faint = c.dark == 0 && c.area < 400 && !is_faint_long_stroke;
+            let faint = c.dark == 0 && !is_faint_long_stroke;
             in_band || edge_junk || tiny || faint || isolated
         })
         .collect();
@@ -2856,6 +3192,7 @@ pub(crate) fn clean_page_with_overlays(
         .par_chunks_exact(3)
         .map(|p| ((299 * p[0] as u32 + 587 * p[1] as u32 + 114 * p[2] as u32) / 1000) as u8)
         .collect();
+    let page_tone = estimate_paper_tone(&norm, &nlum, &bg);
 
     // 300-dpi cleaned page in the corrected frame
     let mut clean = RgbImage::new(ww, wh);
@@ -2868,7 +3205,7 @@ pub(crate) fn clean_page_with_overlays(
             let out = if bg_has_content && bg.is_content(x, y) {
                 content_tone_px(px, opts.keep_color)
             } else {
-                tone_px(px, &TONE, opts.keep_color)
+                tone_px(px, &page_tone, opts.keep_color)
             };
             row[u * 3..u * 3 + 3].copy_from_slice(&out);
         }
@@ -2916,19 +3253,23 @@ pub(crate) fn clean_page_with_overlays(
         false
     };
 
-    // 600-dpi text layer with two-level hysteresis restricted strictly to faint-ink strokes
-    // (such as light pencil handwriting), leaving normal printed ink at the exact `thr` threshold.
+    // 600-dpi text layer with two-level hysteresis restricted strictly to faint-ink strokes:
+    //   mode 0 = normal printed text (exact `thr`, 0% thickening)
+    //   mode 1 = light pencil strokes (seed < thr_seed, weak < thr_weak)
+    //   mode 2 = small faded glyphs e.g. faint stamp lettering / small faded italic (seed < thr, weak < thr_faded_weak)
     let thr = (150 + 15 * opts.text_weight.clamp(-2, 2)) as f32;
-    let thr_seed = (thr + 36.0).min(206.0);
-    let thr_weak = (thr + 52.0).min(218.0);
+    let thr_seed = (thr + 36.0).min(206.0).min(page_tone.white - 10.0).max(thr);
+    let thr_weak = (thr + 52.0).min(218.0).min(page_tone.white - 2.0).max(thr_seed);
+    let thr_faded_weak = (thr + 24.0).min(page_tone.white - 8.0).max(thr);
     let thr_vdark = (thr - 25.0).max(80.0);
+    let thr_udark = (thr - 45.0).max(65.0);
 
     // Detect surviving 300-dpi neutral components that consist predominantly of faint strokes
-    // (pencil / light ink: most pixels lie in [thr, thr_seed) with almost no < thr_vdark core).
+    // (pencil / light ink) or small faded glyphs (faint stamp text / small faded italic).
     let ww_us = ww as usize;
     let wh_us = wh as usize;
     let n300 = ww_us * wh_us;
-    let mut faint_stroke = vec![false; n300];
+    let mut faint_mode = vec![0u8; n300];
     let mut has_faint_stroke = false;
     {
         let clean_raw = clean.as_raw();
@@ -2936,6 +3277,7 @@ pub(crate) fn clean_page_with_overlays(
         let mut stack = Vec::new();
         let mut primary_comps: Vec<Vec<usize>> = Vec::new();
         let mut small_faint_cands: Vec<(u32, u32, Vec<usize>)> = Vec::new();
+        let mut faded_glyph_comps: Vec<Vec<usize>> = Vec::new();
         let fcell = 32u32;
         let fgw = ww.div_ceil(fcell) as usize;
         let fgh = wh.div_ceil(fcell) as usize;
@@ -2964,7 +3306,7 @@ pub(crate) fn clean_page_with_overlays(
             stack.push(start);
             let mut comp = Vec::new();
             let (mut x0, mut y0, mut x1, mut y1) = (ww, wh, 0u32, 0u32);
-            let (mut strong_cnt, mut seed_cnt, mut vdark_cnt) = (0usize, 0usize, 0usize);
+            let (mut strong_cnt, mut seed_cnt, mut vdark_cnt, mut udark_cnt) = (0usize, 0usize, 0usize, 0usize);
             while let Some(i) = stack.pop() {
                 let (u, v) = ((i % ww_us) as u32, (i / ww_us) as u32);
                 x0 = x0.min(u);
@@ -2982,6 +3324,9 @@ pub(crate) fn clean_page_with_overlays(
                         strong_cnt += 1;
                         if nl < thr_vdark {
                             vdark_cnt += 1;
+                            if nl < thr_udark {
+                                udark_cnt += 1;
+                            }
                         }
                     }
                 }
@@ -3017,8 +3362,10 @@ pub(crate) fn clean_page_with_overlays(
                     }
                 }
             }
+            let bw = x1 - x0 + 1;
+            let bh = y1 - y0 + 1;
             if seed_cnt >= 4 && strong_cnt * 2 < seed_cnt && vdark_cnt * 5 < seed_cnt {
-                let long_side = (x1 - x0 + 1).max(y1 - y0 + 1);
+                let long_side = bw.max(bh);
                 if seed_cnt >= 6 && (long_side >= 12 || comp.len() >= 18) {
                     let gx0 = (x0 / fcell) as usize;
                     let gx1 = (x1 / fcell) as usize;
@@ -3033,13 +3380,23 @@ pub(crate) fn clean_page_with_overlays(
                 } else if comp.len() >= 8 {
                     small_faint_cands.push(((x0 + x1) / 2, (y0 + y1) / 2, comp));
                 }
+            } else if strong_cnt >= 4
+                && seed_cnt >= 8
+                && bw <= 42
+                && bh <= 38
+                && strong_cnt * 10 < seed_cnt * 8
+                && udark_cnt * 5 < seed_cnt
+            {
+                // Small faded glyph (<= ~10 pt at 300 dpi, e.g. faint stamp lettering or small
+                // faded italic) lacking a dark black core: bridge broken 1-px hairlines via hysteresis.
+                faded_glyph_comps.push(comp);
             }
         }
         if !primary_comps.is_empty() {
             has_faint_stroke = true;
             for comp in primary_comps {
                 for i in comp {
-                    faint_stroke[i] = true;
+                    faint_mode[i] = 1;
                 }
             }
             // Also keep small faint diacritics / punctuation sitting directly beside primary faint strokes.
@@ -3057,7 +3414,17 @@ pub(crate) fn clean_page_with_overlays(
                 }
                 if near_primary {
                     for i in comp {
-                        faint_stroke[i] = true;
+                        faint_mode[i] = 1;
+                    }
+                }
+            }
+        }
+        if !faded_glyph_comps.is_empty() && thr_faded_weak > thr + 2.0 {
+            has_faint_stroke = true;
+            for comp in faded_glyph_comps {
+                for i in comp {
+                    if faint_mode[i] == 0 {
+                        faint_mode[i] = 2;
                     }
                 }
             }
@@ -3082,29 +3449,41 @@ pub(crate) fn clean_page_with_overlays(
                 continue; // large continuous-tone fills/photos stay in the background layer
             }
             let lum_v = bicubic_lum(&nlum, ow, oh, x, y);
-            let is_faint = has_faint_stroke && faint_stroke[frow + u300];
-            if !is_faint {
-                if lum_v >= thr {
-                    continue;
+            let mode = if has_faint_stroke { faint_mode[frow + u300] } else { 0 };
+            match mode {
+                0 => {
+                    if lum_v >= thr {
+                        continue;
+                    }
+                    if opts.keep_color && sat_of(bilinear_rgb(&norm, x, y)) > 45.0 {
+                        continue; // coloured ink stays in the background layer
+                    }
+                    *px = 0;
                 }
-                if opts.keep_color && sat_of(bilinear_rgb(&norm, x, y)) > 45.0 {
-                    continue; // coloured ink stays in the background layer
+                1 => {
+                    if lum_v >= thr_weak {
+                        continue;
+                    }
+                    if opts.keep_color && sat_of(bilinear_rgb(&norm, x, y)) > 45.0 {
+                        continue;
+                    }
+                    *px = if lum_v < thr_seed { 0 } else { 128 };
                 }
-                *px = 0;
-            } else {
-                if lum_v >= thr_weak {
-                    continue;
+                _ => {
+                    if lum_v >= thr_faded_weak {
+                        continue;
+                    }
+                    if opts.keep_color && sat_of(bilinear_rgb(&norm, x, y)) > 45.0 {
+                        continue;
+                    }
+                    *px = if lum_v < thr { 0 } else { 128 };
                 }
-                if opts.keep_color && sat_of(bilinear_rgb(&norm, x, y)) > 45.0 {
-                    continue;
-                }
-                *px = if lum_v < thr_seed { 0 } else { 128 };
             }
         }
     });
     if has_faint_stroke {
         // Two-level hysteresis: promote weak faint-stroke pixels (128) only when 8-connected to
-        // a stronger faint-stroke seed pixel (0) within faint-stroke regions.
+        // a stronger seed pixel (0) within faint-stroke / small faded-glyph regions.
         let mw_us = mw as usize;
         let mh_us = mh as usize;
         let raw_m = mask.as_mut();
@@ -3113,7 +3492,7 @@ pub(crate) fn clean_page_with_overlays(
             let frow = (y / 2) * ww_us;
             let mrow = y * mw_us;
             for x in 0..mw_us {
-                if raw_m[mrow + x] == 0 && faint_stroke[frow + (x / 2)] {
+                if raw_m[mrow + x] == 0 && faint_mode[frow + (x / 2)] != 0 {
                     hstack.push(mrow + x);
                 }
             }
@@ -6149,6 +6528,179 @@ mod tests {
         assert!(
             (0.90..=1.12).contains(&ratio),
             "printed text thickness drifted: ratio={ratio:.3} (out={out_printed}, ref={ref_printed})"
+        );
+    }
+
+    #[test]
+    fn noisy_gray_paper_horizontal_crease_and_white_text_in_color_logo_clean_without_artifacts() {
+        let opts = ScanCleanOptions {
+            straighten: false,
+            remove_borders: false,
+            ..Default::default()
+        };
+
+        // 1. White bold text "LOGO" inside a green (20,110,70) box, with scan noise=12 & JPEG 60
+        let logo_ref = {
+            use crate::pdfium_ffi::{with_pdfium, OwnedDoc, FPDF_FONT_TRUETYPE};
+            use std::os::raw::c_uint;
+            let font_bytes = crate::fonts::load_font_bytes("Arial", true, false)
+                .or_else(|_| crate::fonts::load_font_bytes("Times New Roman", true, false))
+                .expect("bold font required");
+            let mut u16s: Vec<u16> = "LOGO".encode_utf16().collect();
+            u16s.push(0);
+            let pdf_bytes = with_pdfium(|api| {
+                let odoc = OwnedDoc::new_empty(api)?;
+                let page = unsafe { (api.fpdf_page_new)(odoc.doc, 0, 595.28, 841.89) };
+                let fnt = unsafe {
+                    (api.fpdf_text_load_font)(
+                        odoc.doc,
+                        font_bytes.as_ptr(),
+                        font_bytes.len() as c_uint,
+                        FPDF_FONT_TRUETYPE,
+                        1,
+                    )
+                };
+                unsafe {
+                    // Green logo box (72..149 pt, 740..790 pt) -> ~320x210 px at 300 dpi
+                    let rect = (api.fpdf_page_obj_create_new_rect)(72.0, 740.0, 77.0, 50.0);
+                    (api.fpdf_page_obj_set_fill_color)(rect, 20, 110, 70, 255);
+                    (api.fpdf_path_set_draw_mode)(rect, 1, 0);
+                    (api.fpdf_page_insert_object)(page, rect);
+
+                    let tobj = (api.fpdf_page_obj_create_text_obj)(odoc.doc, fnt, 24.0);
+                    (api.fpdf_text_set_text)(tobj, u16s.as_ptr());
+                    (api.fpdf_page_obj_set_fill_color)(tobj, 255, 255, 255, 255);
+                    (api.fpdf_page_obj_transform)(tobj, 1.0, 0.0, 0.0, 1.0, 82.0, 756.0);
+                    (api.fpdf_page_insert_object)(page, tobj);
+
+                    // Body text below
+                    let mut body_u16: Vec<u16> = "BAN TIN QUY IV - NOI DUNG CONG VAN".encode_utf16().collect();
+                    body_u16.push(0);
+                    for row in 0..8 {
+                        let t = (api.fpdf_page_obj_create_text_obj)(odoc.doc, fnt, 12.0);
+                        (api.fpdf_text_set_text)(t, body_u16.as_ptr());
+                        (api.fpdf_page_obj_set_fill_color)(t, 35, 35, 40, 255);
+                        (api.fpdf_page_obj_transform)(t, 1.0, 0.0, 0.0, 1.0, 72.0, 680.0 - row as f64 * 22.0);
+                        (api.fpdf_page_insert_object)(page, t);
+                    }
+                    (api.fpdf_page_generate_content)(page);
+                    (api.fpdf_close_page)(page);
+                    (api.fpdf_font_close)(fnt);
+                }
+                odoc.save_to_bytes()
+            })
+            .unwrap();
+            with_pdfium(|api| {
+                let odoc = OwnedDoc::from_bytes(api, pdf_bytes, None)?;
+                let (rw, rh, bgra) = crate::render::render_page_bgra(api, &odoc, 0, 300.0 / 72.0, 4096)?;
+                let mut rgb = Vec::with_capacity((rw * rh * 3) as usize);
+                for px in bgra.chunks_exact(4) {
+                    rgb.push(px[2]);
+                    rgb.push(px[1]);
+                    rgb.push(px[0]);
+                }
+                Ok(RgbImage::from_raw(rw, rh, rgb).unwrap())
+            })
+            .unwrap()
+        };
+        // Simulate JPEG quality 60 + noise 12 on cream paper (233, 231, 226)
+        let logo_noised = simulate_scan_degradation(&logo_ref, [233, 231, 226], 12);
+        let mut jpeg60 = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg60, 60)
+            .encode_image(&logo_noised)
+            .unwrap();
+        let logo_scan = image::load_from_memory_with_format(&jpeg60, image::ImageFormat::Jpeg)
+            .unwrap()
+            .to_rgb8();
+        let logo_page = clean_page(logo_scan, 300.0, 0, &opts);
+        // Logo box at 300 dpi: x = 72*300/72 = 300..621, y = (841.89-790)*300/72 = 216..425
+        let logo_mask_specks = mask_ink_in(&logo_page.mask, 304, 220, 616, 420);
+        assert_eq!(
+            logo_mask_specks, 0,
+            "white text inside green LOGO box got {logo_mask_specks} black mask specks"
+        );
+        let logo_comp = composite_for_display(&logo_page, 0);
+        let green_corner = mean_rgb_in(&logo_comp, 310, 225, 345, 260);
+        assert!(
+            green_corner[1] > green_corner[0] + 40.0 && green_corner[1] > green_corner[2] + 15.0,
+            "green LOGO box lost colour: {green_corner:?}"
+        );
+
+        // 2. Noisy grey paper (205, 203, 198) with noise=16, JPEG 60, AND a narrow horizontal
+        //    fold crease (22% darkening, decay=14 px) crossing text and table lines.
+        let (w, h) = (1600u32, 1800u32);
+        let mut raw = RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
+        // Body text above and across the crease at y=900
+        for line in 0..8u32 {
+            let y0 = 160 + line * 80;
+            for x in 180..(w - 180) {
+                if (x / 32) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..12 {
+                    raw.put_pixel(x, y0 + dy, Rgb([70, 70, 72]));
+                }
+            }
+        }
+        // Table crossing directly over the horizontal crease at y=900
+        for r in 0..5u32 {
+            let y = 820 + r * 80;
+            for x in 200..1400 {
+                for dy in 0..3 {
+                    raw.put_pixel(x, y + dy, Rgb([80, 80, 82]));
+                }
+            }
+        }
+        for &x in &[200u32, 500, 1000, 1400] {
+            for y in 820..=1142 {
+                for dx in 0..3 {
+                    raw.put_pixel(x + dx, y, Rgb([80, 80, 82]));
+                }
+            }
+        }
+        // Apply paper (205,203,198), noise=16, blur, JPEG 60, and horizontal crease exp(-|y-900|/14)
+        let mut p2_scan = simulate_scan_degradation(&raw, [205, 203, 198], 16);
+        for y in 0..h {
+            let f = 1.0 - 0.22 * (-((y as f32 - 900.0).abs()) / 14.0).exp();
+            for x in 0..w {
+                let p = p2_scan.get_pixel_mut(x, y);
+                p[0] = (p[0] as f32 * f).round() as u8;
+                p[1] = (p[1] as f32 * f).round() as u8;
+                p[2] = (p[2] as f32 * f).round() as u8;
+            }
+        }
+        let mut jpeg60_p2 = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg60_p2, 60)
+            .encode_image(&p2_scan)
+            .unwrap();
+        let p2_scan = image::load_from_memory_with_format(&jpeg60_p2, image::ImageFormat::Jpeg)
+            .unwrap()
+            .to_rgb8();
+
+        let p2_page = clean_page(p2_scan, 300.0, 0, &opts);
+        let p2_comp = composite_for_display(&p2_page, 0);
+
+        // Empty noisy paper margin (y=1240..1720, x=150..1450) must be >= 99.5% pure white (no mottled clouds!)
+        let empty_white = pixel_match_frac(&p2_comp, 150, 1240, 1450, 1720, |p| luma(&Rgb(p)) >= 245);
+        assert!(
+            empty_white >= 0.995,
+            "noisy grey paper left mottled blotches: only {:.2}% white",
+            empty_white * 100.0
+        );
+
+        // Horizontal fold crease outside the table (x=40..180 and x=1420..1560, y=885..915) must turn white!
+        let crease_left = mean_rgb_in(&p2_comp, 40, 888, 180, 912);
+        let crease_right = mean_rgb_in(&p2_comp, 1420, 888, 1560, 912);
+        assert!(
+            crease_left[0] >= 245.0 && crease_right[0] >= 245.0,
+            "horizontal fold crease remained grey: left={crease_left:?}, right={crease_right:?}"
+        );
+
+        // Table rule lying directly on the crease (y=900..903, x=220..1380) must survive in crisp 600-dpi mask!
+        let crease_table_ink = mask_ink_in(&p2_page.mask, 220, 897, 1380, 906);
+        assert!(
+            crease_table_ink > 5000,
+            "table line over horizontal fold crease lost (ink={crease_table_ink})"
         );
     }
 }
