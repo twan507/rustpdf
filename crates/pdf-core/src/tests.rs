@@ -14192,3 +14192,297 @@ fn build_two_color_stamp_png() -> Vec<u8> {
             assert!(sigs[0].byte_range_valid && sigs[0].crypto_valid);
         }
     }
+
+    #[test]
+    fn test_l5_final_everyday_ops_render_parity() {
+        use crate::types::{CompressPreset, MergeInput, OrganizeStep};
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        // Build a 3-page normal PDF with distinct text + colored rectangle per page.
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let page_specs: [(&str, &str); 3] = [
+            ("Page 1 Alpha", "0.9 0.1 0.1 rg 72 500 180 80 re f\n"),
+            ("Page 2 Beta", "0.1 0.7 0.2 rg 150 400 180 80 re f\n"),
+            ("Page 3 Gamma", "0.1 0.2 0.9 rg 250 300 180 80 re f\n"),
+        ];
+        let mut kids = Vec::new();
+        for (label, rect_cmd) in page_specs {
+            let content = format!(
+                "{rect_cmd}0 0 0 rg BT /F1 18 Tf 72 720 Td ({label}) Tj ET\n"
+            );
+            let cid = doc.add_object(Stream::new(lopdf::Dictionary::new(), content.into_bytes()));
+            let pid = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+                "Contents" => cid,
+            });
+            kids.push(pid.into());
+        }
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => kids, "Count" => 3i64,
+        }));
+        let root_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set(b"Root", root_id);
+        let mut orig_pdf = Vec::new();
+        doc.save_to(&mut orig_pdf).unwrap();
+
+        let pid = std::process::id();
+        let work_dir = std::env::temp_dir().join(format!("rustpdf_l5_everyday_{pid}"));
+        let _ = std::fs::remove_dir_all(&work_dir);
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let render_all = |mgr: &DocumentManager, doc_id: &str| -> Vec<(Vec<u8>, String)> {
+            let info = mgr.get_doc_info(doc_id).unwrap();
+            (0..info.page_count)
+                .map(|i| {
+                    let bmp = mgr.render_page_bmp(doc_id, i, 1.0).unwrap();
+                    let txt = mgr.extract_page_text(doc_id, i).unwrap();
+                    (bmp, txt)
+                })
+                .collect()
+        };
+
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("everyday.pdf", orig_pdf.clone()).unwrap();
+        let doc_id = info.doc_id.clone();
+        let orig_renders = render_all(&mgr, &doc_id);
+        assert_eq!(orig_renders.len(), 3);
+        assert!(orig_renders[0].1.contains("Page 1 Alpha"));
+        assert!(orig_renders[1].1.contains("Page 2 Beta"));
+        assert!(orig_renders[2].1.contains("Page 3 Gamma"));
+
+        // 1. Edit text: add text + replace text on page 0 -> page 0 changes, pages 1 & 2 identical
+        mgr.add_text_object(
+            &doc_id,
+            0,
+            "Added Line",
+            0.15,
+            0.55,
+            "Arial",
+            false,
+            false,
+            16.0,
+            [20, 20, 20, 255],
+        )
+        .unwrap();
+        let objs0 = mgr.list_page_objects(&doc_id, 0).unwrap();
+        let added_idx = objs0
+            .iter()
+            .rev()
+            .find(|o| o.obj_type == "text")
+            .expect("added text object must appear in list_page_objects")
+            .index;
+        mgr.replace_text_object(
+            &doc_id,
+            0,
+            added_idx,
+            "Edited Line",
+            "Arial",
+            false,
+            false,
+            16.0,
+            [20, 20, 20, 255],
+        )
+        .unwrap();
+        let after_text = render_all(&mgr, &doc_id);
+        assert_ne!(after_text[0].0, orig_renders[0].0, "page 0 image must reflect edited text");
+        assert!(after_text[0].1.contains("Edited Line"));
+        assert_eq!(after_text[1].0, orig_renders[1].0, "page 1 must stay identical after page 0 text edit");
+        assert_eq!(after_text[2].0, orig_renders[2].0, "page 2 must stay identical after page 0 text edit");
+
+        // 2. Annotation on page 1 -> page 1 annot added, pages 0 & 2 unchanged
+        mgr.add_page_annotation(
+            &doc_id,
+            1,
+            &crate::CreateAnnotationReq::Highlight {
+                rects: vec![NormRect { x: 0.12, y: 0.12, w: 0.35, h: 0.04 }],
+                color_rgba: [255, 230, 0, 180],
+            },
+        )
+        .unwrap();
+        let after_annot = render_all(&mgr, &doc_id);
+        assert_eq!(mgr.list_page_annotations(&doc_id, 1).unwrap().len(), 1);
+        assert_ne!(after_annot[1].0, orig_renders[1].0, "page 1 image must reflect highlight annotation");
+        assert_eq!(after_annot[0].0, after_text[0].0);
+        assert_eq!(after_annot[2].0, orig_renders[2].0);
+
+        // 3. Rotate page 2 by 90 degrees (1 step of 90°) -> dimensions swap & page 2 renders differently
+        let info_rot = mgr.rotate_pages(&doc_id, &[2], 1).unwrap();
+        assert_eq!(info_rot.pages[2].rotation, 1);
+        assert!((info_rot.pages[2].width_pt - 842.0).abs() < 1.0);
+        let after_rot = render_all(&mgr, &doc_id);
+        assert_ne!(after_rot[2].0, orig_renders[2].0);
+        assert_eq!(after_rot[0].0, after_annot[0].0);
+        assert_eq!(after_rot[1].0, after_annot[1].0);
+
+        // 4. Organize / reorder pages [2, 0, 1] -> pages move with exact visual parity
+        mgr.organize_pages(
+            &doc_id,
+            &[
+                OrganizeStep::ExistingPage { page_index: 2, rotate_delta: 0 },
+                OrganizeStep::ExistingPage { page_index: 0, rotate_delta: 0 },
+                OrganizeStep::ExistingPage { page_index: 1, rotate_delta: 0 },
+            ],
+        )
+        .unwrap();
+        let after_org = render_all(&mgr, &doc_id);
+        assert!(after_org[0].1.contains("Page 3 Gamma"));
+        assert!(after_org[1].1.contains("Edited Line"));
+        assert!(after_org[2].1.contains("Page 2 Beta"));
+        assert_eq!(after_org[0].0, after_rot[2].0, "reordered page 0 must match old rotated page 2");
+        assert_eq!(after_org[1].0, after_rot[0].0, "reordered page 1 must match old page 0");
+        assert_eq!(after_org[2].0, after_rot[1].0, "reordered page 2 must match old page 1");
+
+        // 5. Split -> two files matching current page slices
+        let split_dir = work_dir.join("split");
+        std::fs::create_dir_all(&split_dir).unwrap();
+        let split_files = mgr
+            .split_pdf_to_folder(
+                &doc_id,
+                &[vec![0], vec![1, 2]],
+                split_dir.to_str().unwrap(),
+                "part",
+            )
+            .unwrap();
+        assert_eq!(split_files.len(), 2);
+        let s1 = mgr.open_pdf(&split_files[0], None).unwrap();
+        let s2 = mgr.open_pdf(&split_files[1], None).unwrap();
+        let s1_renders = render_all(&mgr, &s1.doc_id);
+        let s2_renders = render_all(&mgr, &s2.doc_id);
+        assert_eq!(s1_renders.len(), 1);
+        assert_eq!(s2_renders.len(), 2);
+        assert_eq!(s1_renders[0].0, after_org[0].0, "split part 1 must match page 0");
+        assert_eq!(s2_renders[0].0, after_org[1].0, "split part 2 page 0 must match page 1");
+        assert_eq!(s2_renders[1].0, after_org[2].0, "split part 2 page 1 must match page 2");
+
+        // 6. Extract pages [1, 2] to new tab -> matches pages 1..3
+        let ext = mgr.extract_pages_to_doc(&doc_id, &[1, 2]).unwrap();
+        let ext_renders = render_all(&mgr, &ext.doc_id);
+        assert_eq!(ext_renders.len(), 2);
+        assert_eq!(ext_renders[0].0, after_org[1].0);
+        assert_eq!(ext_renders[1].0, after_org[2].0);
+
+        // 7. Merge split parts back -> 3 pages matching after_org
+        let merged_path = work_dir.join("merged.pdf");
+        mgr.merge_files_to_pdf(
+            &[
+                MergeInput::Pdf { path: split_files[0].clone() },
+                MergeInput::Pdf { path: split_files[1].clone() },
+            ],
+            None,
+            merged_path.to_str().unwrap(),
+        )
+        .unwrap();
+        let merged_info = mgr.open_pdf(merged_path.to_str().unwrap(), None).unwrap();
+        let merged_renders = render_all(&mgr, &merged_info.doc_id);
+        assert_eq!(merged_renders.len(), 3);
+        for i in 0..3 {
+            assert_eq!(
+                merged_renders[i].0, after_org[i].0,
+                "merged page {i} must match pre-split render"
+            );
+        }
+
+        // 8. Compress -> preserves all 3 pages' text and rendered output
+        let comp_res = mgr.compress_pdf(&merged_info.doc_id, CompressPreset::Balanced).unwrap();
+        let comp_renders = render_all(&mgr, &comp_res.doc_info.doc_id);
+        assert_eq!(comp_renders.len(), 3);
+        for i in 0..3 {
+            assert_eq!(
+                comp_renders[i].0, after_org[i].0,
+                "compressed vector/text page {i} must preserve rendered parity"
+            );
+        }
+
+        // 9. N-Up (2x1 on landscape A4) -> 3 pages produce 2 sheets with expected text & visible pixels
+        let nup_info = mgr
+            .build_nup_to_doc(&doc_id, 2, 1, 842.0, 595.0, 20.0, 10.0, true)
+            .unwrap();
+        assert_eq!(nup_info.page_count, 2);
+        let nup_renders = render_all(&mgr, &nup_info.doc_id);
+        assert!(
+            nup_renders[0].1.contains("Gamma") && nup_renders[0].1.contains("Edited Line"),
+            "N-Up sheet 0 text mismatch: got {:?}",
+            nup_renders[0].1
+        );
+        assert!(
+            nup_renders[1].1.contains("Page 2 Beta"),
+            "N-Up sheet 1 text mismatch: got {:?}",
+            nup_renders[1].1
+        );
+        assert_ne!(nup_renders[0].0, nup_renders[1].0);
+
+        // 10. Save -> reload matches in-memory renders byte-for-byte
+        let save_path = work_dir.join("saved.pdf");
+        let saved_info = mgr.save_doc(&doc_id, Some(save_path.to_str().unwrap())).unwrap();
+        assert!(!saved_info.dirty);
+        let reloaded = mgr.open_pdf(save_path.to_str().unwrap(), None).unwrap();
+        let reloaded_renders = render_all(&mgr, &reloaded.doc_id);
+        for i in 0..3 {
+            assert_eq!(reloaded_renders[i].0, after_org[i].0, "saved & reloaded page {i} mismatch");
+        }
+
+        // 11. Save variant (flattened) -> 0 annotations remain, text & pages preserved, original file intact
+        let variant_path = work_dir.join("saved_flat.pdf");
+        mgr.save_doc_variant(
+            &doc_id,
+            variant_path.to_str().unwrap(),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        let flat_info = mgr.open_pdf(variant_path.to_str().unwrap(), None).unwrap();
+        assert_eq!(flat_info.page_count, 3);
+        assert_eq!(mgr.list_page_annotations(&flat_info.doc_id, 2).unwrap().len(), 0);
+        let flat_renders = render_all(&mgr, &flat_info.doc_id);
+        assert!(flat_renders[0].1.contains("Page 3 Gamma"));
+        assert!(flat_renders[1].1.contains("Edited Line"));
+        assert!(flat_renders[2].1.contains("Page 2 Beta"));
+
+        // 12. Undo ALL the way back -> every page's render & text MUST match original byte-for-byte!
+        let mut cur = mgr.get_doc_info(&doc_id).unwrap();
+        let mut undo_steps = 0;
+        while cur.can_undo {
+            cur = mgr.undo(&doc_id).unwrap();
+            undo_steps += 1;
+            assert!(undo_steps <= 20, "unexpected infinite undo loop");
+        }
+        assert!(undo_steps >= 5);
+        assert!(!cur.can_undo && cur.can_redo);
+        let after_undo_all = render_all(&mgr, &doc_id);
+        assert_eq!(after_undo_all.len(), 3);
+        for i in 0..3 {
+            assert_eq!(
+                after_undo_all[i].0, orig_renders[i].0,
+                "after full undo, page {i} render MUST match original!"
+            );
+            assert_eq!(after_undo_all[i].1, orig_renders[i].1);
+        }
+
+        // 13. Redo ALL the way forward -> every page's render & text MUST match final state byte-for-byte!
+        let mut redo_steps = 0;
+        while cur.can_redo {
+            cur = mgr.redo(&doc_id).unwrap();
+            redo_steps += 1;
+            assert!(redo_steps <= 20, "unexpected infinite redo loop");
+        }
+        assert_eq!(redo_steps, undo_steps);
+        assert!(cur.can_undo && !cur.can_redo);
+        let after_redo_all = render_all(&mgr, &doc_id);
+        assert_eq!(after_redo_all.len(), 3);
+        for i in 0..3 {
+            assert_eq!(
+                after_redo_all[i].0, after_org[i].0,
+                "after full redo, page {i} render MUST match final pre-undo state!"
+            );
+            assert_eq!(after_redo_all[i].1, after_org[i].1);
+        }
+
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
