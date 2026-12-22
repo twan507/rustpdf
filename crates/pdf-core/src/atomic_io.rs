@@ -498,6 +498,19 @@ fn atomic_write_file_with_ops(
     }
 }
 
+/// Creates directory `dir` (and any missing parents), normalizing extended-length Windows paths
+/// (`\\?\...`) when near or above `MAX_PATH`.
+pub(crate) fn ensure_dir_exists(dir: &Path) -> io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    let target = win32::prepare_win_path(dir)?;
+    #[cfg(not(windows))]
+    let target = dir.to_path_buf();
+    std::fs::create_dir_all(&target)
+}
+
 /// Atomically writes `data` to `path` via a synced sibling temporary file and atomic replacement.
 pub fn atomic_write_file(path: impl AsRef<Path>, data: &[u8]) -> io::Result<()> {
     atomic_write_file_with_ops(path.as_ref(), data, &RealReplaceOps)

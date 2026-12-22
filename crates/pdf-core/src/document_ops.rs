@@ -613,7 +613,7 @@ pub fn export_pages_to_images(
         };
         let file_name = format!("{}_page_{:03}.{}", base_name, p_idx + 1, ext);
         let out_path = dir.join(file_name);
-        std::fs::write(&out_path, bytes)?;
+        crate::atomic_write_file(&out_path, &bytes)?;
         out_files.push(out_path.to_string_lossy().to_string());
     }
     Ok(out_files)
@@ -639,10 +639,8 @@ pub fn export_doc_to_text(
         out.push_str(&txt);
     }
     if let Some(parent) = std::path::Path::new(output_path).parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+        crate::atomic_io::ensure_dir_exists(parent)?;
     }
-    std::fs::write(output_path, out.as_bytes())?;
+    crate::atomic_write_file(output_path, out.as_bytes())?;
     Ok(output_path.to_string())
 }

@@ -8550,3 +8550,90 @@ fn test_l3_3_redaction_strips_thumb_and_actualtext_alt() {
         }
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn test_l3_4_export_images_and_text_use_atomic_write() {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let pid = std::process::id();
+    let root = std::env::temp_dir().join(format!("rustpdf_l3_4_{pid}"));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).unwrap();
+    mgr.add_text_object(
+        &info.doc_id, 0, "EXPORT_ATOMIC_TEXT", 0.1, 0.2, "Arial", false, false, 14.0, [0, 0, 0, 255],
+    )
+    .unwrap();
+
+    // 1. export_doc_to_text must atomically replace (open share_mode(7) handle keeps reading old bytes)
+    let txt_path = root.join("exported.txt");
+    let old_txt = b"OLD_TEXT_SENTINEL".to_vec();
+    std::fs::write(&txt_path, &old_txt).unwrap();
+    let mut old_txt_handle = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(7)
+        .open(&txt_path)
+        .unwrap();
+    mgr.export_doc_to_text(&info.doc_id, &[0], txt_path.to_str().unwrap())
+        .unwrap();
+    old_txt_handle.seek(SeekFrom::Start(0)).unwrap();
+    let mut seen_old = Vec::new();
+    old_txt_handle.read_to_end(&mut seen_old).unwrap();
+    drop(old_txt_handle);
+    assert_eq!(
+        seen_old, old_txt,
+        "export_doc_to_text truncated existing file in place instead of replacing atomically!"
+    );
+    let new_txt = std::fs::read_to_string(&txt_path).unwrap();
+    assert!(new_txt.contains("EXPORT_ATOMIC_TEXT"));
+
+    // 2. export_pages_to_images must atomically replace existing image file
+    let img_dir = root.join("imgs");
+    std::fs::create_dir_all(&img_dir).unwrap();
+    let first_imgs = mgr
+        .export_pages_to_images(&info.doc_id, &[0], img_dir.to_str().unwrap(), "png", 72)
+        .unwrap();
+    assert_eq!(first_imgs.len(), 1);
+    let img_path = std::path::PathBuf::from(&first_imgs[0]);
+    let old_img = b"OLD_PNG_SENTINEL_BYTES".to_vec();
+    std::fs::write(&img_path, &old_img).unwrap();
+    let mut old_img_handle = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(7)
+        .open(&img_path)
+        .unwrap();
+    mgr.export_pages_to_images(&info.doc_id, &[0], img_dir.to_str().unwrap(), "png", 72)
+        .unwrap();
+    old_img_handle.seek(SeekFrom::Start(0)).unwrap();
+    let mut seen_old_img = Vec::new();
+    old_img_handle.read_to_end(&mut seen_old_img).unwrap();
+    drop(old_img_handle);
+    assert_eq!(
+        seen_old_img, old_img,
+        "export_pages_to_images truncated existing file in place instead of replacing atomically!"
+    );
+    let new_img = std::fs::read(&img_path).unwrap();
+    assert!(new_img.starts_with(b"\x89PNG"), "expected valid PNG output");
+
+    // 3. Long path (> 260 chars) for export_doc_to_text
+    let mut long_dir = root.clone();
+    while long_dir.to_string_lossy().len() < 265 {
+        long_dir = long_dir.join("export_long_seg_1234567890");
+    }
+    let ext_long_dir = format!(r"\\?\{}", long_dir.to_string_lossy());
+    std::fs::create_dir_all(&ext_long_dir).unwrap();
+    let long_txt = long_dir.join("exported_long_document_text.txt");
+    mgr.export_doc_to_text(&info.doc_id, &[0], long_txt.to_str().unwrap())
+        .expect("export_doc_to_text must support >260 char long path");
+    let ext_long_txt = format!(r"\\?\{}", long_txt.to_string_lossy());
+    assert!(std::fs::read_to_string(&ext_long_txt)
+        .unwrap()
+        .contains("EXPORT_ATOMIC_TEXT"));
+
+    let ext_root = format!(r"\\?\{}", root.to_string_lossy());
+    let _ = std::fs::remove_dir_all(&ext_root);
+}

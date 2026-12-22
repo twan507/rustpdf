@@ -2661,7 +2661,7 @@ pub fn open_external_url(url: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn export_markdown_to_html(html: String, output_path: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        std::fs::write(&output_path, html.as_bytes())
+        pdf_core::atomic_write_file(&output_path, html.as_bytes())
             .map_err(|e| format!("Failed to write HTML file: {e}"))?;
         Ok(output_path)
     })
