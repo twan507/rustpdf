@@ -1128,7 +1128,16 @@ fn dewarp_field(img: &RgbImage) -> Field {
     let nc = 10usize;
     let sw = (w as usize / nc).max(1);
     let xc = w as f32 / 2.0;
-    if h < 200 || sw < 40 {
+    let nr = 12usize;
+    let win = (h as f32 / nr as f32 * 1.6) as usize;
+    let rmax = (sw as f32 * 2.0f32.to_radians().tan()).ceil() as i32 + 2;
+    let min_edge_win = (h as usize / (2 * nr)) + win / 2;
+    if h < 200
+        || sw < 40
+        || w > h.saturating_mul(12)
+        || h > w.saturating_mul(12)
+        || min_edge_win <= (rmax as usize).saturating_mul(2) + 4
+    {
         return Field::flat(xc);
     }
     let lum: Vec<u8> = img.pixels().map(luma).collect();
@@ -1150,9 +1159,6 @@ fn dewarp_field(img: &RgbImage) -> Field {
                 .collect()
         })
         .collect();
-    let nr = 12usize;
-    let win = (h as f32 / nr as f32 * 1.6) as usize;
-    let rmax = (sw as f32 * 2.0f32.to_radians().tan()).ceil() as i32 + 2;
     let mut centers = Vec::with_capacity(nr);
     let mut fits: Vec<Option<(f32, f32)>> = Vec::with_capacity(nr);
     for r in 0..nr {
@@ -1161,13 +1167,20 @@ fn dewarp_field(img: &RgbImage) -> Field {
         let mut pts: Vec<(f32, f32, f32)> = Vec::new();
         for c in 0..nc - 1 {
             let (a, b) = (&prof[c][y0..y1], &prof[c + 1][y0..y1]);
+            let eff_rmax = rmax.min((a.len() as i32 - 3) / 2);
+            if eff_rmax < 1 {
+                continue;
+            }
             let min_ink = 0.004 * sw as f32 * (y1 - y0) as f32;
             if a.iter().sum::<f32>() < min_ink || b.iter().sum::<f32>() < min_ink {
                 continue;
             }
             let ncc = |d: i32| -> f32 {
                 let lo = (-d).max(0) as usize;
-                let hi = (a.len() as i32 - d.max(0)).max(lo as i32 + 1) as usize;
+                let hi = (a.len() as i32 - d.max(0)).max(0) as usize;
+                if hi <= lo || hi > a.len() {
+                    return 0.0;
+                }
                 let n = (hi - lo) as f32;
                 let bi = |i: usize| b[(i as i32 + d) as usize];
                 let ma = a[lo..hi].iter().sum::<f32>() / n;
@@ -1181,7 +1194,7 @@ fn dewarp_field(img: &RgbImage) -> Field {
                 }
                 sab / (saa * sbb).sqrt().max(1e-6)
             };
-            let scores: Vec<f32> = (-rmax..=rmax).map(ncc).collect();
+            let scores: Vec<f32> = (-eff_rmax..=eff_rmax).map(ncc).collect();
             let Some((bi, &bs)) = scores.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)) else { continue };
             if bs < 0.6 || bi == 0 || bi == scores.len() - 1 {
                 continue;
@@ -1189,7 +1202,7 @@ fn dewarp_field(img: &RgbImage) -> Field {
             let (l, m, rr) = (scores[bi - 1], scores[bi], scores[bi + 1]);
             let den = l - 2.0 * m + rr;
             let off = if den.abs() > 1e-6 { 0.5 * (l - rr) / den } else { 0.0 };
-            let d = (bi as i32 - rmax) as f32 + off.clamp(-0.5, 0.5);
+            let d = (bi as i32 - eff_rmax) as f32 + off.clamp(-0.5, 0.5);
             pts.push((((c + 1) * sw) as f32, d / sw as f32, bs));
         }
         centers.push(c0 as f32);
@@ -2828,5 +2841,48 @@ mod tests {
         assert!(rep_vec[0].straighten_skipped, "page with vector drawing must skip straightening");
         assert_eq!(rep_vec[0].skew_deg, 0.0);
         assert_eq!(rep_vec[0].warp_px, 0.0);
+    }
+
+    #[test]
+    fn dewarp_field_extreme_aspect_30_to_1_and_1_to_30_returns_flat() {
+        // 30:1 wide strip with dense horizontal ink lines across the whole strip
+        let mut wide = RgbImage::from_pixel(6300, 210, Rgb([245, 244, 240]));
+        for row in 0..6 {
+            let y0 = 15 + row * 32;
+            for x in 40..6260 {
+                if (x / 20) % 5 == 4 {
+                    continue;
+                }
+                for dy in 0..8 {
+                    wide.put_pixel(x, y0 + dy, Rgb([25, 25, 30]));
+                }
+            }
+        }
+        let f_wide = dewarp_field(&wide);
+        assert!(f_wide.centers.is_empty(), "30:1 image should return a flat dewarp field");
+        assert_eq!(f_wide.max_abs(6300.0, 210.0), 0.0);
+
+        let cleaned_wide = clean_page(wide, 300.0, 0, &ScanCleanOptions::default());
+        assert_eq!(cleaned_wide.report.warp_px, 0.0);
+
+        // 1:30 tall strip with vertical text-like stripes (so orient rotates it to 30:1 inside clean_page)
+        let mut tall = RgbImage::from_pixel(210, 6300, Rgb([245, 244, 240]));
+        for col in 0..6 {
+            let x0 = 15 + col * 32;
+            for y in 40..6260 {
+                if (y / 20) % 5 == 4 {
+                    continue;
+                }
+                for dx in 0..8 {
+                    tall.put_pixel(x0 + dx, y, Rgb([25, 25, 30]));
+                }
+            }
+        }
+        let f_tall = dewarp_field(&tall);
+        assert!(f_tall.centers.is_empty(), "1:30 image should return a flat dewarp field");
+        assert_eq!(f_tall.max_abs(210.0, 6300.0), 0.0);
+
+        let cleaned_tall = clean_page(tall, 300.0, 0, &ScanCleanOptions::default());
+        assert_eq!(cleaned_tall.report.warp_px, 0.0);
     }
 }
