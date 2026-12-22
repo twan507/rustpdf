@@ -2517,7 +2517,11 @@ fn strip_solid_edge_borders_mask(
         let ny = (y.round() as i64).clamp(0, nh as i64 - 1) as u32;
         let np = norm.get_pixel(nx, ny).0;
         let ncf = [np[0] as f32, np[1] as f32, np[2] as f32];
-        luma_f(ncf) < 125.0 && sat_of(ncf) <= 28.0
+        let ncf_l = luma_f(ncf);
+        let bg_l = luma_f(bg.at(x, y));
+        let raw_l = ncf_l * bg_l / 255.0;
+        (ncf_l < 125.0 || (raw_l < 110.0 && ncf_l < 175.0 && bg_l - raw_l >= 35.0))
+            && sat_of(ncf) <= 28.0
     };
 
     // Quick per-edge check: skip sides that have no dark neutral border pixel touching outer 3 px.
@@ -2660,6 +2664,7 @@ fn strip_solid_edge_borders_mask(
 
         let mut cleared_any = false;
         let mut strip_clear = vec![false; sw * sh];
+        let (mut bx0, mut bx1, mut by0, mut by1) = (sw, 0usize, sh, 0usize);
         while let Some(idx) = stack.pop() {
             let (sx, sy) = (idx % sw, idx / sw);
             let (u, v) = (x0 + sx, y0 + sy);
@@ -2669,9 +2674,12 @@ fn strip_solid_edge_borders_mask(
                 let (x, y) = geo.map(u as f32, v as f32);
                 !bg.is_content(x, y)
             }) {
-                clear[v * wu + u] = true;
                 strip_clear[idx] = true;
                 cleared_any = true;
+                bx0 = bx0.min(sx);
+                bx1 = bx1.max(sx);
+                by0 = by0.min(sy);
+                by1 = by1.max(sy);
             }
             for dy in -1i32..=1 {
                 for dx in -1i32..=1 {
@@ -2683,6 +2691,160 @@ fn strip_solid_edge_borders_mask(
                     if (opened[j] != 0 || allow_taper[j]) && !visited[j] {
                         visited[j] = true;
                         stack.push(j);
+                    }
+                }
+            }
+        }
+        // Reject dark title banners hugging a page edge that contain embedded bright/white text:
+        // extend the dark band box across contiguous dark rows/cols and check for structured
+        // bright letter strokes (2..=60 px) flanked by dark background on both sides.
+        if cleared_any {
+            let has_light_title_text = match side {
+                2 | 3 => {
+                    let span_w = bx1 - bx0 + 1;
+                    if side == 2 {
+                        while by1 + 1 < sh {
+                            let row = (by1 + 1) * sw;
+                            let dk = (bx0..=bx1).filter(|&sx| mask[row + sx] != 0).count();
+                            if dk * 100 >= span_w * 35 {
+                                by1 += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    } else {
+                        while by0 > 0 {
+                            let row = (by0 - 1) * sw;
+                            let dk = (bx0..=bx1).filter(|&sx| mask[row + sx] != 0).count();
+                            if dk * 100 >= span_w * 35 {
+                                by0 -= 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    let mut text_rows = 0usize;
+                    let mut bright_px = 0usize;
+                    for sy in by0..=by1 {
+                        let row = sy * sw;
+                        let v = (y0 + sy) as u32;
+                        let mut runs = 0usize;
+                        let mut row_bpx = 0usize;
+                        let mut sx = bx0;
+                        while sx <= bx1 {
+                            let p = img.get_pixel((x0 + sx) as u32, v).0;
+                            let is_bright = mask[row + sx] == 0
+                                && luma_f([p[0] as f32, p[1] as f32, p[2] as f32]) >= 155.0;
+                            if !is_bright {
+                                sx += 1;
+                                continue;
+                            }
+                            let r0 = sx;
+                            while sx <= bx1 {
+                                let q = img.get_pixel((x0 + sx) as u32, v).0;
+                                if mask[row + sx] == 0
+                                    && luma_f([q[0] as f32, q[1] as f32, q[2] as f32]) >= 155.0
+                                {
+                                    sx += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            let rlen = sx - r0;
+                            let left_dk = r0 >= bx0 + 2
+                                && mask[row + r0 - 1] != 0
+                                && mask[row + r0 - 2] != 0;
+                            let right_dk = sx + 1 <= bx1
+                                && mask[row + sx] != 0
+                                && mask[row + sx + 1] != 0;
+                            if (2..=60).contains(&rlen) && left_dk && right_dk {
+                                runs += 1;
+                                row_bpx += rlen;
+                            }
+                        }
+                        if runs >= 2 {
+                            text_rows += 1;
+                            bright_px += row_bpx;
+                        }
+                    }
+                    text_rows >= 6 && bright_px >= 60
+                }
+                _ => {
+                    let span_h = by1 - by0 + 1;
+                    if side == 0 {
+                        while bx1 + 1 < sw {
+                            let dk = (by0..=by1).filter(|&sy| mask[sy * sw + bx1 + 1] != 0).count();
+                            if dk * 100 >= span_h * 35 {
+                                bx1 += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    } else {
+                        while bx0 > 0 {
+                            let dk = (by0..=by1).filter(|&sy| mask[sy * sw + bx0 - 1] != 0).count();
+                            if dk * 100 >= span_h * 35 {
+                                bx0 -= 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    let mut text_cols = 0usize;
+                    let mut bright_px = 0usize;
+                    for sx in bx0..=bx1 {
+                        let u = (x0 + sx) as u32;
+                        let mut runs = 0usize;
+                        let mut col_bpx = 0usize;
+                        let mut sy = by0;
+                        while sy <= by1 {
+                            let p = img.get_pixel(u, (y0 + sy) as u32).0;
+                            let is_bright = mask[sy * sw + sx] == 0
+                                && luma_f([p[0] as f32, p[1] as f32, p[2] as f32]) >= 155.0;
+                            if !is_bright {
+                                sy += 1;
+                                continue;
+                            }
+                            let r0 = sy;
+                            while sy <= by1 {
+                                let q = img.get_pixel(u, (y0 + sy) as u32).0;
+                                if mask[sy * sw + sx] == 0
+                                    && luma_f([q[0] as f32, q[1] as f32, q[2] as f32]) >= 155.0
+                                {
+                                    sy += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            let rlen = sy - r0;
+                            let top_dk = r0 >= by0 + 2
+                                && mask[(r0 - 1) * sw + sx] != 0
+                                && mask[(r0 - 2) * sw + sx] != 0;
+                            let bot_dk = sy + 1 <= by1
+                                && mask[sy * sw + sx] != 0
+                                && mask[(sy + 1) * sw + sx] != 0;
+                            if (2..=60).contains(&rlen) && top_dk && bot_dk {
+                                runs += 1;
+                                col_bpx += rlen;
+                            }
+                        }
+                        if runs >= 2 {
+                            text_cols += 1;
+                            bright_px += col_bpx;
+                        }
+                    }
+                    text_cols >= 6 && bright_px >= 60
+                }
+            };
+            if has_light_title_text {
+                return;
+            }
+            for sy in 0..sh {
+                let srow = sy * sw;
+                let crow = (y0 + sy) * wu + x0;
+                for sx in 0..sw {
+                    if strip_clear[srow + sx] {
+                        clear[crow + sx] = true;
                     }
                 }
             }
@@ -2875,7 +3037,14 @@ fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool) -
             let (bw, bh) = (c.x1 - c.x0 + 1, c.y1 - c.y0 + 1);
             let short_side = bw.min(bh);
             let long_side = bw.max(bh);
-            let is_straight_rule = short_side <= 16 && long_side >= 80 && long_side >= short_side * 6 && c.dark >= 150;
+            let avg_thick_ok = c.area <= long_side * 10;
+            let is_straight_rule = long_side >= 55
+                && long_side >= short_side * 6
+                && avg_thick_ok
+                && c.dark >= 45
+                && c.dark * 2 >= long_side
+                && (short_side <= 16
+                    || (short_side <= (long_side / 16).max(16).min(64) && c.area * 2 <= bw * bh));
             let in_band = !is_straight_rule
                 && (c.x1 < band_x || c.y1 < band_y || c.x0 + band_x > w || c.y0 + band_y > h);
             let in_wide = c.x1 < 3 * band_x || c.y1 < 3 * band_y || c.x0 + 3 * band_x > w || c.y0 + 3 * band_y > h;
@@ -2928,8 +3097,8 @@ fn paper_border(raw_small: &RgbImage, ww: u32, wh: u32, bg: &Background, geo: &G
     let sample = |u: u32, v: u32| -> (u8, u8, bool) {
         let (gx, gy) = geo.map(u as f32, v as f32);
         let is_c = bg.is_content(gx, gy);
-        let sx = (gx * inv_scale).round() as i64;
-        let sy = (gy * inv_scale).round() as i64;
+        let sx = ((gx + 0.5) * inv_scale - 0.5).round() as i64;
+        let sy = ((gy + 0.5) * inv_scale - 0.5).round() as i64;
         if sx < 0 || sy < 0 || sx >= sw_i || sy >= sh_i {
             return (255, 0, is_c);
         }
@@ -2961,6 +3130,7 @@ fn paper_border(raw_small: &RgbImage, ww: u32, wh: u32, bg: &Background, geo: &G
     }
     let paper = median(paper_samples) as i32;
     let dark_thr = (paper - 30).min(125);
+    let bright_thr = (paper - 60).max(150);
     let ink_thr = (paper - 45).max(0);
     let mm = WORK_DPI / 25.4;
 
@@ -3023,9 +3193,79 @@ fn paper_border(raw_small: &RgbImage, ww: u32, wh: u32, bg: &Background, geo: &G
         false
     };
 
+    let band_has_light_text = |is_horiz: bool, start: u32, end: u32| -> bool {
+        let mut text_lines = 0usize;
+        let mut bright_px = 0usize;
+        if is_horiz {
+            for y in start..end {
+                let mut runs = 0usize;
+                let mut line_bpx = 0usize;
+                let mut x = 0u32;
+                while x < ww {
+                    if (sample(x, y).0 as i32) < bright_thr {
+                        x += 1;
+                        continue;
+                    }
+                    let r0 = x;
+                    while x < ww && (sample(x, y).0 as i32) >= bright_thr {
+                        x += 1;
+                    }
+                    let rlen = x - r0;
+                    let left_dk = r0 >= 2
+                        && (sample(r0 - 1, y).0 as i32) < dark_thr
+                        && (sample(r0 - 2, y).0 as i32) < dark_thr;
+                    let right_dk = x + 1 < ww
+                        && (sample(x, y).0 as i32) < dark_thr
+                        && (sample(x + 1, y).0 as i32) < dark_thr;
+                    if (2..=60).contains(&rlen) && left_dk && right_dk {
+                        runs += 1;
+                        line_bpx += rlen as usize;
+                    }
+                }
+                if runs >= 2 {
+                    text_lines += 1;
+                    bright_px += line_bpx;
+                }
+            }
+        } else {
+            for x in start..end {
+                let mut runs = 0usize;
+                let mut line_bpx = 0usize;
+                let mut y = 0u32;
+                while y < wh {
+                    if (sample(x, y).0 as i32) < bright_thr {
+                        y += 1;
+                        continue;
+                    }
+                    let r0 = y;
+                    while y < wh && (sample(x, y).0 as i32) >= bright_thr {
+                        y += 1;
+                    }
+                    let rlen = y - r0;
+                    let top_dk = r0 >= 2
+                        && (sample(x, r0 - 1).0 as i32) < dark_thr
+                        && (sample(x, r0 - 2).0 as i32) < dark_thr;
+                    let bot_dk = y + 1 < wh
+                        && (sample(x, y).0 as i32) < dark_thr
+                        && (sample(x, y + 1).0 as i32) < dark_thr;
+                    if (2..=60).contains(&rlen) && top_dk && bot_dk {
+                        runs += 1;
+                        line_bpx += rlen as usize;
+                    }
+                }
+                if runs >= 2 {
+                    text_lines += 1;
+                    bright_px += line_bpx;
+                }
+            }
+        }
+        text_lines >= 6 && bright_px >= 60
+    };
+
     let walk = |n: u32,
                 stats: &dyn Fn(u32) -> (u8, u8, bool),
-                has_ink: &dyn Fn(u32) -> bool|
+                has_ink: &dyn Fn(u32) -> bool,
+                has_title_text: &dyn Fn(u32) -> bool|
      -> u32 {
         let lim = n * 8 / 100;
         let mut last_dark: Option<u32> = None;
@@ -3047,6 +3287,9 @@ fn paper_border(raw_small: &RgbImage, ww: u32, wh: u32, bg: &Background, geo: &G
             Some(d) => d + 1,
             None => return 0,
         };
+        if has_title_text(end) {
+            return 0;
+        }
         // Only extend past the solid dark edge across faint shadow with zero ink/frame/content.
         let mut pad_end = end;
         let max_pad = (end + mm as u32).min(lim);
@@ -3063,10 +3306,10 @@ fn paper_border(raw_small: &RgbImage, ww: u32, wh: u32, bg: &Background, geo: &G
         pad_end
     };
     [
-        walk(wh, &|k| row_stats(k), &|k| row_has_ink(k)),
-        walk(wh, &|k| row_stats(wh - 1 - k), &|k| row_has_ink(wh - 1 - k)),
-        walk(ww, &|k| col_stats(k), &|k| col_has_ink(k)),
-        walk(ww, &|k| col_stats(ww - 1 - k), &|k| col_has_ink(ww - 1 - k)),
+        walk(wh, &|k| row_stats(k), &|k| row_has_ink(k), &|end| band_has_light_text(true, 0, end)),
+        walk(wh, &|k| row_stats(wh - 1 - k), &|k| row_has_ink(wh - 1 - k), &|end| band_has_light_text(true, wh - end, wh)),
+        walk(ww, &|k| col_stats(k), &|k| col_has_ink(k), &|end| band_has_light_text(false, 0, end)),
+        walk(ww, &|k| col_stats(ww - 1 - k), &|k| col_has_ink(ww - 1 - k), &|end| band_has_light_text(false, ww - end, ww)),
     ]
 }
 
@@ -6949,6 +7192,212 @@ mod tests {
                 fast, slow,
                 "page {}: is_photo_like_candidate ({fast:?}) disagreed with decode_candidate ({slow:?})",
                 c.page_index
+            );
+        }
+    }
+
+    #[test]
+    fn dark_edge_title_banner_with_light_text_is_preserved() {
+        let (w, h) = (1200u32, 1200u32);
+        for &banner_rgb in &[[30u8, 30, 30], [70u8, 70, 70]] {
+            let mut src = RgbImage::from_pixel(w, h, Rgb([238, 236, 230]));
+            // Dark title banner hugging top edge (y = 0..80, within 8% of page height)
+            for y in 0..80 {
+                for x in 0..w {
+                    src.put_pixel(x, y, Rgb(banner_rgb));
+                }
+            }
+            // Draw 10 crisp white block letters inside the banner (y = 18..62, x = 140..940)
+            for idx in 0..10u32 {
+                let lx = 140 + idx * 78;
+                // Left vertical stem, right vertical stem, top & middle bars (like "H"/"A"/"B"/"E")
+                for y in 18..62 {
+                    for dx in 0..8 {
+                        src.put_pixel(lx + dx, y, Rgb([245, 245, 245]));
+                        src.put_pixel(lx + 38 + dx, y, Rgb([245, 245, 245]));
+                    }
+                }
+                for x in lx..(lx + 46) {
+                    for dy in 0..7 {
+                        src.put_pixel(x, 18 + dy, Rgb([245, 245, 245]));
+                        src.put_pixel(x, 38 + dy, Rgb([245, 245, 245]));
+                    }
+                }
+            }
+            // Body text below
+            for line in 0..8u32 {
+                let y0 = 200 + line * 90;
+                for x in 120..1080 {
+                    if (x / 24) % 5 == 4 {
+                        continue;
+                    }
+                    for dy in 0..10 {
+                        src.put_pixel(x, y0 + dy, Rgb([25, 25, 25]));
+                    }
+                }
+            }
+
+            for &straighten in &[false, true] {
+                let opts = ScanCleanOptions {
+                    straighten,
+                    despeckle: true,
+                    remove_borders: true,
+                    keep_color: true,
+                    ..Default::default()
+                };
+                let page = clean_page(src.clone(), 300.0, 0, &opts);
+                let comp = composite_for_display(&page, 0);
+                let dark_frac = pixel_match_frac(&comp, 10, 4, w - 10, 76, |p| luma(&Rgb(p)) < 120);
+                let light_letter_frac = pixel_match_frac(&comp, 140, 18, 148, 62, |p| luma(&Rgb(p)) > 210);
+                assert!(
+                    dark_frac >= 0.55,
+                    "banner={banner_rgb:?}, straighten={straighten}: top dark title banner was wiped (dark_frac={dark_frac:.3})"
+                );
+                assert!(
+                    light_letter_frac >= 0.80,
+                    "banner={banner_rgb:?}, straighten={straighten}: white title text inside banner was lost (light_frac={light_letter_frac:.3})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn despeckle_preserves_thin_1px_and_tilted_edge_rules() {
+        let (w, h) = (2480u32, 1600u32);
+        let mut src = RgbImage::from_pixel(w, h, Rgb([238, 236, 232]));
+        // (a) 1-px vertical table rule, 100 px long near left edge (c.dark = 100 < 150, inside band_x=29)
+        for y in 200..300 {
+            src.put_pixel(8, y, Rgb([25, 25, 25]));
+        }
+        // (b) 2-px horizontal table rule, 70 px long near top edge (long_side = 70 < 80, inside band_y=19)
+        for y in 6..8 {
+            for x in 300..370 {
+                src.put_pixel(x, y, Rgb([25, 25, 25]));
+            }
+        }
+        // (c) 4-px vertical table rule, 600 px long tilted 1.5° near left edge (bw ~ 20 > 16, inside band_x=29)
+        let tan_a = 1.5f32.to_radians().tan();
+        for dy in 0..600u32 {
+            let y = 500 + dy;
+            let x0 = (4.0 + dy as f32 * tan_a).round() as u32;
+            for dx in 0..4 {
+                src.put_pixel(x0 + dx, y, Rgb([25, 25, 25]));
+            }
+        }
+        // Body text in middle
+        for line in 0..6u32 {
+            let y0 = 300 + line * 140;
+            for x in 400..2000 {
+                if (x / 24) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..10 {
+                    src.put_pixel(x, y0 + dy, Rgb([25, 25, 25]));
+                }
+            }
+        }
+
+        let opts = ScanCleanOptions {
+            straighten: true,
+            despeckle: true,
+            remove_borders: true,
+            ..Default::default()
+        };
+        // Simulate page with overlays so straighten is skipped and the 1.5° tilted rule stays tilted
+        let page = clean_page_with_overlays(src, 300.0, 0, &opts, true);
+        let thin_v_ink = mask_ink_in(&page.mask, 4, 200, 14, 300);
+        let thin_h_ink = mask_ink_in(&page.mask, 300, 3, 370, 11);
+        let tilted_v_ink = mask_ink_in(&page.mask, 2, 500, 28, 1100);
+        assert!(
+            thin_v_ink >= 150,
+            "1-px 100px vertical edge rule was deleted by despeckle (mask_ink={thin_v_ink})"
+        );
+        assert!(
+            thin_h_ink >= 200,
+            "2-px 70px horizontal edge rule was deleted by despeckle (mask_ink={thin_h_ink})"
+        );
+        assert!(
+            tilted_v_ink >= 4000,
+            "4-px 600px 1.5°-tilted edge rule was deleted by despeckle (mask_ink={tilted_v_ink})"
+        );
+    }
+
+    #[test]
+    fn paper_border_150dpi_samples_zero_origin_without_half_pixel_shift() {
+        // 150 dpi source (600x600) resized to 300 dpi work frame (1200x1200): geo.scale = 0.5.
+        // An 8-px dark border at x=0..8 and y=0..8 in raw_small MUST count all 8 dark rows/cols
+        // starting at u=0 / v=0 (if half-pixel bug maps u=0 -> sx=-1, dark_count drops to 7 < 8 -> 0!).
+        let (ow, oh) = (600u32, 600u32);
+        let (ww, wh) = (1200u32, 1200u32);
+        let mut raw_small = RgbImage::from_pixel(ww, wh, Rgb([236, 234, 228]));
+        for y in 0..wh {
+            for x in 0..8 {
+                raw_small.put_pixel(x, y, Rgb([24, 24, 24]));
+            }
+        }
+        for y in 0..8 {
+            for x in 0..ww {
+                raw_small.put_pixel(x, y, Rgb([24, 24, 24]));
+            }
+        }
+        let src_150 = image::imageops::resize(&raw_small, ow, oh, image::imageops::FilterType::Triangle);
+        let bg = Background::estimate(&src_150, 150.0);
+        let geo = Geo {
+            vertical: false,
+            small_h: wh as f32,
+            ww: ww as f32,
+            wh: wh as f32,
+            sn: 0.0,
+            cs: 1.0,
+            scale: ow as f32 / ww as f32, // 0.5
+            field: Field::flat(ww as f32 / 2.0),
+        };
+        let [bt, bb, bl, br] = paper_border(&raw_small, ww, wh, &bg, &geo);
+        assert_eq!(bt, 8, "150 dpi top border shifted/missed row 0: got [{bt}, {bb}, {bl}, {br}]");
+        assert_eq!(bl, 8, "150 dpi left border shifted/missed col 0: got [{bt}, {bb}, {bl}, {br}]");
+        assert_eq!(bb, 0);
+        assert_eq!(br, 0);
+    }
+
+    #[test]
+    fn dark_gray_partial_edge_border_on_dark_paper_is_removed() {
+        let (w, h) = (1200u32, 1200u32);
+        let mut src = RgbImage::from_pixel(w, h, Rgb([140, 140, 140]));
+        // Partial dark-grey scanner border [75,75,75], 25 px thick along top half of left edge (< 50% height)
+        for y in 0..500 {
+            for x in 0..25 {
+                src.put_pixel(x, y, Rgb([75, 75, 75]));
+            }
+        }
+        // Body text on dark paper
+        for line in 0..10u32 {
+            let y0 = 150 + line * 85;
+            for x in 180..1040 {
+                if (x / 24) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..10 {
+                    src.put_pixel(x, y0 + dy, Rgb([28, 28, 28]));
+                }
+            }
+        }
+        for &straighten in &[false, true] {
+            let opts = ScanCleanOptions {
+                straighten,
+                despeckle: true,
+                remove_borders: true,
+                ..Default::default()
+            };
+            let page = clean_page(src.clone(), 300.0, 0, &opts);
+            let comp = composite_for_display(&page, 0);
+            let white_frac = pixel_match_frac(&comp, 0, 0, 25, 500, |p| luma(&Rgb(p)) >= 245);
+            assert!(
+                white_frac >= 0.99,
+                "straighten={straighten}: dark-grey border [75] on dark paper [140] survived (white_frac={white_frac:.3})"
+            );
+            assert!(
+                mask_ink_in(&page.mask, 180, 150, 1040, 960) > 10_000,
+                "straighten={straighten}: body text on dark paper was lost"
             );
         }
     }
