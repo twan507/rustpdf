@@ -2326,25 +2326,37 @@ impl DocumentManager {
         };
 
         // Step 1 (PDFium): inspect page geometry, overlapping Forms (raw image bytes), and
-        // overlapping annotations directly via PDFium with the original password — no lopdf yet!
-        let (pdf_boxes, form_hits, orig_perms, orig_needs_pw) = with_pdfium(|api| {
-            let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), password.as_deref())?;
-            let orig_perms = doc.doc_permissions();
-            let orig_needs_pw = is_encrypted
-                && password.is_some()
-                && OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), None).is_err();
-            let pdf_boxes: Vec<[f32; 4]> = {
-                let page = OwnedPage::load(api, doc.doc, page_index)?;
-                let geom = page.geometry();
-                rects.iter().map(|&nr| geom.norm_ui_rect_to_pdf(nr)).collect()
-            };
-            let form_hits =
-                redact::collect_overlapping_forms_via_pdfium(api, &doc, page_index, &pdf_boxes)?;
-            Ok((pdf_boxes, form_hits, orig_perms, orig_needs_pw))
-        })?;
+        // overlapping top-level images directly via PDFium with the original password — no lopdf yet!
+        let (pdf_boxes, form_hits, has_overlapping_images, page_count, orig_perms, orig_needs_pw) =
+            with_pdfium(|api| {
+                let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), password.as_deref())?;
+                let page_count = doc.page_count();
+                let orig_perms = doc.doc_permissions();
+                let orig_needs_pw = is_encrypted
+                    && password.is_some()
+                    && OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), None).is_err();
+                let pdf_boxes: Vec<[f32; 4]> = {
+                    let page = OwnedPage::load(api, doc.doc, page_index)?;
+                    let geom = page.geometry();
+                    rects.iter().map(|&nr| geom.norm_ui_rect_to_pdf(nr)).collect()
+                };
+                let (form_hits, has_overlapping_images) =
+                    redact::collect_overlapping_forms_via_pdfium(api, &doc, page_index, &pdf_boxes)?;
+                Ok((
+                    pdf_boxes,
+                    form_hits,
+                    has_overlapping_images,
+                    page_count,
+                    orig_perms,
+                    orig_needs_pw,
+                ))
+            })?;
 
-        let new_bytes = if is_encrypted && form_hits.is_empty() {
-            // PDFium-first path on encrypted PDFs with no overlapping Form XObjects:
+        let needs_shared_img_isolation = page_count > 1 && has_overlapping_images;
+
+        let new_bytes = if is_encrypted && form_hits.is_empty() && !needs_shared_img_isolation {
+            // PDFium-first path on encrypted PDFs with no overlapping Form XObjects and no
+            // potential cross-page shared top-level images:
             // redact directly in PDFium with the password; only fall back to PDFium-decrypt +
             // lopdf-cleanup + lopdf-reencrypt if post-redaction cleanup (e.g. /Thumb, /Annots,
             // /StructTreeRoot, orphan /Pattern /Shading /XObject) actually needs lopdf edits.
@@ -2391,13 +2403,22 @@ impl DocumentManager {
                 saved_enc
             }
         } else {
-            // Unencrypted PDF OR encrypted PDF with overlapping Form XObjects needing lopdf scrub:
-            let (work_bytes, prot) = if is_encrypted {
+            // Unencrypted PDF OR encrypted PDF needing lopdf Scan Clean form scrub or cross-page
+            // shared image isolation:
+            let (mut work_bytes, prot) = if is_encrypted {
                 let (plain, prot) = security::decrypt_for_edit(&bytes, password.as_deref())?;
                 (Arc::new(plain), prot)
             } else {
                 (bytes, None)
             };
+
+            if needs_shared_img_isolation {
+                if let Some(isolated) =
+                    redact::isolate_shared_page_images_in_bytes(&work_bytes, page_index)?
+                {
+                    work_bytes = Arc::new(isolated);
+                }
+            }
 
             let (scrubbed_bytes, scrubbed_sigs) = redact::scrub_scan_clean_forms_by_raw_match(
                 &work_bytes,

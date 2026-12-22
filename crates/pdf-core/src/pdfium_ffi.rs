@@ -557,6 +557,9 @@ pub struct PdfiumApi {
         Option<unsafe extern "C" fn(FpdfPageObject, c_int) -> FpdfBool>,
     pub fpdf_page_obj_set_blend_mode:
         Option<unsafe extern "C" fn(FpdfPageObject, *const c_char)>,
+    pub fpdf_page_obj_get_clip_path: Option<unsafe extern "C" fn(FpdfPageObject) -> *mut c_void>,
+    pub fpdf_clip_path_count_paths: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    pub fpdf_page_obj_has_transparency: Option<unsafe extern "C" fn(FpdfPageObject) -> FpdfBool>,
     pub fpdf_font_get_family_name:
         Option<unsafe extern "C" fn(FpdfFont, *mut c_char, usize) -> usize>,
     pub fpdf_font_get_weight: Option<unsafe extern "C" fn(FpdfFont) -> c_int>,
@@ -964,6 +967,18 @@ impl PdfiumApi {
                     .map(|s| *s),
                 fpdf_page_obj_set_blend_mode: lib
                     .get(b"FPDFPageObj_SetBlendMode\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_page_obj_get_clip_path: lib
+                    .get(b"FPDFPageObj_GetClipPath\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_clip_path_count_paths: lib
+                    .get(b"FPDFClipPath_CountPaths\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_page_obj_has_transparency: lib
+                    .get(b"FPDFPageObj_HasTransparency\0")
                     .ok()
                     .map(|s| *s),
                 fpdf_font_get_family_name: lib

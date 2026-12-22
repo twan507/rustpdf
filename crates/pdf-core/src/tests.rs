@@ -8151,7 +8151,7 @@ fn test_l3_2_redaction_no_false_rejects_and_preserves_inline_images_and_binary_s
         doc.save_to(&mut bytes).unwrap();
 
         let pdf_boxes = [[36.0, 234.0, 126.0, 324.0]];
-        let hits = crate::pdfium_ffi::with_pdfium(|api| {
+        let (hits, _) = crate::pdfium_ffi::with_pdfium(|api| {
             let d = crate::pdfium_ffi::OwnedDoc::from_bytes(api, bytes.clone(), None)?;
             crate::redact::collect_overlapping_forms_via_pdfium(api, &d, 0, &pdf_boxes)
         })
@@ -8197,7 +8197,7 @@ fn test_l3_2_redaction_no_false_rejects_and_preserves_inline_images_and_binary_s
         doc.save_to(&mut bytes).unwrap();
 
         let pdf_boxes = [[36.0, 234.0, 126.0, 324.0]];
-        let hits = crate::pdfium_ffi::with_pdfium(|api| {
+        let (hits, _) = crate::pdfium_ffi::with_pdfium(|api| {
             let d = crate::pdfium_ffi::OwnedDoc::from_bytes(api, bytes.clone(), None)?;
             crate::redact::collect_overlapping_forms_via_pdfium(api, &d, 0, &pdf_boxes)
         })
@@ -12252,5 +12252,395 @@ fn build_two_color_stamp_png() -> Vec<u8> {
             .expect("A3: unrelated undecodable Form outside redaction box must NOT reject redaction!");
             let txt = mgr.extract_page_text(&info.doc_id, 0).unwrap();
             assert!(!txt.contains("REDACT_ME_A3_2"));
+        }
+    }
+
+    // =========================================================================
+    // Lượt 5 — A4: Clipped image redaction preserves clip path, scrubs hidden
+    // pixels inside redaction box, and isolates shared images across pages
+    // =========================================================================
+
+    #[test]
+    fn test_l5_a4_clipped_image_redaction_preserves_clip_and_scrubs_hidden_under_box() {
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        // 200x200 RGB image placed at PDF [100, 200, 300, 400] (1 px = 1 pt):
+        // - Image x in [0..50]  (PDF x 100..150): MAGENTA (240, 20, 240) — hidden by clip!
+        // - Image x in [50..125] (PDF x 150..225): RED (240, 20, 20) — visible inside clip
+        // - Image x in [125..200] (PDF x 225..300): GREEN (20, 220, 20) — visible inside clip
+        let iw = 200usize;
+        let ih = 200usize;
+        let mut rgb = vec![0u8; iw * ih * 3];
+        for y in 0..ih {
+            for x in 0..iw {
+                let o = (y * iw + x) * 3;
+                if x < 50 {
+                    rgb[o] = 240;
+                    rgb[o + 1] = 20;
+                    rgb[o + 2] = 240; // MAGENTA (hidden outside clip x<150)
+                } else if x < 125 {
+                    rgb[o] = 240;
+                    rgb[o + 1] = 20;
+                    rgb[o + 2] = 20; // RED
+                } else {
+                    rgb[o] = 20;
+                    rgb[o + 1] = 220;
+                    rgb[o + 2] = 20; // GREEN
+                }
+            }
+        }
+
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let img_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => iw as i64, "Height" => ih as i64,
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8i64,
+            },
+            rgb,
+        )));
+        let res_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "ImClip" => img_id },
+        });
+        // Clip strictly to [150..280, 220..380] so PDF x in [100..150] (MAGENTA) is completely hidden!
+        let content = b"q 150 220 130 160 re W n 200 0 0 200 100 200 cm /ImClip Do Q\n".to_vec();
+        let c1 = doc.add_object(Stream::new(lopdf::Dictionary::new(), content.clone()));
+        let c2 = doc.add_object(Stream::new(lopdf::Dictionary::new(), content));
+        let p1 = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => res_id, "Contents" => c1,
+        });
+        // Page 2 shares the EXACT same Image XObject `img_id` (and shared `/Resources`!)
+        let p2 = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => res_id, "Contents" => c2,
+        });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![p1.into(), p2.into()], "Count" => 2,
+        }));
+        let root_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set(b"Root", root_id);
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+
+        // Render Page 1 & Page 2 BEFORE redaction
+        let (bw_before, bh_before, p1_before, p2_before) = crate::pdfium_ffi::with_pdfium(|api| {
+            let d = crate::pdfium_ffi::OwnedDoc::from_bytes(api, pdf.clone(), None)?;
+            let (w1, h1, b1) = crate::render::render_page_bgra(api, &d, 0, 1.0, 2048)?;
+            let (_, _, b2) = crate::render::render_page_bgra(api, &d, 1, 1.0, 2048)?;
+            Ok((w1 as usize, h1 as usize, b1, b2))
+        })
+        .unwrap();
+        // Sanity check: BEFORE redaction, NO magenta pixel is visible on screen (clipped away!)
+        let count_magenta = |bgra: &[u8], bw: usize, bh: usize, x0: usize, x1: usize, y0: usize, y1: usize| {
+            let mut cnt = 0usize;
+            for y in y0.min(bh)..y1.min(bh) {
+                for x in x0.min(bw)..x1.min(bw) {
+                    let o = (y * bw + x) * 4;
+                    let (b, g, r) = (bgra[o], bgra[o + 1], bgra[o + 2]);
+                    if r > 180 && b > 180 && g < 80 {
+                        cnt += 1;
+                    }
+                }
+            }
+            cnt
+        };
+        assert_eq!(count_magenta(&p1_before, bw_before, bh_before, 100, 148, 442, 642), 0);
+
+        // Redact box covering PDF [120..200, 310..370]: overlaps BOTH hidden MAGENTA [120..150] AND visible RED [150..200]
+        // Leaves hidden MAGENTA at PDF [100..150, 220..290] OUTSIDE the redaction box!
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("clipped_img.pdf", pdf).unwrap();
+        mgr.apply_redactions(
+            &info.doc_id,
+            0,
+            &[NormRect {
+                x: 120.0 / 595.0,
+                y: (842.0 - 370.0) / 842.0,
+                w: 80.0 / 595.0,
+                h: 60.0 / 842.0,
+            }],
+            [0, 0, 0, 255],
+        )
+        .unwrap();
+
+        let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        let (bw_after, bh_after, p1_after, p2_after) = crate::pdfium_ffi::with_pdfium(|api| {
+            let d = crate::pdfium_ffi::OwnedDoc::from_bytes(api, out.clone(), None)?;
+            let (w1, h1, b1) = crate::render::render_page_bgra(api, &d, 0, 1.0, 2048)?;
+            let (_, _, b2) = crate::render::render_page_bgra(api, &d, 1, 1.0, 2048)?;
+            Ok((w1 as usize, h1 as usize, b1, b2))
+        })
+        .unwrap();
+
+        // (a) Clip path preserved on Page 1: previously-hidden MAGENTA outside redaction box MUST STILL BE HIDDEN!
+        // PDF y [220..290] -> screen y [842-290 .. 842-220] = [552..622], PDF x [102..146]
+        let leaked_magenta = count_magenta(&p1_after, bw_after, bh_after, 102, 146, 552, 622);
+        assert_eq!(
+            leaked_magenta, 0,
+            "A4: clip path was lost — {leaked_magenta} previously-clipped MAGENTA pixels leaked onto the page!"
+        );
+
+        // (b) Page 2 (which shared `/ImClip`!) must remain 100% pixel-identical to before!
+        assert_eq!(
+            p2_after, p2_before,
+            "A4: redacting shared clipped image on Page 1 corrupted Page 2!"
+        );
+
+        // (c) Underlying image stream on Page 1 must have SCRUBBED the hidden MAGENTA inside the redaction box
+        // PDF [120..150, 310..370] -> image px x in [20..50], image row y in [30..90] (since PDF y=400 is row 0)!
+        let lo = Document::load_mem(&out).unwrap();
+        let pid1 = *lo.get_pages().get(&1).unwrap();
+        let xobjs1 = crate::compress::collect_page_xobjects(&lo, pid1);
+        assert!(!xobjs1.is_empty(), "A4: page 1 image XObject missing");
+        let mut checked_p1_img = false;
+        for &xid in xobjs1.values() {
+            if let Ok(Object::Stream(s)) = lo.get_object(xid) {
+                if s.dict.get(b"Subtype").and_then(|o| o.as_name()).ok() == Some(b"Image".as_slice()) {
+                    let w = s.dict.get(b"Width").unwrap().as_i64().unwrap() as usize;
+                    let h = s.dict.get(b"Height").unwrap().as_i64().unwrap() as usize;
+                    let raw = s.decompressed_content().unwrap_or_else(|_| s.content.clone());
+                    // Check center of hidden-under-redaction-box region (img x=35/200, row y=60/200)
+                    let sx = (35 * w) / 200;
+                    let sy = (60 * h) / 200;
+                    let bpp = raw.len() / (w * h);
+                    assert!(bpp >= 3, "expected RGB/RGBA stream, bpp={bpp}");
+                    let o = (sy * w + sx) * bpp;
+                    let (r, g, b) = (raw[o], raw[o + 1], raw[o + 2]);
+                    assert!(
+                        r < 30 && g < 30 && b < 30,
+                        "A4: hidden pixel inside redaction box (x={sx}, y={sy}) was NOT scrubbed! got RGB=({r},{g},{b})"
+                    );
+                    checked_p1_img = true;
+                }
+            }
+        }
+        assert!(checked_p1_img, "A4: failed to inspect page 1 scrubbed image stream");
+
+        // (d) Clipped image with /SMask (fmt=4, so GetBitmap is used directly) + translucent ExtGState (/ca 0.35):
+        // Old `FPDFPageObj_NewImageObj` dropped BOTH the clip path (exposing hidden MAGENTA!) AND `/ca 0.35` opacity!
+        {
+            let mut doc2 = Document::with_version("1.7");
+            let pages_id = doc2.new_object_id();
+            let mut rgb2 = vec![0u8; iw * ih * 3];
+            for y in 0..ih {
+                for x in 0..iw {
+                    let o = (y * iw + x) * 3;
+                    if x < 50 {
+                        rgb2[o] = 240; rgb2[o + 1] = 20; rgb2[o + 2] = 240; // hidden MAGENTA
+                    } else {
+                        rgb2[o] = 20; rgb2[o + 1] = 20; rgb2[o + 2] = 240; // visible BLUE
+                    }
+                }
+            }
+            let smask_id = doc2.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => iw as i64, "Height" => ih as i64,
+                    "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8i64,
+                },
+                vec![250u8; iw * ih],
+            )));
+            let img2 = doc2.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => iw as i64, "Height" => ih as i64,
+                    "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8i64,
+                    "SMask" => smask_id,
+                },
+                rgb2,
+            )));
+            let gs_alpha = doc2.add_object(dictionary! {
+                "Type" => "ExtGState",
+                "ca" => Object::Real(0.35),
+                "CA" => Object::Real(0.35),
+            });
+            let res2 = doc2.add_object(dictionary! {
+                "XObject" => dictionary! { "ImA" => img2 },
+                "ExtGState" => dictionary! { "GSA" => gs_alpha },
+            });
+            // Clipped to [150..280, 220..380] with 35% opacity!
+            let c = b"q /GSA gs 150 220 130 160 re W n 200 0 0 200 100 200 cm /ImA Do Q\n".to_vec();
+            let c_id = doc2.add_object(Stream::new(lopdf::Dictionary::new(), c));
+            let p = doc2.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => res2, "Contents" => c_id,
+            });
+            doc2.objects.insert(pages_id, Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![p.into()], "Count" => 1,
+            }));
+            let root2 = doc2.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc2.trailer.set(b"Root", root2);
+            let mut pdf2 = Vec::new();
+            doc2.save_to(&mut pdf2).unwrap();
+
+            let (bw2, bh2, before2) = crate::pdfium_ffi::with_pdfium(|api| {
+                let d = crate::pdfium_ffi::OwnedDoc::from_bytes(api, pdf2.clone(), None)?;
+                let (w, h, b) = crate::render::render_page_bgra(api, &d, 0, 1.0, 2048)?;
+                Ok((w as usize, h as usize, b))
+            })
+            .unwrap();
+            // Sample intact translucent BLUE pixel at PDF (240, 260) -> screen (240, 842-260=582)
+            let px_before_r = before2[(582 * bw2 + 240) * 4 + 2];
+            assert!(
+                px_before_r > 140,
+                "fixture sanity: 35% blue over white should have R > 140, got {px_before_r}"
+            );
+
+            let mgr2 = DocumentManager::new();
+            let info2 = mgr2.open_bytes("clipped_alpha.pdf", pdf2).unwrap();
+            mgr2.apply_redactions(
+                &info2.doc_id,
+                0,
+                &[NormRect {
+                    x: 120.0 / 595.0,
+                    y: (842.0 - 370.0) / 842.0,
+                    w: 80.0 / 595.0,
+                    h: 60.0 / 842.0,
+                }],
+                [0, 0, 0, 255],
+            )
+            .unwrap();
+            let out2 = mgr2.get_raw_bytes(&info2.doc_id).unwrap();
+            let (bw2a, bh2a, after2) = crate::pdfium_ffi::with_pdfium(|api| {
+                let d = crate::pdfium_ffi::OwnedDoc::from_bytes(api, out2.clone(), None)?;
+                let (w, h, b) = crate::render::render_page_bgra(api, &d, 0, 1.0, 2048)?;
+                Ok((w as usize, h as usize, b))
+            })
+            .unwrap();
+
+            // Clip path must remain intact (no MAGENTA at PDF x 102..146, y 220..290 -> screen y 552..622)
+            let mut non_white_outside_clip = 0usize;
+            for y in 552..622.min(bh2a) {
+                for x in 102..146.min(bw2a) {
+                    let o = (y * bw2a + x) * 4;
+                    if after2[o] < 245 || after2[o + 1] < 245 || after2[o + 2] < 245 {
+                        non_white_outside_clip += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                non_white_outside_clip, 0,
+                "A4: clip path lost on SMask+alpha image — {non_white_outside_clip} hidden pixels leaked!"
+            );
+
+            // Translucent opacity (/ca 0.35) must remain intact on the unredacted part of the image!
+            let px_after_r = after2[(582 * bw2a + 240) * 4 + 2];
+            assert!(
+                (px_after_r as i32 - px_before_r as i32).abs() <= 10,
+                "A4: ExtGState opacity /ca 0.35 was lost (R before={px_before_r}, after={px_after_r})!"
+            );
+            let _ = bh2;
+        }
+
+        // (e) Clipped DeviceGray image (fmt=1) + /BM /Multiply blend mode over a yellow backdrop:
+        // Old `FPDFPageObj_NewImageObj` dropped the clip path completely (exposing clipped dark strip)
+        // AND dropped `/BM /Multiply` (making the image opaque gray instead of multiplying onto yellow)!
+        {
+            let mut doc3 = Document::with_version("1.7");
+            let pages_id = doc3.new_object_id();
+            let mut gray = vec![200u8; iw * ih]; // light gray (200)
+            for y in 0..ih {
+                for x in 0..50 {
+                    gray[y * iw + x] = 20; // DARK strip in x<50 — hidden by clip!
+                }
+            }
+            let img3 = doc3.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => iw as i64, "Height" => ih as i64,
+                    "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8i64,
+                },
+                gray,
+            )));
+            let gs_mul = doc3.add_object(dictionary! {
+                "Type" => "ExtGState",
+                "BM" => "Multiply",
+            });
+            let res3 = doc3.add_object(dictionary! {
+                "XObject" => dictionary! { "ImG" => img3 },
+                "ExtGState" => dictionary! { "GSM" => gs_mul },
+            });
+            // Yellow backdrop strictly outside the redaction box [120..200, 310..370] and inside clip [150..280, 220..380]
+            let c = b"q 1 1 0 rg 220 235 45 50 re f Q\n\
+                      q /GSM gs 150 220 130 160 re W n 200 0 0 200 100 200 cm /ImG Do Q\n"
+                .to_vec();
+            let c_id = doc3.add_object(Stream::new(lopdf::Dictionary::new(), c));
+            let p = doc3.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => res3, "Contents" => c_id,
+            });
+            doc3.objects.insert(pages_id, Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![p.into()], "Count" => 1,
+            }));
+            let root3 = doc3.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc3.trailer.set(b"Root", root3);
+            let mut pdf3 = Vec::new();
+            doc3.save_to(&mut pdf3).unwrap();
+
+            let (bw3_b, _, before3) = crate::pdfium_ffi::with_pdfium(|api| {
+                let d = crate::pdfium_ffi::OwnedDoc::from_bytes(api, pdf3.clone(), None)?;
+                let (w, h, b) = crate::render::render_page_bgra(api, &d, 0, 1.0, 2048)?;
+                Ok((w as usize, h as usize, b))
+            })
+            .unwrap();
+            let ob_mul = (582 * bw3_b + 240) * 4;
+            let before_mul = (before3[ob_mul + 2], before3[ob_mul + 1], before3[ob_mul]);
+
+            let mgr3 = DocumentManager::new();
+            let info3 = mgr3.open_bytes("clipped_gray_mul.pdf", pdf3).unwrap();
+            mgr3.apply_redactions(
+                &info3.doc_id,
+                0,
+                &[NormRect {
+                    x: 120.0 / 595.0,
+                    y: (842.0 - 370.0) / 842.0,
+                    w: 80.0 / 595.0,
+                    h: 60.0 / 842.0,
+                }],
+                [0, 0, 0, 255],
+            )
+            .unwrap();
+            let out3 = mgr3.get_raw_bytes(&info3.doc_id).unwrap();
+            let (bw3, bh3, after3) = crate::pdfium_ffi::with_pdfium(|api| {
+                let d = crate::pdfium_ffi::OwnedDoc::from_bytes(api, out3.clone(), None)?;
+                let (w, h, b) = crate::render::render_page_bgra(api, &d, 0, 1.0, 2048)?;
+                Ok((w as usize, h as usize, b))
+            })
+            .unwrap();
+
+            // Outside clip [102..146, y 220..290 -> screen y 552..622] MUST remain pure WHITE (not dark gray 20!)
+            let mut dark_leaks = 0usize;
+            for y in 552..622.min(bh3) {
+                for x in 102..146.min(bw3) {
+                    let o = (y * bw3 + x) * 4;
+                    if after3[o] < 245 || after3[o + 1] < 245 || after3[o + 2] < 245 {
+                        dark_leaks += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                dark_leaks, 0,
+                "A4: clip path lost on DeviceGray image — {dark_leaks} hidden dark pixels leaked!"
+            );
+
+            // Inside clip on intact region PDF (240, 260) -> screen (240, 582): Multiply(yellow=(255,255,0), gray=200)
+            // MUST remain yellowish (R>170, G>170, B<30), NOT neutral gray (B~200)!
+            let o_mul = (582 * bw3 + 240) * 4;
+            let (mb, mg, mr) = (after3[o_mul], after3[o_mul + 1], after3[o_mul + 2]);
+            let lo3 = Document::load_mem(&out3).unwrap();
+            let p3 = *lo3.get_pages().get(&1).unwrap();
+            let c3 = lo3.get_page_content(p3);
+            let r3 = crate::compress::effective_page_resources(&lo3, p3);
+            assert!(
+                mr > 170 && mg > 170 && mb < 30,
+                "A4: /BM /Multiply blend mode lost! before={before_mul:?}, after=({mr},{mg},{mb}), content={}, res={r3:?}",
+                String::from_utf8_lossy(&c3)
+            );
         }
     }

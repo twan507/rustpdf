@@ -559,32 +559,60 @@ pub(crate) struct ScrubbedFormSignature {
 }
 
 /// Step 1 (PDFium): enumerate all Form XObjects on `page_index` overlapping `pdf_boxes` that
-/// consist solely of 1 or 2 child images, capturing their effective CTM and raw image stream
-/// bytes via `FPDFImageObj_GetImageDataRaw`. Never touches `lopdf` or rewrites `/Contents`.
+/// consist solely of 1 or 2 child images (capturing their effective CTM and raw image stream
+/// bytes via `FPDFImageObj_GetImageDataRaw`), and also report whether any top-level Image XObject
+/// overlaps `pdf_boxes`. Never touches `lopdf` or rewrites `/Contents`.
 pub(crate) fn collect_overlapping_forms_via_pdfium(
     api: &PdfiumApi,
     doc: &OwnedDoc,
     page_index: usize,
     pdf_boxes: &[[f32; 4]],
-) -> PdfResult<Vec<ScanCleanFormHit>> {
-    let (Some(count_fn), Some(get_fn)) =
-        (api.fpdf_form_obj_count_objects, api.fpdf_form_obj_get_object)
-    else {
-        return Ok(Vec::new());
-    };
+) -> PdfResult<(Vec<ScanCleanFormHit>, bool)> {
     let page = OwnedPage::load(api, doc.doc, page_index)?;
     let count = unsafe { (api.fpdf_page_count_objects)(page.page) };
     if count <= 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let identity = FsMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
     let mut hits = Vec::new();
+    let mut has_overlapping_images = false;
 
     for oi in 0..count as usize {
         let obj = unsafe { (api.fpdf_page_get_object)(page.page, oi as c_int) };
-        if obj.is_null() || unsafe { (api.fpdf_page_obj_get_type)(obj) } != FPDF_PAGEOBJ_FORM {
+        if obj.is_null() {
             continue;
         }
+        let otype = unsafe { (api.fpdf_page_obj_get_type)(obj) };
+        if otype == FPDF_PAGEOBJ_IMAGE {
+            if !has_overlapping_images {
+                let (mut l, mut b, mut r, mut t) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                let ob = if unsafe {
+                    (api.fpdf_page_obj_get_bounds)(obj, &mut l, &mut b, &mut r, &mut t)
+                } != 0
+                {
+                    [l.min(r), b.min(t), l.max(r), b.max(t)]
+                } else {
+                    let mut m = identity;
+                    if unsafe { (api.fpdf_page_obj_get_matrix)(obj, &mut m) } != 0 {
+                        unit_square_bounds([m.a, m.b, m.c, m.d, m.e, m.f])
+                    } else {
+                        [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY]
+                    }
+                };
+                if pdf_boxes.iter().any(|&rb| rects_overlap(ob, rb)) {
+                    has_overlapping_images = true;
+                }
+            }
+            continue;
+        }
+        if otype != FPDF_PAGEOBJ_FORM {
+            continue;
+        }
+        let (Some(count_fn), Some(get_fn)) =
+            (api.fpdf_form_obj_count_objects, api.fpdf_form_obj_get_object)
+        else {
+            continue;
+        };
         let mut own = identity;
         if unsafe { (api.fpdf_page_obj_get_matrix)(obj, &mut own) } == 0 {
             continue;
@@ -635,7 +663,115 @@ pub(crate) fn collect_overlapping_forms_via_pdfium(
         });
     }
 
-    Ok(hits)
+    Ok((hits, has_overlapping_images))
+}
+
+/// Clones any top-level Image XObject on `page_index` that is ALSO referenced by another page (or
+/// inside a Form XObject) and repoints `page_index`'s own `/Resources /XObject` entry to the
+/// clone WITHOUT touching `/Contents`. That allows the PDFium redaction pass to call
+/// `FPDFImageObj_SetBitmap` in-place (preserving clip paths, opacity, and blend modes) without
+/// blackening any other page sharing the same image stream.
+pub(crate) fn isolate_shared_page_images_in_bytes(
+    pdf_bytes: &[u8],
+    page_index: usize,
+) -> PdfResult<Option<Vec<u8>>> {
+    let Ok(mut doc) = Document::load_mem(pdf_bytes) else {
+        return Ok(None);
+    };
+    let pages = doc.get_pages();
+    if pages.len() <= 1 {
+        return Ok(None);
+    }
+    let Some(&page_id) = pages.get(&((page_index + 1) as u32)) else {
+        return Ok(None);
+    };
+    let my_xobjs = crate::compress::collect_page_xobjects(&doc, page_id);
+    if my_xobjs.is_empty() {
+        return Ok(None);
+    }
+
+    // Collect all XObject IDs referenced by OTHER pages (and by any Form XObject's own `/Resources`).
+    let mut other_refs: HashSet<ObjectId> = HashSet::new();
+    for (&pnum, &other_pid) in &pages {
+        if pnum == (page_index + 1) as u32 {
+            continue;
+        }
+        for (_, xid) in crate::compress::collect_page_xobjects(&doc, other_pid) {
+            other_refs.insert(xid);
+        }
+    }
+    for obj in doc.objects.values() {
+        if let Ok(stream) = obj.as_stream() {
+            if stream.dict.get(b"Subtype").and_then(|o| o.as_name()).ok()
+                == Some(b"Form".as_slice())
+            {
+                if let Some(res_d) = stream
+                    .dict
+                    .get(b"Resources")
+                    .ok()
+                    .and_then(|o| resolve_dict(&doc, o))
+                {
+                    if let Some(xd) = res_d.get(b"XObject").ok().and_then(|o| resolve_dict(&doc, o))
+                    {
+                        for (_, v) in xd.iter() {
+                            if let Ok(id) = v.as_reference() {
+                                other_refs.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let shared_imgs: Vec<(Vec<u8>, ObjectId)> = my_xobjs
+        .into_iter()
+        .filter(|(_, xid)| {
+            other_refs.contains(xid)
+                && doc
+                    .get_object(*xid)
+                    .ok()
+                    .and_then(|o| o.as_stream().ok())
+                    .and_then(|s| s.dict.get(b"Subtype").ok())
+                    .and_then(|o| o.as_name().ok())
+                    == Some(b"Image".as_slice())
+        })
+        .collect();
+
+    if shared_imgs.is_empty() {
+        return Ok(None);
+    }
+
+    ensure_owned_page_resources(&mut doc, page_id)?;
+    let mut cloned_map: HashMap<ObjectId, ObjectId> = HashMap::new();
+    let mut replacements: Vec<(Vec<u8>, ObjectId)> = Vec::with_capacity(shared_imgs.len());
+    for (name, old_id) in shared_imgs {
+        let new_id = if let Some(&existing) = cloned_map.get(&old_id) {
+            existing
+        } else if let Ok(Object::Stream(s)) = doc.get_object(old_id) {
+            let cid = doc.add_object(Object::Stream(s.clone()));
+            cloned_map.insert(old_id, cid);
+            cid
+        } else {
+            continue;
+        };
+        replacements.push((name, new_id));
+    }
+
+    if let Ok(pd) = doc.get_dictionary_mut(page_id) {
+        if let Ok(Object::Dictionary(ref mut res_dict)) = pd.get_mut(b"Resources") {
+            if let Ok(Object::Dictionary(ref mut xd)) = res_dict.get_mut(b"XObject") {
+                for (name, new_id) in replacements {
+                    xd.set(name, Object::Reference(new_id));
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(pdf_bytes.len() + 4096);
+    doc.save_to(&mut out)
+        .map_err(|e| PdfError::Other(format!("Failed saving isolated shared images: {e}")))?;
+    Ok(Some(out))
 }
 
 /// Step 2 (`lopdf`): scrub matching RustPDF Scan Clean Forms WITHOUT touching `/Contents` at all!
@@ -1021,6 +1157,20 @@ fn bgra_bitmap_has_alpha(api: &PdfiumApi, bmp: crate::pdfium_ffi::FpdfBitmap) ->
 /// - Shared Image XObjects on other pages or other draws on the same page are NEVER corrupted.
 /// - Any explicit `/Mask` (1-bit mask stream / colour-key mask) or content marks on the original
 ///   image object are replaced by baked BGRA pixels so the old `/Mask` stream can be pruned.
+fn image_has_clip_or_transparency(api: &PdfiumApi, obj: FpdfPageObject) -> (bool, bool) {
+    let has_clip = api
+        .fpdf_page_obj_get_clip_path
+        .zip(api.fpdf_clip_path_count_paths)
+        .is_some_and(|(get_cp, count_paths)| {
+            let cp = unsafe { get_cp(obj) };
+            !cp.is_null() && unsafe { count_paths(cp) } > 0
+        });
+    let has_trans = api
+        .fpdf_page_obj_has_transparency
+        .is_some_and(|f| unsafe { f(obj) } != 0);
+    (has_clip, has_trans)
+}
+
 fn scrub_image_object(
     api: &PdfiumApi,
     doc_ptr: FpdfDocument,
@@ -1028,6 +1178,8 @@ fn scrub_image_object(
     obj: FpdfPageObject,
     redact_boxes: &[[f32; 4]],
     fill_rgba: [u8; 4],
+    has_clip: bool,
+    replace_with_new_obj: bool,
 ) -> PdfResult<()> {
     let mut mat = FsMatrix {
         a: 1.0,
@@ -1061,7 +1213,7 @@ fn scrub_image_object(
         let w = unsafe { (api.fpdf_bitmap_get_width)(raw_bmp) };
         let h = unsafe { (api.fpdf_bitmap_get_height)(raw_bmp) };
         if w > 0 && h > 0 && matches!(f, 1..=4) {
-            if m_axis_aligned && matches!(f, 2 | 3) {
+            if !has_clip && m_axis_aligned && matches!(f, 2 | 3) {
                 let rendered_opt = api
                     .fpdf_image_obj_get_rendered_bitmap
                     .map(|rf| unsafe { rf(doc_ptr, page_ptr, obj) })
@@ -1270,61 +1422,79 @@ fn scrub_image_object(
             ));
         }
 
-        // Create a brand-new isolated Image object so we NEVER mutate a shared CPDF_Image stream
-        // referenced by another page or a second draw on this page, and never carry over old `/Mask`.
-        let new_obj = (api.fpdf_page_obj_new_image_obj)(doc_ptr);
-        if new_obj.is_null() {
-            (api.fpdf_bitmap_destroy)(new_bmp);
-            return Err(PdfError::Other(
-                "FPDFPageObj_NewImageObj failed during image redaction".into(),
-            ));
-        }
-
         let mut p = page_ptr;
-        let set_ok = (api.fpdf_image_obj_set_bitmap)(&mut p, 1, new_obj, new_bmp);
-        let mat_ok = if set_ok != 0 {
-            (api.fpdf_page_obj_set_matrix)(new_obj, &restore_mat)
-        } else {
-            0
-        };
-        (api.fpdf_bitmap_destroy)(new_bmp);
-
-        if set_ok == 0 || mat_ok == 0 {
-            (api.fpdf_page_obj_destroy)(new_obj);
-            return Err(PdfError::Other(if set_ok == 0 {
-                "FPDFImageObj_SetBitmap failed during image redaction".into()
+        if replace_with_new_obj {
+            // Same-page multi-draw of a plain (unclipped, opaque, normal-blend) image: isolate
+            // via a brand-new Image object so the sibling intact draw on this page stays clean.
+            let new_obj = (api.fpdf_page_obj_new_image_obj)(doc_ptr);
+            if new_obj.is_null() {
+                (api.fpdf_bitmap_destroy)(new_bmp);
+                return Err(PdfError::Other(
+                    "FPDFPageObj_NewImageObj failed during image redaction".into(),
+                ));
+            }
+            let set_ok = (api.fpdf_image_obj_set_bitmap)(&mut p, 1, new_obj, new_bmp);
+            let mat_ok = if set_ok != 0 {
+                (api.fpdf_page_obj_set_matrix)(new_obj, &restore_mat)
             } else {
-                "FPDFPageObj_SetMatrix failed after image redaction".into()
-            }));
-        }
+                0
+            };
+            (api.fpdf_bitmap_destroy)(new_bmp);
 
-        // Locate `obj`'s current z-order index on `page_ptr` and replace it in place.
-        let cur_count = (api.fpdf_page_count_objects)(page_ptr).max(0) as usize;
-        let mut slot = None;
-        for idx in 0..cur_count {
-            if (api.fpdf_page_get_object)(page_ptr, idx as c_int) == obj {
-                slot = Some(idx);
-                break;
+            if set_ok == 0 || mat_ok == 0 {
+                (api.fpdf_page_obj_destroy)(new_obj);
+                return Err(PdfError::Other(if set_ok == 0 {
+                    "FPDFImageObj_SetBitmap failed during image redaction".into()
+                } else {
+                    "FPDFPageObj_SetMatrix failed after image redaction".into()
+                }));
+            }
+
+            let cur_count = (api.fpdf_page_count_objects)(page_ptr).max(0) as usize;
+            let mut slot = None;
+            for idx in 0..cur_count {
+                if (api.fpdf_page_get_object)(page_ptr, idx as c_int) == obj {
+                    slot = Some(idx);
+                    break;
+                }
+            }
+            let Some(insert_idx) = slot else {
+                (api.fpdf_page_obj_destroy)(new_obj);
+                return Err(PdfError::Other(
+                    "Target image object vanished from page during redaction".into(),
+                ));
+            };
+            if (api.fpdf_page_insert_object_at_index)(page_ptr, new_obj, insert_idx) == 0 {
+                (api.fpdf_page_obj_destroy)(new_obj);
+                return Err(PdfError::Other(
+                    "FPDFPage_InsertObjectAtIndex failed during image redaction".into(),
+                ));
+            }
+            if (api.fpdf_page_remove_object)(page_ptr, obj) == 0 {
+                return Err(PdfError::Other(
+                    "FPDFPage_RemoveObject failed replacing scrubbed image".into(),
+                ));
+            }
+            (api.fpdf_page_obj_destroy)(obj);
+        } else {
+            // Keep the original image object in place (preserving its clip path, opacity, blend
+            // mode, and z-order); cross-page sharing was already isolated by
+            // `isolate_shared_page_images_in_bytes` prior to this PDFium pass.
+            let set_ok = (api.fpdf_image_obj_set_bitmap)(&mut p, 1, obj, new_bmp);
+            let mat_ok = if set_ok != 0 {
+                (api.fpdf_page_obj_set_matrix)(obj, &restore_mat)
+            } else {
+                0
+            };
+            (api.fpdf_bitmap_destroy)(new_bmp);
+            if set_ok == 0 || mat_ok == 0 {
+                return Err(PdfError::Other(if set_ok == 0 {
+                    "FPDFImageObj_SetBitmap failed during image redaction".into()
+                } else {
+                    "FPDFPageObj_SetMatrix failed after image redaction".into()
+                }));
             }
         }
-        let Some(insert_idx) = slot else {
-            (api.fpdf_page_obj_destroy)(new_obj);
-            return Err(PdfError::Other(
-                "Target image object vanished from page during redaction".into(),
-            ));
-        };
-        if (api.fpdf_page_insert_object_at_index)(page_ptr, new_obj, insert_idx) == 0 {
-            (api.fpdf_page_obj_destroy)(new_obj);
-            return Err(PdfError::Other(
-                "FPDFPage_InsertObjectAtIndex failed during image redaction".into(),
-            ));
-        }
-        if (api.fpdf_page_remove_object)(page_ptr, obj) == 0 {
-            return Err(PdfError::Other(
-                "FPDFPage_RemoveObject failed replacing scrubbed image".into(),
-            ));
-        }
-        (api.fpdf_page_obj_destroy)(obj);
     }
     Ok(())
 }
@@ -1804,8 +1974,37 @@ pub(crate) fn apply_redactions_with_scrubbed_forms(
         }
     }
 
-    for img_obj in images_to_scrub {
-        scrub_image_object(api, doc.doc, page.page, img_obj, &pdf_boxes, fill_rgba)?;
+    // Count raw-stream occurrences across `images_to_scrub` too so multi-draw images on the same
+    // page are detected accurately.
+    let mut scrub_raw_counts: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut img_raw_by_obj: Vec<(FpdfPageObject, Option<Vec<u8>>)> =
+        Vec::with_capacity(images_to_scrub.len());
+    for &img_obj in &images_to_scrub {
+        let raw = read_image_data_raw(api, img_obj).filter(|b| !b.is_empty());
+        if let Some(ref r) = raw {
+            *scrub_raw_counts.entry(r.clone()).or_insert(0) += 1;
+        }
+        img_raw_by_obj.push((img_obj, raw));
+    }
+
+    for (img_obj, raw_opt) in img_raw_by_obj {
+        let shared_on_same_page = raw_opt.as_ref().is_some_and(|r| {
+            intact_raw_set.contains(r) || scrub_raw_counts.get(r).copied().unwrap_or(0) > 1
+        });
+        let (has_clip, has_trans) = image_has_clip_or_transparency(api, img_obj);
+        // Only split via a new Image object when the image is drawn multiple times on this page
+        // AND carries no clip path, opacity, or blend mode.
+        let replace_with_new_obj = shared_on_same_page && !has_clip && !has_trans;
+        scrub_image_object(
+            api,
+            doc.doc,
+            page.page,
+            img_obj,
+            &pdf_boxes,
+            fill_rgba,
+            has_clip,
+            replace_with_new_obj,
+        )?;
     }
 
     for obj in to_remove {
