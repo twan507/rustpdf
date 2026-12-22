@@ -1502,6 +1502,7 @@ fn scrub_image_object(
 /// Summary of what the PDFium redaction pass touched, driving post-redaction cleanup.
 pub(crate) struct RedactionPostInfo {
     pub touched_mcids: HashSet<i32>,
+    pub touched_inline_texts: HashSet<String>,
     pub removed_text_or_path: bool,
     pub removed_shading: bool,
     pub scrubbed_or_removed_image: bool,
@@ -2198,6 +2199,7 @@ pub(crate) fn apply_redactions_with_scrubbed_forms(
 
     Ok(RedactionPostInfo {
         touched_mcids,
+        touched_inline_texts,
         removed_text_or_path,
         removed_shading,
         scrubbed_or_removed_image,
@@ -3220,12 +3222,330 @@ fn is_dead_objr_object(doc: &Document, o: &Object, removed_annots: &HashSet<Obje
 ///    a resource belonging to a redacted object type cannot be verified).
 ///
 /// Returns `(bytes, modified)`.
+fn decode_pdf_text_string(obj: &Object) -> Option<String> {
+    let bytes = match obj {
+        Object::String(b, _) => b.as_slice(),
+        _ => return None,
+    };
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let mut units = Vec::with_capacity((bytes.len() - 2) / 2);
+        for pair in bytes[2..].chunks_exact(2) {
+            units.push(u16::from_be_bytes([pair[0], pair[1]]));
+        }
+        return Some(String::from_utf16_lossy(&units));
+    }
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Some(String::from_utf8_lossy(&bytes[3..]).into_owned());
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return Some(s.to_string());
+    }
+    Some(bytes.iter().map(|&b| b as char).collect())
+}
+
+struct DirectPageUsage {
+    pats: HashMap<Vec<u8>, usize>,
+    shs: HashMap<Vec<u8>, usize>,
+    props: HashMap<Vec<u8>, usize>,
+    ops: Content,
+}
+
+/// Decodes ONLY `page_id`'s direct `/Contents` stream(s) strictly and counts direct references
+/// to `/Pattern`, `/Shading`, and `/Properties` keys.
+fn collect_direct_page_resource_usage(doc: &Document, page_id: ObjectId) -> Option<DirectPageUsage> {
+    let ops = decode_page_contents_strict(doc, page_id)?;
+    let eff_res = effective_page_resources(doc, page_id);
+    let pat_keys: HashSet<Vec<u8>> = eff_res
+        .and_then(|r| r.get(b"Pattern").ok())
+        .and_then(|p| resolve_dict(doc, p))
+        .map(|d| d.iter().map(|(k, _)| k.clone()).collect())
+        .unwrap_or_default();
+
+    let mut pats: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut shs: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut props: HashMap<Vec<u8>, usize> = HashMap::new();
+
+    for op in &ops.operations {
+        match op.operator.as_str() {
+            "sh" => {
+                if let Some(name) = op.operands.first().and_then(|o| o.as_name().ok()) {
+                    *shs.entry(name.to_vec()).or_insert(0) += 1;
+                }
+            }
+            "scn" | "SCN" | "cs" | "CS" => {
+                for arg in &op.operands {
+                    if let Ok(name) = arg.as_name() {
+                        if pat_keys.contains(name) {
+                            *pats.entry(name.to_vec()).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            "BDC" | "DP" => {
+                if let Some(Object::Name(prop_name)) = op.operands.get(1) {
+                    *props.entry(prop_name.clone()).or_insert(0) += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Some(DirectPageUsage {
+        pats,
+        shs,
+        props,
+        ops,
+    })
+}
+
+/// Best-effort scan of readable streams inheriting `page_id`'s `/Resources` (skipping unreadable
+/// streams) to collect `/Pattern` and `/Shading` names used by surviving readable child streams.
+fn collect_readable_inherited_pat_sh(
+    doc: &Document,
+    page_id: ObjectId,
+    direct_ops: &Content,
+) -> (HashSet<Vec<u8>>, HashSet<Vec<u8>>) {
+    let eff_res = effective_page_resources(doc, page_id);
+    let xobj_map: HashMap<Vec<u8>, ObjectId> = eff_res
+        .and_then(|res| res.get(b"XObject").ok())
+        .and_then(|x| resolve_dict(doc, x))
+        .map(|xd| {
+            xd.iter()
+                .filter_map(|(k, v)| v.as_reference().ok().map(|id| (k.clone(), id)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let pat_map: HashMap<Vec<u8>, ObjectId> = eff_res
+        .and_then(|res| res.get(b"Pattern").ok())
+        .and_then(|p| resolve_dict(doc, p))
+        .map(|pd| {
+            pd.iter()
+                .filter_map(|(k, v)| v.as_reference().ok().map(|id| (k.clone(), id)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let font_map: HashMap<Vec<u8>, Object> = eff_res
+        .and_then(|res| res.get(b"Font").ok())
+        .and_then(|f| resolve_dict(doc, f))
+        .map(|fd| fd.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    let gs_map: HashMap<Vec<u8>, Object> = eff_res
+        .and_then(|res| res.get(b"ExtGState").ok())
+        .and_then(|g| resolve_dict(doc, g))
+        .map(|gd| gd.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+
+    let mut used_pats: HashSet<Vec<u8>> = HashSet::new();
+    let mut used_shs: HashSet<Vec<u8>> = HashSet::new();
+    let mut worklist: Vec<Content> = Vec::new();
+    let mut visited: HashSet<ObjectId> = HashSet::new();
+
+    let try_enqueue = |stream_obj: &Object, vis: &mut HashSet<ObjectId>, wl: &mut Vec<Content>| {
+        let stream = match stream_obj {
+            Object::Reference(id) => {
+                if !vis.insert(*id) {
+                    return;
+                }
+                match doc.get_object(*id).ok() {
+                    Some(Object::Stream(s)) => s,
+                    _ => return,
+                }
+            }
+            Object::Stream(s) => s,
+            _ => return,
+        };
+        if stream.dict.has(b"Resources") {
+            return;
+        }
+        let Ok(data) = (if stream.dict.has(b"Filter") {
+            stream.decompressed_content_with_limit(MAX_DECOMPRESS_BYTES)
+        } else {
+            Ok(stream.content.clone())
+        }) else {
+            return;
+        };
+        if let Ok(sub) = Content::decode(&data) {
+            wl.push(sub);
+        }
+    };
+
+    if let Ok(pd) = doc.get_dictionary(page_id) {
+        if let Ok(annots_raw) = pd.get(b"Annots") {
+            let arr_opt = match annots_raw {
+                Object::Reference(r) => doc.get_object(*r).ok().and_then(|o| o.as_array().ok()),
+                Object::Array(a) => Some(a),
+                _ => None,
+            };
+            if let Some(arr) = arr_opt {
+                for item in arr {
+                    let Some(ad) = resolve_dict(doc, item) else {
+                        continue;
+                    };
+                    let Some(ap_d) = ad.get(b"AP").ok().and_then(|o| resolve_dict(doc, o)) else {
+                        continue;
+                    };
+                    for ap_key in [b"N".as_slice(), b"R".as_slice(), b"D".as_slice()] {
+                        let Ok(ap_val) = ap_d.get(ap_key) else {
+                            continue;
+                        };
+                        let resolved = match ap_val {
+                            Object::Reference(id) => doc.get_object(*id).ok(),
+                            other => Some(other),
+                        };
+                        match resolved {
+                            Some(Object::Stream(_)) => try_enqueue(ap_val, &mut visited, &mut worklist),
+                            Some(Object::Dictionary(sd)) => {
+                                for (_, st_obj) in sd.iter() {
+                                    try_enqueue(st_obj, &mut visited, &mut worklist);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let seed_from_ops = |ops: &Content, vis: &mut HashSet<ObjectId>, wl: &mut Vec<Content>| {
+        for op in &ops.operations {
+            match op.operator.as_str() {
+                "Do" => {
+                    if let Some(name) = op.operands.first().and_then(|o| o.as_name().ok()) {
+                        if let Some(&fid) = xobj_map.get(name) {
+                            if let Ok(Object::Stream(fs)) = doc.get_object(fid) {
+                                if fs.dict.get(b"Subtype").and_then(|o| o.as_name()).ok()
+                                    == Some(b"Form".as_slice())
+                                {
+                                    try_enqueue(&Object::Reference(fid), vis, wl);
+                                }
+                            }
+                        }
+                    }
+                }
+                "Tf" => {
+                    if let Some(fname) = op.operands.first().and_then(|o| o.as_name().ok()) {
+                        if let Some(fobj) = font_map.get(fname) {
+                            if let Some(fdict) = resolve_dict(doc, fobj) {
+                                if fdict.get(b"Subtype").and_then(|o| o.as_name()).ok()
+                                    == Some(b"Type3".as_slice())
+                                    && !fdict.has(b"Resources")
+                                {
+                                    if let Some(cp_dict) = fdict
+                                        .get(b"CharProcs")
+                                        .ok()
+                                        .and_then(|o| resolve_dict(doc, o))
+                                    {
+                                        for (_, cp_obj) in cp_dict.iter() {
+                                            try_enqueue(cp_obj, vis, wl);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "gs" => {
+                    if let Some(gname) = op.operands.first().and_then(|o| o.as_name().ok()) {
+                        if let Some(gobj) = gs_map.get(gname) {
+                            if let Some(gdict) = resolve_dict(doc, gobj) {
+                                if let Some(sm_dict) = gdict
+                                    .get(b"SMask")
+                                    .ok()
+                                    .and_then(|o| resolve_dict(doc, o))
+                                {
+                                    if let Ok(g_form) = sm_dict.get(b"G") {
+                                        try_enqueue(g_form, vis, wl);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "scn" | "SCN" | "cs" | "CS" => {
+                    for arg in &op.operands {
+                        if let Ok(name) = arg.as_name() {
+                            if let Some(&pid) = pat_map.get(name) {
+                                try_enqueue(&Object::Reference(pid), vis, wl);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+
+    seed_from_ops(direct_ops, &mut visited, &mut worklist);
+    while let Some(cur) = worklist.pop() {
+        for op in &cur.operations {
+            match op.operator.as_str() {
+                "sh" => {
+                    if let Some(name) = op.operands.first().and_then(|o| o.as_name().ok()) {
+                        used_shs.insert(name.to_vec());
+                    }
+                }
+                "scn" | "SCN" | "cs" | "CS" => {
+                    for arg in &op.operands {
+                        if let Ok(name) = arg.as_name() {
+                            if pat_map.contains_key(name) {
+                                used_pats.insert(name.to_vec());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        seed_from_ops(&cur, &mut visited, &mut worklist);
+    }
+
+    (used_pats, used_shs)
+}
+
+fn load_pre_redaction_doc(pre_bytes: &[u8], pre_password: Option<&str>) -> Option<Document> {
+    if pre_password.is_none() && !crate::security::is_pdf_encrypted(pre_bytes) {
+        if let Ok(d) = Document::load_mem(pre_bytes) {
+            return Some(d);
+        }
+    }
+    let plain = crate::pdfium_ffi::with_pdfium(|api| {
+        let d = OwnedDoc::from_bytes(api, pre_bytes.to_vec(), pre_password)?;
+        d.save_to_bytes_decrypted()
+    })
+    .ok()?;
+    Document::load_mem(&plain).ok()
+}
+
+#[cfg(test)]
 pub(crate) fn strip_post_redaction_artifacts(
     pdf_bytes: &[u8],
     page_index: usize,
     post: &RedactionPostInfo,
 ) -> PdfResult<(Vec<u8>, bool)> {
+    strip_post_redaction_artifacts_with_pre(pdf_bytes, page_index, post, None)
+}
+
+pub(crate) fn strip_post_redaction_artifacts_with_pre(
+    pdf_bytes: &[u8],
+    page_index: usize,
+    post: &RedactionPostInfo,
+    pre_source: Option<(&[u8], Option<&str>)>,
+) -> PdfResult<(Vec<u8>, bool)> {
     let mut modified = false;
+    let check_unreadable_leak = |raw: &[u8]| -> bool {
+        let has_thumb_or_struct = raw.windows(6).any(|w| w == b"/Thumb")
+            || raw.windows(15).any(|w| w == b"/StructTreeRoot");
+        let has_pat_risk = post.removed_text_or_path && raw.windows(8).any(|w| w == b"/Pattern");
+        let has_props_risk = (!post.touched_mcids.is_empty()
+            || !post.touched_inline_texts.is_empty())
+            && raw.windows(11).any(|w| w == b"/Properties");
+        post.has_overlapping_annots
+            || post.removed_shading
+            || has_thumb_or_struct
+            || has_pat_risk
+            || has_props_risk
+    };
     let mut doc = match Document::load_mem(pdf_bytes) {
         Ok(d) => d,
         Err(first_err) => {
@@ -3241,10 +3561,7 @@ pub(crate) fn strip_post_redaction_artifacts(
                     modified = true;
                     d
                 } else {
-                    let raw = resaved.as_slice();
-                    let has_thumb_or_struct = raw.windows(6).any(|w| w == b"/Thumb")
-                        || raw.windows(15).any(|w| w == b"/StructTreeRoot");
-                    if post.has_overlapping_annots || post.removed_shading || has_thumb_or_struct {
+                    if check_unreadable_leak(resaved.as_slice()) {
                         return Err(PdfError::Other(format!(
                             "Cannot verify post-redaction cleanup of annotations/thumbnails/structure: {first_err}"
                         )));
@@ -3252,9 +3569,7 @@ pub(crate) fn strip_post_redaction_artifacts(
                     return Ok((pdf_bytes.to_vec(), false));
                 }
             } else {
-                let has_thumb_or_struct = pdf_bytes.windows(6).any(|w| w == b"/Thumb")
-                    || pdf_bytes.windows(15).any(|w| w == b"/StructTreeRoot");
-                if post.has_overlapping_annots || post.removed_shading || has_thumb_or_struct {
+                if check_unreadable_leak(pdf_bytes) {
                     return Err(PdfError::Other(format!(
                         "Cannot verify post-redaction cleanup of annotations/thumbnails/structure: {first_err}"
                     )));
@@ -3351,13 +3666,172 @@ pub(crate) fn strip_post_redaction_artifacts(
 
     let surviving_mcids_opt = used_info.as_ref().map(|t| t.4.clone());
 
-    if let Some((used_xobjs, used_pats, used_shs, used_props, _surviving_mcids)) = used_info {
-        // Determine whether any resource category on this page actually has unused/dirty keys.
-        let mut prune_xobj_keys: Vec<Vec<u8>> = Vec::new();
-        let mut prune_pat_keys: Vec<Vec<u8>> = Vec::new();
-        let mut prune_sh_keys: Vec<Vec<u8>> = Vec::new();
-        let mut new_props_opt: Option<Dictionary> = None;
+    let mut prune_xobj_keys: Vec<Vec<u8>> = Vec::new();
+    let mut prune_pat_keys: Vec<Vec<u8>> = Vec::new();
+    let mut prune_sh_keys: Vec<Vec<u8>> = Vec::new();
+    let mut new_props_opt: Option<Dictionary> = None;
 
+    // When full resource scan failed (`used_info.is_none()`), load direct page `/Contents`
+    // pre- vs post-redaction if needed to identify exact removed `/Pattern`, `/Shading`, or
+    // `/Properties` resources (failing closed for `/Pattern`/`/Shading` when undeterminable).
+    let needs_direct_pat_check = used_info.is_none() && has_pat && post.removed_text_or_path;
+    let needs_direct_sh_check = used_info.is_none() && has_sh && post.removed_shading;
+    let needs_direct_props_hint = used_info.is_none() && has_props;
+
+    let mut dropped_props_fallback: HashSet<Vec<u8>> = HashSet::new();
+    if needs_direct_pat_check || needs_direct_sh_check || needs_direct_props_hint {
+        let post_direct = collect_direct_page_resource_usage(&doc, page_id);
+        let pre_direct = pre_source.and_then(|(pb, ppw)| {
+            let pre_doc = load_pre_redaction_doc(pb, ppw)?;
+            let pre_pid = *pre_doc.get_pages().get(&((page_index + 1) as u32))?;
+            collect_direct_page_resource_usage(&pre_doc, pre_pid)
+        });
+
+        if let (Some(ref pre_u), Some(ref post_u)) = (&pre_direct, &post_direct) {
+            for k in pre_u.props.keys() {
+                if !post_u.props.contains_key(k) {
+                    dropped_props_fallback.insert(k.clone());
+                }
+            }
+        }
+
+        if needs_direct_pat_check || needs_direct_sh_check {
+            let (Some(pre_u), Some(post_u)) = (pre_direct, post_direct) else {
+                return Err(PdfError::Other(
+                    "Cannot determine which /Pattern or /Shading resources were used by redacted objects"
+                        .into(),
+                ));
+            };
+            let (readable_inh_pats, readable_inh_shs) =
+                collect_readable_inherited_pat_sh(&doc, page_id, &post_u.ops);
+
+            if let Some(eff_res) = effective_page_resources(&doc, page_id) {
+                if needs_direct_pat_check {
+                    if let Some(pd) = eff_res
+                        .get(b"Pattern")
+                        .ok()
+                        .and_then(|o| resolve_dict(&doc, o))
+                    {
+                        let mut live_pat_ids: HashSet<ObjectId> = HashSet::new();
+                        for name in post_u.pats.keys().chain(readable_inh_pats.iter()) {
+                            if let Ok(Object::Reference(id)) = pd.get(name) {
+                                live_pat_ids.insert(*id);
+                            }
+                        }
+                        let mut dropped_pats: Vec<Vec<u8>> = Vec::new();
+                        for name in pre_u.pats.keys() {
+                            if post_u.pats.contains_key(name) || readable_inh_pats.contains(name) {
+                                continue;
+                            }
+                            if let Ok(val) = pd.get(name) {
+                                if let Ok(id) = val.as_reference() {
+                                    if live_pat_ids.contains(&id) {
+                                        continue;
+                                    }
+                                }
+                                dropped_pats.push(name.clone());
+                            }
+                        }
+                        // Also check if any dropped Tiling Pattern lacked its own `/Resources` and
+                        // referenced sub-patterns/sub-shadings on this page.
+                        let mut extra_pats: Vec<Vec<u8>> = Vec::new();
+                        for name in &dropped_pats {
+                            if let Ok(Object::Reference(pid)) = pd.get(name) {
+                                if let Ok(Object::Stream(ps)) = doc.get_object(*pid) {
+                                    if !ps.dict.has(b"Resources") {
+                                        let data = if ps.dict.has(b"Filter") {
+                                            ps.decompressed_content_with_limit(MAX_DECOMPRESS_BYTES)
+                                                .map_err(|_| {
+                                                    PdfError::Other(
+                                                        "Cannot inspect redacted inheriting /Pattern stream"
+                                                            .into(),
+                                                    )
+                                                })?
+                                        } else {
+                                            ps.content.clone()
+                                        };
+                                        let sub_ops = Content::decode(&data).map_err(|_| {
+                                            PdfError::Other(
+                                                "Cannot decode redacted inheriting /Pattern stream"
+                                                    .into(),
+                                            )
+                                        })?;
+                                        for op in &sub_ops.operations {
+                                            if matches!(
+                                                op.operator.as_str(),
+                                                "scn" | "SCN" | "cs" | "CS"
+                                            ) {
+                                                for arg in &op.operands {
+                                                    if let Ok(sub_name) = arg.as_name() {
+                                                        if pd.has(sub_name)
+                                                            && !post_u.pats.contains_key(sub_name)
+                                                            && !readable_inh_pats.contains(sub_name)
+                                                            && !dropped_pats.iter().any(|x| x == sub_name)
+                                                            && !extra_pats.iter().any(|x| x == sub_name)
+                                                        {
+                                                            let is_live_id = pd
+                                                                .get(sub_name)
+                                                                .ok()
+                                                                .and_then(|o| o.as_reference().ok())
+                                                                .is_some_and(|id| {
+                                                                    live_pat_ids.contains(&id)
+                                                                });
+                                                            if !is_live_id {
+                                                                extra_pats.push(sub_name.to_vec());
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        prune_pat_keys.extend(dropped_pats);
+                        prune_pat_keys.extend(extra_pats);
+                    }
+                }
+
+                if needs_direct_sh_check {
+                    let pre_sh_total: usize = pre_u.shs.values().sum();
+                    let post_sh_total: usize = post_u.shs.values().sum();
+                    if pre_sh_total == 0 || post_sh_total >= pre_sh_total {
+                        return Err(PdfError::Other(
+                            "Cannot identify removed /Shading resource in page contents".into(),
+                        ));
+                    }
+                    if let Some(sd) = eff_res
+                        .get(b"Shading")
+                        .ok()
+                        .and_then(|o| resolve_dict(&doc, o))
+                    {
+                        let mut live_sh_ids: HashSet<ObjectId> = HashSet::new();
+                        for name in post_u.shs.keys().chain(readable_inh_shs.iter()) {
+                            if let Ok(Object::Reference(id)) = sd.get(name) {
+                                live_sh_ids.insert(*id);
+                            }
+                        }
+                        for name in pre_u.shs.keys() {
+                            if post_u.shs.contains_key(name) || readable_inh_shs.contains(name) {
+                                continue;
+                            }
+                            if let Ok(val) = sd.get(name) {
+                                if let Ok(id) = val.as_reference() {
+                                    if live_sh_ids.contains(&id) {
+                                        continue;
+                                    }
+                                }
+                                prune_sh_keys.push(name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((ref used_xobjs, ref used_pats, ref used_shs, _, _)) = used_info {
         if let Some(eff_res) = effective_page_resources(&doc, page_id) {
             if let Some(xd) = eff_res.get(b"XObject").ok().and_then(|o| resolve_dict(&doc, o)) {
                 for (k, _) in xd.iter() {
@@ -3380,27 +3854,50 @@ pub(crate) fn strip_post_redaction_artifacts(
                     }
                 }
             }
-            if let Some(props_d) = eff_res
-                .get(b"Properties")
-                .ok()
-                .and_then(|o| resolve_dict(&doc, o))
-            {
-                let mut new_props = Dictionary::new();
-                let mut props_changed = false;
-                for (k, v) in props_d.iter() {
+        }
+    }
+
+    // Strip `/ActualText`, `/Alt`, `/E` from touched `/Resources /Properties` entries INDEPENDENTLY
+    // of whether `used_info` succeeded (and also prune unreferenced keys when `used_info` is Some).
+    if has_props {
+        if let Some(props_d) = effective_page_resources(&doc, page_id)
+            .and_then(|r| r.get(b"Properties").ok())
+            .and_then(|o| resolve_dict(&doc, o))
+        {
+            let used_props_opt = used_info.as_ref().map(|t| &t.3);
+            let mut new_props = Dictionary::new();
+            let mut props_changed = false;
+            for (k, v) in props_d.iter() {
+                if let Some(used_props) = used_props_opt {
                     if !used_props.contains(k) {
                         props_changed = true;
                         continue;
                     }
-                    if let Some(mut ed) = resolve_dict(&doc, v).cloned() {
+                }
+                if let Some(mut ed) = resolve_dict(&doc, v).cloned() {
+                    let has_alt_keys =
+                        ed.has(b"ActualText") || ed.has(b"Alt") || ed.has(b"E");
+                    if has_alt_keys {
                         let mcid_touched = ed
                             .get(b"MCID")
                             .ok()
                             .and_then(|o| o.as_i64().ok())
                             .is_some_and(|m| post.touched_mcids.contains(&(m as i32)));
-                        if mcid_touched
-                            && (ed.has(b"ActualText") || ed.has(b"Alt") || ed.has(b"E"))
-                        {
+                        let text_touched = !post.touched_inline_texts.is_empty()
+                            && [b"ActualText".as_slice(), b"Alt".as_slice(), b"E".as_slice()]
+                                .iter()
+                                .any(|key| {
+                                    ed.get(key)
+                                        .ok()
+                                        .and_then(|o| match o {
+                                            Object::Reference(id) => doc.get_object(*id).ok(),
+                                            other => Some(other),
+                                        })
+                                        .and_then(decode_pdf_text_string)
+                                        .is_some_and(|s| post.touched_inline_texts.contains(&s))
+                                });
+                        let dropped_touched = dropped_props_fallback.contains(k);
+                        if mcid_touched || text_touched || dropped_touched {
                             ed.remove(b"ActualText");
                             ed.remove(b"Alt");
                             ed.remove(b"E");
@@ -3409,49 +3906,49 @@ pub(crate) fn strip_post_redaction_artifacts(
                             continue;
                         }
                     }
-                    new_props.set(k.clone(), v.clone());
                 }
-                if props_changed {
-                    new_props_opt = Some(new_props);
-                }
+                new_props.set(k.clone(), v.clone());
+            }
+            if props_changed {
+                new_props_opt = Some(new_props);
             }
         }
+    }
 
-        if !prune_xobj_keys.is_empty()
-            || !prune_pat_keys.is_empty()
-            || !prune_sh_keys.is_empty()
-            || new_props_opt.is_some()
-        {
-            ensure_owned_page_resources(&mut doc, page_id)?;
-            if let Ok(pd) = doc.get_dictionary_mut(page_id) {
-                if let Ok(Object::Dictionary(ref mut res_dict)) = pd.get_mut(b"Resources") {
-                    for (cat, keys) in [
-                        (b"XObject".as_slice(), prune_xobj_keys),
-                        (b"Pattern".as_slice(), prune_pat_keys),
-                        (b"Shading".as_slice(), prune_sh_keys),
-                    ] {
-                        if keys.is_empty() {
-                            continue;
-                        }
-                        if let Ok(Object::Dictionary(ref mut sub)) = res_dict.get_mut(cat) {
-                            for k in keys {
-                                if sub.remove(&k).is_some() {
-                                    modified = true;
-                                }
-                            }
-                            if sub.is_empty() {
-                                res_dict.remove(cat);
+    if !prune_xobj_keys.is_empty()
+        || !prune_pat_keys.is_empty()
+        || !prune_sh_keys.is_empty()
+        || new_props_opt.is_some()
+    {
+        ensure_owned_page_resources(&mut doc, page_id)?;
+        if let Ok(pd) = doc.get_dictionary_mut(page_id) {
+            if let Ok(Object::Dictionary(ref mut res_dict)) = pd.get_mut(b"Resources") {
+                for (cat, keys) in [
+                    (b"XObject".as_slice(), prune_xobj_keys),
+                    (b"Pattern".as_slice(), prune_pat_keys),
+                    (b"Shading".as_slice(), prune_sh_keys),
+                ] {
+                    if keys.is_empty() {
+                        continue;
+                    }
+                    if let Ok(Object::Dictionary(ref mut sub)) = res_dict.get_mut(cat) {
+                        for k in keys {
+                            if sub.remove(&k).is_some() {
+                                modified = true;
                             }
                         }
-                    }
-                    if let Some(new_props) = new_props_opt {
-                        if new_props.is_empty() {
-                            res_dict.remove(b"Properties");
-                        } else {
-                            res_dict.set("Properties", Object::Dictionary(new_props));
+                        if sub.is_empty() {
+                            res_dict.remove(cat);
                         }
-                        modified = true;
                     }
+                }
+                if let Some(new_props) = new_props_opt {
+                    if new_props.is_empty() {
+                        res_dict.remove(b"Properties");
+                    } else {
+                        res_dict.set("Properties", Object::Dictionary(new_props));
+                    }
+                    modified = true;
                 }
             }
         }

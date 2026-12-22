@@ -2565,8 +2565,12 @@ impl DocumentManager {
             })?;
             security::verify_saved_encrypt_p(true, orig_encrypt_p, &saved_enc_arc)?;
 
-            let (cleaned_plain, did_modify) =
-                redact::strip_post_redaction_artifacts(&plain_for_check, page_index, &post_info)?;
+            let (cleaned_plain, did_modify) = redact::strip_post_redaction_artifacts_with_pre(
+                &plain_for_check,
+                page_index,
+                &post_info,
+                Some((&bytes, password.as_deref())),
+            )?;
             if did_modify {
                 let prot = security::extract_protection(&bytes, password.as_deref())?;
                 let re_enc_arc =
@@ -2628,8 +2632,12 @@ impl DocumentManager {
                 Ok((saved, post_info))
             })?;
 
-            let (cleaned_plain, _) =
-                redact::strip_post_redaction_artifacts(&saved_plain, page_index, &post_info)?;
+            let (cleaned_plain, _) = redact::strip_post_redaction_artifacts_with_pre(
+                &saved_plain,
+                page_index,
+                &post_info,
+                Some((&work_bytes, None)),
+            )?;
             let out_arc = Arc::new(security::maybe_reapply_protection(cleaned_plain, prot.as_ref())?);
             if is_encrypted {
                 with_pdfium(|api| {

@@ -12144,6 +12144,7 @@ fn build_two_color_stamp_png() -> Vec<u8> {
             // across Type 3, gs/SMask, and surviving Annot /AP
             let post_dummy = crate::redact::RedactionPostInfo {
                 touched_mcids: std::collections::HashSet::new(),
+                touched_inline_texts: std::collections::HashSet::new(),
                 removed_text_or_path: true,
                 removed_shading: true,
                 scrubbed_or_removed_image: true,
@@ -13669,6 +13670,7 @@ fn build_two_color_stamp_png() -> Vec<u8> {
             // (so PDFium cannot inline /K before lopdf sees it):
             let post3 = crate::redact::RedactionPostInfo {
                 touched_mcids: std::collections::HashSet::new(),
+                touched_inline_texts: std::collections::HashSet::new(),
                 removed_text_or_path: false,
                 removed_shading: false,
                 scrubbed_or_removed_image: false,
@@ -13798,6 +13800,7 @@ fn build_two_color_stamp_png() -> Vec<u8> {
         {
             let empty_post = crate::redact::RedactionPostInfo {
                 touched_mcids: std::collections::HashSet::new(),
+                touched_inline_texts: std::collections::HashSet::new(),
                 removed_text_or_path: false,
                 removed_shading: false,
                 scrubbed_or_removed_image: false,
@@ -14912,4 +14915,357 @@ fn build_two_color_stamp_png() -> Vec<u8> {
 
         // Unreadable bytes -> None (never panics or errors)
         assert_eq!(crate::security::extract_raw_encrypt_p(b"not a pdf"), None);
+    }
+
+    #[test]
+    fn test_l6_3_unreadable_form_still_strips_properties_pattern_and_shading() {
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        fn collect_all_bytes_in_pdf(bytes: &[u8]) -> Vec<u8> {
+            let mut blob = bytes.to_vec();
+            if let Ok(doc) = Document::load_mem(bytes) {
+                for obj in doc.objects.values() {
+                    if let Object::Stream(s) = obj {
+                        blob.extend_from_slice(&s.content);
+                        if let Ok(dec) = s.decompressed_content() {
+                            blob.extend_from_slice(&dec);
+                        }
+                    }
+                }
+            }
+            blob
+        }
+
+        // Helper: build an unreadable Form XObject lacking its own `/Resources` (inherits page
+        // resources -> forces `collect_used_resources_and_marks` to return `None`), placed at
+        // bottom-right outside any redaction box.
+        let add_unreadable_form = |doc: &mut Document| {
+            doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "FormType" => 1i64,
+                    "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+                    "Filter" => "BogusUnsupportedFilter",
+                },
+                b"UNREADABLE_FORM_PAYLOAD".to_vec(),
+            )))
+        };
+
+        // --- Case A: `/Resources /Properties` ActualText/Alt/E must be stripped even when `used_info` is None ---
+        {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let font_id = doc.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            });
+            let fm_bad = add_unreadable_form(&mut doc);
+            let p0_id = doc.add_object(dictionary! {
+                "MCID" => 0i64,
+                "ActualText" => Object::string_literal("PROP_SECRET_ACTUAL_111"),
+                "Alt" => Object::string_literal("PROP_SECRET_ALT_222"),
+                "E" => Object::string_literal("PROP_SECRET_EXP_333"),
+            });
+            let p1_id = doc.add_object(dictionary! {
+                "MCID" => 1i64,
+                "ActualText" => Object::string_literal("PROP_KEEP_SAFE_444"),
+            });
+            let p2_id = doc.add_object(dictionary! {
+                "ActualText" => Object::string_literal("PROP_NOMCID_SECRET_555"),
+            });
+            let cid = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                concat!(
+                    "q 1 0 0 1 520 40 cm /FmBad Do Q\n",
+                    "/Span /P0 BDC BT /F1 16 Tf 72 720 Td (TOPSECRET) Tj ET EMC\n",
+                    "/Span /P2 BDC BT /F1 16 Tf 72 680 Td (NOMCIDTXT) Tj ET EMC\n",
+                    "/Span /P1 BDC BT /F1 16 Tf 72 200 Td (SAFETEXT) Tj ET EMC\n",
+                )
+                .as_bytes()
+                .to_vec(),
+            ));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "F1" => font_id },
+                    "XObject" => dictionary! { "FmBad" => fm_bad },
+                    "Properties" => dictionary! {
+                        "P0" => p0_id,
+                        "P1" => p1_id,
+                        "P2" => p2_id,
+                    },
+                },
+                "Contents" => cid,
+            });
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1,
+            }));
+            let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set(b"Root", root);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("l6_3_props.pdf", bytes).unwrap();
+            // Redact top area covering y_pdf=670..750 => y_ui = (842-750)/842 .. (842-670)/842
+            let rect = NormRect {
+                x: 60.0 / 595.0,
+                y: (842.0 - 755.0) / 842.0,
+                w: 220.0 / 595.0,
+                h: 95.0 / 842.0,
+            };
+            mgr.apply_redactions(&info.doc_id, 0, &[rect], [0, 0, 0, 255])
+                .expect("L6.3 Case A: redaction with unreadable Form + /Properties must succeed");
+            let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
+            let all = collect_all_bytes_in_pdf(&out);
+            for needle in [
+                b"PROP_SECRET_ACTUAL_111".as_slice(),
+                b"PROP_SECRET_ALT_222".as_slice(),
+                b"PROP_SECRET_EXP_333".as_slice(),
+                b"PROP_NOMCID_SECRET_555".as_slice(),
+                b"TOPSECRET".as_slice(),
+                b"NOMCIDTXT".as_slice(),
+            ] {
+                assert!(
+                    !all.windows(needle.len()).any(|w| w == needle),
+                    "L6.3 Case A: leaked secret {:?} in output PDF!",
+                    String::from_utf8_lossy(needle)
+                );
+            }
+            assert!(
+                all.windows(b"PROP_KEEP_SAFE_444".len())
+                    .any(|w| w == b"PROP_KEEP_SAFE_444"),
+                "L6.3 Case A: untouched /Properties entry must survive"
+            );
+        }
+
+        // --- Case B: Determinable `/Pattern` and `/Shading` must be removed even when `used_info` is None ---
+        {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let font_id = doc.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            });
+            let fm_bad = add_unreadable_form(&mut doc);
+
+            let pat_secret = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "Pattern",
+                    "PatternType" => 1i64,
+                    "PaintType" => 1i64,
+                    "TilingType" => 1i64,
+                    "BBox" => vec![0.into(), 0.into(), 100.into(), 20.into()],
+                    "XStep" => 100i64,
+                    "YStep" => 20i64,
+                    "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+                },
+                b"BT /F1 10 Tf 2 4 Td (PATTERN_SECRET_777) Tj ET\n".to_vec(),
+            )));
+            let pat_keep = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "Pattern",
+                    "PatternType" => 1i64,
+                    "PaintType" => 1i64,
+                    "TilingType" => 1i64,
+                    "BBox" => vec![0.into(), 0.into(), 100.into(), 20.into()],
+                    "XStep" => 100i64,
+                    "YStep" => 20i64,
+                    "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+                },
+                b"BT /F1 10 Tf 2 4 Td (PATTERN_KEEP_888) Tj ET\n".to_vec(),
+            )));
+
+            let sh_secret_fn = doc.add_object(dictionary! {
+                "FunctionType" => 2i64,
+                "Domain" => vec![0.into(), 1.into()],
+                "C0" => vec![Object::Real(0.1234), Object::Real(0.5678), Object::Real(0.9012)],
+                "C1" => vec![Object::Real(0.9876), Object::Real(0.5432), Object::Real(0.1098)],
+                "N" => 1i64,
+                "CustomSecretMarker" => Object::string_literal("SHADING_SECRET_999"),
+            });
+            let sh_secret = doc.add_object(dictionary! {
+                "ShadingType" => 2i64,
+                "ColorSpace" => "DeviceRGB",
+                "Coords" => vec![72.into(), 500.into(), 200.into(), 580.into()],
+                "BBox" => vec![72.into(), 500.into(), 200.into(), 580.into()],
+                "Function" => sh_secret_fn,
+            });
+            let sh_keep_fn = doc.add_object(dictionary! {
+                "FunctionType" => 2i64,
+                "Domain" => vec![0.into(), 1.into()],
+                "C0" => vec![Object::Real(0.1), Object::Real(0.2), Object::Real(0.3)],
+                "C1" => vec![Object::Real(0.4), Object::Real(0.5), Object::Real(0.6)],
+                "N" => 1i64,
+                "CustomKeepMarker" => Object::string_literal("SHADING_KEEP_666"),
+            });
+            let sh_keep = doc.add_object(dictionary! {
+                "ShadingType" => 2i64,
+                "ColorSpace" => "DeviceRGB",
+                "Coords" => vec![300.into(), 100.into(), 420.into(), 180.into()],
+                "BBox" => vec![300.into(), 100.into(), 420.into(), 180.into()],
+                "Function" => sh_keep_fn,
+            });
+
+            let c_keep = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                concat!(
+                    "q 1 0 0 1 520 40 cm /FmBad Do Q\n",
+                    "q /Pattern cs /PatKeep scn 72 100 128 80 re f Q\n",
+                    "q 300 100 120 80 re W n /ShKeep sh Q\n",
+                )
+                .as_bytes()
+                .to_vec(),
+            ));
+            let c_secret = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                concat!(
+                    "q /Pattern cs /PatSecret scn 72 650 128 80 re f Q\n",
+                    "q 72 500 128 80 re W n /ShSecret sh Q\n",
+                )
+                .as_bytes()
+                .to_vec(),
+            ));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "F1" => font_id },
+                    "XObject" => dictionary! { "FmBad" => fm_bad },
+                    "Pattern" => dictionary! {
+                        "PatSecret" => pat_secret,
+                        "PatKeep" => pat_keep,
+                    },
+                    "Shading" => dictionary! {
+                        "ShSecret" => sh_secret,
+                        "ShKeep" => sh_keep,
+                    },
+                },
+                "Contents" => vec![c_keep.into(), c_secret.into()],
+            });
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1,
+            }));
+            let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set(b"Root", root);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("l6_3_pat_sh.pdf", bytes).unwrap();
+            let r_pat = NormRect {
+                x: 60.0 / 595.0,
+                y: (842.0 - 740.0) / 842.0,
+                w: 155.0 / 595.0,
+                h: 100.0 / 842.0,
+            };
+            let r_sh = NormRect {
+                x: 60.0 / 595.0,
+                y: (842.0 - 590.0) / 842.0,
+                w: 155.0 / 595.0,
+                h: 100.0 / 842.0,
+            };
+            mgr.apply_redactions(&info.doc_id, 0, &[r_pat, r_sh], [0, 0, 0, 255])
+                .expect("L6.3 Case B: determinable /Pattern and /Shading must succeed");
+            let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
+            let all = collect_all_bytes_in_pdf(&out);
+            assert!(
+                !all.windows(b"PATTERN_SECRET_777".len())
+                    .any(|w| w == b"PATTERN_SECRET_777"),
+                "L6.3 Case B: redacted /Pattern stream leaked into output!"
+            );
+            assert!(
+                !all.windows(b"SHADING_SECRET_999".len())
+                    .any(|w| w == b"SHADING_SECRET_999"),
+                "L6.3 Case B: redacted /Shading resource leaked into output!"
+            );
+            assert!(
+                all.windows(b"PATTERN_KEEP_888".len())
+                    .any(|w| w == b"PATTERN_KEEP_888"),
+                "L6.3 Case B: surviving /PatKeep must remain"
+            );
+            assert!(
+                all.windows(b"SHADING_KEEP_666".len())
+                    .any(|w| w == b"SHADING_KEEP_666"),
+                "L6.3 Case B: surviving /ShKeep must remain"
+            );
+        }
+
+        // --- Case C: Undeterminable `/Pattern`/`/Shading` when page's own pre `/Contents` cannot be decoded ---
+        // MUST return Err and leave session document bytes completely unchanged!
+        {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let font_id = doc.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            });
+            let fm_bad = add_unreadable_form(&mut doc);
+            let pat_secret = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "Pattern",
+                    "PatternType" => 1i64,
+                    "PaintType" => 1i64,
+                    "TilingType" => 1i64,
+                    "BBox" => vec![0.into(), 0.into(), 100.into(), 20.into()],
+                    "XStep" => 100i64,
+                    "YStep" => 20i64,
+                    "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+                },
+                b"BT /F1 10 Tf 2 4 Td (UNDETERMINABLE_PAT_SECRET) Tj ET\n".to_vec(),
+            )));
+            let c1 = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                concat!(
+                    "q 1 0 0 1 520 40 cm /FmBad Do Q\n",
+                    "q /Pattern cs /PatSecret scn 72 650 128 80 re f Q\n",
+                )
+                .as_bytes()
+                .to_vec(),
+            ));
+            // Secondary content stream with an unsupported filter: PDFium ignores it during render,
+            // while lopdf cannot decode the page's own pre-redaction `/Contents`.
+            let c2_bad = doc.add_object(Object::Stream(Stream::new(
+                dictionary! { "Filter" => "BogusUnsupportedFilter" },
+                b"GARBAGE".to_vec(),
+            )));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "F1" => font_id },
+                    "XObject" => dictionary! { "FmBad" => fm_bad },
+                    "Pattern" => dictionary! { "PatSecret" => pat_secret },
+                },
+                "Contents" => vec![c1.into(), c2_bad.into()],
+            });
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1,
+            }));
+            let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set(b"Root", root);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("l6_3_undet.pdf", bytes.clone()).unwrap();
+            let r_pat = NormRect {
+                x: 60.0 / 595.0,
+                y: (842.0 - 740.0) / 842.0,
+                w: 155.0 / 595.0,
+                h: 100.0 / 842.0,
+            };
+            let res = mgr.apply_redactions(&info.doc_id, 0, &[r_pat], [0, 0, 0, 255]);
+            assert!(
+                res.is_err(),
+                "L6.3 Case C: undeterminable /Pattern leak MUST return Err, got Ok"
+            );
+            assert_eq!(
+                mgr.get_raw_bytes(&info.doc_id).unwrap(),
+                bytes,
+                "L6.3 Case C: failed redaction must leave original document unchanged"
+            );
+        }
     }
