@@ -708,8 +708,7 @@ fn is_photo_like_raw(raw: &[u8], w: u32, h: u32, channels: usize) -> bool {
     let sw = cw.min(160) as usize;
     let sh = ch.min(220) as usize;
     let mut grid_l = vec![0u8; sw * sh];
-    let mut grid_sat = vec![0u8; sw * sh];
-    let mut paper_px = 0usize;
+    let mut grid_paper_ok = vec![false; sw * sh];
     let mut bright_paper_px = 0usize;
     let mut photo_tone_px = 0usize;
     let total = sw * sh;
@@ -747,10 +746,9 @@ fn is_photo_like_raw(raw: &[u8], w: u32, h: u32, channels: usize) -> bool {
             let sat = sat_of(cf);
             let idx = sy * sw + sx;
             grid_l[idx] = l.round().clamp(0.0, 255.0) as u8;
-            grid_sat[idx] = sat.round().clamp(0.0, 255.0) as u8;
-            if is_p {
-                paper_px += 1;
-            }
+            // Accept warm/aged yellow paper (consistent with `Background::estimate`) as well as
+            // dark neutral photocopy paper down to luma 84 in the flat-tone fallback below.
+            grid_paper_ok[idx] = is_p || (l >= 84.0 && sat <= 28.0);
             if is_bright_p {
                 bright_paper_px += 1;
             }
@@ -759,26 +757,25 @@ fn is_photo_like_raw(raw: &[u8], w: u32, h: u32, channels: usize) -> bool {
             }
         }
     }
-    let paper_frac = paper_px as f32 / total as f32;
     let bright_paper_frac = bright_paper_px as f32 / total as f32;
     let photo_tone_frac = photo_tone_px as f32 / total as f32;
 
     // Pages with substantial bright/pastel paper and non-dominant photo tones are documents.
-    if paper_frac >= 0.22 && bright_paper_frac >= 0.25 && photo_tone_frac <= 0.78 {
+    if bright_paper_frac >= 0.25 && photo_tone_frac <= 0.78 {
         return false;
     }
 
-    // Điểm 10 + B.4: Pages without bright paper (dark photocopy sheets down to ~luma 90, dark
-    // noisy recycled paper 135..165, or heavily photo-dominated pages) are documents iff a single
-    // flat neutral paper tone (luma >= 88) occupies a clear plurality/majority of the page and
-    // ink is distinctly darker than that background (or the dark paper is blank).
+    // Điểm 10 + B.4 + L5-B5: Pages without bright paper (dark photocopy sheets down to ~luma 90,
+    // aged yellow paper luma 135..169, or heavily photo-dominated pages) are documents iff a single
+    // flat paper-like tone (luma >= 88) occupies a clear plurality/majority of the page and ink is
+    // distinctly darker than that background (or the dark paper is blank).
     let mut flat_bins = [0usize; 16];
     let mut flat_sum = [0u64; 16];
     for sy in 0..sh.saturating_sub(1) {
         for sx in 0..sw.saturating_sub(1) {
             let idx = sy * sw + sx;
             let l0 = grid_l[idx];
-            if l0 < 84 || grid_sat[idx] > 28 {
+            if l0 < 84 || !grid_paper_ok[idx] {
                 continue;
             }
             let gx = (l0 as i32 - grid_l[idx + 1] as i32).abs();
@@ -1256,7 +1253,35 @@ impl Background {
             if best_2bin * 100 >= n * 45 && best_2bin > 0 {
                 let mode_l = ((dark_sum[best_b] + dark_sum[best_b + 1]) / best_2bin as f64) as f32;
                 if mode_l >= 88.0 {
-                    let dark_ink_blocks = g.iter().filter(|&&c| luma_f(c) <= mode_l - 28.0).count();
+                    // Count blocks containing actual ink pixels below both the global mode and the
+                    // local block paper ceiling (using raw pixels, NOT 8x8 max `g`, which misses
+                    // 2-3 px normal font strokes that still share an 8x8 block with paper).
+                    let global_ink_thr = mode_l - 28.0;
+                    let dark_ink_blocks = (0..n)
+                        .into_par_iter()
+                        .filter(|&i| {
+                            let local_ink_thr = (luma_f(mx[i]) - 28.0).min(global_ink_thr);
+                            if local_ink_thr <= 0.0 {
+                                return false;
+                            }
+                            let (gx, gy) = ((i % gw) as u32, (i / gw) as u32);
+                            let x0 = (gx * block) as usize;
+                            let y0 = (gy * block) as usize;
+                            let x1 = ((gx + 1) * block).min(w) as usize;
+                            let y1 = ((gy + 1) * block).min(h) as usize;
+                            for y in y0..y1 {
+                                let row_off = y * wu * 3;
+                                for x in x0..x1 {
+                                    let o = row_off + x * 3;
+                                    let l = luma_f([raw[o] as f32, raw[o + 1] as f32, raw[o + 2] as f32]);
+                                    if l <= local_ink_thr {
+                                        return true;
+                                    }
+                                }
+                            }
+                            false
+                        })
+                        .count();
                     if dark_ink_blocks >= (n / 200).max(2) || best_2bin * 100 >= n * 85 {
                         using_dark_paper = true;
                         let lo_l = (mode_l - 20.0).max(76.0);
@@ -3959,7 +3984,11 @@ fn despeckle(
     eff_dpi: f32,
     mid_thr: u8,
     noisy_paper: bool,
+    cancel: &AtomicBool,
 ) -> usize {
+    if cancel.load(Ordering::Relaxed) {
+        return 0;
+    }
     let (w, h) = img.dimensions();
     let w_us = w as usize;
     let n = w_us * (h as usize);
@@ -3980,6 +4009,9 @@ fn despeckle(
         bg.is_content(x, y)
     };
     for start in 0..n {
+        if (start & 0xFFFF) == 0 && cancel.load(Ordering::Relaxed) {
+            return 0;
+        }
         if lum[start] >= 235 || lab[start] != 0 || is_content_px(start) {
             continue;
         }
@@ -4077,131 +4109,161 @@ fn despeckle(
         let step_tol = (4.0 * dpi_scale).round().max(2.0) as u32;
         let row_tol = (2.0 * dpi_scale).round().max(1.0) as u32;
         if dot_cands.len() >= 4 {
-            // Bucket into overlapping horizontal strips sorted by x to detect uniform-spacing chains.
+            // Sliding horizontal-band window over `dot_cands` sorted by `(cy, cx)` runs in
+            // O(K log K) total and skips dense halftone/dither bands (> 512 dots per band).
             dot_cands.sort_unstable_by_key(|&(_, cx, cy)| (cy, cx));
-            for a in 0..dot_cands.len() {
-                let (id_a, ax, ay) = dot_cands[a];
-                if is_dotted_line[id_a] {
-                    continue;
+            let mut row_dots: Vec<(usize, u32)> = Vec::new();
+            let mut chain: Vec<usize> = Vec::new();
+            let mut win_lo = 0usize;
+            let mut win_hi = 0usize;
+            let mut grp_lo = 0usize;
+            while grp_lo < dot_cands.len() {
+                if cancel.load(Ordering::Relaxed) {
+                    return 0;
                 }
-                // Collect nearby collinear dots on the same horizontal row, sorted by x.
-                let mut row_dots: Vec<(usize, u32)> = Vec::new();
-                for &(id_b, bx, by) in &dot_cands {
-                    if by.abs_diff(ay) <= row_tol {
+                let ay = dot_cands[grp_lo].2;
+                let mut grp_hi = grp_lo + 1;
+                while grp_hi < dot_cands.len() && dot_cands[grp_hi].2 == ay {
+                    grp_hi += 1;
+                }
+                while win_lo < dot_cands.len() && dot_cands[win_lo].2 + row_tol < ay {
+                    win_lo += 1;
+                }
+                while win_hi < dot_cands.len() && dot_cands[win_hi].2 <= ay + row_tol {
+                    win_hi += 1;
+                }
+                let band_len = win_hi.saturating_sub(win_lo);
+                if (4..=512).contains(&band_len) {
+                    row_dots.clear();
+                    for &(id_b, bx, _) in &dot_cands[win_lo..win_hi] {
                         row_dots.push((id_b, bx));
                     }
-                }
-                if row_dots.len() < 4 {
-                    continue;
-                }
-                row_dots.sort_unstable_by_key(|&(_, bx)| bx);
-                let Some(pos) = row_dots.iter().position(|&(id_b, bx)| id_b == id_a && bx == ax) else {
-                    continue;
-                };
-                // Try finding a uniform step `d` starting from `pos` going right or left.
-                for &dir in &[1i32, -1i32] {
-                    let next_i = pos as i32 + dir;
-                    if next_i < 0 || next_i >= row_dots.len() as i32 {
-                        continue;
-                    }
-                    let step = row_dots[next_i as usize].1.abs_diff(ax);
-                    if step < min_step || step > max_step {
-                        continue;
-                    }
-                    let mut chain = vec![id_a, row_dots[next_i as usize].0];
-                    let mut cur_x = row_dots[next_i as usize].1;
-                    let mut k = next_i + dir;
-                    while k >= 0 && k < row_dots.len() as i32 {
-                        let (id_k, kx) = row_dots[k as usize];
-                        let d = kx.abs_diff(cur_x);
-                        if d + step_tol < step {
-                            k += dir;
+                    row_dots.sort_unstable_by_key(|&(_, bx)| bx);
+                    for &(id_a, ax, _) in &dot_cands[grp_lo..grp_hi] {
+                        if is_dotted_line[id_a] {
                             continue;
                         }
-                        if d.abs_diff(step) <= step_tol {
-                            chain.push(id_k);
-                            cur_x = kx;
-                            k += dir;
-                        } else {
-                            break;
+                        let start_p = row_dots.partition_point(|&(_, bx)| bx < ax);
+                        let Some(rel) = row_dots[start_p..]
+                            .iter()
+                            .take_while(|&&(_, bx)| bx == ax)
+                            .position(|&(id_b, _)| id_b == id_a)
+                        else {
+                            continue;
+                        };
+                        let pos = start_p + rel;
+                        // Try finding a uniform step `d` starting from `pos` going right or left.
+                        for &dir in &[1i32, -1i32] {
+                            let next_i = pos as i32 + dir;
+                            if next_i < 0 || next_i >= row_dots.len() as i32 {
+                                continue;
+                            }
+                            let step = row_dots[next_i as usize].1.abs_diff(ax);
+                            if step < min_step || step > max_step {
+                                continue;
+                            }
+                            chain.clear();
+                            chain.push(id_a);
+                            chain.push(row_dots[next_i as usize].0);
+                            let mut cur_x = row_dots[next_i as usize].1;
+                            let mut k = next_i + dir;
+                            while k >= 0 && k < row_dots.len() as i32 {
+                                let (id_k, kx) = row_dots[k as usize];
+                                let d = kx.abs_diff(cur_x);
+                                if d + step_tol < step {
+                                    k += dir;
+                                    continue;
+                                }
+                                if d.abs_diff(step) <= step_tol {
+                                    chain.push(id_k);
+                                    cur_x = kx;
+                                    k += dir;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if chain.len() >= 4 {
+                                for &id_c in &chain {
+                                    is_dotted_line[id_c] = true;
+                                }
+                                break;
+                            }
                         }
-                    }
-                    if chain.len() >= 4 {
-                        for id_c in chain {
-                            is_dotted_line[id_c] = true;
-                        }
-                        break;
                     }
                 }
+                grp_lo = grp_hi;
             }
         }
     }
+    if cancel.load(Ordering::Relaxed) {
+        return 0;
+    }
 
     let mut is_faint_primary_vec = vec![false; comps.len()];
-    let mut kill: Vec<bool> = comps
-        .iter()
-        .enumerate()
-        .map(|(id, c)| {
-            if id == 0 {
-                return false;
-            }
-            if keep_color && c.colored >= 6 && c.colored * 3 >= c.area {
-                return false;
-            }
-            let (bw, bh) = (c.x1 - c.x0 + 1, c.y1 - c.y0 + 1);
-            let short_side = bw.min(bh);
-            let long_side = bw.max(bh);
-            let avg_thick_ok = c.area <= long_side * 10;
-            let is_straight_rule = long_side >= min_rule_len
-                && long_side >= short_side * 6
-                && avg_thick_ok
-                && c.dark >= min_rule_dark
-                && c.dark * 2 >= long_side
-                && (short_side <= 16
-                    || (short_side <= (long_side / 16).max(16).min(64) && c.area * 2 <= bw * bh));
-            let in_band = !is_straight_rule
-                && (c.x1 < band_x || c.y1 < band_y || c.x0 + band_x > w || c.y0 + band_y > h);
-            let in_wide = c.x1 < 3 * band_x || c.y1 < 3 * band_y || c.x0 + 3 * band_x > w || c.y0 + 3 * band_y > h;
-            let edge_junk = in_wide && !is_straight_rule && c.dark < edge_junk_dark;
-            let is_hollow_checkbox = !in_band
-                && bw >= cb_min
-                && bh >= cb_min
-                && bw <= cb_max
-                && bh <= cb_max
-                && c.dark >= cb_min_dark
-                && c.area * 3 <= bw * bh * 2;
-            let mut isolated = false;
-            if c.area < iso_area && !is_hollow_checkbox && !is_dotted_line[id] {
-                let (gx0, gy0) = ((c.x0.saturating_sub(rad) / cell) as usize, (c.y0.saturating_sub(rad) / cell) as usize);
-                let gx1 = (((c.x1 + rad).min(w - 1)) / cell) as usize;
-                let gy1 = (((c.y1 + rad).min(h - 1)) / cell) as usize;
-                let mut sum = 0u32;
-                for gy in gy0..=gy1.min(gh - 1) {
-                    for gx in gx0..=gx1.min(gw - 1) {
-                        sum += grid[gy * gw + gx];
-                    }
+    let mut kill = vec![false; comps.len()];
+    for (id, c) in comps.iter().enumerate().skip(1) {
+        if (id & 4095) == 0 && cancel.load(Ordering::Relaxed) {
+            return 0;
+        }
+        if keep_color && c.colored >= 6 && c.colored * 3 >= c.area {
+            continue;
+        }
+        let (bw, bh) = (c.x1 - c.x0 + 1, c.y1 - c.y0 + 1);
+        let short_side = bw.min(bh);
+        let long_side = bw.max(bh);
+        let avg_thick_ok = c.area <= long_side * 10;
+        let is_straight_rule = long_side >= min_rule_len
+            && long_side >= short_side * 6
+            && avg_thick_ok
+            && c.dark >= min_rule_dark
+            && c.dark * 2 >= long_side
+            && (short_side <= 16
+                || (short_side <= (long_side / 16).max(16).min(64) && c.area * 2 <= bw * bh));
+        let in_band = !is_straight_rule
+            && (c.x1 < band_x || c.y1 < band_y || c.x0 + band_x > w || c.y0 + band_y > h);
+        let in_wide = c.x1 < 3 * band_x || c.y1 < 3 * band_y || c.x0 + 3 * band_x > w || c.y0 + 3 * band_y > h;
+        let edge_junk = in_wide && !is_straight_rule && c.dark < edge_junk_dark;
+        let is_hollow_checkbox = !in_band
+            && bw >= cb_min
+            && bh >= cb_min
+            && bw <= cb_max
+            && bh <= cb_max
+            && c.dark >= cb_min_dark
+            && c.area * 3 <= bw * bh * 2;
+        let mut isolated = false;
+        if c.area < iso_area && !is_hollow_checkbox && !is_dotted_line[id] {
+            let (gx0, gy0) = ((c.x0.saturating_sub(rad) / cell) as usize, (c.y0.saturating_sub(rad) / cell) as usize);
+            let gx1 = (((c.x1 + rad).min(w - 1)) / cell) as usize;
+            let gy1 = (((c.y1 + rad).min(h - 1)) / cell) as usize;
+            let mut sum = 0u32;
+            for gy in gy0..=gy1.min(gh - 1) {
+                for gx in gx0..=gx1.min(gw - 1) {
+                    sum += grid[gy * gw + gx];
                 }
-                isolated = sum <= c.area + iso_neighbor;
             }
-            let is_faint_primary = !in_band
-                && !isolated
-                && if noisy_paper {
-                    long_side >= faint_min_len
-                        && c.area <= long_side * faint_max_thick
-                        && c.mid >= faint_min_mid
-                } else {
-                    (long_side >= faint_min_len || c.area >= faint_min_area)
-                        && c.area <= long_side * faint_max_thick
-                        && c.mid >= faint_min_mid
-                        && c.mid * 3 >= c.area
-                };
-            if is_faint_primary {
-                is_faint_primary_vec[id] = true;
-            }
-            let tiny = c.dark < min_dark && !is_faint_primary;
-            in_band || edge_junk || tiny || isolated
-        })
-        .collect();
+            isolated = sum <= c.area + iso_neighbor;
+        }
+        let is_faint_primary = !in_band
+            && !isolated
+            && if noisy_paper {
+                long_side >= faint_min_len
+                    && c.area <= long_side * faint_max_thick
+                    && c.mid >= faint_min_mid
+            } else {
+                (long_side >= faint_min_len || c.area >= faint_min_area)
+                    && c.area <= long_side * faint_max_thick
+                    && c.mid >= faint_min_mid
+                    && c.mid * 3 >= c.area
+            };
+        if is_faint_primary {
+            is_faint_primary_vec[id] = true;
+        }
+        let tiny = c.dark < min_dark && !is_faint_primary;
+        kill[id] = in_band || edge_junk || tiny || isolated;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return 0;
+    }
 
     // Second lightweight pass: spare small faint diacritics / dots directly beside a surviving
     // primary faint pencil stroke (on non-noisy paper) so `faint_mode`'s `small_faint_cands` can recover them.
@@ -4539,6 +4601,18 @@ pub(crate) fn clean_page_with_overlays(
     opts: &ScanCleanOptions,
     has_overlays: bool,
 ) -> CleanedPage {
+    let never_cancel = AtomicBool::new(false);
+    clean_page_with_overlays_cancel(src, src_dpi, page_index, opts, has_overlays, &never_cancel)
+}
+
+fn clean_page_with_overlays_cancel(
+    src: RgbImage,
+    src_dpi: f32,
+    page_index: usize,
+    opts: &ScanCleanOptions,
+    has_overlays: bool,
+    cancel: &AtomicBool,
+) -> CleanedPage {
     let (ow, oh) = src.dimensions();
     let (safe_dpi, sw, sh) = compute_work_dims(ow, oh, src_dpi);
     let eff_dpi = (safe_dpi * (sw as f32 / ow.max(1) as f32)).clamp(50.0, WORK_DPI);
@@ -4726,7 +4800,21 @@ pub(crate) fn clean_page_with_overlays(
         (255.0 * tt.powf(page_tone.gamma) + 4.0).round().clamp(186.0, 212.0) as u8
     };
     if opts.despeckle {
-        specks_removed += despeckle(&mut clean, &bg, &geo, opts.keep_color, eff_dpi, mid_thr, noisy_paper);
+        specks_removed += despeckle(&mut clean, &bg, &geo, opts.keep_color, eff_dpi, mid_thr, noisy_paper, cancel);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return CleanedPage {
+            report: ScanCleanPageReport {
+                page_index,
+                skew_deg: angle,
+                warp_px,
+                specks_removed,
+                layers: "text".into(),
+                straighten_skipped,
+            },
+            mask: GrayImage::new(1, 1),
+            background: None,
+        };
     }
     let [bt, bb, bl, br] = border;
     if border != [0; 4] {
@@ -5078,6 +5166,7 @@ pub(crate) fn clean_page_with_overlays(
     }
     let mut nonwhite = 0usize;
     let mut colour_px = 0usize;
+    let mut color_coords: Vec<(u32, u32)> = Vec::new();
     for (i, px) in clean.pixels_mut().enumerate() {
         let sat = sat_of([px[0] as f32, px[1] as f32, px[2] as f32]);
         if cover[i] && sat < 40.0 {
@@ -5088,12 +5177,54 @@ pub(crate) fn clean_page_with_overlays(
         }
         if sat > 50.0 {
             colour_px += 1;
+            if color_coords.len() <= 512 {
+                color_coords.push(((i % ww_us) as u32, (i / ww_us) as u32));
+            }
         }
     }
-    // Never discard any remaining coloured ink pixels after despeckle (small blue signatures / red
-    // checkmarks <= 300 px must remain full colour in the background layer).
-    let has_colour = colour_px > 0;
-    let has_bg = nonwhite > 200 || colour_px > 0;
+    // Decide `has_colour` from surviving connected coloured clusters (area >= 6 px), not a single
+    // stray chromatic-aberration pixel next to black text: small blue signatures / red checkmarks
+    // stay full colour while B&W scans stay compact `"text"` without a bloated 300-dpi RGB JPEG.
+    let has_colour = if colour_px == 0 {
+        false
+    } else if colour_px > 512 {
+        true
+    } else {
+        let mut vis_c = vec![false; color_coords.len()];
+        let mut q_c = Vec::new();
+        let mut found_cluster = false;
+        for s in 0..color_coords.len() {
+            if vis_c[s] {
+                continue;
+            }
+            vis_c[s] = true;
+            q_c.clear();
+            q_c.push(s);
+            let mut comp_sz = 0usize;
+            while let Some(idx) = q_c.pop() {
+                comp_sz += 1;
+                if comp_sz >= 6 {
+                    found_cluster = true;
+                    break;
+                }
+                let (ax, ay) = color_coords[idx];
+                for j in 0..color_coords.len() {
+                    if !vis_c[j] {
+                        let (bx, by) = color_coords[j];
+                        if ax.abs_diff(bx) <= 1 && ay.abs_diff(by) <= 1 {
+                            vis_c[j] = true;
+                            q_c.push(j);
+                        }
+                    }
+                }
+            }
+            if found_cluster {
+                break;
+            }
+        }
+        found_cluster
+    };
+    let has_bg = nonwhite > 200 || has_colour;
     let (mask, clean) = if vertical { (unorient(&mask), unorient(&clean)) } else { (mask, clean) };
     let layers = match (has_bg, has_colour) {
         (false, _) => "text",
@@ -5328,7 +5459,10 @@ where
         if !explicit_selection && is_photo_like(&src) {
             continue;
         }
-        let page = clean_page_with_overlays(src, c.dpi, c.page_index, opts, c.has_overlays);
+        let page = clean_page_with_overlays_cancel(src, c.dpi, c.page_index, opts, c.has_overlays, cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PdfError::Other("cancelled".into()));
+        }
         write_cleaned_page(&mut doc, c.image_id, &page)?;
         reports.push(page.report);
     }
@@ -9718,7 +9852,8 @@ mod tests {
             scale: 1.0,
             field: Field::flat(lw as f32 / 2.0),
         };
-        despeckle(&mut large, &dummy_bg, &dummy_geo, true, 200.0, 190, false);
+        let no_cancel = AtomicBool::new(false);
+        despeckle(&mut large, &dummy_bg, &dummy_geo, true, 200.0, 190, false, &no_cancel);
         let axis_kept = (1000..1020u32)
             .flat_map(|y| (32..46u32).map(move |x| (x, y)))
             .filter(|&(x, y)| luma(large.get_pixel(x, y)) < 128)
@@ -9781,7 +9916,7 @@ mod tests {
             scale: 1.0,
             field: Field::flat(fw as f32 / 2.0),
         };
-        despeckle(&mut form, &dummy_bg, &form_geo, true, 300.0, 190, false);
+        despeckle(&mut form, &dummy_bg, &form_geo, true, 300.0, 190, false, &no_cancel);
         let dots_kept = (0..20u32)
             .filter(|&k| luma(form.get_pixel(200 + k * 28 + 1, 251)) < 128)
             .count();
@@ -10556,5 +10691,204 @@ mod tests {
                 "Word/Excel {label} gray fill was whitened or mottled: mean={mean:.1} (expected ~{target}), white_frac={white_frac:.3}"
             );
         }
+    }
+
+    #[test]
+    fn aged_yellow_paper_and_uneven_dark_photocopy_are_recognized_and_cleaned() {
+        // (a) Warm aged yellow paper RGB(175,162,132) (luma=162.5, sat=43) and RGB(168,158,132)
+        //     (luma=158, sat=36) with dark text must NOT be misclassified as photo-like.
+        for &(r, g, b) in &[(175u8, 162u8, 132u8), (168u8, 158u8, 132u8)] {
+            let (w, h) = (1200u32, 1400u32);
+            let mut im = RgbImage::from_pixel(w, h, Rgb([r, g, b]));
+            for row in 0..14u32 {
+                let y0 = 140 + row * 80;
+                for x in 120..(w - 120) {
+                    if (x / 12) % 7 == 6 {
+                        continue;
+                    }
+                    for dy in 0..18 {
+                        if dy < 3 || dy > 14 || (x % 12) < 3 {
+                            im.put_pixel(x, y0 + dy, Rgb([28, 25, 22]));
+                        }
+                    }
+                }
+            }
+            assert!(
+                !is_photo_like(&im),
+                "aged yellow paper RGB({r},{g},{b}) was wrongly classified as photo-like"
+            );
+            let page = clean_page(im, 300.0, 0, &ScanCleanOptions::default());
+            let mask_ink = mask_ink_in(&page.mask, 120, 120, w - 120, h - 120);
+            assert!(mask_ink > 10_000, "aged yellow paper RGB({r},{g},{b}) lost text mask (ink={mask_ink})");
+            let comp = composite_for_display(&page, 0);
+            let paper_l = luma(comp.get_pixel(600, 60));
+            assert!(paper_l >= 245, "aged yellow paper RGB({r},{g},{b}) did not whiten (paper_l={paper_l})");
+        }
+
+        // (b) Uneven dark photocopy (luma 92..130 left-to-right, best_2bin ~ 82%) with normal
+        //     3-px black text strokes: Background::estimate must detect ink from raw/min pixels
+        //     (not 8x8 max `g`) and produce crisp white background + 600-dpi text mask!
+        let (w, h) = (1400u32, 1600u32);
+        let mut dark_im = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let l = (92.0 + 38.0 * (x as f32 / (w - 1) as f32)).round() as u8;
+                dark_im.put_pixel(x, y, Rgb([l, l, l]));
+            }
+        }
+        // Normal 12-pt text lines with 3-px strokes (thin enough that every 8x8 block still has paper!)
+        for row in 0..18u32 {
+            let y0 = 140 + row * 72;
+            for x in 140..(w - 140) {
+                if (x / 14) % 7 == 6 {
+                    continue;
+                }
+                for dy in 0..18u32 {
+                    let stroke = dy < 3 || dy == 9 || (x % 14) < 3;
+                    if stroke {
+                        dark_im.put_pixel(x, y0 + dy, Rgb([22, 22, 24]));
+                    }
+                }
+            }
+        }
+        assert!(!is_photo_like(&dark_im), "uneven dark photocopy (92..130) wrongly flagged photo-like");
+        let page = clean_page(dark_im, 300.0, 0, &ScanCleanOptions::default());
+        let mask_ink = mask_ink_in(&page.mask, 140, 120, w - 140, h - 120);
+        assert!(
+            mask_ink > 20_000,
+            "uneven dark photocopy (92..130) failed to extract 600-dpi text mask (mask_ink={mask_ink}, layers={})",
+            page.report.layers
+        );
+        let comp = composite_for_display(&page, 0);
+        let bg_left = luma(comp.get_pixel(200, 60));
+        let bg_right = luma(comp.get_pixel(1200, 60));
+        assert!(
+            bg_left >= 242 && bg_right >= 242,
+            "uneven dark photocopy background did not whiten (left={bg_left}, right={bg_right})"
+        );
+    }
+
+    #[test]
+    fn stray_chromatic_aberration_pixels_do_not_force_rgb_background_layer() {
+        // Pure B&W scan with 3 isolated 1-2 px chromatic aberration fringe specks next to black
+        // text: must stay `"text"` (no 300-dpi RGB JPEG layer bloated by 1 stray pixel!).
+        let mut src = synthetic_scan(1200, 1200, 0.0);
+        // Place 3 isolated 1-px red/blue chromatic aberration pixels adjacent to black text rows
+        // (note: synthetic_scan puts text starting around y=120; place 1-px fringes right on text)
+        for &(x, y, rgb) in &[
+            (250u32, 200u32, [220u8, 30, 30]),
+            (500u32, 400u32, [30u8, 30, 220]),
+            (750u32, 600u32, [215u8, 35, 35]),
+        ] {
+            // Put a small black text block right next to the 1-px chromatic pixel so despeckle
+            // attaches it to the black letter component (mirroring real lens chromatic fringe!)
+            for dy in 0..24 {
+                for dx in 0..16 {
+                    src.put_pixel(x + dx, y + dy, Rgb([20, 20, 20]));
+                }
+            }
+            src.put_pixel(x - 1, y + 10, Rgb(rgb));
+        }
+        let page_bw = clean_page(src.clone(), 300.0, 0, &ScanCleanOptions::default());
+        assert_eq!(
+            page_bw.report.layers, "text",
+            "isolated 1-px chromatic aberration fringes bloated B&W scan into {}",
+            page_bw.report.layers
+        );
+
+        // Adding a genuine tiny red checkmark (~30 connected colored px) MUST keep `"text+color"`.
+        let mut src_mark = src;
+        for k in 0..14u32 {
+            for t in 0..2u32 {
+                src_mark.put_pixel(400 + k, 800 + k / 2 + t, Rgb([210, 30, 40]));
+                src_mark.put_pixel(414 + k, 807 - k / 2 + t, Rgb([210, 30, 40]));
+            }
+        }
+        let page_col = clean_page(src_mark, 300.0, 0, &ScanCleanOptions::default());
+        assert_eq!(
+            page_col.report.layers, "text+color",
+            "small genuine red checkmark lost color layer (got {})",
+            page_col.report.layers
+        );
+    }
+
+    #[test]
+    fn despeckle_300k_dots_finishes_fast_and_respects_cancel() {
+        // Điểm 2: 300,000 real 3x2 dark dots (c.dark = 6 >= min_dark, bw=3, bh=2 <= dot_max,
+        // area=6 < iso_area) arranged in 1,500 rows x 200 irregular dots/row (band_len = 200 <= 512)
+        // so ALL 300,000 dots enter `dot_cands` AND exercise the full sliding-window matcher!
+        let (w, h) = (1800u32, 6004u32);
+        let mut dots_img = RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
+        {
+            let raw = dots_img.as_mut();
+            let w_us = w as usize;
+            let mut dot_cnt = 0usize;
+            for gy in 0..1500usize {
+                let y0 = 2 + gy * 4;
+                let mut x0 = 4usize;
+                for gx in 0..200usize {
+                    for dy in 0..2 {
+                        let row = (y0 + dy) * w_us;
+                        for dx in 0..3 {
+                            let o = (row + x0 + dx) * 3;
+                            raw[o] = 20;
+                            raw[o + 1] = 20;
+                            raw[o + 2] = 20;
+                        }
+                    }
+                    dot_cnt += 1;
+                    // Irregular step (6..11 px) so dots do not short-circuit as uniform dotted lines
+                    x0 += 6 + ((gx * 7 + gy * 3) % 5);
+                }
+            }
+            assert_eq!(dot_cnt, 300_000);
+        }
+        let dummy_bg = Background {
+            gw: 1,
+            gh: 1,
+            block: 8.0,
+            cells: vec![[255.0; 3]],
+            core: vec![false],
+            content: vec![false],
+            has_content: false,
+        };
+        let dummy_geo = Geo {
+            vertical: false,
+            small_h: h as f32,
+            ww: w as f32,
+            wh: h as f32,
+            sn: 0.0,
+            cs: 1.0,
+            scale: 1.0,
+            field: Field::flat(w as f32 / 2.0),
+        };
+
+        // (1) Pre-set cancel flag exits immediately without modifying the image.
+        let mut cancel_img = dots_img.clone();
+        let cancel_on = AtomicBool::new(true);
+        let t_cancel = std::time::Instant::now();
+        let removed_cancelled =
+            despeckle(&mut cancel_img, &dummy_bg, &dummy_geo, true, 300.0, 190, false, &cancel_on);
+        assert_eq!(removed_cancelled, 0);
+        assert!(t_cancel.elapsed().as_millis() < 50, "cancelled despeckle did not exit early");
+        assert_eq!(cancel_img.get_pixel(4, 2).0, [20, 20, 20]);
+
+        // (2) Full run over 300,000 dots must finish in < 200 ms in --release (and stay fast in debug).
+        let cancel_off = AtomicBool::new(false);
+        let t0 = std::time::Instant::now();
+        let _removed =
+            despeckle(&mut dots_img, &dummy_bg, &dummy_geo, true, 300.0, 190, false, &cancel_off);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("despeckle_300k_dots elapsed = {elapsed_ms:.1} ms");
+        #[cfg(not(debug_assertions))]
+        assert!(
+            elapsed_ms < 200.0,
+            "despeckle over 300,000 dots took {elapsed_ms:.1} ms in release (limit < 200 ms)"
+        );
+        #[cfg(debug_assertions)]
+        assert!(
+            elapsed_ms < 4000.0,
+            "despeckle over 300,000 dots took {elapsed_ms:.1} ms in debug (O(K^2) regression?)"
+        );
     }
 }
