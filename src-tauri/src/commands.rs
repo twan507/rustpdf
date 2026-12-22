@@ -270,6 +270,27 @@ fn spawn_detached_window_in_dir(
     screen_x: Option<i32>,
     screen_y: Option<i32>,
 ) -> Result<(), String> {
+    spawn_detached_window_in_dir_with_writer(
+        exe,
+        tmp_dir,
+        snapshot,
+        screen_x,
+        screen_y,
+        |p, data| std::fs::write(p, data),
+    )
+}
+
+fn spawn_detached_window_in_dir_with_writer<W>(
+    exe: &std::path::Path,
+    tmp_dir: &std::path::Path,
+    snapshot: pdf_core::DetachedSessionSnapshot,
+    screen_x: Option<i32>,
+    screen_y: Option<i32>,
+    write_manifest: W,
+) -> Result<(), String>
+where
+    W: FnOnce(&std::path::Path, &[u8]) -> std::io::Result<()>,
+{
     let mut args: Vec<String> = vec!["--new-window".to_string()];
     if let (Some(x), Some(y)) = (screen_x, screen_y) {
         args.push("--window-pos".to_string());
@@ -287,8 +308,10 @@ fn spawn_detached_window_in_dir(
         let temp_pdf = tmp_dir.join(format!("rustpdf-detach-{id}.pdf"));
         let manifest_path = tmp_dir.join(format!("rustpdf-detach-{id}.json"));
 
-        pdf_core::atomic_write_file(&temp_pdf, &snapshot.bytes)
-            .map_err(|e| format!("Failed to write detached PDF temp file: {e}"))?;
+        if let Err(e) = pdf_core::atomic_write_file(&temp_pdf, &snapshot.bytes) {
+            let _ = std::fs::remove_file(&temp_pdf);
+            return Err(format!("Failed to write detached PDF temp file: {e}"));
+        }
 
         let manifest = DetachedManifest {
             temp_pdf: temp_pdf.to_string_lossy().to_string(),
@@ -304,7 +327,8 @@ fn spawn_detached_window_in_dir(
                 return Err(format!("Failed to serialize detached manifest: {e}"));
             }
         };
-        if let Err(e) = std::fs::write(&manifest_path, json) {
+        if let Err(e) = write_manifest(&manifest_path, json.as_bytes()) {
+            let _ = std::fs::remove_file(&manifest_path);
             let _ = std::fs::remove_file(&temp_pdf);
             return Err(format!("Failed to write detached manifest: {e}"));
         }
@@ -322,6 +346,43 @@ fn spawn_detached_window_in_dir(
         return Err(format!("Failed to launch new window: {e}"));
     }
     Ok(())
+}
+
+/// Removes stale `rustpdf-detach-*` and `rustpdf-transfer-*` regular files older than 24 hours
+/// from `dir` without following directory junctions or file symlinks.
+pub(crate) fn cleanup_stale_detach_transfer_files(dir: &std::path::Path, now: SystemTime) {
+    const MAX_AGE_SECS: u64 = 24 * 60 * 60;
+    if !crate::handoff::is_real_dir_no_follow(dir) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let lower = name_str.to_ascii_lowercase();
+        if !lower.starts_with("rustpdf-detach-") && !lower.starts_with("rustpdf-transfer-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !crate::update_state::is_plain_file(&meta) {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if let Ok(age) = now.duration_since(modified) {
+            if age.as_secs() >= MAX_AGE_SECS {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
 }
 
 fn consume_detached_manifest_file(
@@ -2813,6 +2874,104 @@ mod tests {
             leftovers_after_recv.is_empty(),
             "Point 22: receiver did not immediately delete manifest/temp PDF: {leftovers_after_recv:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_l5_a11_manifest_partial_write_cleanup_and_stale_detach_transfer_sweep() {
+        let pid = std::process::id();
+        let tmp_dir = std::env::temp_dir().join(format!("rustpdf_l5_a11_{pid}"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // (1) Partial manifest write failure MUST delete BOTH manifest_path and temp_pdf!
+        let snapshot = pdf_core::DetachedSessionSnapshot {
+            file_path: Some(r"C:\secret\hr.pdf".to_string()),
+            file_name: "hr.pdf".to_string(),
+            dirty: true,
+            bytes: b"%PDF-1.7\n%dummy\n".to_vec(),
+            password: Some("PlaintextPwMustNotLeak!".to_string()),
+        };
+        let exe = tmp_dir.join("dummy.exe");
+        let err = spawn_detached_window_in_dir_with_writer(
+            &exe,
+            &tmp_dir,
+            snapshot,
+            None,
+            None,
+            |manifest_p, data| {
+                // Simulate partial write leaving plaintext password on disk before failing!
+                std::fs::write(manifest_p, &data[..data.len().min(64)])?;
+                Err(std::io::Error::other("simulated disk full mid-write"))
+            },
+        );
+        assert!(err.is_err());
+        let leftovers: Vec<String> = std::fs::read_dir(&tmp_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "A11: failed manifest write leaked partial password manifest or temp PDF: {leftovers:?}"
+        );
+
+        // (2) Startup cleanup sweeps stale (> 24 h) rustpdf-detach-* and rustpdf-transfer-*
+        // regular files, keeps fresh ones & unrelated files & directories, and skips junctions!
+        let old_detach_json = tmp_dir.join("rustpdf-detach-old-1.json");
+        let old_detach_pdf = tmp_dir.join("rustpdf-detach-old-1.pdf");
+        let old_transfer_pdf = tmp_dir.join("rustpdf-transfer-old-2.pdf");
+        let fresh_detach = tmp_dir.join("rustpdf-detach-fresh.json");
+        let unrelated = tmp_dir.join("other-user-file.pdf");
+        let sub_dir = tmp_dir.join("rustpdf-detach-subdir");
+        std::fs::write(&old_detach_json, b"{}").unwrap();
+        std::fs::write(&old_detach_pdf, b"%PDF").unwrap();
+        std::fs::write(&old_transfer_pdf, b"%PDF").unwrap();
+        std::fs::write(&fresh_detach, b"{}").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        // Simulate `now` = 25 hours in the future for old files, and keep `fresh_detach` within 1 hour
+        let now_plus_25h = SystemTime::now() + std::time::Duration::from_secs(25 * 3600);
+        // Set mtime of fresh_detach to now + 24h30m so its age relative to now_plus_25h is only 30m
+        let fresh_f = std::fs::File::options().write(true).open(&fresh_detach).unwrap();
+        fresh_f
+            .set_modified(now_plus_25h - std::time::Duration::from_secs(1800))
+            .unwrap();
+        drop(fresh_f);
+
+        cleanup_stale_detach_transfer_files(&tmp_dir, now_plus_25h);
+        assert!(!old_detach_json.exists(), "old detach json must be cleaned");
+        assert!(!old_detach_pdf.exists(), "old detach pdf must be cleaned");
+        assert!(!old_transfer_pdf.exists(), "old transfer pdf must be cleaned");
+        assert!(fresh_detach.exists(), "fresh detach json (<24h) must be kept");
+        assert!(unrelated.exists(), "unrelated file must never be touched");
+        assert!(sub_dir.exists(), "directory named rustpdf-detach-* must not be removed");
+
+        // Junction directory must never be followed
+        #[cfg(windows)]
+        {
+            let junc_target = tmp_dir.join("junc_target");
+            let junc_link = tmp_dir.join("junc_link");
+            std::fs::create_dir_all(&junc_target).unwrap();
+            let victim = junc_target.join("rustpdf-detach-victim.json");
+            std::fs::write(&victim, b"{}").unwrap();
+            let out = std::process::Command::new("cmd")
+                .args([
+                    "/c",
+                    "mklink",
+                    "/J",
+                    &junc_link.to_string_lossy(),
+                    &junc_target.to_string_lossy(),
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            cleanup_stale_detach_transfer_files(&junc_link, now_plus_25h);
+            assert!(victim.exists(), "A11: junction target must never be touched");
+            let _ = std::fs::remove_dir(&junc_link);
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

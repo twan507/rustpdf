@@ -111,7 +111,27 @@ pub fn resume_dir() -> Option<PathBuf> {
 }
 
 pub fn write_resume(dir: &Path, r: &Resume) -> io::Result<PathBuf> {
+    if fs::symlink_metadata(dir).is_ok() && !is_real_dir_no_follow(dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "resume directory is not a real directory",
+        ));
+    }
+    if let Some(parent) = dir.parent() {
+        if fs::symlink_metadata(parent).is_ok() && !is_real_dir_no_follow(parent) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "resume parent directory is not a real directory",
+            ));
+        }
+    }
     fs::create_dir_all(dir)?;
+    if !is_real_dir_no_follow(dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "resume directory is not a real directory",
+        ));
+    }
     let id = uuid::Uuid::new_v4();
     let tmp = dir.join(format!("{id}.json.tmp"));
     let final_path = dir.join(format!("{id}.json"));
@@ -183,7 +203,7 @@ pub fn take_resume(file: &Path, now: i64) -> Option<Resume> {
     }
 }
 
-fn is_real_dir_no_follow(path: &Path) -> bool {
+pub(crate) fn is_real_dir_no_follow(path: &Path) -> bool {
     #[cfg(windows)]
     let clean = {
         use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -1277,5 +1297,41 @@ mod tests {
         assert_eq!(parsed.md_view, None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_l5_a11_write_resume_rejects_junction_dir() {
+        let target = temp_dir("write-resume-junc-target");
+        let link = std::env::temp_dir().join(format!(
+            "rustpdf-write-resume-junc-link-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let out = Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "mklink /J failed");
+
+        let res = write_resume(&link, &sample(2000));
+        assert!(
+            res.is_err(),
+            "A11: write_resume MUST reject a junction/symlink directory (got {:?})",
+            res
+        );
+        assert_eq!(
+            std::fs::read_dir(&target).unwrap().count(),
+            0,
+            "A11: write_resume must not write any password-bearing file into junction target!"
+        );
+
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&target);
     }
 }

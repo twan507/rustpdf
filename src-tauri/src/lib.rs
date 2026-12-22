@@ -243,6 +243,10 @@ pub fn run() {
                         if let Some(dir) = handoff::resume_dir() {
                             handoff::cleanup_stale_resume_files(&dir, handoff::unix_now());
                         }
+                        commands::cleanup_stale_detach_transfer_files(
+                            &std::env::temp_dir(),
+                            std::time::SystemTime::now(),
+                        );
                     });
                 updater::start(app.handle().clone());
                 update_prompt::spawn_reminder(app.handle().clone());

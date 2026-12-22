@@ -182,6 +182,21 @@ fn resolve_symlink_target_with_ops(path: &Path, ops: &dyn ReplaceOps) -> io::Res
         let Some(raw_link) = ops.read_symlink_step(&cur)? else {
             return Ok(cur);
         };
+        // Strip Windows NT object-manager prefix `\??\` BEFORE `is_absolute()`, because
+        // `Path::new(r"\??\C:\foo").is_absolute()` is `false` on Windows.
+        #[cfg(windows)]
+        let raw_link = {
+            let s = raw_link.to_string_lossy();
+            if let Some(rest) = s.strip_prefix(r"\??\") {
+                if let Some(unc) = rest.strip_prefix(r"UNC\") {
+                    PathBuf::from(format!(r"\\{unc}"))
+                } else {
+                    PathBuf::from(rest)
+                }
+            } else {
+                raw_link
+            }
+        };
         let next = if raw_link.is_absolute() {
             raw_link
         } else {
@@ -580,22 +595,71 @@ fn atomic_write_file_with_ops(
         if ops.path_exists(&target_path) {
             publish_temp_onto_existing(&target_path, &tmp_path, &parent_dir, data, ops)
         } else {
-            match ops.rename_file(&tmp_path, &target_path) {
-                Ok(()) => Ok(()),
-                Err(rename_err) => {
-                    // TOCTOU race: another process/window may have created `target_path` right
-                    // before our rename; transition smoothly into atomic replacement!
-                    if ops.path_exists(&target_path) {
-                        return publish_temp_onto_existing(
-                            &target_path,
-                            &tmp_path,
-                            &parent_dir,
-                            data,
-                            ops,
-                        );
+            let max_attempts = 10u32;
+            let mut last_rename_err: Option<io::Error> = None;
+            for attempt in 0..max_attempts {
+                if attempt > 0 {
+                    let base = ops.retry_delay();
+                    if !base.is_zero() {
+                        let mult = 1u64 << (attempt - 1).min(4);
+                        let jitter_ms =
+                            (TMP_COUNTER.fetch_add(1, Ordering::Relaxed) % 7) + (attempt as u64);
+                        std::thread::sleep(Duration::from_millis(
+                            base.as_millis() as u64 * mult / 2 + jitter_ms,
+                        ));
                     }
+                }
+                match ops.rename_file(&tmp_path, &target_path) {
+                    Ok(()) => return Ok(()),
+                    Err(rename_err) => {
+                        // TOCTOU race: another process/window may have created `target_path` right
+                        // before our rename; transition smoothly into atomic replacement!
+                        if ops.path_exists(&target_path) {
+                            return publish_temp_onto_existing(
+                                &target_path,
+                                &tmp_path,
+                                &parent_dir,
+                                data,
+                                ops,
+                            );
+                        }
+                        let transient = matches!(
+                            rename_err.raw_os_error(),
+                            Some(win32::ERROR_FILE_NOT_FOUND)
+                                | Some(win32::ERROR_ACCESS_DENIED)
+                                | Some(win32::ERROR_SHARING_VIOLATION)
+                                | Some(win32::ERROR_LOCK_VIOLATION)
+                        );
+                        last_rename_err = Some(rename_err);
+                        if transient && attempt + 1 < max_attempts {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            // Retries exhausted and target still does not exist: fall back to direct synced write
+            // (matches 1.0.1 behavior on OneDrive/Defender/network shares where rename is blocked).
+            if ops.path_exists(&target_path) {
+                return publish_temp_onto_existing(
+                    &target_path,
+                    &tmp_path,
+                    &parent_dir,
+                    data,
+                    ops,
+                );
+            }
+            match ops.direct_write_synced(&target_path, data) {
+                Ok(()) => {
                     let _ = ops.remove_file(&tmp_path);
-                    Err(rename_err)
+                    Ok(())
+                }
+                Err(direct_err) => {
+                    if !ops.path_exists(&target_path) {
+                        let _ = ops.remove_file(&tmp_path);
+                    }
+                    Err(last_rename_err.unwrap_or(direct_err))
                 }
             }
         }
@@ -1219,6 +1283,137 @@ mod tests {
                 .expect("Point 35 TOCTOU: concurrent creation right before rename must recover cleanly");
             assert_eq!(std::fs::read(&target).unwrap(), payload_a);
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_l5_b1_b2_new_file_retry_direct_fallback_and_nt_symlink_prefix() {
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("rustpdf_l5_b1_b2_{pid}"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // --- B1(a): New file rename_file fails transiently twice (32), succeeds on 3rd try ---
+        {
+            let dir = root.join("b1_retry");
+            std::fs::create_dir_all(&dir).unwrap();
+            let target = dir.join("fresh_retry.pdf");
+            struct TransientRenameOps {
+                fails_left: Cell<u32>,
+            }
+            impl ReplaceOps for TransientRenameOps {
+                fn path_exists(&self, p: &Path) -> bool { RealReplaceOps.path_exists(p) }
+                fn replace_file(&self, t: &Path, tmp: &Path, b: Option<&Path>) -> io::Result<()> {
+                    RealReplaceOps.replace_file(t, tmp, b)
+                }
+                fn rename_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+                    let rem = self.fails_left.get();
+                    if rem > 0 {
+                        self.fails_left.set(rem - 1);
+                        return Err(io::Error::from_raw_os_error(32));
+                    }
+                    RealReplaceOps.rename_file(from, to)
+                }
+                fn remove_file(&self, p: &Path) -> io::Result<()> { RealReplaceOps.remove_file(p) }
+                fn probe_write_open(&self, p: &Path) -> io::Result<()> { RealReplaceOps.probe_write_open(p) }
+                fn direct_write_synced(&self, p: &Path, d: &[u8]) -> io::Result<()> {
+                    RealReplaceOps.direct_write_synced(p, d)
+                }
+                fn retry_delay(&self) -> Duration { Duration::ZERO }
+            }
+            let ops = TransientRenameOps { fails_left: Cell::new(2) };
+            atomic_write_file_with_ops(&target, b"NEW_FILE_RETRY_DATA", &ops)
+                .expect("B1(a): new-file rename must retry transient sharing errors");
+            assert_eq!(std::fs::read(&target).unwrap(), b"NEW_FILE_RETRY_DATA");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+
+        // --- B1(b): New file rename_file fails permanently while target doesn't exist -> fallback direct write ---
+        {
+            let dir = root.join("b1_fallback");
+            std::fs::create_dir_all(&dir).unwrap();
+            let target = dir.join("fresh_fallback.pdf");
+            struct PermRenameFailOps {
+                attempts: Cell<u32>,
+            }
+            impl ReplaceOps for PermRenameFailOps {
+                fn path_exists(&self, p: &Path) -> bool { RealReplaceOps.path_exists(p) }
+                fn replace_file(&self, t: &Path, tmp: &Path, b: Option<&Path>) -> io::Result<()> {
+                    RealReplaceOps.replace_file(t, tmp, b)
+                }
+                fn rename_file(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+                    self.attempts.set(self.attempts.get() + 1);
+                    Err(io::Error::from_raw_os_error(32))
+                }
+                fn remove_file(&self, p: &Path) -> io::Result<()> { RealReplaceOps.remove_file(p) }
+                fn probe_write_open(&self, p: &Path) -> io::Result<()> { RealReplaceOps.probe_write_open(p) }
+                fn direct_write_synced(&self, p: &Path, d: &[u8]) -> io::Result<()> {
+                    RealReplaceOps.direct_write_synced(p, d)
+                }
+                fn retry_delay(&self) -> Duration { Duration::ZERO }
+            }
+            let ops = PermRenameFailOps { attempts: Cell::new(0) };
+            atomic_write_file_with_ops(&target, b"NEW_FILE_DIRECT_DATA", &ops)
+                .expect("B1(b): new-file rename exhaustion must fall back to direct write");
+            assert!(ops.attempts.get() >= 2, "B1(b): must retry before direct fallback");
+            assert_eq!(std::fs::read(&target).unwrap(), b"NEW_FILE_DIRECT_DATA");
+            assert_eq!(
+                std::fs::read_dir(&dir).unwrap().count(),
+                1,
+                "B1(b): temp file must be removed after successful direct fallback"
+            );
+        }
+
+        // --- B2: resolve_symlink_target_with_ops strips `\??\` BEFORE is_absolute() ---
+        {
+            struct NtPrefixLinkOps {
+                hop_done: Cell<bool>,
+                raw_target: PathBuf,
+            }
+            impl ReplaceOps for NtPrefixLinkOps {
+                fn read_symlink_step(&self, _path: &Path) -> io::Result<Option<PathBuf>> {
+                    if !self.hop_done.get() {
+                        self.hop_done.set(true);
+                        Ok(Some(self.raw_target.clone()))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                fn path_exists(&self, _: &Path) -> bool { false }
+                fn replace_file(&self, _: &Path, _: &Path, _: Option<&Path>) -> io::Result<()> { Ok(()) }
+                fn rename_file(&self, _: &Path, _: &Path) -> io::Result<()> { Ok(()) }
+                fn remove_file(&self, _: &Path) -> io::Result<()> { Ok(()) }
+                fn probe_write_open(&self, _: &Path) -> io::Result<()> { Ok(()) }
+                fn direct_write_synced(&self, _: &Path, _: &[u8]) -> io::Result<()> { Ok(()) }
+                fn retry_delay(&self) -> Duration { Duration::ZERO }
+            }
+
+            let ops1 = NtPrefixLinkOps {
+                hop_done: Cell::new(false),
+                raw_target: PathBuf::from(r"\??\C:\real\folder\target.pdf"),
+            };
+            let resolved1 =
+                resolve_symlink_target_with_ops(Path::new(r"C:\links\alias.pdf"), &ops1).unwrap();
+            let s1 = resolved1.to_string_lossy();
+            assert!(
+                s1.ends_with(r"C:\real\folder\target.pdf") && !s1.contains("links"),
+                "B2: \\??\\ drive symlink target must NOT be joined onto parent dir (got {s1:?})"
+            );
+
+            let ops2 = NtPrefixLinkOps {
+                hop_done: Cell::new(false),
+                raw_target: PathBuf::from(r"\??\UNC\fileserver\docs\target.pdf"),
+            };
+            let resolved2 =
+                resolve_symlink_target_with_ops(Path::new(r"C:\links\unc_alias.pdf"), &ops2).unwrap();
+            let s2 = resolved2.to_string_lossy();
+            assert!(
+                s2.ends_with(r"fileserver\docs\target.pdf") && !s2.contains("links"),
+                "B2: \\??\\UNC\\ symlink target must NOT be joined onto parent dir (got {s2:?})"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&root);
