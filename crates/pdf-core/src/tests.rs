@@ -7229,3 +7229,453 @@ fn test_b5_extended_encryption_matrix() {
         );
     }
 }
+
+#[test]
+fn test_c1_signed_pdf_incremental_updates_preserve_signature() {
+    let plain = build_plain_text_and_image_pdf();
+    let pid = std::process::id();
+
+    let sign_req = |label: &str, y: f32, with_png: bool| -> crate::SignPdfReq {
+        let stamp_png_bytes = if with_png {
+            let mut img = image::RgbaImage::from_pixel(40, 24, image::Rgba([20, 90, 210, 255]));
+            for x in 4..36 {
+                img.put_pixel(x, 12, image::Rgba([255, 255, 255, 255]));
+            }
+            let mut png = Vec::new();
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            Some(png)
+        } else {
+            None
+        };
+        crate::SignPdfReq {
+            source: crate::types::SignCertSource::SelfSigned {
+                common_name: label.to_string(),
+            },
+            page_index: 0,
+            rect: NormRect { x: 0.58, y, w: 0.34, h: 0.11 },
+            signer_label: label.to_string(),
+            reason: "Approved".into(),
+            location: "Hanoi".into(),
+            stamp_png_bytes,
+        }
+    };
+
+    // Create initial signed document
+    let base_mgr = DocumentManager::new();
+    let base_info = base_mgr.open_bytes("c1_base.pdf", plain).unwrap();
+    base_mgr
+        .sign_pdf(&base_info.doc_id, &sign_req("Signer One", 0.72, false))
+        .unwrap();
+    let signed1 = base_mgr.get_raw_bytes(&base_info.doc_id).unwrap();
+    let sigs0 = base_mgr.verify_pdf_signatures(&base_info.doc_id).unwrap();
+    assert_eq!(sigs0.len(), 1);
+    assert!(sigs0[0].byte_range_valid && sigs0[0].crypto_valid && sigs0[0].covers_whole_document);
+
+    // (a) Add annotation -> incremental, starts_with signed1, old sig valid, restorable
+    {
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("c1_annot.pdf", signed1.clone()).unwrap();
+        mgr.add_page_annotation(
+            &info.doc_id,
+            0,
+            &crate::CreateAnnotationReq::Note {
+                x: 0.2,
+                y: 0.2,
+                contents: "Post-sign note".into(),
+                color_rgba: [255, 220, 0, 255],
+            },
+        )
+        .unwrap();
+        let after = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        assert!(
+            after.starts_with(&signed1),
+            "add_page_annotation on signed PDF must be an exact incremental append"
+        );
+        let sigs = mgr.verify_pdf_signatures(&info.doc_id).unwrap();
+        assert_eq!(sigs.len(), 1);
+        assert!(sigs[0].byte_range_valid && sigs[0].crypto_valid);
+        let rev_end = sigs[0].signed_revision_end.expect("signed_revision_end");
+        assert_eq!(rev_end, signed1.len());
+        let restored = std::env::temp_dir().join(format!("rustpdf_c1_annot_restored_{pid}.pdf"));
+        mgr.restore_signed_revision(&info.doc_id, rev_end, restored.to_str().unwrap())
+            .unwrap();
+        assert_eq!(std::fs::read(&restored).unwrap(), signed1);
+        let _ = std::fs::remove_file(&restored);
+    }
+
+    // (b) Edit content (add_text_object) -> incremental, starts_with signed1, old sig valid, restorable
+    {
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("c1_edit.pdf", signed1.clone()).unwrap();
+        mgr.add_text_object(
+            &info.doc_id,
+            0,
+            "Added after sign",
+            0.1,
+            0.6,
+            "Arial",
+            false,
+            false,
+            12.0,
+            [0, 0, 0, 255],
+        )
+        .unwrap();
+        let after = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        assert!(
+            after.starts_with(&signed1),
+            "add_text_object on signed PDF must be an exact incremental append"
+        );
+        let sigs = mgr.verify_pdf_signatures(&info.doc_id).unwrap();
+        assert_eq!(sigs.len(), 1);
+        assert!(sigs[0].byte_range_valid && sigs[0].crypto_valid);
+        let rev_end = sigs[0].signed_revision_end.expect("signed_revision_end");
+        assert_eq!(rev_end, signed1.len());
+    }
+
+    // (c) Update metadata -> incremental, starts_with signed1, metadata updated, old sig valid
+    {
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("c1_meta.pdf", signed1.clone()).unwrap();
+        mgr.set_doc_metadata(
+            &info.doc_id,
+            &crate::PdfMetadataUpdate {
+                title: "Incremental Signed Title".into(),
+                author: "Incremental Author".into(),
+                subject: "Sub".into(),
+                keywords: "k1".into(),
+            },
+        )
+        .unwrap();
+        let after = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        assert!(
+            after.starts_with(&signed1),
+            "set_doc_metadata on signed PDF must be an exact incremental append"
+        );
+        let meta = mgr.get_doc_metadata(&info.doc_id).unwrap();
+        assert_eq!(meta.title, "Incremental Signed Title");
+        assert_eq!(meta.author, "Incremental Author");
+        let sigs = mgr.verify_pdf_signatures(&info.doc_id).unwrap();
+        assert_eq!(sigs.len(), 1);
+        assert!(
+            sigs[0].byte_range_valid && sigs[0].crypto_valid,
+            "old signature broken by set_doc_metadata: {:?}",
+            sigs[0]
+        );
+        let rev_end = sigs[0].signed_revision_end.expect("signed_revision_end");
+        let restored = std::env::temp_dir().join(format!("rustpdf_c1_meta_restored_{pid}.pdf"));
+        mgr.restore_signed_revision(&info.doc_id, rev_end, restored.to_str().unwrap())
+            .unwrap();
+        assert_eq!(std::fs::read(&restored).unwrap(), signed1);
+        let _ = std::fs::remove_file(&restored);
+    }
+
+    // (d) Sign a second time (with stamp image) -> incremental, starts_with signed1, BOTH sigs valid
+    {
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("c1_sign2.pdf", signed1.clone()).unwrap();
+        mgr.sign_pdf(&info.doc_id, &sign_req("Signer Two", 0.85, true))
+            .unwrap();
+        let signed2 = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        assert!(
+            signed2.starts_with(&signed1),
+            "second sign_pdf must be an exact incremental append onto signed1"
+        );
+        let sigs = mgr.verify_pdf_signatures(&info.doc_id).unwrap();
+        assert_eq!(sigs.len(), 2, "expected 2 signatures, got {:?}", sigs);
+        assert!(
+            sigs[0].byte_range_valid && sigs[0].crypto_valid,
+            "signature 1 invalid after 2nd signing: {:?}",
+            sigs[0]
+        );
+        assert_eq!(
+            sigs[0].subsequent_changes, "subsequent_signatures",
+            "signature 1 should report subsequent_signatures, got {:?}",
+            sigs[0]
+        );
+        assert!(
+            sigs[1].byte_range_valid && sigs[1].crypto_valid && sigs[1].covers_whole_document,
+            "signature 2 invalid: {:?}",
+            sigs[1]
+        );
+        let rev_end = sigs[0].signed_revision_end.expect("sig1 signed_revision_end");
+        assert_eq!(rev_end, signed1.len());
+        let restored = std::env::temp_dir().join(format!("rustpdf_c1_sign2_restored_{pid}.pdf"));
+        mgr.restore_signed_revision(&info.doc_id, rev_end, restored.to_str().unwrap())
+            .unwrap();
+        assert_eq!(std::fs::read(&restored).unwrap(), signed1);
+        let _ = std::fs::remove_file(&restored);
+
+        // Verify signature 2's visual /AP appearance actually renders non-white pixels inside its rect!
+        let (bw, bh, bgra) = crate::pdfium_ffi::with_pdfium(|api| {
+            let doc = crate::pdfium_ffi::OwnedDoc::from_bytes(api, signed2.clone(), None)?;
+            crate::render::render_page_bgra(api, &doc, 0, 1.0, 2048)
+        })
+        .unwrap();
+        let x0 = (0.58 * bw as f32) as u32;
+        let x1 = ((0.58 + 0.34) * bw as f32).min(bw as f32) as u32;
+        let y0 = (0.85 * bh as f32) as u32;
+        let y1 = ((0.85 + 0.11) * bh as f32).min(bh as f32) as u32;
+        let mut non_white = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let o = ((y * bw + x) * 4) as usize;
+                if bgra[o] < 240 || bgra[o + 1] < 240 || bgra[o + 2] < 240 {
+                    non_white += 1;
+                }
+            }
+        }
+        assert!(
+            non_white > 100,
+            "2nd signature visual /AP stamp did not render visible pixels ({non_white})"
+        );
+    }
+
+    // (e) Compress & Redact still rewrite full file as before
+    {
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("c1_compress.pdf", signed1.clone()).unwrap();
+        mgr.compress_pdf(&info.doc_id, crate::CompressPreset::Strong).unwrap();
+        let info2 = mgr.open_bytes("c1_redact.pdf", signed1.clone()).unwrap();
+        mgr.apply_redactions(
+            &info2.doc_id,
+            0,
+            &[NormRect { x: 0.08, y: 0.12, w: 0.40, h: 0.08 }],
+            [0, 0, 0, 255],
+        )
+        .unwrap();
+        let txt = mgr.extract_page_text(&info2.doc_id, 0).unwrap();
+        assert!(!txt.contains("SECRET_TEXT"));
+    }
+}
+
+#[test]
+fn test_c2_signed_and_protected_pdf_incremental_updates() {
+    let plain = build_plain_text_and_image_pdf();
+    let pid = std::process::id();
+
+    let sign_req = |label: &str, y: f32| crate::SignPdfReq {
+        source: crate::types::SignCertSource::SelfSigned {
+            common_name: label.to_string(),
+        },
+        page_index: 0,
+        rect: NormRect { x: 0.58, y, w: 0.34, h: 0.11 },
+        signer_label: label.to_string(),
+        reason: "Protected Sign".into(),
+        location: "VN".into(),
+        stamp_png_bytes: None,
+    };
+
+    for kind in ProtKind::ALL {
+        let enc = encrypt_for_test(&plain, kind);
+        let p = std::env::temp_dir().join(format!("rustpdf_c2_{pid}_{kind:?}.pdf"));
+        std::fs::write(&p, &enc).unwrap();
+
+        let base_mgr = DocumentManager::new();
+        let base_info = base_mgr
+            .open_pdf(p.to_str().unwrap(), kind.user_pw().map(str::to_string))
+            .unwrap();
+        base_mgr
+            .sign_pdf(&base_info.doc_id, &sign_req("Protected Signer 1", 0.72))
+            .unwrap();
+        let signed1 = base_mgr.get_raw_bytes(&base_info.doc_id).unwrap();
+        assert_protection_preserved(&signed1, kind, "c2_signed1");
+        let sigs0 = base_mgr.verify_pdf_signatures(&base_info.doc_id).unwrap();
+        assert_eq!(sigs0.len(), 1);
+        assert!(sigs0[0].byte_range_valid && sigs0[0].crypto_valid);
+
+        let p_signed = std::env::temp_dir().join(format!("rustpdf_c2_s1_{pid}_{kind:?}.pdf"));
+        std::fs::write(&p_signed, &signed1).unwrap();
+
+        // (a) Add annotation via PDFium direct incremental save (no decrypt/re-encrypt!)
+        {
+            let mgr = DocumentManager::new();
+            let info = mgr
+                .open_pdf(p_signed.to_str().unwrap(), kind.user_pw().map(str::to_string))
+                .unwrap();
+            mgr.add_page_annotation(
+                &info.doc_id,
+                0,
+                &crate::CreateAnnotationReq::Note {
+                    x: 0.25,
+                    y: 0.25,
+                    contents: "Protected incremental note".into(),
+                    color_rgba: [255, 220, 0, 255],
+                },
+            )
+            .unwrap_or_else(|e| panic!("c2 annot ({kind:?}): {e}"));
+            let after = mgr.get_raw_bytes(&info.doc_id).unwrap();
+            assert!(
+                after.starts_with(&signed1),
+                "c2 ({kind:?}): add_page_annotation must preserve exact signed1 byte prefix"
+            );
+            let sigs = mgr.verify_pdf_signatures(&info.doc_id).unwrap();
+            assert_eq!(sigs.len(), 1);
+            assert!(
+                sigs[0].byte_range_valid && sigs[0].crypto_valid,
+                "c2 ({kind:?}): signature 1 broken by add_page_annotation: {:?}",
+                sigs[0]
+            );
+            assert_protection_preserved(&after, kind, "c2_annot_after");
+            let rev_end = sigs[0].signed_revision_end.expect("signed_revision_end");
+            let restored = std::env::temp_dir().join(format!("rustpdf_c2_rest_{pid}_{kind:?}.pdf"));
+            mgr.restore_signed_revision(&info.doc_id, rev_end, restored.to_str().unwrap())
+                .unwrap();
+            assert_eq!(std::fs::read(&restored).unwrap(), signed1);
+            let _ = std::fs::remove_file(&restored);
+        }
+
+        // (b) Edit text via PDFium direct incremental save
+        {
+            let mgr = DocumentManager::new();
+            let info = mgr
+                .open_pdf(p_signed.to_str().unwrap(), kind.user_pw().map(str::to_string))
+                .unwrap();
+            mgr.add_text_object(
+                &info.doc_id,
+                0,
+                "Protected edit",
+                0.1,
+                0.6,
+                "Arial",
+                false,
+                false,
+                12.0,
+                [0, 0, 0, 255],
+            )
+            .unwrap_or_else(|e| panic!("c2 add_text ({kind:?}): {e}"));
+            let after = mgr.get_raw_bytes(&info.doc_id).unwrap();
+            assert!(
+                after.starts_with(&signed1),
+                "c2 ({kind:?}): add_text_object must preserve exact signed1 byte prefix"
+            );
+            let sigs = mgr.verify_pdf_signatures(&info.doc_id).unwrap();
+            assert_eq!(sigs.len(), 1);
+            assert!(sigs[0].byte_range_valid && sigs[0].crypto_valid);
+            assert_protection_preserved(&after, kind, "c2_text_after");
+        }
+
+        // (c) Update metadata incrementally on signed+protected PDF
+        {
+            let mgr = DocumentManager::new();
+            let info = mgr
+                .open_pdf(p_signed.to_str().unwrap(), kind.user_pw().map(str::to_string))
+                .unwrap();
+            mgr.set_doc_metadata(
+                &info.doc_id,
+                &crate::PdfMetadataUpdate {
+                    title: "Protected Signed Meta".into(),
+                    author: "Auth".into(),
+                    subject: "".into(),
+                    keywords: "".into(),
+                },
+            )
+            .unwrap_or_else(|e| panic!("c2 set_doc_metadata ({kind:?}): {e}"));
+            let after = mgr.get_raw_bytes(&info.doc_id).unwrap();
+            assert!(
+                after.starts_with(&signed1),
+                "c2 ({kind:?}): set_doc_metadata must preserve exact signed1 byte prefix"
+            );
+            assert_eq!(mgr.get_doc_metadata(&info.doc_id).unwrap().title, "Protected Signed Meta");
+            let sigs = mgr.verify_pdf_signatures(&info.doc_id).unwrap();
+            assert_eq!(sigs.len(), 1);
+            assert!(sigs[0].byte_range_valid && sigs[0].crypto_valid);
+            assert_protection_preserved(&after, kind, "c2_meta_after");
+        }
+
+        // (d) Sign a 2nd time on signed+protected PDF -> incremental, BOTH sigs valid, protection preserved
+        {
+            let mgr = DocumentManager::new();
+            let info = mgr
+                .open_pdf(p_signed.to_str().unwrap(), kind.user_pw().map(str::to_string))
+                .unwrap();
+            mgr.sign_pdf(&info.doc_id, &sign_req("Protected Signer 2", 0.85))
+                .unwrap_or_else(|e| panic!("c2 2nd sign ({kind:?}): {e}"));
+            let signed2 = mgr.get_raw_bytes(&info.doc_id).unwrap();
+            assert!(
+                signed2.starts_with(&signed1),
+                "c2 ({kind:?}): 2nd sign_pdf must preserve exact signed1 byte prefix"
+            );
+            let sigs = mgr.verify_pdf_signatures(&info.doc_id).unwrap();
+            assert_eq!(sigs.len(), 2, "c2 ({kind:?}): expected 2 sigs");
+            assert!(
+                sigs[0].byte_range_valid && sigs[0].crypto_valid,
+                "c2 ({kind:?}): sig 1 invalid after 2nd sign: {:?}",
+                sigs[0]
+            );
+            assert_eq!(
+                sigs[0].subsequent_changes, "subsequent_signatures",
+                "c2 ({kind:?}): sig 1 should report subsequent_signatures: {:?}",
+                sigs[0]
+            );
+            assert!(
+                sigs[1].byte_range_valid && sigs[1].crypto_valid && sigs[1].covers_whole_document,
+                "c2 ({kind:?}): sig 2 invalid: {:?}",
+                sigs[1]
+            );
+            assert_protection_preserved(&signed2, kind, "c2_sign2_after");
+        }
+
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&p_signed);
+    }
+
+    // (e) Failure safety (C.2): when incremental signing cannot proceed on a signed+protected PDF
+    // (e.g. missing/unreadable xref chain), sign_pdf must return Err and leave the document and
+    // existing signature completely intact.
+    {
+        let enc = encrypt_for_test(&plain, ProtKind::Aes128User);
+        let p = std::env::temp_dir().join(format!("rustpdf_c2_fail_{pid}.pdf"));
+        std::fs::write(&p, &enc).unwrap();
+        let mgr = DocumentManager::new();
+        let info = mgr
+            .open_pdf(p.to_str().unwrap(), ProtKind::Aes128User.user_pw().map(str::to_string))
+            .unwrap();
+        mgr.sign_pdf(&info.doc_id, &sign_req("Protected Signer Base", 0.72))
+            .unwrap();
+        let signed1 = mgr.get_raw_bytes(&info.doc_id).unwrap();
+
+        // Calling sign_pdf_bytes_incremental with wrong password must error cleanly
+        let err = crate::pdfium_ffi::with_pdfium(|api| {
+            crate::signing::sign_pdf_bytes_incremental(
+                api,
+                &signed1,
+                &sign_req("Should Fail", 0.85),
+                Some("WrongPw"),
+            )
+        });
+        assert!(err.is_err(), "incremental sign with invalid credentials must fail");
+
+        // Corrupt session's stored password to simulate unpreservable encryption state in lopdf
+        // while keeping bytes intact -> mgr.sign_pdf must error and NOT modify s.bytes!
+        let rev_before = mgr.get_doc_info(&info.doc_id).unwrap().revision;
+        {
+            let mut guard = mgr.sessions.lock().unwrap();
+            let s = guard.get_mut(&info.doc_id).unwrap();
+            s.password = Some("CorruptedSessionPw".into());
+        }
+        let res = mgr.sign_pdf(&info.doc_id, &sign_req("Should Not Break Sig1", 0.85));
+        assert!(res.is_err(), "sign_pdf must error when incremental encrypted save fails");
+        assert_eq!(
+            mgr.get_raw_bytes(&info.doc_id).unwrap(),
+            signed1,
+            "failed sign_pdf must not alter document bytes"
+        );
+        assert_eq!(
+            mgr.get_doc_info(&info.doc_id).unwrap().revision,
+            rev_before,
+            "failed sign_pdf must not bump revision"
+        );
+        // Restore session password and confirm original signature is still 100% valid
+        {
+            let mut guard = mgr.sessions.lock().unwrap();
+            let s = guard.get_mut(&info.doc_id).unwrap();
+            s.password = ProtKind::Aes128User.user_pw().map(str::to_string);
+        }
+        let sigs = mgr.verify_pdf_signatures(&info.doc_id).unwrap();
+        assert_eq!(sigs.len(), 1);
+        assert!(sigs[0].byte_range_valid && sigs[0].crypto_valid);
+        let _ = std::fs::remove_file(&p);
+    }
+}

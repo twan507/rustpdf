@@ -1749,6 +1749,487 @@ fn exact_der_slice(raw: &[u8]) -> &[u8] {
     &raw[..total.min(raw.len())]
 }
 
+/// Returns `true` if `bytes` already contain at least one digital signature.
+pub fn pdf_has_signatures(bytes: &[u8], password: Option<&str>) -> bool {
+    if !bytes.windows(10).any(|w| w == b"/ByteRange") && !bytes.windows(4).any(|w| w == b"/Sig") {
+        return false;
+    }
+    crate::pdfium_ffi::with_pdfium(|api| {
+        let doc = OwnedDoc::from_bytes(api, bytes.to_vec(), password)?;
+        Ok(doc.has_signatures())
+    })
+    .unwrap_or(false)
+}
+
+/// Deep-clones a PDF object graph from `src` into `dst` (e.g. a scratch visual-stamp PDF's
+/// `/Resources` into `inc.new_document`), assigning fresh `ObjectId`s so nothing collides with
+/// existing object numbers in the target document.
+fn deep_clone_object_into(
+    src: &Document,
+    dst: &mut Document,
+    obj: &Object,
+    map: &mut HashMap<ObjectId, ObjectId>,
+) -> Object {
+    match obj {
+        Object::Reference(old_id) => {
+            if let Some(&mapped) = map.get(old_id) {
+                return Object::Reference(mapped);
+            }
+            let Some(target) = src.objects.get(old_id) else {
+                return Object::Null;
+            };
+            let new_id = dst.new_object_id();
+            map.insert(*old_id, new_id);
+            let cloned = deep_clone_object_into(src, dst, target, map);
+            dst.objects.insert(new_id, cloned);
+            Object::Reference(new_id)
+        }
+        Object::Array(items) => Object::Array(
+            items
+                .iter()
+                .map(|it| deep_clone_object_into(src, dst, it, map))
+                .collect(),
+        ),
+        Object::Dictionary(dict) => {
+            let mut out = Dictionary::new();
+            for (k, v) in dict.iter() {
+                if k.as_slice() == b"Parent" || k.as_slice() == b"P" {
+                    continue;
+                }
+                out.set(k.clone(), deep_clone_object_into(src, dst, v, map));
+            }
+            Object::Dictionary(out)
+        }
+        Object::Stream(stream) => {
+            let mut new_dict = Dictionary::new();
+            for (k, v) in stream.dict.iter() {
+                if k.as_slice() == b"Parent" || k.as_slice() == b"P" {
+                    continue;
+                }
+                new_dict.set(k.clone(), deep_clone_object_into(src, dst, v, map));
+            }
+            Object::Stream(lopdf::Stream::new(new_dict, stream.content.clone()))
+        }
+        other => other.clone(),
+    }
+}
+
+/// Builds a self-contained Signature Widget normal appearance (`/AP << /N ... >>`) Form XObject
+/// inside `inc.new_document` using the exact same visual stamp layout as `draw_visual_signature_stamp`,
+/// without modifying the target page's `/Contents` stream.
+#[allow(clippy::too_many_arguments)]
+fn build_signature_ap_form(
+    api: &PdfiumApi,
+    inc: &mut lopdf::IncrementalDocument,
+    pdf_box: [f32; 4],
+    page_rot: i32,
+    signer_label: &str,
+    reason: &str,
+    location: &str,
+    utc_display: &str,
+    stamp_png_bytes: Option<&[u8]>,
+) -> PdfResult<ObjectId> {
+    let w = (pdf_box[2] - pdf_box[0]).abs().max(24.0);
+    let h = (pdf_box[3] - pdf_box[1]).abs().max(18.0);
+
+    // Render the visual stamp onto a 1-page scratch PDF of exact widget dimensions.
+    let scratch_doc = OwnedDoc::new_empty(api)?;
+    let scratch_page = unsafe { (api.fpdf_page_new)(scratch_doc.doc, 0, w as f64, h as f64) };
+    if scratch_page.is_null() {
+        return Err(PdfError::Other("Failed to create scratch page for signature AP".into()));
+    }
+    if page_rot != 0 {
+        unsafe { (api.fpdf_page_set_rotation)(scratch_page, page_rot) };
+    }
+    unsafe { (api.fpdf_close_page)(scratch_page) };
+
+    draw_visual_signature_stamp(
+        api,
+        &scratch_doc,
+        0,
+        NormRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 },
+        signer_label,
+        reason,
+        location,
+        utc_display,
+        stamp_png_bytes,
+    )?;
+    let scratch_bytes = scratch_doc.save_to_bytes_full()?;
+    drop(scratch_doc);
+
+    let scratch_lo = Document::load_mem(&scratch_bytes)
+        .map_err(|e| PdfError::Other(format!("Failed to load scratch AP PDF: {e}")))?;
+    let scratch_page_id = *scratch_lo
+        .get_pages()
+        .get(&1)
+        .ok_or_else(|| PdfError::Other("Scratch AP PDF has no page".into()))?;
+    let content = scratch_lo.get_page_content(scratch_page_id);
+
+    let mut id_map: HashMap<ObjectId, ObjectId> = HashMap::new();
+    let cloned_resources = scratch_lo
+        .get_dictionary(scratch_page_id)
+        .ok()
+        .and_then(|d| d.get(b"Resources").ok())
+        .map(|res| deep_clone_object_into(&scratch_lo, &mut inc.new_document, res, &mut id_map))
+        .unwrap_or_else(|| Object::Dictionary(Dictionary::new()));
+
+    let mut form_dict = Dictionary::new();
+    form_dict.set(b"Type", Object::Name(b"XObject".to_vec()));
+    form_dict.set(b"Subtype", Object::Name(b"Form".to_vec()));
+    form_dict.set(b"FormType", Object::Integer(1));
+    form_dict.set(
+        b"BBox",
+        Object::Array(vec![
+            Object::Real(0.0),
+            Object::Real(0.0),
+            Object::Real(w),
+            Object::Real(h),
+        ]),
+    );
+    form_dict.set(b"Resources", cloned_resources);
+    let mut form_stream = lopdf::Stream::new(form_dict, content);
+    let _ = form_stream.compress();
+    Ok(inc.new_document.add_object(Object::Stream(form_stream)))
+}
+
+/// Appends a new digital signature as a strict PDF incremental update onto `orig_bytes`,
+/// preserving every byte of `orig_bytes` verbatim (so all existing signatures stay valid and
+/// recoverable) and preserving any existing PDF encryption via `lopdf::IncrementalDocument`.
+///
+/// The visual signature stamp is placed in the widget's `/AP << /N ... >>` appearance Form XObject
+/// rather than altering the page `/Contents` stream, so prior signatures classify this revision as
+/// `subsequent_signatures` rather than `content_modified`.
+pub fn sign_pdf_bytes_incremental(
+    api: &PdfiumApi,
+    orig_bytes: &[u8],
+    req: &SignPdfReq,
+    password: Option<&str>,
+) -> PdfResult<Vec<u8>> {
+    let cert = win_crypto::acquire_signing_cert(&req.source)?;
+    let cert_cn = cert.subject_cn();
+    let signer_label = if req.signer_label.trim().is_empty() {
+        if cert_cn.is_empty() {
+            "Digital Signer".to_string()
+        } else {
+            cert_cn.clone()
+        }
+    } else {
+        req.signer_label.trim().to_string()
+    };
+
+    let st = win_crypto::current_utc_system_time();
+    let pdf_date = format!(
+        "D:{:04}{:02}{:02}{:02}{:02}{:02}Z",
+        st.w_year, st.w_month, st.w_day, st.w_hour, st.w_minute, st.w_second
+    );
+    let utc_display = format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        st.w_year, st.w_month, st.w_day, st.w_hour, st.w_minute, st.w_second
+    );
+
+    // 1. Read target page geometry via PDFium without rewriting the document
+    let (pdf_box, page_rot) = {
+        let doc = OwnedDoc::from_bytes(api, orig_bytes.to_vec(), password)?;
+        let page = OwnedPage::load(api, doc.doc, req.page_index)?;
+        let geom = page.geometry();
+        (geom.norm_ui_rect_to_pdf(req.rect), geom.rotation)
+    };
+
+    // 2. Open as IncrementalDocument (preserves encryption_state + encrypt_object_id when encrypted)
+    let mut inc = crate::security::load_incremental_doc(orig_bytes, password)?;
+
+    let pages_map = inc.get_prev_documents().get_pages();
+    let page_num = (req.page_index + 1) as u32;
+    let page_id = *pages_map
+        .get(&page_num)
+        .ok_or_else(|| PdfError::PageOutOfRange(req.page_index, pages_map.len()))?;
+
+    // Collect existing signature field names so the new field name is guaranteed unique
+    let mut existing_names: HashSet<String> = HashSet::new();
+    let mut existing_sig_count = 0usize;
+    for obj in inc.get_prev_documents().objects.values() {
+        if let Ok(d) = obj.as_dict() {
+            if d.get(b"Type")
+                .ok()
+                .and_then(|v| v.as_name().ok())
+                .map(|n| n == b"Sig")
+                .unwrap_or(false)
+            {
+                existing_sig_count += 1;
+            }
+            if let Ok(t) = d.get(b"T") {
+                let s = decode_pdf_string(t);
+                if !s.is_empty() {
+                    existing_names.insert(s);
+                }
+            }
+        }
+    }
+    let mut seq = existing_sig_count + 1;
+    let field_name = loop {
+        let cand = format!("Signature{seq}");
+        if !existing_names.contains(&cand) {
+            break cand;
+        }
+        seq += 1;
+    };
+
+    // 3. Build visual appearance Form XObject (/AP << /N ap_form_id >>)
+    let ap_form_id = build_signature_ap_form(
+        api,
+        &mut inc,
+        pdf_box,
+        page_rot,
+        &signer_label,
+        &req.reason,
+        &req.location,
+        &utc_display,
+        req.stamp_png_bytes.as_deref(),
+    )?;
+
+    // 4. Build /Type /Sig dictionary with placeholders
+    let mut sig_dict = Dictionary::new();
+    sig_dict.set(b"Type", Object::Name(b"Sig".to_vec()));
+    sig_dict.set(b"Filter", Object::Name(b"Adobe.PPKLite".to_vec()));
+    sig_dict.set(b"SubFilter", Object::Name(b"adbe.pkcs7.detached".to_vec()));
+    sig_dict.set(b"Name", encode_pdf_string(&signer_label));
+    sig_dict.set(b"M", Object::String(pdf_date.into_bytes(), StringFormat::Literal));
+    if !req.reason.trim().is_empty() {
+        sig_dict.set(b"Reason", encode_pdf_string(req.reason.trim()));
+    }
+    if !req.location.trim().is_empty() {
+        sig_dict.set(b"Location", encode_pdf_string(req.location.trim()));
+    }
+    sig_dict.set(
+        b"ByteRange",
+        Object::Array(vec![
+            Object::Integer(0),
+            Object::Integer(1_000_000_000),
+            Object::Integer(1_000_000_000),
+            Object::Integer(1_000_000_000),
+        ]),
+    );
+    sig_dict.set(
+        b"Contents",
+        Object::String(vec![0u8; SIG_CONTENTS_BYTES], StringFormat::Hexadecimal),
+    );
+    let sig_id = inc.new_document.add_object(sig_dict);
+
+    // 5. Build Signature Widget with /AP << /N ap_form_id >>
+    let mut ap_dict = Dictionary::new();
+    ap_dict.set(b"N", Object::Reference(ap_form_id));
+
+    let mut widget_dict = Dictionary::new();
+    widget_dict.set(b"Type", Object::Name(b"Annot".to_vec()));
+    widget_dict.set(b"Subtype", Object::Name(b"Widget".to_vec()));
+    widget_dict.set(b"FT", Object::Name(b"Sig".to_vec()));
+    widget_dict.set(b"T", encode_pdf_string(&field_name));
+    widget_dict.set(b"V", Object::Reference(sig_id));
+    widget_dict.set(b"P", Object::Reference(page_id));
+    widget_dict.set(
+        b"Rect",
+        Object::Array(vec![
+            Object::Real(pdf_box[0]),
+            Object::Real(pdf_box[1]),
+            Object::Real(pdf_box[2]),
+            Object::Real(pdf_box[3]),
+        ]),
+    );
+    widget_dict.set(b"F", Object::Integer(132));
+    widget_dict.set(b"AP", Object::Dictionary(ap_dict));
+    let widget_id = inc.new_document.add_object(widget_dict);
+
+    // 6. Attach widget to page's /Annots (cloning only what changed)
+    let existing_annots = inc
+        .get_prev_documents()
+        .get_dictionary(page_id)
+        .ok()
+        .and_then(|d| d.get(b"Annots").ok())
+        .cloned();
+    match existing_annots {
+        Some(Object::Reference(annots_ref)) => {
+            inc.opt_clone_object_to_new_document(annots_ref)
+                .map_err(|e| PdfError::Other(format!("Failed to clone /Annots array: {e}")))?;
+            if let Ok(Object::Array(arr)) = inc.new_document.get_object_mut(annots_ref) {
+                arr.push(Object::Reference(widget_id));
+            } else {
+                inc.opt_clone_object_to_new_document(page_id)
+                    .map_err(|e| PdfError::Other(format!("Failed to clone page dict: {e}")))?;
+                if let Ok(page_dict) = inc.new_document.get_dictionary_mut(page_id) {
+                    page_dict.set(b"Annots", Object::Array(vec![Object::Reference(widget_id)]));
+                }
+            }
+        }
+        Some(Object::Array(mut arr)) => {
+            arr.push(Object::Reference(widget_id));
+            inc.opt_clone_object_to_new_document(page_id)
+                .map_err(|e| PdfError::Other(format!("Failed to clone page dict: {e}")))?;
+            if let Ok(page_dict) = inc.new_document.get_dictionary_mut(page_id) {
+                page_dict.set(b"Annots", Object::Array(arr));
+            }
+        }
+        _ => {
+            inc.opt_clone_object_to_new_document(page_id)
+                .map_err(|e| PdfError::Other(format!("Failed to clone page dict: {e}")))?;
+            if let Ok(page_dict) = inc.new_document.get_dictionary_mut(page_id) {
+                page_dict.set(b"Annots", Object::Array(vec![Object::Reference(widget_id)]));
+            }
+        }
+    }
+
+    // 7. Attach widget to Catalog's /AcroForm
+    let root_id = inc
+        .get_prev_documents()
+        .trailer
+        .get(b"Root")
+        .and_then(|o| o.as_reference())
+        .map_err(|e| PdfError::Other(format!("Missing /Root in trailer: {e}")))?;
+    let existing_acro = inc
+        .get_prev_documents()
+        .get_dictionary(root_id)
+        .ok()
+        .and_then(|d| d.get(b"AcroForm").ok())
+        .cloned();
+
+    match existing_acro {
+        Some(Object::Reference(acro_id)) => {
+            inc.opt_clone_object_to_new_document(acro_id)
+                .map_err(|e| PdfError::Other(format!("Failed to clone /AcroForm: {e}")))?;
+            let existing_fields_ref = inc
+                .new_document
+                .get_dictionary(acro_id)
+                .ok()
+                .and_then(|d| d.get(b"Fields").ok())
+                .and_then(|o| o.as_reference().ok());
+            if let Some(fields_id) = existing_fields_ref {
+                inc.opt_clone_object_to_new_document(fields_id)
+                    .map_err(|e| PdfError::Other(format!("Failed to clone /Fields: {e}")))?;
+                if let Ok(Object::Array(fields)) = inc.new_document.get_object_mut(fields_id) {
+                    fields.push(Object::Reference(widget_id));
+                }
+                if let Ok(acro_dict) = inc.new_document.get_dictionary_mut(acro_id) {
+                    acro_dict.set(b"SigFlags", Object::Integer(3));
+                }
+            } else if let Ok(acro_dict) = inc.new_document.get_dictionary_mut(acro_id) {
+                acro_dict.set(b"SigFlags", Object::Integer(3));
+                match acro_dict.get_mut(b"Fields") {
+                    Ok(Object::Array(fields)) => fields.push(Object::Reference(widget_id)),
+                    _ => acro_dict.set(b"Fields", Object::Array(vec![Object::Reference(widget_id)])),
+                }
+            }
+        }
+        Some(Object::Dictionary(mut acro_dict)) => {
+            acro_dict.set(b"SigFlags", Object::Integer(3));
+            let existing_fields_ref = acro_dict
+                .get(b"Fields")
+                .ok()
+                .and_then(|o| o.as_reference().ok());
+            if let Some(fields_id) = existing_fields_ref {
+                inc.opt_clone_object_to_new_document(fields_id)
+                    .map_err(|e| PdfError::Other(format!("Failed to clone /Fields: {e}")))?;
+                if let Ok(Object::Array(fields)) = inc.new_document.get_object_mut(fields_id) {
+                    fields.push(Object::Reference(widget_id));
+                }
+            } else {
+                match acro_dict.get_mut(b"Fields") {
+                    Ok(Object::Array(fields)) => fields.push(Object::Reference(widget_id)),
+                    _ => acro_dict.set(b"Fields", Object::Array(vec![Object::Reference(widget_id)])),
+                }
+            }
+            inc.opt_clone_object_to_new_document(root_id)
+                .map_err(|e| PdfError::Other(format!("Failed to clone /Root: {e}")))?;
+            if let Ok(root_dict) = inc.new_document.get_dictionary_mut(root_id) {
+                root_dict.set(b"AcroForm", Object::Dictionary(acro_dict));
+            }
+        }
+        _ => {
+            let mut acro_dict = Dictionary::new();
+            acro_dict.set(b"Fields", Object::Array(vec![Object::Reference(widget_id)]));
+            acro_dict.set(b"SigFlags", Object::Integer(3));
+            let acro_id = inc.new_document.add_object(acro_dict);
+            inc.opt_clone_object_to_new_document(root_id)
+                .map_err(|e| PdfError::Other(format!("Failed to clone /Root: {e}")))?;
+            if let Ok(root_dict) = inc.new_document.get_dictionary_mut(root_id) {
+                root_dict.set(b"AcroForm", Object::Reference(acro_id));
+            }
+        }
+    }
+
+    // 8. Serialize incremental update (preserves orig_bytes verbatim and encrypts new objects if needed)
+    let mut pdf_bytes = Vec::with_capacity(orig_bytes.len() + SIG_CONTENTS_BYTES * 2 + 16384);
+    inc.save_to(&mut pdf_bytes)
+        .map_err(|e| PdfError::Other(format!("lopdf incremental sign save_to failed: {e}")))?;
+
+    if !pdf_bytes.starts_with(orig_bytes) {
+        return Err(PdfError::Other(
+            "Incremental signature did not preserve original signed PDF prefix".into(),
+        ));
+    }
+    let append_start = orig_bytes.len();
+
+    // 9. Locate placeholders strictly in the newly appended tail (never touching orig_bytes!)
+    let hex_len = SIG_CONTENTS_BYTES * 2;
+    let mut contents_needle = Vec::with_capacity(hex_len + 2);
+    contents_needle.push(b'<');
+    contents_needle.resize(hex_len + 1, b'0');
+    contents_needle.push(b'>');
+
+    let rel_contents_start = find_subslice(&pdf_bytes[append_start..], &contents_needle)
+        .ok_or_else(|| {
+            PdfError::Other("Failed to locate incremental signature /Contents placeholder".into())
+        })?;
+    let contents_start = append_start + rel_contents_start;
+    let contents_end = contents_start + contents_needle.len();
+
+    let br_needle = BYTE_RANGE_PLACEHOLDER.as_bytes();
+    let rel_br_pos = find_subslice(&pdf_bytes[append_start..], br_needle).ok_or_else(|| {
+        PdfError::Other("Failed to locate incremental signature /ByteRange placeholder".into())
+    })?;
+    let br_pos = append_start + rel_br_pos;
+
+    let r1_len = contents_start;
+    let r2_off = contents_end;
+    let r2_len = pdf_bytes.len() - contents_end;
+    let mut br_real = format!("[0 {} {} {}]", r1_len, r2_off, r2_len);
+    if br_real.len() > br_needle.len() {
+        return Err(PdfError::Other("Formatted ByteRange exceeds placeholder".into()));
+    }
+    while br_real.len() < br_needle.len() {
+        br_real.push(' ');
+    }
+    pdf_bytes[br_pos..br_pos + br_needle.len()].copy_from_slice(br_real.as_bytes());
+
+    // 10. Sign the exact ByteRange slices with CryptSignMessage (detached SHA-256 CMS)
+    let der = win_crypto::sign_detached_pkcs7(
+        &cert,
+        &pdf_bytes[0..contents_start],
+        &pdf_bytes[contents_end..],
+    )?;
+    if der.len() > SIG_CONTENTS_BYTES {
+        return Err(PdfError::Other(format!(
+            "PKCS#7 signature ({} bytes) exceeds reserved {} bytes",
+            der.len(),
+            SIG_CONTENTS_BYTES
+        )));
+    }
+
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let hex_dst = &mut pdf_bytes[contents_start + 1..contents_start + 1 + der.len() * 2];
+    for (i, &byte) in der.iter().enumerate() {
+        hex_dst[i * 2] = HEX[(byte >> 4) as usize];
+        hex_dst[i * 2 + 1] = HEX[(byte & 0x0F) as usize];
+    }
+
+    // 11. Verify PDFium can reopen the result cleanly with the original password
+    let open_pw = if crate::security::is_pdf_encrypted(&pdf_bytes) {
+        password
+    } else {
+        None
+    };
+    let _verify_open = OwnedDoc::from_bytes(api, pdf_bytes.clone(), open_pw)?;
+    Ok(pdf_bytes)
+}
+
 pub fn sign_pdf_bytes(
     api: &PdfiumApi,
     clean_pdf_bytes: &[u8],

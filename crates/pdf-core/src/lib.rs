@@ -465,19 +465,29 @@ impl DocumentManager {
             (s.bytes.clone(), s.password.clone())
         };
 
-        let (work_bytes, prot) = if password.is_some() || security::is_pdf_encrypted(&bytes) {
-            let (plain, prot) = security::decrypt_for_edit(&bytes, password.as_deref())?;
-            (Arc::new(plain), prot)
+        let is_signed = signing::pdf_has_signatures(&bytes, password.as_deref());
+        let new_bytes = if is_signed {
+            // Preserve existing signatures (and encryption, if any) via PDFium direct incremental save.
+            with_pdfium(|api| {
+                let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), password.as_deref())?;
+                op(api, &doc)?;
+                doc.save_to_bytes()
+            })?
         } else {
-            (bytes, None)
-        };
+            let (work_bytes, prot) = if password.is_some() || security::is_pdf_encrypted(&bytes) {
+                let (plain, prot) = security::decrypt_for_edit(&bytes, password.as_deref())?;
+                (Arc::new(plain), prot)
+            } else {
+                (bytes, None)
+            };
 
-        let new_plain = with_pdfium(|api| {
-            let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&work_bytes), None)?;
-            op(api, &doc)?;
-            doc.save_to_bytes()
-        })?;
-        let new_bytes = security::maybe_reapply_protection(new_plain, prot.as_ref())?;
+            let new_plain = with_pdfium(|api| {
+                let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&work_bytes), None)?;
+                op(api, &doc)?;
+                doc.save_to_bytes()
+            })?;
+            security::maybe_reapply_protection(new_plain, prot.as_ref())?
+        };
         let updated_pages = if refresh_pages {
             Some(Self::compute_pages(&new_bytes, password.as_deref())?)
         } else {
@@ -526,20 +536,31 @@ impl DocumentManager {
             (s.bytes.clone(), s.password.clone())
         };
 
-        let (work_bytes, prot) = if password.is_some() || security::is_pdf_encrypted(&bytes) {
-            let (plain, prot) = security::decrypt_for_edit(&bytes, password.as_deref())?;
-            (Arc::new(plain), prot)
+        let is_signed = signing::pdf_has_signatures(&bytes, password.as_deref());
+        let (new_bytes, result) = if is_signed {
+            with_pdfium(|api| {
+                let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), password.as_deref())?;
+                let result = op(api, &doc)?;
+                let new_bytes = doc.save_to_bytes()?;
+                Ok((new_bytes, result))
+            })?
         } else {
-            (bytes, None)
-        };
+            let (work_bytes, prot) = if password.is_some() || security::is_pdf_encrypted(&bytes) {
+                let (plain, prot) = security::decrypt_for_edit(&bytes, password.as_deref())?;
+                (Arc::new(plain), prot)
+            } else {
+                (bytes, None)
+            };
 
-        let (new_plain, result) = with_pdfium(|api| {
-            let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&work_bytes), None)?;
-            let result = op(api, &doc)?;
-            let new_bytes = doc.save_to_bytes()?;
-            Ok((new_bytes, result))
-        })?;
-        let new_bytes = security::maybe_reapply_protection(new_plain, prot.as_ref())?;
+            let (new_plain, result) = with_pdfium(|api| {
+                let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&work_bytes), None)?;
+                let result = op(api, &doc)?;
+                let new_bytes = doc.save_to_bytes()?;
+                Ok((new_bytes, result))
+            })?;
+            let new_bytes = security::maybe_reapply_protection(new_plain, prot.as_ref())?;
+            (new_bytes, result)
+        };
 
         let (old_rev, new_rev) = {
             let mut guard = self.sessions.lock().unwrap();
@@ -1185,23 +1206,32 @@ impl DocumentManager {
             (s.bytes.clone(), s.password.clone())
         };
 
-        let (work_bytes, prot) = if password.is_some() || security::is_pdf_encrypted(&bytes) {
-            let (plain, prot) = security::decrypt_for_edit(&bytes, password.as_deref())?;
-            (Arc::new(plain), prot)
+        let is_signed = signing::pdf_has_signatures(&bytes, password.as_deref());
+        let new_bytes = if is_signed {
+            with_pdfium(|api| {
+                let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), password.as_deref())?;
+                objects::reorder_object_z_step(api, &doc, page_index, obj_index, mode)?;
+                doc.save_to_bytes()
+            })?
         } else {
-            (bytes, None)
+            let (work_bytes, prot) = if password.is_some() || security::is_pdf_encrypted(&bytes) {
+                let (plain, prot) = security::decrypt_for_edit(&bytes, password.as_deref())?;
+                (Arc::new(plain), prot)
+            } else {
+                (bytes, None)
+            };
+
+            let prep_bytes = objects::coalesce_page_contents_for_zorder(&work_bytes, page_index)
+                .map(Arc::new)
+                .unwrap_or(work_bytes);
+
+            let new_plain = with_pdfium(|api| {
+                let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&prep_bytes), None)?;
+                objects::reorder_object_z_step(api, &doc, page_index, obj_index, mode)?;
+                doc.save_to_bytes()
+            })?;
+            security::maybe_reapply_protection(new_plain, prot.as_ref())?
         };
-
-        let prep_bytes = objects::coalesce_page_contents_for_zorder(&work_bytes, page_index)
-            .map(Arc::new)
-            .unwrap_or(work_bytes);
-
-        let new_plain = with_pdfium(|api| {
-            let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&prep_bytes), None)?;
-            objects::reorder_object_z_step(api, &doc, page_index, obj_index, mode)?;
-            doc.save_to_bytes()
-        })?;
-        let new_bytes = security::maybe_reapply_protection(new_plain, prot.as_ref())?;
 
         let (old_rev, new_rev) = {
             let mut guard = self.sessions.lock().unwrap();
@@ -1723,9 +1753,13 @@ impl DocumentManager {
         update: &PdfMetadataUpdate,
     ) -> PdfResult<DocInfo> {
         let (bytes, pw) = self.read_snapshot(doc_id)?;
-        let (clean, prot) = security::decrypt_for_edit(&bytes, pw.as_deref())?;
-        let updated_plain = security::update_metadata_bytes(&clean, update)?;
-        let new_bytes = security::maybe_reapply_protection(updated_plain, prot.as_ref())?;
+        let new_bytes = if signing::pdf_has_signatures(&bytes, pw.as_deref()) {
+            security::update_metadata_incremental(&bytes, pw.as_deref(), update)?
+        } else {
+            let (clean, prot) = security::decrypt_for_edit(&bytes, pw.as_deref())?;
+            let updated_plain = security::update_metadata_bytes(&clean, update)?;
+            security::maybe_reapply_protection(updated_plain, prot.as_ref())?
+        };
 
         let mut guard = self.sessions.lock().unwrap();
         let s = guard
@@ -1951,18 +1985,30 @@ impl DocumentManager {
 
     pub fn sign_pdf(&self, doc_id: &str, req: &SignPdfReq) -> PdfResult<DocInfo> {
         let (bytes, pw) = self.read_snapshot(doc_id)?;
-        let (clean, prot) = security::decrypt_for_edit(&bytes, pw.as_deref())?;
-
-        let signed_bytes = with_pdfium(|api| {
-            signing::sign_pdf_bytes_with_protection(
-                api,
-                &clean,
-                req,
-                prot.as_ref(),
-                pw.as_deref(),
-            )
-        })?;
-        let new_pw = if prot.is_some() { pw } else { None };
+        let (signed_bytes, new_pw) = if signing::pdf_has_signatures(&bytes, pw.as_deref()) {
+            let signed = with_pdfium(|api| {
+                signing::sign_pdf_bytes_incremental(api, &bytes, req, pw.as_deref())
+            })?;
+            let kept_pw = if security::is_pdf_encrypted(&signed) {
+                pw
+            } else {
+                None
+            };
+            (signed, kept_pw)
+        } else {
+            let (clean, prot) = security::decrypt_for_edit(&bytes, pw.as_deref())?;
+            let signed = with_pdfium(|api| {
+                signing::sign_pdf_bytes_with_protection(
+                    api,
+                    &clean,
+                    req,
+                    prot.as_ref(),
+                    pw.as_deref(),
+                )
+            })?;
+            let kept_pw = if prot.is_some() { pw } else { None };
+            (signed, kept_pw)
+        };
         let updated_pages = Self::compute_pages(&signed_bytes, new_pw.as_deref())?;
 
         let mut guard = self.sessions.lock().unwrap();
@@ -2245,12 +2291,14 @@ impl DocumentManager {
 
     pub fn ocr_pages(&self, doc_id: &str, req: &OcrPagesReq) -> PdfResult<OcrPagesResult> {
         let (bytes, pw) = self.read_snapshot(doc_id)?;
-        let (work_bytes, prot) = if req.embed_searchable_layer {
+        let is_signed = req.embed_searchable_layer
+            && signing::pdf_has_signatures(&bytes, pw.as_deref());
+        let (work_bytes, prot) = if req.embed_searchable_layer && !is_signed {
             security::decrypt_for_edit(&bytes, pw.as_deref())?
         } else {
             (bytes, None)
         };
-        let open_pw = if req.embed_searchable_layer {
+        let open_pw = if req.embed_searchable_layer && !is_signed {
             None
         } else {
             pw.as_deref()
@@ -2267,7 +2315,11 @@ impl DocumentManager {
             )?;
             let new_bytes = if out.modified_doc {
                 let saved = doc.save_to_bytes()?;
-                Some(security::maybe_reapply_protection(saved, prot.as_ref())?)
+                if is_signed {
+                    Some(saved)
+                } else {
+                    Some(security::maybe_reapply_protection(saved, prot.as_ref())?)
+                }
             } else {
                 None
             };

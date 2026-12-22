@@ -278,7 +278,7 @@ fn inline_indirect_file_id_in_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(patched)
 }
 
-fn load_lopdf_decrypted(bytes: &[u8], pw_str: &str) -> Result<Document, lopdf::Error> {
+pub(crate) fn load_lopdf_decrypted(bytes: &[u8], pw_str: &str) -> Result<Document, lopdf::Error> {
     match Document::load_mem_with_options(bytes, LoadOptions::with_password(pw_str)) {
         Ok(doc) => Ok(doc),
         Err(first_err) => {
@@ -292,6 +292,65 @@ fn load_lopdf_decrypted(bytes: &[u8], pw_str: &str) -> Result<Document, lopdf::E
             Err(first_err)
         }
     }
+}
+
+/// Loads `bytes` into a `lopdf::IncrementalDocument` suitable for appending an incremental update
+/// that preserves the exact leading byte sequence (`out.starts_with(bytes)`) as well as any
+/// original PDF encryption. Returns an error if the file is encrypted and its encryption state or
+/// `/Encrypt` object id cannot be preserved incrementally, or if no valid previous xref table is
+/// present.
+pub(crate) fn load_incremental_doc(
+    bytes: &[u8],
+    password: Option<&str>,
+) -> PdfResult<lopdf::IncrementalDocument> {
+    let encrypted = is_pdf_encrypted(bytes);
+    let prev_doc = if encrypted {
+        let doc = load_lopdf_decrypted(bytes, password.unwrap_or("")).map_err(|e| {
+            PdfError::Other(format!(
+                "Cannot append incremental update while preserving PDF encryption: {e}"
+            ))
+        })?;
+        let has_enc_id = doc
+            .encryption_state
+            .as_ref()
+            .and_then(|s| s.encrypt_object_id())
+            .is_some();
+        if doc.is_encrypted() || !has_enc_id {
+            return Err(PdfError::Other(
+                "Cannot append incremental update while preserving original PDF encryption state"
+                    .into(),
+            ));
+        }
+        doc
+    } else {
+        Document::load_mem(bytes)
+            .map_err(|e| PdfError::Other(format!("lopdf load_mem failed for incremental save: {e}")))?
+    };
+
+    if prev_doc.xref_start == 0 {
+        return Err(PdfError::Other(
+            "Cannot append incremental update: previous xref offset is unavailable".into(),
+        ));
+    }
+
+    let resolved_id = resolve_file_id(&prev_doc);
+    let mut inc = lopdf::IncrementalDocument::create_from(bytes.to_vec(), prev_doc);
+    // Strip XRef-stream-only keys inherited from a previous CrossReferenceStream trailer so they
+    // never conflict with the freshly generated incremental XRef section.
+    for stale in [
+        b"DecodeParms".as_slice(),
+        b"Filter",
+        b"Length",
+        b"W",
+        b"Index",
+        b"Type",
+    ] {
+        inc.new_document.trailer.remove(stale);
+    }
+    if let Some(id) = resolved_id {
+        inc.new_document.trailer.set(b"ID", id);
+    }
+    Ok(inc)
 }
 
 /// Extracts the full `PdfProtection` from an encrypted (or permission-locked) PDF without
@@ -536,6 +595,80 @@ pub fn update_metadata_bytes(
     let mut out = Vec::with_capacity(clean_pdf_bytes.len() + 256);
     doc.save_to(&mut out)
         .map_err(|e| PdfError::Other(format!("lopdf save_to failed: {e}")))?;
+    Ok(out)
+}
+
+/// Appends an incremental `/Info` metadata update onto `bytes` (preserving all prior bytes verbatim
+/// so existing digital signatures remain valid, and re-encrypting the appended `/Info` dictionary
+/// with the original `/Encrypt` state when the PDF is encrypted).
+pub fn update_metadata_incremental(
+    bytes: &[u8],
+    password: Option<&str>,
+    update: &PdfMetadataUpdate,
+) -> PdfResult<Vec<u8>> {
+    let mut inc = load_incremental_doc(bytes, password)?;
+
+    let existing_info_ref = inc
+        .get_prev_documents()
+        .trailer
+        .get(b"Info")
+        .ok()
+        .and_then(|o| o.as_reference().ok());
+
+    let info_id = if let Some(id) = existing_info_ref {
+        inc.opt_clone_object_to_new_document(id)
+            .map_err(|e| PdfError::Other(format!("Failed to clone /Info dict: {e}")))?;
+        id
+    } else {
+        let id = inc.new_document.add_object(Dictionary::new());
+        inc.new_document
+            .trailer
+            .set(b"Info", Object::Reference(id));
+        id
+    };
+
+    let info_dict = inc
+        .new_document
+        .get_dictionary_mut(info_id)
+        .map_err(|e| PdfError::Other(format!("Missing /Info dict in incremental update: {e}")))?;
+
+    let set_field = |dict: &mut Dictionary, key: &[u8], val: &str| {
+        if val.is_empty() {
+            dict.remove(key);
+        } else {
+            dict.set(
+                key,
+                Object::String(encode_pdf_utf16be(val), StringFormat::Literal),
+            );
+        }
+    };
+
+    set_field(info_dict, b"Title", &update.title);
+    set_field(info_dict, b"Author", &update.author);
+    set_field(info_dict, b"Subject", &update.subject);
+    set_field(info_dict, b"Keywords", &update.keywords);
+
+    let mut out = Vec::with_capacity(bytes.len() + 512);
+    inc.save_to(&mut out)
+        .map_err(|e| PdfError::Other(format!("lopdf incremental metadata save failed: {e}")))?;
+
+    if !out.starts_with(bytes) {
+        return Err(PdfError::Other(
+            "Incremental metadata update did not preserve original signed PDF bytes".into(),
+        ));
+    }
+
+    // Verify PDFium can reopen the incrementally updated document with the original password.
+    let open_pw = if is_pdf_encrypted(&out) {
+        password
+    } else {
+        None
+    };
+    with_pdfium(|api| {
+        let _ = OwnedDoc::from_bytes(api, out.clone(), open_pw)?;
+        Ok(())
+    })?;
+
     Ok(out)
 }
 
