@@ -679,7 +679,13 @@ fn fit_robust_slope(pts: &[(f32, f32)]) -> f32 {
     }
     slopes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let max_slope = 8.0f32.to_radians().tan();
-    let slope = slopes[slopes.len() / 2].clamp(-max_slope, max_slope);
+    let n = slopes.len();
+    let med = if n % 2 == 1 {
+        slopes[n / 2]
+    } else {
+        0.5 * (slopes[n / 2 - 1] + slopes[n / 2])
+    };
+    let slope = med.clamp(-max_slope, max_slope);
     if slope.atan().to_degrees().abs() < 0.25 || (slope * span_x).abs() < 1.2 {
         return 0.0;
     }
@@ -769,11 +775,34 @@ pub(crate) fn embed_ocr_words_layer(
             long_slopes.push(s);
         }
     }
-    let page_slope = if long_slopes.is_empty() {
-        0.0
-    } else {
-        long_slopes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        long_slopes[long_slopes.len() / 2]
+    let page_slope = {
+        let min_skew_slope = 0.004f32; // ~0.23°
+        if long_slopes.len() >= 2 {
+            long_slopes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let n = long_slopes.len();
+            let med = if n % 2 == 1 {
+                long_slopes[n / 2]
+            } else {
+                0.5 * (long_slopes[n / 2 - 1] + long_slopes[n / 2])
+            };
+            let same_dir = long_slopes
+                .iter()
+                .filter(|&&s| s * med > 0.0 && s.abs() >= min_skew_slope)
+                .count();
+            if med.abs() >= min_skew_slope && same_dir >= 2 {
+                med
+            } else {
+                0.0
+            }
+        } else if long_slopes.len() == 1 && ocr_lines.len() == 1 {
+            if long_slopes[0].abs() >= min_skew_slope {
+                long_slopes[0]
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        }
     };
 
     for (li, line_idxs) in ocr_lines.iter().enumerate() {
@@ -1141,19 +1170,24 @@ mod tests {
         let page_h = 841.89f32;
         let slope = 2.0f32.to_radians().tan();
         let mut words = Vec::new();
-        // Long skewed line 1 (6 words spanning 340 pt at 2.0°)
-        for (i, txt) in ["The", "quick", "brown", "fox", "jumps", "high"].iter().enumerate() {
-            let x = 60.0 + i as f32 * 60.0;
-            let cy = 180.0 + (x + 22.0 - 60.0) * slope;
-            words.push(OcrWordBox {
-                text: (*txt).into(),
-                norm_rect: NormRect {
-                    x: x / page_w,
-                    y: (cy - 7.0) / page_h,
-                    w: 44.0 / page_w,
-                    h: 14.0 / page_h,
-                },
-            });
+        // Two long skewed lines (6 words each spanning 340 pt at 2.0°) so global page skew consensus holds
+        for (row_y, row_words) in [
+            (180.0f32, ["The", "quick", "brown", "fox", "jumps", "high"]),
+            (215.0f32, ["Over", "the", "lazy", "dog", "near", "hill"]),
+        ] {
+            for (i, txt) in row_words.iter().enumerate() {
+                let x = 60.0 + i as f32 * 60.0;
+                let cy = row_y + (x + 22.0 - 60.0) * slope;
+                words.push(OcrWordBox {
+                    text: (*txt).into(),
+                    norm_rect: NormRect {
+                        x: x / page_w,
+                        y: (cy - 7.0) / page_h,
+                        w: 44.0 / page_w,
+                        h: 14.0 / page_h,
+                    },
+                });
+            }
         }
         // Short 2-word line with descender height mismatch ("ABC" 10 pt next to "paging" 14 pt) on the SAME 2.0° skewed page
         let cy_a = 260.0 + (100.0 + 18.0 - 60.0) * slope;
@@ -1178,12 +1212,55 @@ mod tests {
         });
 
         let (objs, _) = embed_and_inspect_text_objects(page_w, page_h, &words);
-        assert_eq!(objs.len(), 8);
-        // The last two words ("ABC", "paging") must inherit ~-2.0° from the long line, not ~-4.5° or 0°
-        for idx in [6usize, 7] {
+        assert_eq!(objs.len(), 14);
+        // The last two words ("ABC", "paging") must inherit ~-2.0° from the long lines, not ~-4.5° or 0°
+        for idx in [12usize, 13] {
             assert!(
                 (objs[idx].rotation_deg - (-2.0)).abs() <= 0.35,
                 "short line on 2° skewed page did not inherit global skew: got {:.2}°",
+                objs[idx].rotation_deg
+            );
+        }
+    }
+
+    #[test]
+    fn even_two_long_lines_one_level_one_noisy_keeps_short_lines_strictly_level() {
+        let page_w = 595.28f32;
+        let page_h = 841.89f32;
+        let mk = |txt: &str, x_pt: f32, cy_pt: f32, w_pt: f32, h_pt: f32| OcrWordBox {
+            text: txt.into(),
+            norm_rect: NormRect {
+                x: x_pt / page_w,
+                y: (cy_pt - h_pt * 0.5) / page_h,
+                w: w_pt / page_w,
+                h: h_pt / page_h,
+            },
+        };
+        // Exact A.8 case: 2 long lines on a straight 0° page:
+        //   line 1 strictly flat (slope = 0.0)
+        //   line 2 (170 pt span) has +1.5 pt descender drift on right half (slope ~ +0.0088 ≈ 0.5°)
+        //   line 3 is a short 2-word line -> MUST stay 0.0°, not +0.5°!
+        let words = vec![
+            mk("CAN", 60.0, 160.0, 40.0, 12.0),
+            mk("CU", 115.0, 160.0, 35.0, 12.0),
+            mk("LUAT", 165.0, 160.0, 45.0, 12.0),
+            mk("DAU", 225.0, 160.0, 45.0, 12.0),
+            mk("TU", 285.0, 160.0, 35.0, 12.0),
+            // Line 2 (span_x = 186 pt >= 160 pt): left 2 uppercase words at cy=200.0, right 2 descender words at cy=202.0
+            mk("CONG", 60.0, 200.0, 42.0, 11.0),
+            mk("HOA", 120.0, 200.0, 36.0, 11.0),
+            mk("paging", 180.0, 202.0, 44.0, 14.0),
+            mk("quyet", 246.0, 202.0, 42.0, 14.0),
+            // Line 3: short 2-word line
+            mk("CHU", 100.0, 260.0, 36.0, 12.0),
+            mk("TICH", 148.0, 260.0, 40.0, 12.0),
+        ];
+        let (objs, _) = embed_and_inspect_text_objects(page_w, page_h, &words);
+        assert_eq!(objs.len(), 11);
+        for idx in [9usize, 10] {
+            assert!(
+                objs[idx].rotation_deg.abs() < 0.05,
+                "short line on straight page with 1 flat + 1 noisy long line got spurious tilt {:.2}°",
                 objs[idx].rotation_deg
             );
         }

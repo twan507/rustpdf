@@ -133,7 +133,12 @@ fn median_f32(vals: &mut [f32]) -> f32 {
         return 0.0;
     }
     vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    vals[vals.len() / 2]
+    let n = vals.len();
+    if n % 2 == 1 {
+        vals[n / 2]
+    } else {
+        0.5 * (vals[n / 2 - 1] + vals[n / 2])
+    }
 }
 
 fn percentile_f32(vals: &mut [f32], p: f32) -> f32 {
@@ -1212,8 +1217,7 @@ fn fit_ocr_segment_slope_norm(words: &[OcrWordBox], idxs: &[usize]) -> Option<f3
     if slopes.is_empty() {
         return None;
     }
-    slopes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    Some(slopes[slopes.len() / 2].clamp(-0.20, 0.20))
+    Some(median_f32(&mut slopes).clamp(-0.20, 0.20))
 }
 
 /// Group OCR word boxes into reading-order visual lines (returning indices into `words`).
@@ -1230,6 +1234,9 @@ pub fn group_ocr_words_into_lines(words: &[OcrWordBox]) -> Vec<Vec<usize>> {
         tail_top: f32,
         tail_bottom: f32,
         tail_cy: f32,
+        prev_top: f32,
+        prev_bottom: f32,
+        prev_cy: f32,
         ref_h: f32,
         last_x: f32,
     }
@@ -1247,15 +1254,22 @@ pub fn group_ocr_words_into_lines(words: &[OcrWordBox]) -> Vec<Vec<usize>> {
         if let Some(last) = groups.last_mut() {
             let max_h = h.max(last.ref_h);
             let min_h = h.min(last.ref_h);
-            let overlap = bottom.min(last.tail_bottom) - top.max(last.tail_top);
+            let overlap_tail = bottom.min(last.tail_bottom) - top.max(last.tail_top);
+            let overlap_prev = bottom.min(last.prev_bottom) - top.max(last.prev_top);
             let advancing_x = r.x >= last.last_x - max_h * 0.5;
             if advancing_x
-                && (overlap >= min_h * 0.30 || (cy - last.tail_cy).abs() <= max_h * 0.55)
+                && (overlap_tail >= min_h * 0.30
+                    || overlap_prev >= min_h * 0.35
+                    || (cy - last.tail_cy).abs() <= max_h * 0.55
+                    || (cy - last.prev_cy).abs() <= max_h * 0.50)
             {
                 last.indices.push(idx);
                 last.tail_top = last.tail_top * 0.65 + top * 0.35;
                 last.tail_bottom = last.tail_bottom * 0.65 + bottom * 0.35;
                 last.tail_cy = (last.tail_top + last.tail_bottom) * 0.5;
+                last.prev_top = top;
+                last.prev_bottom = bottom;
+                last.prev_cy = cy;
                 last.ref_h = (last.ref_h * 0.7 + h * 0.3).max(0.004);
                 last.last_x = r.x;
                 matched = true;
@@ -1268,13 +1282,16 @@ pub fn group_ocr_words_into_lines(words: &[OcrWordBox]) -> Vec<Vec<usize>> {
                 tail_top: top,
                 tail_bottom: bottom,
                 tail_cy: cy,
+                prev_top: top,
+                prev_bottom: bottom,
+                prev_cy: cy,
                 ref_h: h,
                 last_x: r.x,
             });
         }
     }
 
-    let mut segs: Vec<Vec<usize>> = groups
+    let segs: Vec<Vec<usize>> = groups
         .into_iter()
         .map(|mut g| {
             g.indices.sort_by(|&a, &b| {
@@ -1292,12 +1309,12 @@ pub fn group_ocr_words_into_lines(words: &[OcrWordBox]) -> Vec<Vec<usize>> {
         return segs;
     }
 
-    // Estimate page-wide normalized skew slope `dy_norm / dx_norm` from multi-word segments
-    // so skewed lines split across a wide (e.g. 300-400 pt) empty gap are reunited.
-    let mut strong_slopes = Vec::new();
-    let mut weak_slopes = Vec::new();
+    // Estimate page-wide normalized skew slope `dy_norm / dx_norm` strictly from trustworthy
+    // long segments (>= 4 words, span >= 0.22 of page width). Require at least 2 long segments
+    // leaning in the same direction (unless the page only contains a single split line).
+    let mut long_slopes = Vec::new();
     for seg in &segs {
-        if seg.len() < 2 {
+        if seg.len() < 4 {
             continue;
         }
         let x_min = seg
@@ -1309,22 +1326,29 @@ pub fn group_ocr_words_into_lines(words: &[OcrWordBox]) -> Vec<Vec<usize>> {
             .map(|&wi| words[wi].norm_rect.x + words[wi].norm_rect.w)
             .fold(f32::NEG_INFINITY, f32::max);
         let span = x_max - x_min;
-        if let Some(s) = fit_ocr_segment_slope_norm(words, seg) {
-            if seg.len() >= 3 && span >= 0.14 {
-                strong_slopes.push(s);
-            } else if span >= 0.06 {
-                weak_slopes.push(s);
+        if span >= 0.22 {
+            if let Some(s) = fit_ocr_segment_slope_norm(words, seg) {
+                long_slopes.push(s);
             }
         }
     }
 
-    let page_slope_norm = if !strong_slopes.is_empty() {
-        median_f32(&mut strong_slopes)
-    } else if weak_slopes.len() >= 2 {
-        weak_slopes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let spread = weak_slopes[weak_slopes.len() - 1] - weak_slopes[0];
-        if spread <= 0.015 {
-            weak_slopes[weak_slopes.len() / 2]
+    let min_slope = 0.004f32;
+    let page_slope_norm = if long_slopes.len() >= 2 {
+        let med = median_f32(&mut long_slopes);
+        let same_dir = long_slopes
+            .iter()
+            .filter(|&&s| s * med > 0.0 && s.abs() >= min_slope)
+            .count();
+        if med.abs() >= min_slope && same_dir >= 2 {
+            med
+        } else {
+            0.0
+        }
+    } else if long_slopes.len() == 1 && segs.len() <= 2 {
+        // Single-line page (split at most once across a wide gap)
+        if long_slopes[0].abs() >= min_slope {
+            long_slopes[0]
         } else {
             0.0
         }
@@ -1332,11 +1356,13 @@ pub fn group_ocr_words_into_lines(words: &[OcrWordBox]) -> Vec<Vec<usize>> {
         0.0
     };
 
-    if page_slope_norm.abs() < 0.004 {
+    if page_slope_norm.abs() < min_slope {
         return segs;
     }
 
-    // Pass 2: merge horizontally non-overlapping segments that lie on the same de-rotated line.
+    // Pass 2: strictly reading-order adjacent merge — ONLY reunite two consecutive OCR segments
+    // when the second lies to the right of the first and aligns on the same de-rotated baseline.
+    // Never merge non-adjacent segments and never re-sort the OCR reading order of the page.
     struct SegMeta {
         indices: Vec<usize>,
         left: f32,
@@ -1368,36 +1394,19 @@ pub fn group_ocr_words_into_lines(words: &[OcrWordBox]) -> Vec<Vec<usize>> {
         }
     };
 
-    let mut metas: Vec<SegMeta> = segs.drain(..).map(build_meta).collect();
-    // Sort by (y_derot, left) so segments on the same skewed line are processed left-to-right.
-    metas.sort_by(|a, b| {
-        a.left
-            .partial_cmp(&b.left)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let mut merged: Vec<SegMeta> = Vec::with_capacity(metas.len());
-    for seg in metas {
-        // Find the closest existing line to the left whose de-rotated baseline matches.
-        let mut best_idx: Option<usize> = None;
-        let mut best_dy = f32::INFINITY;
-        for (mi, cur) in merged.iter().enumerate() {
+    let mut merged: Vec<SegMeta> = Vec::with_capacity(segs.len());
+    for seg_idxs in segs {
+        let seg = build_meta(seg_idxs);
+        let merge_with_prev = merged.last().is_some_and(|cur| {
             let max_h = seg.ref_h.max(cur.ref_h);
             let min_h = seg.ref_h.min(cur.ref_h).max(0.0005);
-            if max_h / min_h > 1.55 {
-                continue;
-            }
-            if seg.left < cur.right - max_h * 0.5 {
-                continue;
-            }
-            let dy = (seg.y_derot - cur.y_derot).abs();
-            if dy <= max_h * 0.48 && dy < best_dy {
-                best_dy = dy;
-                best_idx = Some(mi);
-            }
-        }
-        if let Some(mi) = best_idx {
-            let mut combined = std::mem::take(&mut merged[mi].indices);
+            max_h / min_h <= 1.55
+                && seg.left >= cur.right - max_h * 0.5
+                && (seg.y_derot - cur.y_derot).abs() <= max_h * 0.48
+        });
+        if merge_with_prev {
+            let cur = merged.last_mut().unwrap();
+            let mut combined = std::mem::take(&mut cur.indices);
             combined.extend(seg.indices);
             combined.sort_by(|&a, &b| {
                 words[a]
@@ -1406,17 +1415,12 @@ pub fn group_ocr_words_into_lines(words: &[OcrWordBox]) -> Vec<Vec<usize>> {
                     .partial_cmp(&words[b].norm_rect.x)
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
-            merged[mi] = build_meta(combined);
+            *cur = build_meta(combined);
         } else {
             merged.push(seg);
         }
     }
 
-    merged.sort_by(|a, b| {
-        a.y_derot
-            .partial_cmp(&b.y_derot)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
     merged.into_iter().map(|m| m.indices).collect()
 }
 
@@ -1812,20 +1816,128 @@ mod tests {
             }
         };
         let words = vec![
+            // Left segment of 4 words spanning >= 0.22 of page width, followed by a 310 pt gap
             make_word("Muc", 40.0, 28.0, 200.0),
             make_word("luc", 74.0, 24.0, 200.0),
             make_word("chinh", 104.0, 42.0, 200.0),
-            // 350 pt empty gap: next word starts at x = 496 pt (dy ~ 17.5 pt > 0.55 * 14 pt)
-            make_word("Trang", 496.0, 36.0, 200.0),
-            make_word("12", 538.0, 18.0, 200.0),
+            make_word("thuc", 152.0, 36.0, 200.0),
+            // 310 pt empty gap: next word starts at x = 498 pt (dy ~ 15.5 pt > 0.55 * 14 pt)
+            make_word("Trang", 498.0, 36.0, 200.0),
+            make_word("12", 540.0, 18.0, 200.0),
         ];
         let groups = group_ocr_words_into_lines(&words);
         assert_eq!(
             groups.len(),
             1,
-            "skewed 2.2° OCR line with 350 pt gap was split into {} groups: {groups:?}",
+            "skewed 2.2° OCR line with 310 pt gap was split into {} groups: {groups:?}",
             groups.len()
         );
-        assert_eq!(groups[0], vec![0, 1, 2, 3, 4]);
+        assert_eq!(groups[0], vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn two_column_ocr_pages_straight_and_skewed_preserve_columns_and_reading_order() {
+        let page_w = 595.28f32;
+        let page_h = 841.89f32;
+        for &tilt_deg in &[0.0f32, 0.5, 1.0, 3.0] {
+            let slope = tilt_deg.to_radians().tan();
+            let mut words: Vec<OcrWordBox> = Vec::new();
+            let mut expected_order: Vec<String> = Vec::new();
+            // Column 1 (x = 40..265 pt, 6 lines of 4 words, line step 22 pt)
+            for row in 0..6usize {
+                let y0 = 140.0 + row as f32 * 22.0;
+                for w_i in 0..4usize {
+                    let x_pt = 40.0 + w_i as f32 * 56.0;
+                    let w_pt = 44.0;
+                    let cx = x_pt + w_pt * 0.5;
+                    let cy = y0 + (cx - 40.0) * slope;
+                    let txt = format!("L{row}w{w_i}");
+                    expected_order.push(txt.clone());
+                    words.push(OcrWordBox {
+                        text: txt,
+                        norm_rect: crate::types::NormRect {
+                            x: x_pt / page_w,
+                            y: (cy - 6.0) / page_h,
+                            w: w_pt / page_w,
+                            h: 12.0 / page_h,
+                        },
+                    });
+                }
+            }
+            // Column 2 (x = 320..545 pt, 6 lines of 4 words, DIFFERENT line step 25 pt)
+            for row in 0..6usize {
+                let y0 = 140.0 + row as f32 * 25.0;
+                for w_i in 0..4usize {
+                    let x_pt = 320.0 + w_i as f32 * 56.0;
+                    let w_pt = 44.0;
+                    let cx = x_pt + w_pt * 0.5;
+                    let cy = y0 + (cx - 40.0) * slope;
+                    let txt = format!("R{row}w{w_i}");
+                    expected_order.push(txt.clone());
+                    words.push(OcrWordBox {
+                        text: txt,
+                        norm_rect: crate::types::NormRect {
+                            x: x_pt / page_w,
+                            y: (cy - 6.0) / page_h,
+                            w: w_pt / page_w,
+                            h: 12.0 / page_h,
+                        },
+                    });
+                }
+            }
+            let groups = group_ocr_words_into_lines(&words);
+            assert_eq!(
+                groups.len(),
+                12,
+                "tilt={tilt_deg}°: two-column page merged columns (got {} lines instead of 12): {groups:?}",
+                groups.len()
+            );
+            let emitted: Vec<String> = groups
+                .iter()
+                .flat_map(|g| g.iter().map(|&i| words[i].text.clone()))
+                .collect();
+            assert_eq!(
+                emitted, expected_order,
+                "tilt={tilt_deg}°: OCR reading order was scrambled"
+            );
+        }
+    }
+
+    #[test]
+    fn straight_table_with_vietnamese_1_2_word_cells_does_not_cross_row_merge() {
+        let page_w = 595.28f32;
+        let page_h = 841.89f32;
+        let mk = |txt: &str, x_pt: f32, y_pt: f32, w_pt: f32, h_pt: f32| OcrWordBox {
+            text: txt.into(),
+            norm_rect: crate::types::NormRect {
+                x: x_pt / page_w,
+                y: y_pt / page_h,
+                w: w_pt / page_w,
+                h: h_pt / page_h,
+            },
+        };
+        // Exact A.1 case (3): straight 0° table read column-by-column by OCR:
+        // left column 2-word Vietnamese cells (descender +3 pt on 2nd word -> fake +0.0424 slope),
+        // right column 1-word numeric cells ("100", "200").
+        let words = vec![
+            mk("Mục", 40.0, 200.0, 32.0, 11.0),
+            mk("gặp", 88.0, 203.0, 32.0, 11.0),
+            mk("CỘNG", 40.0, 218.0, 36.0, 11.0),
+            mk("gặp", 88.0, 221.0, 32.0, 11.0),
+            mk("100", 450.0, 200.0, 32.0, 12.0),
+            mk("200", 450.0, 218.0, 32.0, 12.0),
+        ];
+        let groups = group_ocr_words_into_lines(&words);
+        // Row 1 Col 1 ("Mục", "gặp") must NEVER cross-row merge with Row 2 Col 2 ("200")!
+        assert_eq!(
+            groups.len(),
+            4,
+            "straight Vietnamese table cross-row merged into {groups:?}"
+        );
+        let emitted: Vec<&str> = groups
+            .iter()
+            .flat_map(|g| g.iter().map(|&i| words[i].text.as_str()))
+            .collect();
+        assert_eq!(emitted, vec!["Mục", "gặp", "CỘNG", "gặp", "100", "200"]);
     }
 }
