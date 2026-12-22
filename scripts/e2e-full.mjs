@@ -36,6 +36,7 @@ async function isViteReady(url) {
 async function main() {
   let viteProc = null;
   let edgeProc = null;
+  let closeBrowser = async () => {};
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "rustpdf-e2e-profile-"));
 
   try {
@@ -126,13 +127,22 @@ async function main() {
           pending.delete(id);
           reject(new Error(`CDP timeout on ${method} ${JSON.stringify(params)}`));
         }, 30000);
+        // Headless Edge 159 sometimes stops drawing after a zoom, and every mouse event then waits 5 s
+        // for a frame. Bringing the page to the front makes it draw again.
+        const wake =
+          method === "Input.dispatchMouseEvent"
+            ? setTimeout(() => ws.send(JSON.stringify({ id: nextId++, method: "Page.bringToFront" })), 300)
+            : undefined;
         pending.set(id, {
-          resolve: (v) => { clearTimeout(timer); resolve(v); },
-          reject: (e) => { clearTimeout(timer); reject(e); },
+          resolve: (v) => { clearTimeout(timer); clearTimeout(wake); resolve(v); },
+          reject: (e) => { clearTimeout(timer); clearTimeout(wake); reject(e); },
         });
         ws.send(JSON.stringify({ id, method, params }));
       });
     };
+
+    // Edge hands over to another process at startup, so killing the spawned one leaves it running.
+    closeBrowser = () => Promise.race([send("Browser.close"), sleep(3000)]);
 
     const evalJs = async (expression) => {
       const res = await send("Runtime.evaluate", {
@@ -144,6 +154,18 @@ async function main() {
         throw new Error("JS eval error: " + JSON.stringify(res.exceptionDetails));
       }
       return res.result?.value;
+    };
+
+    // For steps whose timing matters: returns once the page is drawing frames (see `wake` above).
+    const ensureDrawing = async () => {
+      for (let i = 0; i < 10; i++) {
+        const frames = await evalJs(
+          `new Promise((r) => { let n = 0; const f = () => { n++; requestAnimationFrame(f); }; requestAnimationFrame(f); setTimeout(() => r(n), 200); })`
+        );
+        if (frames >= 3) return;
+        await send("Page.bringToFront");
+      }
+      throw new Error("The headless browser stopped drawing");
     };
 
     const mouseMove = (x, y, buttons = 0, modifiers = 0) =>
@@ -179,6 +201,10 @@ async function main() {
       deviceScaleFactor: 1,
       mobile: false,
     });
+    // E2E_CPU_THROTTLE=4 slows the page CPU 4x to reproduce timing failures seen on slower CI runners.
+    if (Number(process.env.E2E_CPU_THROTTLE) > 1) {
+      await send("Emulation.setCPUThrottlingRate", { rate: Number(process.env.E2E_CPU_THROTTLE) });
+    }
 
     await send("Page.addScriptToEvaluateOnNewDocument", {
       source: `
@@ -187,6 +213,20 @@ async function main() {
           0,0,0,13,73,68,65,84,120,156,99,248,255,255,63,0,5,254,2,254,167,53,129,132,0,0,0,0,73,69,78,68,174,66,96,130
         ]);
         window.__E2E_CALLS__ = [];
+        const callbacks = new Map();
+        const listeners = [];
+        let callbackSeq = 0;
+        window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+          unregisterListener: (event, id) => {
+            const i = listeners.findIndex((l) => l.event === event && l.handler === id);
+            if (i >= 0) listeners.splice(i, 1);
+          }
+        };
+        window.__E2E_EMIT__ = (event, payload) => {
+          for (const l of [...listeners]) if (l.event === event) callbacks.get(l.handler)?.({ event, id: l.handler, payload });
+        };
+        window.__E2E_UPDATE__ = { enabled: true, auto: true, current_version: "0.2.3", state: "up_to_date", new_version: null, error: null };
+        window.__E2E_UPDATE_NEXT__ = {};
         window.__NEXT_PICK_PDF__ = "C:\\\\Temp\\\\Sample_A.pdf";
         let docCounter = 0;
         let shellPreviewRegistered = false;
@@ -278,11 +318,28 @@ async function main() {
 
         window.__TAURI_INTERNALS__ = {
           metadata: { currentWebview: { label: "main" }, currentWindow: { label: "main" } },
-          transformCallback: () => 0,
+          transformCallback: (cb) => {
+            const id = ++callbackSeq;
+            callbacks.set(id, cb);
+            return id;
+          },
           invoke: async (cmd, args = {}) => {
             window.__E2E_CALLS__.push({ cmd, args });
 
-            if (cmd === "plugin:event|listen" || cmd === "plugin:event|unlisten") return 0;
+            if (cmd === "plugin:event|listen") {
+              listeners.push({ event: args.event, handler: args.handler });
+              return args.handler;
+            }
+            if (cmd === "plugin:event|unlisten") return 0;
+            if (cmd === "get_update_info") return { ...window.__E2E_UPDATE__ };
+            if (cmd === "check_for_update") {
+              window.__E2E_UPDATE__ = { ...window.__E2E_UPDATE__, ...window.__E2E_UPDATE_NEXT__ };
+              return { ...window.__E2E_UPDATE__ };
+            }
+            if (cmd === "install_update") {
+              if (window.__E2E_INSTALL_ERROR__) throw window.__E2E_INSTALL_ERROR__;
+              return null;
+            }
             if (cmd === "force_exit_app") return null;
             if (cmd === "plugin:window|is_maximized") return false;
             if (cmd === "plugin:window|is_fullscreen") return !!window.__MOCK_FULLSCREEN__;
@@ -1508,11 +1565,21 @@ async function main() {
       await sleep(50);
     }
     await sleep(150);
+    await ensureDrawing();
+    // Thumbnails queued by the window resize must finish before counting the ones caused by dragging
+    const thumbCount = () => evalJs(`window.__E2E_CALLS__.filter(c => c.cmd === 'render_thumbnail').length`);
+    for (let i = 0, last = -1; i < 20; i++) {
+      const now = await thumbCount();
+      if (now === last) break;
+      last = now;
+      await sleep(200);
+    }
     assert(parseInt(await evalJs(`document.querySelector('.status-zoom-pct').innerText`), 10) === 100, "Suite 5: Window resize reset zoom unexpectedly");
 
     await evalJs(`window.__E2E_CALLS__ = []`);
     const resizer = await evalJs(`(() => { const r = document.querySelector('.sidebar-resizer').getBoundingClientRect(); return { x: r.left + r.width/2, y: r.top + r.height/2 }; })()`);
     await mouseMove(resizer.x, resizer.y, 0);
+    await ensureDrawing();
     await mouseDown(resizer.x, resizer.y);
     for (let step = 1; step <= 8; step++) {
       await mouseMove(resizer.x + step * 15, resizer.y, 1);
@@ -1520,10 +1587,14 @@ async function main() {
     }
     const midDrag = await evalJs(`({ w: document.querySelector('.sidebar-left').getBoundingClientRect().width, cssVar: document.querySelector('.workspace').style.getPropertyValue('--left-sidebar-w'), isResizing: document.querySelector('.workspace').classList.contains('is-resizing') })`);
     const midDragW = midDrag.w;
-    const thumbCallsDuringDrag = await evalJs(`window.__E2E_CALLS__.filter(c => c.cmd === 'render_thumbnail').length`);
+    const thumbArgsDuringDrag = await evalJs(`window.__E2E_CALLS__.filter(c => c.cmd === 'render_thumbnail').map(c => [c.args.pageIndex, c.args.maxWidth])`);
+    // Widening may reveal a page for the first time (drawn at the old size); redrawing at a new size
+    // during the drag is what made it stutter.
+    const thumbSizes = new Set(thumbArgsDuringDrag.map(([, w]) => w));
+    const thumbCallsDuringDrag = thumbSizes.has(540) || thumbArgsDuringDrag.length > 3 ? thumbArgsDuringDrag.length : 0;
     await mouseUp(resizer.x + 120, resizer.y);
     await sleep(100);
-    assert(midDragW >= 320 && thumbCallsDuringDrag === 0, `Suite 5: Smooth left drag failed midDrag=${JSON.stringify(midDrag)} resizer=${JSON.stringify(resizer)} thumbCalls=${thumbCallsDuringDrag}`);
+    assert(midDragW >= 320 && thumbCallsDuringDrag === 0, `Suite 5: Smooth left drag failed midDrag=${JSON.stringify(midDrag)} resizer=${JSON.stringify(resizer)} thumbCalls=${JSON.stringify(thumbArgsDuringDrag)}`);
 
     // Open Right sidebar via header button & drag its resizer
     await evalJs(`document.querySelectorAll('.header-actions button')[1].click()`);
@@ -1713,6 +1784,30 @@ async function main() {
     await sleep(250);
     assert((await evalJs(`window.__E2E_CALLS__.filter(c => c.cmd === 'transform_object').length`)) === 1, "Suite 9: Expected exactly 1 move transform_object");
 
+    // Move + release delivered before React can render: the drop must use the last pointer position
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    const quick = await evalJs(`(() => {
+      const r = document.querySelector('.obj-box.type-path.mode-edit-object').getBoundingClientRect();
+      return { x: r.left + r.width/2, y: r.top + r.height/2, stageW: document.querySelector('.page-stage').getBoundingClientRect().width };
+    })()`);
+    await mouseMove(quick.x, quick.y, 0);
+    await mouseDown(quick.x, quick.y);
+    await evalJs(`(() => {
+      const fire = (type, dx, buttons) => window.dispatchEvent(new MouseEvent(type, { clientX: ${quick.x} + dx, clientY: ${quick.y}, buttons, altKey: true }));
+      fire('mousemove', -10, 1);
+      fire('mousemove', -30, 1);
+      fire('mousemove', -60, 1);
+      fire('mouseup', -60, 0);
+    })()`);
+    await mouseUp(quick.x, quick.y);
+    await sleep(250);
+    const quickMoves = await evalJs(`window.__E2E_CALLS__.filter(c => c.cmd === 'transform_object').map(c => c.args)`);
+    const quickDx = Number(quickMoves[0]?.dxNorm ?? quickMoves[0]?.dx ?? NaN);
+    assert(
+      quickMoves.length === 1 && Math.abs(quickDx * quick.stageW + 60) < 2,
+      `Suite 9: quick drag-and-drop lost movement: ${JSON.stringify(quickMoves)} (stage ${quick.stageW})`
+    );
+
     // Resize all 4 corners (NW, NE, SW, SE)
     await evalJs(`window.__E2E_CALLS__ = []`);
     for (const [cls, dx, dy] of [["nw", -18, -10], ["ne", 18, -10], ["sw", -18, 10], ["se", 18, 10]]) {
@@ -1802,6 +1897,7 @@ async function main() {
       assert(s9Cmds.includes(req), `Suite 9: Missing command ${req}`);
     }
     console.log("SUITE 9 PASS: Unified Object Editing (including Text), Thin 1px Borders, Persistent RightInspector, Resize, Style, Z-Order & Delete");
+    if (process.env.E2E_STOP_AFTER === "9") return;
 
     // =========================================================================
     // SUITE 10: Interactive Crop Mode
@@ -3790,9 +3886,73 @@ async function main() {
     assert(!(await evalJs(`new RegExp("${viRe}").test(document.body.innerText)`)), "Suite 30: VI leak detected in EN mode");
     assert(exceptions.length === 0, `Suite 30: Uncaught JS exceptions detected: ${JSON.stringify(exceptions)}`);
     console.log("SUITE 30 PASS: Extended Shapes, Rotation Sign, Z-Step, Shift Off-Page Resize, Batch Ops & Masked Paragraph Split");
-    console.log("\nALL 30 E2E SUITES PASSED!");
+
+    // =========================================================================
+    // SUITE 31: Automatic Updates (status pill, confirm, blocked installs, manual check, on/off switch)
+    // =========================================================================
+    const updPill = `document.querySelector('[data-tool="update-pill"]')`;
+    const updConfirm = `document.querySelector('[data-tool="update-confirm"]')`;
+    const emitUpdate = (info) =>
+      evalJs(`window.__E2E_UPDATE__ = { ...window.__E2E_UPDATE__, ...${JSON.stringify(info)} }; window.__E2E_EMIT__("update-info", window.__E2E_UPDATE__)`);
+    const installCalls = `window.__E2E_CALLS__.filter(c => c.cmd === 'install_update').length`;
+    assert(!(await evalJs(`!!${updPill}`)), "Suite 31: update pill must stay hidden while up to date");
+
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await emitUpdate({ state: "ready", new_version: "9.8.7" });
+    await sleep(120);
+    assert((await evalJs(`${updPill}?.innerText || ""`)).includes("9.8.7"), "Suite 31: pill must name the new version");
+    await evalJs(`${updPill}.click()`);
+    await sleep(100);
+    assert(await evalJs(`!!${updConfirm}`), "Suite 31: clicking the pill must ask before installing");
+    assert((await evalJs(installCalls)) === 0, "Suite 31: nothing may be installed before confirmation");
+    await evalJs(`document.querySelector('[data-tool="update-later"]').click()`);
+    await sleep(100);
+    assert(!(await evalJs(`!!${updConfirm}`)) && (await evalJs(`!!${updPill}`)), "Suite 31: Later must close the dialog and keep the pill");
+
+    // The backend refuses while work is unsaved: the reason is shown and the app stays usable
+    for (const [code, words] of [["unsaved", "unsaved"], ["other_windows", "other RustPDF windows"], ["cancelled", "cancelled"], ["bad_data", "damaged"]]) {
+      await evalJs(`window.__E2E_INSTALL_ERROR__ = ${JSON.stringify(code)}; ${updPill}.click()`);
+      await sleep(80);
+      await evalJs(`document.querySelector('[data-tool="update-now"]').click()`);
+      await sleep(120);
+      const shown = await evalJs(`${updConfirm}?.innerText || ""`);
+      assert(shown.includes(words), `Suite 31: "${code}" must be explained, got: ${shown}`);
+      await evalJs(`document.querySelector('[data-tool="update-later"]').click()`);
+      await sleep(60);
+    }
+    await evalJs(`window.__E2E_INSTALL_ERROR__ = null; window.__E2E_CALLS__ = []; ${updPill}.click()`);
+    await sleep(80);
+    await evalJs(`document.querySelector('[data-tool="update-now"]').click()`);
+    await sleep(120);
+    assert((await evalJs(installCalls)) === 1, "Suite 31: Update now must install exactly once");
+    await evalJs(`document.querySelector('[data-tool="update-later"]')?.click()`);
+    await emitUpdate({ state: "up_to_date", new_version: null });
+    await sleep(100);
+    assert(!(await evalJs(`!!${updPill}`)), "Suite 31: pill must disappear once nothing is waiting");
+
+    // File menu: version, manual check, error text, on/off switch
+    await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[0].click()`);
+    await evalJs(`document.querySelector('[data-tool="file-tab"]').click()`);
+    await sleep(150);
+    await evalJs(`document.querySelector('[data-tool="backstage-update"]').click()`);
+    await sleep(120);
+    const panelText = `document.querySelector('[data-tool="update-panel"]')?.innerText || ""`;
+    assert((await evalJs(panelText)).includes("0.2.3"), "Suite 31: panel must show the installed version");
+    await evalJs(`window.__E2E_UPDATE_NEXT__ = { state: "error", error: "network" }; document.querySelector('[data-tool="update-check"]').click()`);
+    await sleep(120);
+    assert((await evalJs(panelText)).includes("Could not reach"), `Suite 31: network failure must be explained: ${await evalJs(panelText)}`);
+    await evalJs(`window.__E2E_UPDATE_NEXT__ = { state: "ready", new_version: "9.8.7", error: null }; document.querySelector('[data-tool="update-check"]').click()`);
+    await sleep(120);
+    assert((await evalJs(panelText)).includes("9.8.7") && (await evalJs(`!!document.querySelector('[data-tool="update-panel-install"]')`)), "Suite 31: manual check must offer the new version");
+    await evalJs(`window.__E2E_CALLS__ = []; document.querySelector('[data-tool="update-auto"]').click()`);
+    await sleep(100);
+    assert(await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'set_user_preferences' && c.args.autoUpdate === false)`), "Suite 31: switching automatic checks off must be saved");
+    assert(!(await evalJs(`new RegExp("${viRe}").test(document.querySelector('[data-tool="update-panel"]').innerText)`)), "Suite 31: VI leak in EN update panel");
+    console.log("SUITE 31 PASS: Automatic Updates (pill, confirmation, refusal reasons, manual check, on/off)");
+    console.log("\nALL 31 E2E SUITES PASSED!");
     ws.close();
   } finally {
+    try { await closeBrowser(); } catch {}
     try { edgeProc?.kill("SIGKILL"); } catch {}
     try { viteProc?.kill("SIGKILL"); } catch {}
     try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {}

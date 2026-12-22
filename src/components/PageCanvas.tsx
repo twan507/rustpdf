@@ -2874,9 +2874,14 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
   const [tileSeq, setTileSeq] = useState(0);
   const textMapCacheRef = useRef<Map<string, PageTextMap>>(new Map());
 
-  const [dragState, setDragState] = useState<DragState | null>(null);
+  // The ref is the source of truth: a mouseup can arrive before React has rendered the last
+  // mousemove, so handlers must read the drag from here and never wait for a render.
+  const [dragState, renderDragState] = useState<DragState | null>(null);
   const dragStateRef = useRef<DragState | null>(null);
-  dragStateRef.current = dragState;
+  const setDragState = useCallback((next: DragState | null) => {
+    dragStateRef.current = next;
+    renderDragState(next);
+  }, []);
   const pendingCommitRef = useRef<{ pageIdx: number; targetRev: number; timer: number } | null>(
     null
   );
@@ -4203,86 +4208,19 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
       if (!activeStage) return;
       const rect = activeStage.getBoundingClientRect();
 
-      setDragState((cur) => {
-        if (!cur || cur.committing) return cur;
-        const pxDist = Math.hypot(e.clientX - cur.startX, e.clientY - cur.startY);
-        if (!cur.moved && pxDist < 3) return cur;
+      const cur = dragStateRef.current;
+      if (!cur || cur.committing) return;
+      const pxDist = Math.hypot(e.clientX - cur.startX, e.clientY - cur.startY);
+      if (!cur.moved && pxDist < 3) return;
 
-        const dxNorm = (e.clientX - cur.startX) / Math.max(1, rect.width);
-        const dyNorm = (e.clientY - cur.startY) / Math.max(1, rect.height);
+      const dxNorm = (e.clientX - cur.startX) / Math.max(1, rect.width);
+      const dyNorm = (e.clientY - cur.startY) / Math.max(1, rect.height);
 
-        if (cur.kind === "move_crop") {
-          const nx = Math.max(0, Math.min(1 - cur.origRect.w, cur.origRect.x + dxNorm));
-          const ny = Math.max(0, Math.min(1 - cur.origRect.h, cur.origRect.y + dyNorm));
-          setCropRect({ ...cur.origRect, x: nx, y: ny });
-          const next = {
-            ...cur,
-            moved: true,
-            dxNorm,
-            dyNorm,
-            stageW: rect.width,
-            stageH: rect.height,
-            altKey: e.altKey,
-          };
-          dragStateRef.current = next;
-          return next;
-        }
-        if (cur.kind.startsWith("resize_crop_")) {
-          const o = cur.origRect;
-          let left = o.x;
-          let top = o.y;
-          let right = o.x + o.w;
-          let bottom = o.y + o.h;
-          if (cur.kind === "resize_crop_nw" || cur.kind === "resize_crop_sw") {
-            left = Math.max(0, Math.min(right - 0.05, o.x + dxNorm));
-          }
-          if (cur.kind === "resize_crop_ne" || cur.kind === "resize_crop_se") {
-            right = Math.min(1, Math.max(left + 0.05, o.x + o.w + dxNorm));
-          }
-          if (cur.kind === "resize_crop_nw" || cur.kind === "resize_crop_ne") {
-            top = Math.max(0, Math.min(bottom - 0.05, o.y + dyNorm));
-          }
-          if (cur.kind === "resize_crop_sw" || cur.kind === "resize_crop_se") {
-            bottom = Math.min(1, Math.max(top + 0.05, o.y + o.h + dyNorm));
-          }
-          setCropRect({ x: left, y: top, w: right - left, h: bottom - top });
-          const next = {
-            ...cur,
-            moved: true,
-            dxNorm,
-            dyNorm,
-            stageW: rect.width,
-            stageH: rect.height,
-            altKey: e.altKey,
-          };
-          dragStateRef.current = next;
-          return next;
-        }
-
-        if (cur.kind === "rotate_obj" && cur.centerPx) {
-          const deg = computeRotationDeltaDeg(
-            cur.centerPx.x,
-            cur.centerPx.y,
-            cur.startX,
-            cur.startY,
-            e.clientX,
-            e.clientY,
-            e.shiftKey
-          );
-          const next: DragState = {
-            ...cur,
-            moved: true,
-            stageW: rect.width,
-            stageH: rect.height,
-            altKey: e.altKey,
-            shiftKey: e.shiftKey,
-            rotateDeg: deg,
-          };
-          dragStateRef.current = next;
-          return next;
-        }
-
-        const next: DragState = {
+      if (cur.kind === "move_crop") {
+        const nx = Math.max(0, Math.min(1 - cur.origRect.w, cur.origRect.x + dxNorm));
+        const ny = Math.max(0, Math.min(1 - cur.origRect.h, cur.origRect.y + dyNorm));
+        setCropRect({ ...cur.origRect, x: nx, y: ny });
+        const next = {
           ...cur,
           moved: true,
           dxNorm,
@@ -4290,18 +4228,82 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
           stageW: rect.width,
           stageH: rect.height,
           altKey: e.altKey,
-          shiftKey: e.shiftKey,
         };
-        dragStateRef.current = next;
-        return next;
-      });
+        setDragState(next);
+        return;
+      }
+      if (cur.kind.startsWith("resize_crop_")) {
+        const o = cur.origRect;
+        let left = o.x;
+        let top = o.y;
+        let right = o.x + o.w;
+        let bottom = o.y + o.h;
+        if (cur.kind === "resize_crop_nw" || cur.kind === "resize_crop_sw") {
+          left = Math.max(0, Math.min(right - 0.05, o.x + dxNorm));
+        }
+        if (cur.kind === "resize_crop_ne" || cur.kind === "resize_crop_se") {
+          right = Math.min(1, Math.max(left + 0.05, o.x + o.w + dxNorm));
+        }
+        if (cur.kind === "resize_crop_nw" || cur.kind === "resize_crop_ne") {
+          top = Math.max(0, Math.min(bottom - 0.05, o.y + dyNorm));
+        }
+        if (cur.kind === "resize_crop_sw" || cur.kind === "resize_crop_se") {
+          bottom = Math.min(1, Math.max(top + 0.05, o.y + o.h + dyNorm));
+        }
+        setCropRect({ x: left, y: top, w: right - left, h: bottom - top });
+        const next = {
+          ...cur,
+          moved: true,
+          dxNorm,
+          dyNorm,
+          stageW: rect.width,
+          stageH: rect.height,
+          altKey: e.altKey,
+        };
+        setDragState(next);
+        return;
+      }
+
+      if (cur.kind === "rotate_obj" && cur.centerPx) {
+        const deg = computeRotationDeltaDeg(
+          cur.centerPx.x,
+          cur.centerPx.y,
+          cur.startX,
+          cur.startY,
+          e.clientX,
+          e.clientY,
+          e.shiftKey
+        );
+        const next: DragState = {
+          ...cur,
+          moved: true,
+          stageW: rect.width,
+          stageH: rect.height,
+          altKey: e.altKey,
+          shiftKey: e.shiftKey,
+          rotateDeg: deg,
+        };
+        setDragState(next);
+        return;
+      }
+
+      const next: DragState = {
+        ...cur,
+        moved: true,
+        dxNorm,
+        dyNorm,
+        stageW: rect.width,
+        stageH: rect.height,
+        altKey: e.altKey,
+        shiftKey: e.shiftKey,
+      };
+      setDragState(next);
     };
 
     const onWinUp = (e: MouseEvent) => {
       const cur = dragStateRef.current;
       if (!cur || cur.committing) return;
       if (!cur.moved) {
-        dragStateRef.current = null;
         setDragState(null);
         return;
       }
@@ -4336,24 +4338,20 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
           const targetRev = globalRenderRev * 100000 + (pageRevisions[pageIndex] ?? 0) + 1;
           const timer = window.setTimeout(() => {
             pendingCommitRef.current = null;
-            dragStateRef.current = null;
             setDragState(null);
           }, 500);
           pendingCommitRef.current = { pageIdx: pageIndex, targetRev, timer };
           const next = { ...cur, committing: true };
-          dragStateRef.current = next;
           setDragState(next);
           void Promise.resolve(
             onTransformObjectsBatch(pageIndex, targetIndices, 0, 0, 1.0, 1.0, deg, false, false)
           ).catch(() => {
             window.clearTimeout(timer);
             pendingCommitRef.current = null;
-            dragStateRef.current = null;
             setDragState(null);
           });
           return;
         }
-        dragStateRef.current = null;
         setDragState(null);
         return;
       }
@@ -4380,12 +4378,10 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
           const targetRev = globalRenderRev * 100000 + (pageRevisions[pageIndex] ?? 0) + 1;
           const timer = window.setTimeout(() => {
             pendingCommitRef.current = null;
-            dragStateRef.current = null;
             setDragState(null);
           }, 500);
           pendingCommitRef.current = { pageIdx: pageIndex, targetRev, timer };
           const next = { ...cur, altKey: altKeyUp, committing: true };
-          dragStateRef.current = next;
           setDragState(next);
           const commitPromise =
             onTransformObjectsBatch && dragIndices.length > 1
@@ -4396,12 +4392,10 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
           void Promise.resolve(commitPromise).catch(() => {
             window.clearTimeout(timer);
             pendingCommitRef.current = null;
-            dragStateRef.current = null;
             setDragState(null);
           });
           return;
         }
-        dragStateRef.current = null;
         setDragState(null);
         return;
       }
@@ -4440,12 +4434,10 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
           const targetRev = globalRenderRev * 100000 + (pageRevisions[pageIndex] ?? 0) + 1;
           const timer = window.setTimeout(() => {
             pendingCommitRef.current = null;
-            dragStateRef.current = null;
             setDragState(null);
           }, 500);
           pendingCommitRef.current = { pageIdx: pageIndex, targetRev, timer };
           const next = { ...cur, altKey: altKeyUp, shiftKey: shiftHeld, committing: true };
-          dragStateRef.current = next;
           setDragState(next);
           const commitPromise =
             onTransformObjectsBatch && dragIndices.length > 1
@@ -4454,12 +4446,10 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
           void Promise.resolve(commitPromise).catch(() => {
             window.clearTimeout(timer);
             pendingCommitRef.current = null;
-            dragStateRef.current = null;
             setDragState(null);
           });
           return;
         }
-        dragStateRef.current = null;
         setDragState(null);
         return;
       }
@@ -4484,29 +4474,24 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
           const targetRev = globalRenderRev * 100000 + (pageRevisions[pageIndex] ?? 0) + 1;
           const timer = window.setTimeout(() => {
             pendingCommitRef.current = null;
-            dragStateRef.current = null;
             setDragState(null);
           }, 500);
           pendingCommitRef.current = { pageIdx: pageIndex, targetRev, timer };
           const next = { ...cur, altKey: altKeyUp, committing: true };
-          dragStateRef.current = next;
           setDragState(next);
           void Promise.resolve(
             onUpdateAnnotation(pageIndex, cur.objIdx, nextRect, null, null)
           ).catch(() => {
             window.clearTimeout(timer);
             pendingCommitRef.current = null;
-            dragStateRef.current = null;
             setDragState(null);
           });
           return;
         }
-        dragStateRef.current = null;
         setDragState(null);
         return;
       }
 
-      dragStateRef.current = null;
       setDragState(null);
     };
 
