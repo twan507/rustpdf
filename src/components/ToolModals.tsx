@@ -1599,6 +1599,8 @@ export const ToolModals: React.FC<ToolModalsProps> = ({
                 onNotify(
                   modal === "export" || modal === "split_file" || modal === "merge"
                     ? t.errExport(raw)
+                    : modal === "doc_info"
+                    ? t.errMeta(raw)
                     : t.errGeneric(raw)
                 );
               }

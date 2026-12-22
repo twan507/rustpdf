@@ -5249,12 +5249,14 @@ html[data-theme="dark"] .sig-status-badge.invalid {
 .scanclean-muted {
   color: var(--text-muted);
   font-size: 12px;
+  text-wrap: balance;
 }
 
 .scanclean-error {
   color: var(--danger);
   font-size: 12px;
   white-space: pre-wrap;
+  text-wrap: balance;
 }
 
 .scanclean-preview {

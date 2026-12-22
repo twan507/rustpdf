@@ -84,7 +84,6 @@ export const strings = {
     docInfoBtn: "Thông tin & Bảo mật",
     undo: "Hoàn tác",
     redo: "Làm lại",
-    modeView: "Xem",
     scrollContinuous: "Cuộn liên tục",
     scrollSingle: "Từng trang",
     toggleScrollModeTip: "Chuyển đổi giữa chế độ cuộn liên tục và từng trang",
@@ -180,7 +179,6 @@ export const strings = {
     dropZonePrompt: "Thả tệp PDF hoặc Markdown (.md) vào đây để mở bằng RustPDF",
     recentFilesTitle: "Tệp mở gần đây",
     recentFilesClear: "Xóa tất cả",
-    recentFilesEmpty: "Chưa có tệp nào được mở gần đây.",
     removeRecentTip: "Gỡ khỏi danh sách",
 
     // Text selection & Clipboard
@@ -188,8 +186,6 @@ export const strings = {
     toastCopiedText: (n: number) => `Đã sao chép ${n}\u00A0ký tự.`,
 
     // Inline text editor
-    editTextTitle: "Chỉnh sửa văn bản",
-    addTextTitle: "Thêm văn bản",
     textPlaceholder: "Nhập nội dung...",
     apply: "Áp dụng",
     cancel: "Hủy",
@@ -217,12 +213,9 @@ export const strings = {
     objTypeImage: "Hình ảnh",
     objTypeForm: "Biểu mẫu",
     objTypeShading: "Đổ bóng",
-    fontLabel: "Phông chữ",
-    sizeLabel: "Cỡ chữ",
     fillColor: "Màu tô",
     strokeColor: "Màu viền",
     strokeWidth: "Độ dày viền (pt)",
-    positionSizeSection: "Vị trí & Kích thước",
     appearanceSection: "Màu sắc & Đường nét",
     actionsSection: "Thao tác lớp",
     posXLabel: "Vị trí X",
@@ -253,7 +246,6 @@ export const strings = {
     annotListHeader: (n: number) => `Chú thích trên trang (${n})`,
     annotListEmpty: "Trang này chưa có chú thích nào. Chọn một công cụ phía trên và thao tác trực tiếp trên trang.",
     annotNotePrompt: "Nhập nội dung ghi chú dán:",
-    annotNoteDefault: "Ghi chú kiểm tra",
     annotDrawHintHighlight: "Kéo chuột qua văn bản hoặc vùng trên trang để tô sáng.",
     annotDrawHintUnderline: "Kéo chuột qua văn bản hoặc vùng trên trang để gạch chân.",
     annotDrawHintNote: "Nhấp vào vị trí cần đặt ghi chú dán.",
@@ -265,7 +257,6 @@ export const strings = {
     annotTypeText: "Ghi chú",
     annotTypeHighlight: "Tô sáng",
     annotTypeUnderline: "Gạch chân",
-    annotTypeArrow: "Mũi tên / Nhãn",
     annotTypeInk: "Chữ ký tay",
     annotTypeStamp: "Con dấu",
     annotSelectHint:
@@ -306,9 +297,7 @@ export const strings = {
     modalPrintTitle: "In tài liệu PDF",
     printPrinterLabel: "Máy in",
     printNoPrinters: "Không tìm thấy máy in nào trên hệ thống.",
-    printScopeLabel: "Phạm vi in",
     printCopiesLabel: "Số bản sao",
-    printFitToPage: "Tự căn vừa khổ giấy in",
     printNowBtn: "In ngay",
     printRangeGroup: "Phạm vi trang in",
     printAllPages: "Tất cả trang",
@@ -378,7 +367,6 @@ export const strings = {
     digSignSubmit: "Ký số tài liệu",
     verifySigTitle: "Xác minh chữ ký số",
     verifySigEmpty: "Tài liệu này chưa có chữ ký số nào.",
-    verifySigValid: "Chữ ký hợp lệ",
     verifySigInvalid: "Không hợp lệ / Đã bị thay đổi",
     verifySigSigner: "Người ký",
     verifySigTime: "Thời gian ký",
@@ -390,8 +378,6 @@ export const strings = {
       "Đã ký số — chữ ký hợp lệ cho phiên bản lúc ký, nhưng tài liệu có cập nhật bổ sung sau khi ký.",
     sigBannerUntrustedAndPartial:
       "Đã ký số — chứng thư chưa nằm trong kho tin cậy của Windows và tài liệu có cập nhật bổ sung sau khi ký.",
-    sigBannerValidUntrusted:
-      "Đã ký số — nội dung toàn vẹn, nhưng chứng thư của người ký chưa nằm trong kho tin cậy của Windows.",
     sigBannerInvalid:
       "Cảnh báo: Có ít nhất một chữ ký số không hợp lệ hoặc nội dung đã bị sửa đổi sau khi ký.",
     sigBannerContentModified:
@@ -482,8 +468,6 @@ export const strings = {
     applyShapeTextBtn: "Ghi chữ",
     clearShapeTextBtn: "Xóa chữ",
     toastShapeTextUpdated: "Đã cập nhật chữ trong hình.",
-    shapeDoubleClickHint: "Nhấp đúp vào hình trên trang hoặc nhập bên dưới để thêm chữ vào bên trong.",
-
     // Organize Studio
     organizeTitle: (n: number) => `Tổ chức trang (${n} trang)`,
     rotateLeft90: "Xoay trái (-90°)",
@@ -546,8 +530,6 @@ export const strings = {
     nupPagesPerSheet: "Số trang trên 1 tờ",
     nup2: "2 trang / tờ (A4 ngang)",
     nup4: "4 trang / tờ (2×2 A4 dọc)",
-    nup6: "6 trang / tờ (3×2 A4 ngang)",
-    nup9: "9 trang / tờ (3×3 A4 dọc)",
     nupPreset2Title: "2 trang / tờ",
     nupPreset2Sub: "2×1 · Ngang",
     nupPreset4Title: "4 trang / tờ",
@@ -576,8 +558,6 @@ export const strings = {
     imposeMoreSheets: (n: number) => `+ ${n} tờ khác`,
     bookletGutter: "Lề gáy giữa (pt)",
     bookletFoldLine: "Kẻ nét đứt đường gấp giữa tờ",
-    bookletRtl: "Đóng gáy từ phải sang trái",
-    pageNumFormat: "Định dạng số trang",
     pageNumFormatDefault: "Trang {n}/{total}",
     pnTplPageSlash: "Trang {n}/{total}",
     pnTplPageSlashSpaced: "Trang {n} / {total}",
@@ -633,13 +613,10 @@ export const strings = {
     toastTextAdded: "Đã thêm văn bản mới.",
     toastCropped: "Đã cắt xén trang.",
     toastOrganized: "Đã cập nhật thứ tự trang.",
-    toastExtracted: (count: number, out: string) => `Đã trích xuất ${count}\u00A0trang: ${baseName(out)}`,
     toastSplitGrid: (c: number, r: number, total: number) => `Đã chia lưới ${c}×${r} (${total}\u00A0trang).`,
     toastResized: "Đã đổi khổ giấy.",
     toastSplitFiles: (count: number, dir: string) => `Đã tách thành ${count}\u00A0tệp vào ${baseName(dir)}`,
     toastMerged: (out: string) => `Đã gộp tệp: ${baseName(out)}`,
-    toastNupExported: (out: string) => `Đã xuất nhiều trang/tờ: ${baseName(out)}`,
-    toastBookletExported: (out: string) => `Đã xuất đóng sách: ${baseName(out)}`,
     toastPageNumbersApplied: "Đã đánh số trang.",
     toastWatermarkApplied: "Đã chèn hình mờ.",
     toastPrinted: "Đã gửi lệnh in.",
@@ -705,7 +682,6 @@ export const strings = {
     reflowViewTitle: "Chế độ đọc cuộn chữ",
     reflowExitBtn: "Thoát đọc cuộn chữ",
     modeEditParagraph: "Sửa đoạn văn",
-    editParagraphTitle: "Sửa đoạn văn bản tự động xuống dòng",
     pushBelowLabel: "Tự động đẩy nội dung phía dưới khi đoạn văn dài ra",
     toastParagraphUpdated: "Đã cập nhật và dàn lại đoạn văn bản.",
     dragToMoveTip: "Kéo để di chuyển",
@@ -715,7 +691,6 @@ export const strings = {
     lineSpacingLabel: "Giãn dòng",
     splitTextBoxBtn: "Tách khung chữ tại con trỏ",
     joinTextBoxesBtn: "Gộp khung chữ",
-    colWidthDragTip: "Kéo mép phải để chỉnh độ rộng dòng",
     inlineEdgeDragTip: "Kéo viền để di chuyển khung chữ",
     inlineResizeBoxTip: "Kéo để đổi rộng/cao khung chữ (tự xuống dòng)",
     insertRoundRect: "Bo góc",
@@ -929,8 +904,6 @@ export const strings = {
     searchOcrTag: "OCR",
     searchSearching: "Đang tìm kiếm & quét OCR...",
     searchNoDirectMatches: "Không tìm thấy kết quả khớp chính xác.",
-    searchAllTabsSummary: (matches: number, docs: number) =>
-      `${matches} kết quả trên ${docs} tài liệu`,
     tabMergeTargetHint: "Thả chuột để gộp vào cửa sổ này",
     tabDragSingleHint: "Kéo sang cửa sổ RustPDF khác để gộp thẻ",
     dockDropBanner: (count: number) =>
@@ -1028,7 +1001,6 @@ export const strings = {
     mdMinRead: (m: number) => `~${m} phút đọc`,
     bsCreateMd: "Tài liệu Markdown mới (.md)",
     bsCreateMdDesc: "Mở trình soạn thảo & đọc Markdown tương tác (hỗ trợ KaTeX, Mermaid, xuất PDF)",
-    bsMdInfoNote: "Đang mở tệp Markdown. Dùng Xuất PDF hoặc Mở dạng PDF để chuyển sang PDF chuẩn.",
     newMarkdownBtn: "Tạo Markdown (.md)",
   },
   en: {
@@ -1077,7 +1049,6 @@ export const strings = {
     docInfoBtn: "Info & Security",
     undo: "Undo",
     redo: "Redo",
-    modeView: "View",
     scrollContinuous: "Continuous",
     scrollSingle: "Single Page",
     toggleScrollModeTip: "Switch between Continuous and Single Page scrolling",
@@ -1173,7 +1144,6 @@ export const strings = {
     dropZonePrompt: "Drop PDF or Markdown (.md) file(s) here to open in RustPDF",
     recentFilesTitle: "Recent Files",
     recentFilesClear: "Clear All",
-    recentFilesEmpty: "No recent files yet.",
     removeRecentTip: "Remove from list",
 
     // Text selection & Clipboard
@@ -1181,8 +1151,6 @@ export const strings = {
     toastCopiedText: (n: number) => `Copied ${n} character(s) to clipboard.`,
 
     // Inline text editor
-    editTextTitle: "Edit Text",
-    addTextTitle: "Add Text",
     textPlaceholder: "Enter text...",
     apply: "Apply",
     cancel: "Cancel",
@@ -1210,12 +1178,9 @@ export const strings = {
     objTypeImage: "Image",
     objTypeForm: "Form",
     objTypeShading: "Shading",
-    fontLabel: "Font",
-    sizeLabel: "Size",
     fillColor: "Fill",
     strokeColor: "Stroke",
     strokeWidth: "Stroke Width (pt)",
-    positionSizeSection: "Position & Size",
     appearanceSection: "Appearance",
     actionsSection: "Layer Actions",
     posXLabel: "X",
@@ -1246,7 +1211,6 @@ export const strings = {
     annotListHeader: (n: number) => `Page Annotations (${n})`,
     annotListEmpty: "No annotations on this page yet. Choose a tool above and mark directly on the page.",
     annotNotePrompt: "Enter sticky note contents:",
-    annotNoteDefault: "Review note",
     annotDrawHintHighlight: "Drag across text or an area on the page to highlight.",
     annotDrawHintUnderline: "Drag across text or an area on the page to underline.",
     annotDrawHintNote: "Click anywhere on the page to place a sticky note.",
@@ -1258,7 +1222,6 @@ export const strings = {
     annotTypeText: "Sticky Note",
     annotTypeHighlight: "Highlight",
     annotTypeUnderline: "Underline",
-    annotTypeArrow: "Arrow / Callout",
     annotTypeInk: "Ink Signature",
     annotTypeStamp: "Stamp",
     annotSelectHint:
@@ -1299,9 +1262,7 @@ export const strings = {
     modalPrintTitle: "Print PDF Document",
     printPrinterLabel: "Printer",
     printNoPrinters: "No printers found on this system.",
-    printScopeLabel: "Print Range",
     printCopiesLabel: "Copies",
-    printFitToPage: "Fit to printable paper area",
     printNowBtn: "Print",
     printRangeGroup: "Print Range",
     printAllPages: "All pages",
@@ -1371,7 +1332,6 @@ export const strings = {
     digSignSubmit: "Sign Document",
     verifySigTitle: "Verify Digital Signatures",
     verifySigEmpty: "No digital signatures found in this document.",
-    verifySigValid: "Signature Valid",
     verifySigInvalid: "Invalid / Document Modified",
     verifySigSigner: "Signer",
     verifySigTime: "Signing Time",
@@ -1383,8 +1343,6 @@ export const strings = {
       "Signed — signature is valid for the signed revision, with subsequent updates added afterward.",
     sigBannerUntrustedAndPartial:
       "Signed — signer's certificate is not yet trusted by Windows, and subsequent updates were added after signing.",
-    sigBannerValidUntrusted:
-      "Signed — signature integrity is valid, but the signer's certificate is not yet trusted by Windows.",
     sigBannerInvalid:
       "Warning: At least one digital signature is invalid or the document was altered after signing.",
     sigBannerContentModified:
@@ -1475,8 +1433,6 @@ export const strings = {
     applyShapeTextBtn: "Apply Text",
     clearShapeTextBtn: "Clear Text",
     toastShapeTextUpdated: "Updated shape text.",
-    shapeDoubleClickHint: "Double-click the shape on the page or type below to add text inside it.",
-
     // Organize Studio
     organizeTitle: (n: number) => `Organize Pages (${n} pages)`,
     rotateLeft90: "Rotate Left (-90°)",
@@ -1539,8 +1495,6 @@ export const strings = {
     nupPagesPerSheet: "Pages per sheet",
     nup2: "2-Up (A4 Landscape)",
     nup4: "4-Up (2×2 A4 Portrait)",
-    nup6: "6-Up (3×2 A4 Landscape)",
-    nup9: "9-Up (3×3 A4 Portrait)",
     nupPreset2Title: "2-Up",
     nupPreset2Sub: "2×1 · Landscape",
     nupPreset4Title: "4-Up",
@@ -1569,8 +1523,6 @@ export const strings = {
     imposeMoreSheets: (n: number) => `+ ${n} more`,
     bookletGutter: "Center Gutter (pt)",
     bookletFoldLine: "Draw dashed center fold line",
-    bookletRtl: "Right-to-Left Binding",
-    pageNumFormat: "Number Format",
     pageNumFormatDefault: "Page {n}/{total}",
     pnTplPageSlash: "Page {n}/{total}",
     pnTplPageSlashSpaced: "Page {n} / {total}",
@@ -1626,13 +1578,10 @@ export const strings = {
     toastTextAdded: "Text added.",
     toastCropped: "Page(s) cropped.",
     toastOrganized: "Pages reorganized.",
-    toastExtracted: (count: number, out: string) => `Extracted ${count}\u00A0page(s): ${baseName(out)}`,
     toastSplitGrid: (c: number, r: number, total: number) => `Split into ${c}×${r} grid (${total}\u00A0pages).`,
     toastResized: "Paper size updated.",
     toastSplitFiles: (count: number, dir: string) => `Split into ${count}\u00A0files in ${baseName(dir)}`,
     toastMerged: (out: string) => `Merged: ${baseName(out)}`,
-    toastNupExported: (out: string) => `Exported N-Up: ${baseName(out)}`,
-    toastBookletExported: (out: string) => `Exported booklet: ${baseName(out)}`,
     toastPageNumbersApplied: "Page numbers applied.",
     toastWatermarkApplied: "Watermark applied.",
     toastPrinted: "Print job sent.",
@@ -1698,7 +1647,6 @@ export const strings = {
     reflowViewTitle: "Reflow Reader Mode",
     reflowExitBtn: "Exit Reflow",
     modeEditParagraph: "Reflow Edit",
-    editParagraphTitle: "Edit Reflow Paragraph",
     pushBelowLabel: "Push content below when paragraph expands",
     toastParagraphUpdated: "Paragraph updated and reflowed.",
     dragToMoveTip: "Drag to move",
@@ -1708,7 +1656,6 @@ export const strings = {
     lineSpacingLabel: "Line spacing",
     splitTextBoxBtn: "Split text box at cursor",
     joinTextBoxesBtn: "Join text boxes",
-    colWidthDragTip: "Drag right edge to adjust wrap width",
     inlineEdgeDragTip: "Drag border to move text box",
     inlineResizeBoxTip: "Drag to resize text box (adjust line wrap)",
     insertRoundRect: "Rounded",
@@ -1888,7 +1835,7 @@ export const strings = {
     errScanCleanPreview: (e: string) => formatUserError("Could not render preview.", e, "en"),
     errGeneric: (e: string) => formatUserError("Something went wrong. Try again later.", e, "en"),
     errRedactNested: (page: number) =>
-      `Page ${page} was not redacted: the marked area has content inside a grouped object (for example a page that was scan-cleaned). Redact before cleaning, or ungroup the object and try again.`,
+      `Could not redact page\u00A0${page}. Ungroup the object and try again.`,
 
     // Windows Default PDF App
     bsDefaultPdfTitle: "Default PDF Reader",
@@ -1924,8 +1871,6 @@ export const strings = {
     searchOcrTag: "OCR",
     searchSearching: "Searching & scanning OCR...",
     searchNoDirectMatches: "No exact matches found.",
-    searchAllTabsSummary: (matches: number, docs: number) =>
-      `${matches} match(es) across ${docs} document(s)`,
     tabMergeTargetHint: "Release to merge into this window",
     tabDragSingleHint: "Drag onto another RustPDF window to merge",
     dockDropBanner: (count: number) =>
@@ -2023,7 +1968,6 @@ export const strings = {
     mdMinRead: (m: number) => `~${m} min read`,
     bsCreateMd: "New Markdown Document (.md)",
     bsCreateMdDesc: "Open interactive Markdown reader & live editor (KaTeX, Mermaid, PDF export)",
-    bsMdInfoNote: "Markdown document active. Use Export PDF or Open as PDF to create a PDF.",
     newMarkdownBtn: "New Markdown (.md)",
   },
 } as const;

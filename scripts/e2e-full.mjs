@@ -213,6 +213,16 @@ async function main() {
           0,0,0,13,73,68,65,84,120,156,99,248,255,255,63,0,5,254,2,254,167,53,129,132,0,0,0,0,73,69,78,68,174,66,96,130
         ]);
         window.__E2E_CALLS__ = [];
+        window.__E2E_FAIL_ONCE__ = null;
+        window.__E2E_FAIL_ALWAYS__ = null;
+        window.__E2E_TWO_PARAS__ = false;
+        window.__E2E_EXTRA_OBJS__ = false;
+        window.__E2E_META_ENCRYPTED__ = false;
+        window.__E2E_SCAN_PAGES__ = [
+          { page_index: 0, width: 1200, height: 1600, dpi: 300, photo_like: false },
+          { page_index: 1, width: 1200, height: 1600, dpi: 300, photo_like: true }
+        ];
+        window.__E2E_SCAN_STRAIGHTEN_SKIPPED__ = true;
         const callbacks = new Map();
         const listeners = [];
         let callbackSeq = 0;
@@ -280,6 +290,46 @@ async function main() {
               }
             ]
           };
+          if (window.__E2E_EXTRA_OBJS__) {
+            objectsByPage[0].push(
+              {
+                index: 2,
+                obj_type: "image",
+                norm_rect: { x: 0.54, y: 0.16, w: 0.22, h: 0.14 },
+                pdf_bounds: [320, 600, 450, 720],
+                fill_rgba: [0, 0, 0, 0],
+                stroke_rgba: [0, 0, 0, 0],
+                stroke_width: 0,
+                text: null,
+                font_name: null,
+                font_size: null,
+                matrix: [1, 0, 0, 1, 0, 0],
+                rotation_deg: 0,
+                opacity: 1,
+                dash_pattern: [],
+                line_cap: 0,
+                line_join: 0
+              },
+              {
+                index: 3,
+                obj_type: "form",
+                norm_rect: { x: 0.54, y: 0.36, w: 0.22, h: 0.12 },
+                pdf_bounds: [320, 440, 450, 540],
+                fill_rgba: [0, 0, 0, 0],
+                stroke_rgba: [0, 0, 0, 0],
+                stroke_width: 0,
+                text: null,
+                font_name: null,
+                font_size: null,
+                matrix: [1, 0, 0, 1, 0, 0],
+                rotation_deg: 0,
+                opacity: 1,
+                dash_pattern: [],
+                line_cap: 0,
+                line_join: 0
+              }
+            );
+          }
           const st = {
             doc_id: id,
             file_name: name,
@@ -325,6 +375,15 @@ async function main() {
           },
           invoke: async (cmd, args = {}) => {
             window.__E2E_CALLS__.push({ cmd, args });
+
+            if (window.__E2E_FAIL_ALWAYS__ && window.__E2E_FAIL_ALWAYS__.cmd === cmd) {
+              throw window.__E2E_FAIL_ALWAYS__.error || "Simulated failure";
+            }
+            if (window.__E2E_FAIL_ONCE__ && window.__E2E_FAIL_ONCE__.cmd === cmd) {
+              const errMsg = window.__E2E_FAIL_ONCE__.error || "Simulated failure";
+              window.__E2E_FAIL_ONCE__ = null;
+              throw errMsg;
+            }
 
             if (window.__E2E_HOLD_CMD__ && window.__E2E_HOLD_CMD__ === cmd) {
               window.__E2E_HOLD_CMD__ = null;
@@ -948,10 +1007,16 @@ async function main() {
                 pdf_version: "1.7",
                 file_size_bytes: 204800,
                 page_count: 20,
-                is_encrypted: false
+                is_encrypted: !!window.__E2E_META_ENCRYPTED__
               };
             }
-            if (cmd === "set_doc_metadata" || cmd === "set_doc_password") {
+            if (cmd === "set_doc_metadata") {
+              const st = docs.get(args.docId);
+              mutate(st);
+              return toDocInfo(st);
+            }
+            if (cmd === "set_doc_password") {
+              window.__E2E_META_ENCRYPTED__ = !!args.newPassword;
               const st = docs.get(args.docId);
               mutate(st);
               return toDocInfo(st);
@@ -1157,6 +1222,40 @@ async function main() {
               const st = docs.get(args.docId);
               const pageObjs = st?.objectsByPage?.[args.pageIndex] || [];
               if (!pageObjs.some(o => o.obj_type === "text")) return [];
+              if (window.__E2E_TWO_PARAS__) {
+                return [
+                  {
+                    id: 0,
+                    obj_indices: [0],
+                    norm_rect: { x: 0.14, y: 0.16, w: 0.35, h: 0.06 },
+                    pdf_bounds: [80, 680, 290, 720],
+                    column_width_pt: 210,
+                    text: "Paragraph one text.",
+                    font_name: "Arial",
+                    font_size: 12,
+                    bold: false,
+                    italic: false,
+                    fill_rgba: [27, 31, 39, 255],
+                    first_baseline_norm: [0.14, 0.175],
+                    line_count: 1
+                  },
+                  {
+                    id: 1,
+                    obj_indices: [1],
+                    norm_rect: { x: 0.14, y: 0.25, w: 0.35, h: 0.06 },
+                    pdf_bounds: [80, 600, 290, 640],
+                    column_width_pt: 210,
+                    text: "Paragraph two text.",
+                    font_name: "Arial",
+                    font_size: 12,
+                    bold: false,
+                    italic: false,
+                    fill_rgba: [27, 31, 39, 255],
+                    first_baseline_norm: [0.14, 0.265],
+                    line_count: 1
+                  }
+                ];
+              }
               return [
                 {
                   id: 0,
@@ -1174,6 +1273,43 @@ async function main() {
                   line_count: 2
                 }
               ];
+            }
+            if (cmd === "detect_scanned_pages") {
+              return window.__E2E_SCAN_PAGES__ || [];
+            }
+            if (cmd === "preview_scan_clean") {
+              const reportObj = {
+                page_index: args.pageIndex,
+                skew_deg: 0,
+                warp_px: 0,
+                fg_bytes: 1200,
+                bg_bytes: 2400,
+                color_kept: true,
+                straighten_skipped: !!window.__E2E_SCAN_STRAIGHTEN_SKIPPED__
+              };
+              const jsonBytes = new TextEncoder().encode(JSON.stringify(reportObj));
+              const buf = new ArrayBuffer(8 + jsonBytes.length + PNG_1X1.length + PNG_1X1.length);
+              const dv = new DataView(buf);
+              dv.setUint32(0, jsonBytes.length, true);
+              new Uint8Array(buf, 4, jsonBytes.length).set(jsonBytes);
+              dv.setUint32(4 + jsonBytes.length, PNG_1X1.length, true);
+              new Uint8Array(buf, 8 + jsonBytes.length, PNG_1X1.length).set(PNG_1X1);
+              new Uint8Array(buf, 8 + jsonBytes.length + PNG_1X1.length, PNG_1X1.length).set(PNG_1X1);
+              return buf;
+            }
+            if (cmd === "clean_scanned_pages") {
+              const st = docs.get(args.docId);
+              mutate(st);
+              return {
+                doc_info: toDocInfo(st),
+                pages: [{ page_index: 0, skew_deg: 0, warp_px: 0, fg_bytes: 1200, bg_bytes: 2400, color_kept: true, straighten_skipped: true }],
+                skipped_pages: [],
+                original_bytes: 400000,
+                new_bytes: 120000
+              };
+            }
+            if (cmd === "cancel_clean_scanned_pages") {
+              return null;
             }
             if (cmd === "replace_paragraph_text" || cmd === "split_paragraph_text") {
               const st = docs.get(args.docId);
@@ -4804,7 +4940,664 @@ async function main() {
       await mouseMove(5, 5);
     }
     console.log(`SUITE 34 PASS: Unified Delayed Tooltips (${((Date.now() - s34Start) / 1000).toFixed(1)}s)`);
-    console.log("\nALL 34 E2E SUITES PASSED!");
+
+    // =========================================================================
+    // SUITE 35: All UI Notifications & Page-Op Errors (1360x860 & 960x620, VI & EN)
+    // =========================================================================
+    const s35Start = Date.now();
+    await evalJs(`window.__NEXT_PICK_PDF__ = "C:\\\\Temp\\\\Sample_A.pdf";`);
+
+    const s35MeasureEl = async (selector) => {
+      return await evalJs(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        const text = (el.textContent || "").trim();
+        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        const wordLines = [];
+        let node;
+        while ((node = walker.nextNode())) {
+          const s = node.nodeValue || "";
+          const re = /\\S+/g;
+          let m;
+          while ((m = re.exec(s)) !== null) {
+            const rg = document.createRange();
+            rg.setStart(node, m.index);
+            rg.setEnd(node, m.index + m[0].length);
+            const rects = Array.from(rg.getClientRects()).filter(x => x.width > 0 && x.height > 0);
+            if (!rects.length) continue;
+            const top = rects[0].top;
+            let line = wordLines.find(l => Math.abs(l.top - top) < 4);
+            if (!line) { line = { top, words: [] }; wordLines.push(line); }
+            line.words.push(m[0]);
+          }
+        }
+        wordLines.sort((a, b) => a.top - b.top);
+        const lineCount = wordLines.length;
+        const lastLineWords = lineCount > 0 ? wordLines[lineCount - 1].words.length : 0;
+        return {
+          text,
+          lineCount,
+          lastLineWords,
+          orphan: lineCount > 1 && lastLineWords === 1,
+          overflowX: el.scrollWidth > el.clientWidth + 1,
+          outOfViewport: r.left < -0.5 || r.top < -0.5 || r.right > window.innerWidth + 0.5 || r.bottom > window.innerHeight + 0.5,
+          textAlign: cs.textAlign,
+          linesText: wordLines.map(l => l.words.join(" "))
+        };
+      })()`);
+    };
+
+    const s35WaitToast = async (expectedText, ms = 1400) => {
+      const end = Date.now() + ms;
+      let last = null;
+      while (Date.now() < end) {
+        const m = await s35MeasureEl(".toast");
+        if (m && m.text) {
+          last = m;
+          if (!expectedText || m.text === expectedText) return m;
+        }
+        await sleep(25);
+      }
+      return last;
+    };
+
+    const s35SetInput = async (selector, val) => {
+      await evalJs(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) throw new Error('Suite 35 missing input ' + ${JSON.stringify(selector)});
+        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, ${JSON.stringify(val)});
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+    };
+
+    const s35VisStage = async () => {
+      return await evalJs(`(() => {
+        const vp = document.querySelector('.canvas-viewport').getBoundingClientRect();
+        const r = document.querySelector('.page-stage').getBoundingClientRect();
+        const top = Math.max(vp.top + 20, r.top + 20);
+        const bot = Math.min(vp.bottom - 20, r.bottom - 20);
+        const left = Math.max(vp.left + 10, r.left + 10);
+        const right = Math.min(vp.right - 10, r.right - 10);
+        return { left, top, w: Math.max(40, right - left), h: Math.max(40, bot - top) };
+      })()`);
+    };
+
+    const s35Expected = {
+      vi: {
+        toastImageInserted: "Đã chèn ảnh vào trang.",
+        toastRectInserted: "Đã thêm hình chữ nhật.",
+        toastShapeInserted: "Đã chèn hình vector.",
+        toastObjectDeleted: "Đã xóa đối tượng.",
+        toastDuplicated: "Đã nhân bản đối tượng.",
+        toastImageReplaced: "Đã thay ảnh trong khung.",
+        toastFormUngrouped: "Đã tách nhóm đối tượng rời.",
+        toastJoinedText: "Đã gộp các đoạn văn bản.",
+        toastSplitText: "Đã tách khối văn bản.",
+        toastTextReplaced: "Đã cập nhật văn bản.",
+        toastTextAdded: "Đã thêm văn bản mới.",
+        toastParagraphUpdated: "Đã cập nhật và dàn lại đoạn văn bản.",
+        toastShapeTextUpdated: "Đã cập nhật chữ trong hình.",
+        toastCropped: "Đã cắt xén trang.",
+        toastAnnotAdded: "Đã thêm chú thích vào trang.",
+        toastAnnotDeleted: "Đã xóa chú thích.",
+        toastFlattened: "Đã gộp phẳng chú thích vào nội dung trang.",
+        toastRedacted: "Đã xóa mật vĩnh viễn các vùng đã chọn.",
+        toastExtractedTab: "Đã trích xuất 1\u00A0trang sang thẻ mới.",
+        toastMergedTabsIn1: "Đã gộp 1\u00A0thẻ vào cửa sổ này.",
+        toastMergedTabsIn2: "Đã gộp 2\u00A0thẻ vào cửa sổ này.",
+        toastPasswordSet: "Đã đặt mật khẩu bảo vệ.",
+        toastPasswordRemoved: "Đã gỡ mật khẩu bảo vệ.",
+        securityPwMismatch: "Mật khẩu nhập lại không khớp.",
+        securityPwEmpty: "Chưa nhập mật khẩu.",
+        measureCalibratePrefix: "Đã hiệu chuẩn: ",
+        errUndo: "Không hoàn tác được.",
+        errRedo: "Không làm lại được.",
+        errRotate: "Không xoay được trang.",
+        errAutoRotate: "Không tự xoay được trang.",
+        errInsertImage: "Không chèn được ảnh.",
+        errInsertRect: "Không vẽ được hình.",
+        errDeleteObj: "Không xóa được đối tượng.",
+        errReorderZ: "Không đổi được thứ tự lớp.",
+        errTransformObj: "Không thay đổi được đối tượng.",
+        errStyleObj: "Không đổi được kiểu đối tượng.",
+        errReplaceText: "Không sửa được văn bản.",
+        errAddText: "Không thêm được văn bản.",
+        errCrop: "Không cắt xén được trang.",
+        errAnnot: "Không cập nhật được chú thích.",
+        errRedactNested: "Không xóa mật được trang\u00A01. Rã nhóm đối tượng rồi thử lại.",
+        errPassword: "Không đổi được mật khẩu.",
+        errMeta: "Không cập nhật được thông tin tệp.",
+        errInsertFiles: "Không chèn được tệp.",
+        errExtract: "Không trích xuất được trang.",
+        errOrganize: "Không sắp xếp được trang.",
+        errMergeTabs: "Không gộp được thẻ sang cửa sổ kia.",
+        errScanClean: "Không làm sạch được trang scan.",
+        errScanCleanDetect: "Không kiểm tra được trang scan.",
+        errScanCleanPreview: "Không tạo được ảnh xem trước.",
+        scanCleanSkippedPhoto: "Bỏ qua trang\u00A02 vì là trang ảnh.",
+        scanCleanStraightenSkipped: "Không nắn thẳng trang\u00A01 vì có chữ hoặc ghi chú.",
+      },
+      en: {
+        toastImageInserted: "Image inserted.",
+        toastRectInserted: "Rectangle added.",
+        toastShapeInserted: "Vector shape inserted.",
+        toastObjectDeleted: "Object deleted.",
+        toastDuplicated: "Duplicated selected object(s).",
+        toastImageReplaced: "Image replaced in-place.",
+        toastFormUngrouped: "Form XObject ungrouped into objects.",
+        toastJoinedText: "Text blocks joined.",
+        toastSplitText: "Text block split.",
+        toastTextReplaced: "Text updated.",
+        toastTextAdded: "Text added.",
+        toastParagraphUpdated: "Paragraph updated and reflowed.",
+        toastShapeTextUpdated: "Updated shape text.",
+        toastCropped: "Page(s) cropped.",
+        toastAnnotAdded: "Annotation added.",
+        toastAnnotDeleted: "Annotation deleted.",
+        toastFlattened: "Annotations flattened into page content.",
+        toastRedacted: "Redactions permanently applied.",
+        toastExtractedTab: "Extracted 1 page(s) into a new unsaved tab.",
+        toastMergedTabsIn1: "Merged 1 tab into this window.",
+        toastMergedTabsIn2: "Merged 2 tabs into this window.",
+        toastPasswordSet: "Password protection applied.",
+        toastPasswordRemoved: "Password protection removed.",
+        securityPwMismatch: "Passwords do not match.",
+        securityPwEmpty: "No password entered.",
+        measureCalibratePrefix: "Calibrated: ",
+        errUndo: "Could not undo.",
+        errRedo: "Could not redo.",
+        errRotate: "Could not rotate page.",
+        errAutoRotate: "Could not auto-rotate pages.",
+        errInsertImage: "Could not insert image.",
+        errInsertRect: "Could not draw shape.",
+        errDeleteObj: "Could not delete object.",
+        errReorderZ: "Could not reorder layer.",
+        errTransformObj: "Could not transform object.",
+        errStyleObj: "Could not update object style.",
+        errReplaceText: "Could not edit text.",
+        errAddText: "Could not add text.",
+        errCrop: "Could not crop page.",
+        errAnnot: "Could not update annotation.",
+        errRedactNested: "Could not redact page\u00A01. Ungroup the object and try again.",
+        errPassword: "Could not update password.",
+        errMeta: "Could not update document info.",
+        errInsertFiles: "Could not insert file.",
+        errExtract: "Could not extract pages.",
+        errOrganize: "Could not organize pages.",
+        errMergeTabs: "Could not merge tabs.",
+        errScanClean: "Could not clean scanned pages.",
+        errScanCleanDetect: "Could not detect scanned pages.",
+        errScanCleanPreview: "Could not render preview.",
+        scanCleanSkippedPhoto: "Skipped page 2 because it is a photo.",
+        scanCleanStraightenSkipped: "Page 1 is not straightened because it has text or annotations.",
+      },
+    };
+
+    let s35Checked = 0;
+    const s35AssertNotice = (label, lang, vp, m, expectedText, { prefix = null, maxLines = 1, requireCenter = true } = {}) => {
+      s35Checked += 1;
+      assert(m, `Suite 35 [${lang} ${vp}] ${label}: notice element missing`);
+      if (expectedText) {
+        assert(m.text === expectedText, `Suite 35 [${lang} ${vp}] ${label}: text mismatch got=${JSON.stringify(m.text)} exp=${JSON.stringify(expectedText)}`);
+      }
+      if (prefix) {
+        assert(m.text.startsWith(prefix) && m.text.endsWith(" mm/pt"), `Suite 35 [${lang} ${vp}] ${label}: unexpected calibrated text ${JSON.stringify(m.text)}`);
+      }
+      assert(!m.overflowX && !m.outOfViewport, `Suite 35 [${lang} ${vp}] ${label}: clipped or out of viewport: ${JSON.stringify(m)}`);
+      assert(!m.orphan, `Suite 35 [${lang} ${vp}] ${label}: orphan last word: ${JSON.stringify(m.linesText)}`);
+      assert(m.lineCount >= 1 && m.lineCount <= maxLines, `Suite 35 [${lang} ${vp}] ${label}: expected <=${maxLines} line(s), got ${m.lineCount}: ${JSON.stringify(m.linesText)}`);
+      if (requireCenter) {
+        assert(m.textAlign === "center", `Suite 35 [${lang} ${vp}] ${label}: expected centered toast, got textAlign=${m.textAlign}`);
+      }
+    };
+
+    for (const [lang, w, h] of [["vi", 1360, 860], ["vi", 960, 620], ["en", 1360, 860], ["en", 960, 620]]) {
+      const vp = `${w}x${h}`;
+      const exp = s35Expected[lang];
+      await send("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 1, mobile: false });
+      await sleep(80);
+      await evalJs(`window.__E2E_EXTRA_OBJS__ = true`);
+      await evalJs(`document.querySelector('[data-tool="qat-new"]').click()`);
+      await sleep(180);
+      await evalJs(`(() => { window.__E2E_EXTRA_OBJS__ = false; const vp = document.querySelector('.canvas-viewport'); if (vp) vp.scrollTop = 0; })()`);
+      if ((await evalJs(`document.documentElement.lang`)) !== lang) {
+        await evalJs(`document.querySelector('[data-tool="toggle-lang"]').click()`);
+        await sleep(100);
+      }
+
+      const fireToast = async (label, expectedText, fn, opts = {}) => {
+        await fn();
+        const m = await s35WaitToast(expectedText);
+        s35AssertNotice(label, lang, vp, m, expectedText, opts);
+      };
+
+      // Edit tab toasts
+      await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[1].click()`);
+      await sleep(60);
+      await fireToast("toastImageInserted", exp.toastImageInserted, async () => {
+        await evalJs(`document.querySelector('[data-tool="insert-image"]').click()`);
+      });
+      await fireToast("toastRectInserted", exp.toastRectInserted, async () => {
+        await evalJs(`document.querySelector('[data-tool="insert-rect"]').click()`);
+      });
+      await fireToast("toastShapeInserted", exp.toastShapeInserted, async () => {
+        await evalJs(`document.querySelector('[data-tool="insert-ellipse"]').click()`);
+      });
+      await fireToast("toastDuplicated", exp.toastDuplicated, async () => {
+        await keyPress("d", "KeyD", 2);
+      });
+      await fireToast("toastObjectDeleted", exp.toastObjectDeleted, async () => {
+        await evalJs(`document.querySelector('[data-tool="delete-obj"]').click()`);
+      });
+      await fireToast("toastImageReplaced", exp.toastImageReplaced, async () => {
+        await evalJs(`document.querySelector('.obj-box.type-image')?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))`);
+        await evalJs(`document.querySelector('.obj-box.type-image')?.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }))`);
+        await sleep(60);
+        await evalJs(`document.querySelector('[data-tool="replace-image-btn"]')?.click()`);
+      });
+      await fireToast("toastFormUngrouped", exp.toastFormUngrouped, async () => {
+        await evalJs(`document.querySelector('.obj-box.type-form')?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))`);
+        await evalJs(`document.querySelector('.obj-box.type-form')?.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }))`);
+        await sleep(60);
+        await evalJs(`document.querySelector('[data-tool="ungroup-form-btn"]')?.click()`);
+      });
+      await fireToast("toastShapeTextUpdated", exp.toastShapeTextUpdated, async () => {
+        await evalJs(`document.querySelector('.obj-box.type-path')?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))`);
+        await evalJs(`document.querySelector('.obj-box.type-path')?.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }))`);
+        await sleep(60);
+        await s35SetInput('[data-tool="shape-text-input"]', "Box Label");
+        await sleep(40);
+        await evalJs(`document.querySelector('[data-tool="shape-text-apply"]')?.click()`);
+      });
+      await fireToast("toastTextReplaced", exp.toastTextReplaced, async () => {
+        await evalJs(`document.querySelector('[data-tool="edit-text"]').click()`);
+        await sleep(90);
+        await evalJs(`document.querySelector('.obj-box.type-text')?.click()`);
+        await sleep(90);
+        await evalJs(`(() => {
+          const ed = document.querySelector('.inline-on-page-editor [contenteditable]');
+          if (ed) { ed.textContent = 'Updated Text'; ed.dispatchEvent(new Event('input', { bubbles: true })); }
+          const ta = document.querySelector('.inline-on-page-editor textarea, .floating-text-editor textarea');
+          if (ta) { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(ta, 'Updated Text'); ta.dispatchEvent(new Event('input', { bubbles: true })); }
+          document.querySelector('.inline-on-page-editor .primary-btn, .floating-text-editor .primary-btn')?.click();
+        })()`);
+      });
+      await fireToast("toastTextAdded", exp.toastTextAdded, async () => {
+        await evalJs(`document.querySelector('[data-tool="add-text"]').click()`);
+        await sleep(70);
+        const pt = await s35VisStage();
+        await mouseDown(pt.left + pt.w * 0.35, pt.top + pt.h * 0.35);
+        await mouseUp(pt.left + pt.w * 0.35, pt.top + pt.h * 0.35);
+        await sleep(90);
+        await evalJs(`(() => {
+          const ed = document.querySelector('.inline-on-page-editor [contenteditable]');
+          if (ed) { ed.textContent = 'New Text'; ed.dispatchEvent(new Event('input', { bubbles: true })); }
+          const ta = document.querySelector('.inline-on-page-editor textarea, .floating-text-editor textarea');
+          if (ta) { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(ta, 'New Text'); ta.dispatchEvent(new Event('input', { bubbles: true })); }
+          document.querySelector('.inline-on-page-editor .primary-btn, .floating-text-editor .primary-btn')?.click();
+        })()`);
+      });
+      await fireToast("toastParagraphUpdated", exp.toastParagraphUpdated, async () => {
+        await evalJs(`window.__E2E_TWO_PARAS__ = false`);
+        await evalJs(`document.querySelector('[data-tool="edit-paragraph"]').click()`);
+        await sleep(110);
+        await evalJs(`document.querySelector('.para-box')?.click()`);
+        await sleep(110);
+        await evalJs(`document.querySelector('.inline-on-page-editor .primary-btn, .floating-text-editor .primary-btn')?.click()`);
+      });
+      await fireToast("toastSplitText", exp.toastSplitText, async () => {
+        await evalJs(`document.querySelector('.para-box')?.click()`);
+        await sleep(110);
+        await evalJs(`(() => {
+          const ed = document.querySelector('.inline-on-page-editor [contenteditable]');
+          if (ed && ed.firstChild) {
+            const sel = window.getSelection();
+            const r = document.createRange();
+            r.setStart(ed.firstChild, Math.min(5, ed.firstChild.textContent?.length || 0));
+            r.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(r);
+          }
+        })()`);
+        await sleep(40);
+        await evalJs(`document.querySelector('[data-tool="split-textbox-btn"]')?.click()`);
+      });
+      await fireToast("toastJoinedText", exp.toastJoinedText, async () => {
+        await evalJs(`window.__E2E_TWO_PARAS__ = true`);
+        await evalJs(`document.querySelector('[data-tool="mode-view"]').click()`);
+        await sleep(40);
+        await evalJs(`document.querySelector('[data-tool="edit-paragraph"]').click()`);
+        await sleep(120);
+        const pts = await evalJs(`Array.from(document.querySelectorAll('.para-box')).map(el => { const r = el.getBoundingClientRect(); return { x: r.left + 15, y: r.top + 10 }; })`);
+        assert(pts.length >= 2, `Suite 35 [${lang} ${vp}]: expected >=2 para-box for join`);
+        await mouseDown(pts[0].x, pts[0].y, "left", 1, 1, 8);
+        await mouseUp(pts[0].x, pts[0].y, "left", 0, 1, 8);
+        await sleep(40);
+        await mouseDown(pts[1].x, pts[1].y, "left", 1, 1, 8);
+        await mouseUp(pts[1].x, pts[1].y, "left", 0, 1, 8);
+        await sleep(60);
+        await evalJs(`document.querySelector('[data-tool="join-textboxes-btn"]')?.click()`);
+        await evalJs(`window.__E2E_TWO_PARAS__ = false`);
+      });
+
+      // Crop
+      await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[3].click()`);
+      await sleep(60);
+      await fireToast("toastCropped", exp.toastCropped, async () => {
+        await evalJs(`document.querySelector('[data-tool="mode-crop"]').click()`);
+        await sleep(90);
+        await evalJs(`document.querySelector('.sidebar-right .primary-btn')?.click()`);
+      });
+
+      // Comment tab: annot add/delete/flatten + measure calibrate
+      await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[2].click()`);
+      await sleep(60);
+      await fireToast("toastAnnotAdded", exp.toastAnnotAdded, async () => {
+        await evalJs(`document.querySelector('[data-tool="annot-highlight"]').click()`);
+        await sleep(70);
+        const r = await s35VisStage();
+        await mouseDown(r.left + r.w * 0.2, r.top + r.h * 0.35);
+        await mouseMove(r.left + r.w * 0.45, r.top + r.h * 0.45, 1);
+        await mouseUp(r.left + r.w * 0.45, r.top + r.h * 0.45);
+      });
+      await fireToast("toastAnnotDeleted", exp.toastAnnotDeleted, async () => {
+        const pt = await evalJs(`(() => { const b = document.querySelector('.annot-box')?.getBoundingClientRect(); return b ? { x: b.left + b.width/2, y: b.top + b.height/2 } : null; })()`);
+        assert(pt, `Suite 35 [${lang} ${vp}]: missing .annot-box`);
+        await mouseDown(pt.x, pt.y);
+        await mouseUp(pt.x, pt.y);
+        await sleep(60);
+        await keyPress("Delete", "Delete");
+      });
+      await fireToast("toastFlattened", exp.toastFlattened, async () => {
+        await evalJs(`document.querySelector('[data-tool="annot-flatten"]').click()`);
+      });
+      await fireToast("measureCalibrateDone(toast)", null, async () => {
+        await evalJs(`document.querySelector('[data-tool="measure-calibrate"]').click()`);
+        await sleep(70);
+        const r = await s35VisStage();
+        await mouseDown(r.left + r.w * 0.2, r.top + r.h * 0.35);
+        await mouseUp(r.left + r.w * 0.2, r.top + r.h * 0.35);
+        await sleep(40);
+        await mouseDown(r.left + r.w * 0.5, r.top + r.h * 0.35);
+        await mouseUp(r.left + r.w * 0.5, r.top + r.h * 0.35);
+        await sleep(100);
+        await s35SetInput('.floating-text-editor input', "100");
+        await sleep(40);
+        await evalJs(`document.querySelector('.floating-text-editor .primary-btn')?.click()`);
+      }, { prefix: exp.measureCalibratePrefix });
+      await evalJs(`document.querySelector('[data-tool="measure-distance"]').click()`);
+      await sleep(70);
+      s35AssertNotice("measureCalibrateDone(pill)", lang, vp, await s35MeasureEl('.sidebar-right .inspector-stat-pill'), null, {
+        prefix: exp.measureCalibratePrefix,
+        requireCenter: false,
+      });
+
+      // Redact & errRedactNested
+      await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[5].click()`);
+      await sleep(60);
+      await fireToast("toastRedacted", exp.toastRedacted, async () => {
+        await evalJs(`document.querySelector('[data-tool="mode-redact"]').click()`);
+        await sleep(70);
+        const r = await s35VisStage();
+        await mouseDown(r.left + r.w * 0.2, r.top + r.h * 0.3);
+        await mouseMove(r.left + r.w * 0.5, r.top + r.h * 0.5, 1);
+        await mouseUp(r.left + r.w * 0.5, r.top + r.h * 0.5);
+        await sleep(70);
+        await evalJs(`document.querySelector('.sidebar-right .danger-btn')?.click()`);
+      });
+      await fireToast("errRedactNested", exp.errRedactNested, async () => {
+        await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'apply_redactions', error: 'REDACT_NESTED: page 1 has content inside a grouped object' }`);
+        const r = await s35VisStage();
+        await mouseDown(r.left + r.w * 0.2, r.top + r.h * 0.3);
+        await mouseMove(r.left + r.w * 0.5, r.top + r.h * 0.5, 1);
+        await mouseUp(r.left + r.w * 0.5, r.top + r.h * 0.5);
+        await sleep(70);
+        await evalJs(`document.querySelector('.sidebar-right .danger-btn')?.click()`);
+      });
+      await keyPress("Escape", "Escape");
+      await sleep(40);
+
+      // Extract tab + OrganizeStudio errors
+      await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[3].click()`);
+      await sleep(60);
+      await fireToast("toastExtractedTab", exp.toastExtractedTab, async () => {
+        await evalJs(`document.querySelector('[data-tool="organize"]').click()`);
+        await sleep(140);
+        await evalJs(`document.querySelector('.org-card')?.click()`);
+        await sleep(40);
+        await evalJs(`document.querySelector('[data-tool="org-extract"]')?.click()`);
+      });
+      await evalJs(`(() => { const c = document.querySelectorAll('.doc-tab-close'); if (c.length > 1) c[c.length - 1].click(); })()`);
+      await sleep(60);
+      await evalJs(`document.querySelector('[data-tool="confirm-discard"]')?.click()`);
+      await sleep(60);
+
+      // Merged tabs in (1 & 2)
+      await fireToast("toastMergedTabsIn(1)", exp.toastMergedTabsIn1, async () => {
+        await evalJs(`window.dispatchEvent(new CustomEvent('rustpdf:import-transferred-tabs', { detail: [{ doc: { doc_id: 's35-imp1-${lang}-${w}', file_name: 'Imp1.pdf', file_path: null, page_count: 1, pages: [{ index: 0, width_pt: 595.28, height_pt: 841.89, rotation: 0 }], dirty: false, can_undo: false, can_redo: false, revision: 1 }, current_page: 0, zoom: 1 }] }))`);
+      });
+      await evalJs(`document.querySelectorAll('.doc-tab-close')[document.querySelectorAll('.doc-tab-close').length - 1]?.click()`);
+      await sleep(50);
+      await fireToast("toastMergedTabsIn(2)", exp.toastMergedTabsIn2, async () => {
+        await evalJs(`window.dispatchEvent(new CustomEvent('rustpdf:import-transferred-tabs', { detail: [
+          { doc: { doc_id: 's35-imp2a-${lang}-${w}', file_name: 'Imp2a.pdf', file_path: null, page_count: 1, pages: [{ index: 0, width_pt: 595.28, height_pt: 841.89, rotation: 0 }], dirty: false, can_undo: false, can_redo: false, revision: 1 }, current_page: 0, zoom: 1 },
+          { doc: { doc_id: 's35-imp2b-${lang}-${w}', file_name: 'Imp2b.pdf', file_path: null, page_count: 1, pages: [{ index: 0, width_pt: 595.28, height_pt: 841.89, rotation: 0 }], dirty: false, can_undo: false, can_redo: false, revision: 1 }, current_page: 0, zoom: 1 }
+        ] }))`);
+      });
+      await evalJs(`document.querySelectorAll('.doc-tab-close')[document.querySelectorAll('.doc-tab-close').length - 1]?.click()`);
+      await sleep(40);
+      await evalJs(`document.querySelectorAll('.doc-tab-close')[document.querySelectorAll('.doc-tab-close').length - 1]?.click()`);
+      await sleep(50);
+
+      // Doc info modal: securityPwMismatch, toastPasswordSet, errPassword, toastPasswordRemoved, errMeta
+      await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[0].click()`);
+      await sleep(60);
+      await evalJs(`window.__E2E_META_ENCRYPTED__ = false`);
+      await evalJs(`document.querySelector('[data-tool="doc-info"]').click()`);
+      await sleep(120);
+      await fireToast("securityPwMismatch", exp.securityPwMismatch, async () => {
+        await evalJs(`(() => {
+          const ins = document.querySelectorAll('.modal-body input[type="password"]');
+          const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          set.call(ins[0], 'abc123'); ins[0].dispatchEvent(new Event('input', { bubbles: true }));
+          set.call(ins[1], 'xyz999'); ins[1].dispatchEvent(new Event('input', { bubbles: true }));
+        })()`);
+        await sleep(40);
+        await evalJs(`document.querySelector('.modal-body .secondary-btn')?.click()`);
+      });
+      await fireToast("toastPasswordSet", exp.toastPasswordSet, async () => {
+        await evalJs(`(() => {
+          const ins = document.querySelectorAll('.modal-body input[type="password"]');
+          const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          set.call(ins[0], 'abc123'); ins[0].dispatchEvent(new Event('input', { bubbles: true }));
+          set.call(ins[1], 'abc123'); ins[1].dispatchEvent(new Event('input', { bubbles: true }));
+        })()`);
+        await sleep(40);
+        await evalJs(`document.querySelector('.modal-body .secondary-btn')?.click()`);
+      });
+      await fireToast("errPassword", exp.errPassword, async () => {
+        await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'set_doc_password', error: 'Sim' }`);
+        await evalJs(`document.querySelector('.modal-body .danger-btn')?.click()`);
+      });
+      await fireToast("toastPasswordRemoved", exp.toastPasswordRemoved, async () => {
+        await evalJs(`document.querySelector('.modal-body .danger-btn')?.click()`);
+      });
+      await fireToast("errMeta", exp.errMeta, async () => {
+        await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'set_doc_metadata', error: 'Sim' }`);
+        await evalJs(`document.querySelector('.modal-foot .primary-btn')?.click()`);
+      });
+      await evalJs(`document.querySelector('.modal-foot .secondary-btn')?.click()`);
+      await sleep(60);
+
+      // Backstage Save As encrypted -> securityPwEmpty
+      await evalJs(`document.querySelector('[data-tool="file-tab"]').click()`);
+      await sleep(70);
+      await evalJs(`document.querySelector('[data-tool="backstage-save-as"]').click()`);
+      await sleep(70);
+      await evalJs(`document.querySelector('[data-variant="encrypted"]').click()`);
+      await sleep(50);
+      await fireToast("securityPwEmpty", exp.securityPwEmpty, async () => {
+        await evalJs(`document.querySelector('[data-tool="backstage-save-variant"]').click()`);
+      });
+      await evalJs(`document.querySelector('[data-tool="backstage-back"]').click()`);
+      await sleep(70);
+
+      // Page-operation err* toasts
+      await evalJs(`document.querySelector('[data-tool="qat-undo"]')?.click()`);
+      await sleep(90);
+      await fireToast("errUndo", exp.errUndo, async () => {
+        await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'undo', error: 'Sim' }`);
+        await evalJs(`document.querySelector('[data-tool="qat-undo"]')?.click()`);
+      });
+      await fireToast("errRedo", exp.errRedo, async () => {
+        await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'redo', error: 'Sim' }`);
+        await evalJs(`document.querySelector('[data-tool="qat-redo"]')?.click()`);
+      });
+      await fireToast("errRotate", exp.errRotate, async () => {
+        await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'rotate_pages', error: 'Sim' }`);
+        await evalJs(`document.querySelector('[data-tool="rotate-right"]')?.click()`);
+      });
+      await fireToast("errAutoRotate", exp.errAutoRotate, async () => {
+        await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'smart_auto_rotate', error: 'Sim' }`);
+        await evalJs(`document.querySelector('[data-tool="auto-rotate"]')?.click()`);
+      });
+      await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[1].click()`);
+      await sleep(60);
+      await fireToast("errInsertImage", exp.errInsertImage, async () => {
+        await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'insert_image_object', error: 'Sim' }`);
+        await evalJs(`document.querySelector('[data-tool="insert-image"]')?.click()`);
+      });
+      await fireToast("errInsertRect", exp.errInsertRect, async () => {
+        await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'insert_rect_object', error: 'Sim' }`);
+        await evalJs(`document.querySelector('[data-tool="insert-rect"]')?.click()`);
+      });
+      await fireToast("errDeleteObj", exp.errDeleteObj, async () => {
+        await evalJs(`document.querySelector('[data-tool="edit-object"]').click()`);
+        await sleep(60);
+        await evalJs(`document.querySelector('.obj-box.type-path')?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))`);
+        await evalJs(`document.querySelector('.obj-box.type-path')?.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }))`);
+        await sleep(60);
+        await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'delete_object', error: 'Sim' }`);
+        await evalJs(`document.querySelector('[data-tool="delete-obj"]')?.click()`);
+      });
+      await fireToast("errReorderZ", exp.errReorderZ, async () => {
+        await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'reorder_object_z', error: 'Sim' }`);
+        await evalJs(`document.querySelector('[data-tool="bring-front"]')?.click()`);
+      });
+      await fireToast("errTransformObj", exp.errTransformObj, async () => {
+        await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'duplicate_objects', error: 'Sim' }`);
+        await keyPress("d", "KeyD", 2);
+      });
+      await fireToast("errStyleObj", exp.errStyleObj, async () => {
+        await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'set_object_style', error: 'Sim' }`);
+        await evalJs(`document.querySelector('[data-tool="toggle-no-fill"]')?.click()`);
+      });
+      await fireToast("errReplaceText", exp.errReplaceText, async () => {
+        await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'set_shape_text', error: 'Sim' }`);
+        await evalJs(`document.querySelector('[data-tool="shape-text-apply"]')?.click()`);
+      });
+      await fireToast("errAddText", exp.errAddText, async () => {
+        await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'add_text_object', error: 'Sim' }`);
+        await evalJs(`document.querySelector('[data-tool="add-text"]').click()`);
+        await sleep(70);
+        const pt = await s35VisStage();
+        await mouseDown(pt.left + pt.w * 0.35, pt.top + pt.h * 0.35);
+        await mouseUp(pt.left + pt.w * 0.35, pt.top + pt.h * 0.35);
+        await sleep(90);
+        await evalJs(`(() => {
+          const ed = document.querySelector('.inline-on-page-editor [contenteditable]');
+          if (ed) { ed.textContent = 'ErrText'; ed.dispatchEvent(new Event('input', { bubbles: true })); }
+          const ta = document.querySelector('.inline-on-page-editor textarea, .floating-text-editor textarea');
+          if (ta) { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(ta, 'ErrText'); ta.dispatchEvent(new Event('input', { bubbles: true })); }
+          document.querySelector('.inline-on-page-editor .primary-btn, .floating-text-editor .primary-btn')?.click();
+        })()`);
+      });
+      await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[3].click()`);
+      await sleep(60);
+      await fireToast("errCrop", exp.errCrop, async () => {
+        await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'crop_pages', error: 'Sim' }`);
+        await evalJs(`document.querySelector('[data-tool="mode-crop"]').click()`);
+        await sleep(70);
+        await evalJs(`document.querySelector('.sidebar-right .primary-btn')?.click()`);
+      });
+      await evalJs(`document.querySelector('[data-tool="organize"]').click()`);
+      await sleep(140);
+      await evalJs(`document.querySelector('.org-card')?.click()`);
+      await sleep(40);
+      await fireToast("errInsertFiles", exp.errInsertFiles, async () => {
+        await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'open_pdf', error: 'Sim' }`);
+        await evalJs(`document.querySelector('[data-tool="org-insert-files"]')?.click()`);
+      });
+      await fireToast("errExtract", exp.errExtract, async () => {
+        await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'extract_pages_to_doc', error: 'Sim' }`);
+        await evalJs(`document.querySelector('[data-tool="org-extract"]')?.click()`);
+      });
+      await fireToast("errOrganize", exp.errOrganize, async () => {
+        await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'organize_pages', error: 'Sim' }`);
+        await evalJs(`document.querySelector('[data-tool="org-rotate-right"]')?.click()`);
+        await sleep(40);
+        await evalJs(`document.querySelector('.modal-foot .primary-btn')?.click()`);
+      });
+      await keyPress("Escape", "Escape");
+      await sleep(60);
+      await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[2].click()`);
+      await sleep(60);
+      await fireToast("errAnnot", exp.errAnnot, async () => {
+        await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'flatten_page_annotations', error: 'Sim' }`);
+        await evalJs(`document.querySelector('[data-tool="annot-flatten"]').click()`);
+      });
+      await fireToast("errMergeTabs", exp.errMergeTabs, async () => {
+        await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'transfer_tabs_to_peer_window', error: 'Sim' }`);
+        await evalJs(`window.dispatchEvent(new CustomEvent('rustpdf:window-merge-all-request', { detail: { targetPipe: '\\\\\\\\.\\\\pipe\\\\TestPipe' } }))`);
+      });
+
+      // ScanClean new notices (Việc 2 & 3) + ScanClean error notices
+      await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[0].click()`);
+      await sleep(60);
+      await evalJs(`document.querySelector('[data-tool="open-scan-clean"]').click()`);
+      assert(await waitForCond(`!!document.querySelector('[data-tool="scanclean-straighten-skipped"]')`, 2500, 40), `Suite 35 [${lang} ${vp}]: scanclean-straighten-skipped did not render`);
+      s35AssertNotice("scanCleanSkippedPhoto", lang, vp, await s35MeasureEl('[data-tool="scanclean-photo-skipped"]'), exp.scanCleanSkippedPhoto, { requireCenter: false });
+      s35AssertNotice("scanCleanStraightenSkipped", lang, vp, await s35MeasureEl('[data-tool="scanclean-straighten-skipped"]'), exp.scanCleanStraightenSkipped, {
+        maxLines: lang === "en" ? 2 : 1,
+        requireCenter: false,
+      });
+      await fireToast("errScanClean", exp.errScanClean, async () => {
+        await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'clean_scanned_pages', error: 'Sim' }`);
+        await evalJs(`document.querySelector('[data-tool="scanclean-apply"]')?.click()`);
+      });
+      await keyPress("Escape", "Escape");
+      await sleep(70);
+
+      await evalJs(`window.__E2E_FAIL_ALWAYS__ = { cmd: 'detect_scanned_pages', error: 'Sim' }`);
+      await evalJs(`document.querySelector('[data-tool="open-scan-clean"]').click()`);
+      assert(await waitForCond(`!!document.querySelector('.scanclean-error')`, 1500, 40), `Suite 35 [${lang} ${vp}]: errScanCleanDetect did not render`);
+      s35AssertNotice("errScanCleanDetect", lang, vp, await s35MeasureEl('.scanclean-error'), exp.errScanCleanDetect, { requireCenter: false });
+      await evalJs(`window.__E2E_FAIL_ALWAYS__ = null`);
+      await keyPress("Escape", "Escape");
+      await sleep(70);
+
+      await evalJs(`window.__E2E_FAIL_ALWAYS__ = { cmd: 'preview_scan_clean', error: 'Sim' }`);
+      await evalJs(`document.querySelector('[data-tool="open-scan-clean"]').click()`);
+      assert(await waitForCond(`!!document.querySelector('.scanclean-error')`, 2500, 40), `Suite 35 [${lang} ${vp}]: errScanCleanPreview did not render`);
+      s35AssertNotice("errScanCleanPreview", lang, vp, await s35MeasureEl('.scanclean-error'), exp.errScanCleanPreview, { requireCenter: false });
+      await evalJs(`window.__E2E_FAIL_ALWAYS__ = null`);
+      await keyPress("Escape", "Escape");
+      await sleep(70);
+
+      // Close this pass's temporary test tab cleanly
+      await evalJs(`document.querySelectorAll('.doc-tab-close')[document.querySelectorAll('.doc-tab-close').length - 1]?.click()`);
+      await sleep(60);
+      await evalJs(`document.querySelector('[data-tool="confirm-discard"]')?.click()`);
+      await sleep(60);
+    }
+
+    await send("Emulation.setDeviceMetricsOverride", { width: 1360, height: 860, deviceScaleFactor: 1, mobile: false });
+    assert(exceptions.length === 0, `Suite 35: Uncaught JS exceptions: ${JSON.stringify(exceptions)}`);
+    console.log(`SUITE 35 PASS: ${s35Checked} UI Notification & Error Checks at 1360x860 & 960x620 VI/EN (${((Date.now() - s35Start) / 1000).toFixed(1)}s)`);
+    console.log("\nALL 35 E2E SUITES PASSED!");
     ws.close();
   } finally {
     try { await closeBrowser(); } catch {}
