@@ -149,12 +149,52 @@ fn acroform_fields_reference_page(
 }
 
 /// True if the page contains anything overlaid on top of the scan image: any text (including
-/// invisible OCR text), vector path painting / shading, annotations, or AcroForm widgets.
-fn page_has_overlays(doc: &Document, page_id: ObjectId, ops: &Content) -> bool {
+/// invisible OCR text), vector path painting / shading drawn over the image (or visible outside an
+/// inset image), annotations, or AcroForm widgets. Ignores benign page-canvas white background
+/// fills painted BEFORE `/Im0 Do` (commonly emitted by Chrome/Skia/LibreOffice/ImageMagick).
+fn page_has_overlays(
+    doc: &Document,
+    page_id: ObjectId,
+    ops: &Content,
+    covers_full_page: bool,
+) -> bool {
+    let mut seen_image_do = false;
+    let mut seen_gs = false;
+    let mut fill_is_white = false;
+    let mut fill_stack: Vec<bool> = Vec::new();
     for op in &ops.operations {
         match op.operator.as_str() {
-            "Tj" | "TJ" | "'" | "\"" | "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "sh" => {
-                return true;
+            "q" => fill_stack.push(fill_is_white),
+            "Q" => fill_is_white = fill_stack.pop().unwrap_or(false),
+            "gs" => seen_gs = true,
+            "g" => {
+                fill_is_white = op.operands.first().and_then(num).is_some_and(|v| v >= 0.98);
+            }
+            "rg" => {
+                let vals: Vec<f32> = op.operands.iter().filter_map(num).collect();
+                fill_is_white = vals.len() == 3 && vals.iter().all(|&v| v >= 0.98);
+            }
+            "k" => {
+                let vals: Vec<f32> = op.operands.iter().filter_map(num).collect();
+                fill_is_white = vals.len() == 4 && vals.iter().all(|&v| v <= 0.02);
+            }
+            "sc" | "scn" => {
+                let vals: Vec<f32> = op.operands.iter().filter_map(num).collect();
+                fill_is_white = ((vals.len() == 1 || vals.len() == 3)
+                    && vals.iter().all(|&v| v >= 0.98))
+                    || (vals.len() == 4 && vals.iter().all(|&v| v <= 0.02));
+            }
+            "Do" => seen_image_do = true,
+            "Tj" | "TJ" | "'" | "\"" => return true,
+            "f" | "F" | "f*" => {
+                if seen_image_do || (!fill_is_white && !(covers_full_page && !seen_gs)) {
+                    return true;
+                }
+            }
+            "S" | "s" | "B" | "B*" | "b" | "b*" | "sh" => {
+                if seen_image_do || !(covers_full_page && !seen_gs) {
+                    return true;
+                }
             }
             _ => {}
         }
@@ -310,7 +350,8 @@ pub(crate) fn find_scan_candidates(doc: &Document) -> Vec<ScanCandidate> {
         // CCW quarter turns of the image x-axis in user space
         let ccw = (m[1].atan2(m[0]).to_degrees() / 90.0).round() as i64;
         let turns = (page_rotation(doc, page_id) / 90 - ccw).rem_euclid(4) as u32;
-        let has_overlays = page_has_overlays(doc, page_id, &ops);
+        let covers_full_page = area_img >= 0.98 * area_page;
+        let has_overlays = page_has_overlays(doc, page_id, &ops, covers_full_page);
         out.push(ScanCandidate {
             page_index,
             image_id,
@@ -2475,9 +2516,10 @@ fn skew_angle(img: &RgbImage) -> (f32, bool) {
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .unwrap_or((0.0, zero_score));
     // Only rotate when the best angle is clearly stronger than 0° and stands out above the baseline.
-    // When the projection peak is very sharp (real text lines, best >= 1.25 * median), a smaller
-    // margin over 0° suffices because 0° sits on the shoulder of a 0.3°-0.5° peak.
-    let min_zero_gain = if best_score >= med_score * 1.25 { 1.015 } else { 1.06 };
+    // When the projection peak is distinct (best >= 1.12 * median), a 1.5% margin over 0° suffices
+    // because 0° sits on the shoulder of a 0.3°-0.5° peak — including single-line pages and
+    // barcode/QR forms where non-text graphics lift `med_score`.
+    let min_zero_gain = if best_score >= med_score * 1.12 { 1.015 } else { 1.06 };
     let mut confident = best_angle.abs() >= 0.15
         && best_score >= zero_score * min_zero_gain
         && best_score >= med_score * 1.08;
@@ -2506,11 +2548,24 @@ fn skew_angle(img: &RgbImage) -> (f32, bool) {
             }
             hists.iter().map(|&c| (c as f64) * (c as f64)).sum::<f64>()
         };
-        if span >= 900.0 && strip_score(best_angle, 2) <= strip_score(0.0, 2) {
-            confident = false;
+        let mut k2_ratio = 1.0f64;
+        if span >= 900.0 {
+            let s2_best = strip_score(best_angle, 2);
+            let s2_zero = strip_score(0.0, 2).max(1.0);
+            k2_ratio = s2_best / s2_zero;
+            if s2_best <= s2_zero {
+                confident = false;
+            }
         }
-        if confident && span >= 1400.0 && strip_score(best_angle, 3) <= strip_score(0.0, 3) {
-            confident = false;
+        if confident && span >= 1400.0 {
+            let k3_tol = if best_angle.abs() < 0.35 && k2_ratio >= 1.015 {
+                0.99
+            } else {
+                1.0
+            };
+            if strip_score(best_angle, 3) <= strip_score(0.0, 3) * k3_tol {
+                confident = false;
+            }
         }
     }
     if confident {
@@ -8296,5 +8351,194 @@ mod tests {
             }
         }
         assert!(is_photo_like(&dark_cover), "dark charcoal cover (luma=55) must remain photo_like");
+    }
+
+    #[test]
+    fn white_background_fill_before_scan_image_does_not_skip_straighten() {
+        let make_pdf_with_prefix = |prefix_ops: &str, img_cm: &str| -> Vec<u8> {
+            let mut doc = Document::with_version("1.5");
+            let img_id = doc.add_object(jpeg_scan(1.5));
+            let tree = doc.new_object_id();
+            let ops = format!("{prefix_ops} q {img_cm} cm /Im0 Do Q");
+            let content = doc.add_object(Stream::new(Dictionary::new(), ops.into_bytes()));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => tree, "Contents" => content,
+                "MediaBox" => vec![0.into(), 0.into(), 360.into(), 360.into()],
+                "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => img_id } },
+            });
+            doc.objects.insert(
+                tree,
+                Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![Object::Reference(page_id)], "Count" => 1 }),
+            );
+            let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+            doc.trailer.set("Root", root);
+            let mut out = Vec::new();
+            doc.save_to(&mut out).unwrap();
+            out
+        };
+
+        // Chrome/Skia/LibreOffice pattern: full-page white background fill painted BEFORE /Im0 Do
+        for prefix in [
+            "q 1 1 1 rg 0 0 360 360 re f Q",
+            "q 1 g 0 0 360 360 re f Q",
+            "q 0 0 0 0 k 0 0 360 360 re f Q",
+        ] {
+            let pdf = make_pdf_with_prefix(prefix, "360 0 0 360 0 0");
+            let (_, reports, _) = clean_all(&pdf).unwrap();
+            assert_eq!(reports.len(), 1);
+            assert!(
+                !reports[0].straighten_skipped,
+                "white background fill `{prefix}` before /Im0 Do falsely skipped straightening"
+            );
+            assert!(
+                (reports[0].skew_deg.abs() - 1.5).abs() < 0.25,
+                "expected ~1.5° straighten with `{prefix}`, got {}",
+                reports[0].skew_deg
+            );
+        }
+
+        // Guard: non-white visible vector stroke painted in margin BEFORE an inset 80% image MUST still skip!
+        let pdf_inset_vec = make_pdf_with_prefix("q 0 g 5 5 350 350 re S Q", "320 0 0 320 20 20");
+        let (_, rep_inset, _) = clean_all(&pdf_inset_vec).unwrap();
+        assert_eq!(rep_inset.len(), 1);
+        assert!(
+            rep_inset[0].straighten_skipped,
+            "visible dark vector border in margin around inset scan image must still skip straightening"
+        );
+    }
+
+    #[test]
+    fn mild_skew_03_to_04_deg_on_single_line_and_barcode_form_and_asymmetric_layout_is_rotated() {
+        let render_pdf = |ops: &str, dpi: f32| -> RgbImage {
+            let mut doc = Document::with_version("1.5");
+            let font = doc.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            });
+            let content = doc.add_object(Stream::new(Dictionary::new(), ops.as_bytes().to_vec()));
+            let tree = doc.new_object_id();
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => tree, "Contents" => content,
+                "MediaBox" => vec![0.into(), 0.into(), 595.28f32.into(), 841.89f32.into()],
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            });
+            doc.objects.insert(
+                tree,
+                Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![Object::Reference(page_id)], "Count" => 1 }),
+            );
+            let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+            doc.trailer.set("Root", root);
+            let mut pdf_bytes = Vec::new();
+            doc.save_to(&mut pdf_bytes).unwrap();
+            crate::pdfium_ffi::with_pdfium(|api| {
+                let odoc = crate::pdfium_ffi::OwnedDoc::from_bytes(api, pdf_bytes, None)?;
+                let (rw, rh, bgra) = crate::render::render_page_bgra(api, &odoc, 0, dpi / 72.0, 4096)?;
+                let mut rgb = Vec::with_capacity((rw * rh * 3) as usize);
+                for px in bgra.chunks_exact(4) {
+                    rgb.push(px[2]);
+                    rgb.push(px[1]);
+                    rgb.push(px[0]);
+                }
+                Ok(RgbImage::from_raw(rw, rh, rgb).unwrap())
+            })
+            .unwrap()
+        };
+
+        // Case 1 (mirrors dpi-thap/mau5): single short line tilted +0.4° at 200 dpi with scattered dust dots
+        let ops_one_line = "BT /F1 13 Tf 1 0 0 1 72 420 Tm ((Trang nay de trong)) Tj ET\n";
+        let mut img1 = rotate_about_centre(&render_pdf(ops_one_line, 200.0), 0.4);
+        let mut rng = 0x55AA_1234_9876_FEDCu64;
+        for _ in 0..60 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let x = ((rng >> 32) as u32) % (img1.width() - 6) + 3;
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let y = ((rng >> 32) as u32) % (img1.height() - 6) + 3;
+            for dy in 0..3 {
+                for dx in 0..3 {
+                    img1.put_pixel(x + dx, y + dy, Rgb([80, 80, 80]));
+                }
+            }
+        }
+        let p1 = clean_page(img1, 200.0, 0, &ScanCleanOptions::default());
+        assert!(
+            p1.report.skew_deg.abs() >= 0.16,
+            "single-line +0.4° tilted page was not rotated (skew_deg={:.3}, warp_px={:.1})",
+            p1.report.skew_deg,
+            p1.report.warp_px
+        );
+
+        // Case 2 (mirrors dpi-thap/mau2): form with dotted lines + dense vertical barcode + QR block + ruled grid tilted -0.3° at 200 dpi
+        let mut ops_form = String::from(
+            "BT /F1 18 Tf 1 0 0 1 190 770 Tm (PHIEU DE NGHI) Tj ET\n\
+             BT /F1 12 Tf 1 0 0 1 72 715 Tm (Ho va ten: ........................................................) Tj ET\n\
+             BT /F1 12 Tf 1 0 0 1 72 688 Tm (Don vi cong tac: ...............................................) Tj ET\n\
+             BT /F1 12 Tf 1 0 0 1 72 661 Tm (So tai khoan: ..................................................) Tj ET\n\
+             BT /F1 12 Tf 1 0 0 1 72 634 Tm (Noi dung: ......................................................) Tj ET\n\
+             BT /F1 12 Tf 1 0 0 1 72 607 Tm (Ly do: .........................................................) Tj ET\n\
+             BT /F1 12 Tf 1 0 0 1 80 395 Tm (Phan danh cho ke toan: chung tu kem theo gom 03 to) Tj ET\n\
+             BT /F1 14 Tf 1 0 0 1 80 230 Tm (Kinh gui phong tai vu, de nghi tam ung 5.000.000) Tj ET\n\
+             BT /F1 14 Tf 1 0 0 1 80 202 Tm (cong tac phi thang 12, xin cam on.) Tj ET\n",
+        );
+        // Dense vertical barcode bars (x = 72..310, y = 480..530)
+        let mut bx = 72.0f32;
+        for k in 0..70 {
+            let bw = if k % 3 == 0 { 2.2 } else { 1.1 };
+            ops_form.push_str(&format!("0 g {bx:.1} 480 {bw:.1} 50 re f\n"));
+            bx += bw + if k % 2 == 0 { 1.5 } else { 2.4 };
+        }
+        // QR code block (x = 410..505, y = 460..555)
+        for a in 0..25 {
+            for b in 0..25 {
+                if (a * 17 + b * 31) % 3 == 0 {
+                    ops_form.push_str(&format!("0 g {} {} 3.5 3.5 re f\n", 410 + a * 4, 460 + b * 4));
+                }
+            }
+        }
+        // Light 5 mm ruled grid at bottom
+        ops_form.push_str("0.65 G 0.5 w\n");
+        for gx in (10..590).step_by(14) {
+            ops_form.push_str(&format!("{gx} 40 m {gx} 290 l S\n"));
+        }
+        for gy in (40..295).step_by(14) {
+            ops_form.push_str(&format!("10 {gy} m 585 {gy} l S\n"));
+        }
+        let img2 = rotate_about_centre(&render_pdf(&ops_form, 200.0), -0.3);
+        let p2 = clean_page(img2, 200.0, 0, &ScanCleanOptions::default());
+        assert!(
+            p2.report.skew_deg.abs() >= 0.18,
+            "barcode+QR form -0.3° tilted page was not rotated (skew_deg={:.3}, warp_px={:.1})",
+            p2.report.skew_deg,
+            p2.report.warp_px
+        );
+
+        // Case 3 (Nghi ngo 5): asymmetric left-heavy layout tilted +0.25° and +0.30° at 300 dpi
+        let mut ops_asym = String::new();
+        for r in 0..5 {
+            let y = 740 - r * 20;
+            ops_asym.push_str(&format!(
+                "BT /F1 11 Tf 1 0 0 1 65 {y} Tm (Uy ban nhan dan tinh Quang Ninh yeu cau bao cao tien do truoc ngay 25 hang thang.) Tj ET\n"
+            ));
+        }
+        for r in 0..16 {
+            let y = 590 - r * 16;
+            ops_asym.push_str(&format!(
+                "BT /F1 9 Tf 1 0 0 1 65 {y} Tm (- Phong Ke hoach Tai chinh so {r};) Tj ET\n"
+            ));
+        }
+        ops_asym.push_str(
+            "BT /F1 11 Tf 1 0 0 1 380 570 Tm (TM. UY BAN NHAN DAN) Tj ET\n\
+             BT /F1 11 Tf 1 0 0 1 405 552 Tm (CHU TICH) Tj ET\n\
+             BT /F1 11 Tf 1 0 0 1 390 465 Tm (Nguyen Van An) Tj ET\n",
+        );
+        let base_asym = render_pdf(&ops_asym, 300.0);
+        for &tilt in &[0.25f32, 0.30] {
+            let img = rotate_about_centre(&base_asym, tilt);
+            let p = clean_page(img, 300.0, 0, &ScanCleanOptions::default());
+            assert!(
+                p.report.skew_deg.abs() >= 0.16,
+                "asymmetric left-heavy +{tilt}° page was not rotated (skew_deg={:.3}, warp_px={:.1})",
+                p.report.skew_deg,
+                p.report.warp_px
+            );
+        }
     }
 }

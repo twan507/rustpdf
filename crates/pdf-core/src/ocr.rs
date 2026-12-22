@@ -810,7 +810,9 @@ pub(crate) fn embed_ocr_words_layer(
             continue;
         }
         let centers = &line_centers[li];
-        let slope = if is_long_line[li] {
+        let slope = if page_slope == 0.0 {
+            0.0
+        } else if is_long_line[li] && (line_own_slope[li] - page_slope).abs() <= 0.025 {
             line_own_slope[li]
         } else {
             page_slope
@@ -1257,11 +1259,11 @@ mod tests {
         ];
         let (objs, _) = embed_and_inspect_text_objects(page_w, page_h, &words);
         assert_eq!(objs.len(), 11);
-        for idx in [9usize, 10] {
+        for (idx, o) in objs.iter().enumerate() {
             assert!(
-                objs[idx].rotation_deg.abs() < 0.05,
-                "short line on straight page with 1 flat + 1 noisy long line got spurious tilt {:.2}°",
-                objs[idx].rotation_deg
+                o.rotation_deg.abs() < 0.05,
+                "word {idx} on straight page with 1 flat + 1 noisy long line got spurious tilt {:.2}°",
+                o.rotation_deg
             );
         }
     }

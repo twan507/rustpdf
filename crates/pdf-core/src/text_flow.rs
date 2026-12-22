@@ -1370,6 +1370,7 @@ pub fn group_ocr_words_into_lines(words: &[OcrWordBox]) -> Vec<Vec<usize>> {
         prev_cy: f32,
         ref_h: f32,
         last_x: f32,
+        last_right: f32,
     }
 
     // Pass 1: local horizontal grouping of adjacent words.
@@ -1388,11 +1389,16 @@ pub fn group_ocr_words_into_lines(words: &[OcrWordBox]) -> Vec<Vec<usize>> {
             let overlap_tail = bottom.min(last.tail_bottom) - top.max(last.tail_top);
             let overlap_prev = bottom.min(last.prev_bottom) - top.max(last.prev_top);
             let advancing_x = r.x >= last.last_x - max_h * 0.5;
+            // Only apply the immediate-previous-word EMA-lag fallback (`prev_*`) between
+            // horizontally close adjacent words so a descender at the end of Row 1 cannot pull
+            // a distant column in Row 2 (when Row 2 Col 1 is blank) onto Row 1.
+            let close_x = r.x - last.last_right <= max_h * 3.5;
             if advancing_x
                 && (overlap_tail >= min_h * 0.30
-                    || overlap_prev >= min_h * 0.35
                     || (cy - last.tail_cy).abs() <= max_h * 0.55
-                    || (cy - last.prev_cy).abs() <= max_h * 0.50)
+                    || (close_x
+                        && (overlap_prev >= min_h * 0.35
+                            || (cy - last.prev_cy).abs() <= max_h * 0.50)))
             {
                 last.indices.push(idx);
                 last.tail_top = last.tail_top * 0.65 + top * 0.35;
@@ -1403,6 +1409,7 @@ pub fn group_ocr_words_into_lines(words: &[OcrWordBox]) -> Vec<Vec<usize>> {
                 last.prev_cy = cy;
                 last.ref_h = (last.ref_h * 0.7 + h * 0.3).max(0.004);
                 last.last_x = r.x;
+                last.last_right = last.last_right.max(r.x + r.w);
                 matched = true;
             }
         }
@@ -1418,6 +1425,7 @@ pub fn group_ocr_words_into_lines(words: &[OcrWordBox]) -> Vec<Vec<usize>> {
                 prev_cy: cy,
                 ref_h: h,
                 last_x: r.x,
+                last_right: r.x + r.w,
             });
         }
     }
@@ -2155,5 +2163,37 @@ mod tests {
                 "tight-box A4 line {word:?} got mangled into {out:?}"
             );
         }
+    }
+
+    #[test]
+    fn straight_ocr_table_empty_col1_row2_does_not_merge_into_descender_row1() {
+        let page_w = 595.28f32;
+        let page_h = 841.89f32;
+        let mk = |txt: &str, x_pt: f32, y_pt: f32, w_pt: f32, h_pt: f32| OcrWordBox {
+            text: txt.into(),
+            norm_rect: crate::types::NormRect {
+                x: x_pt / page_w,
+                y: y_pt / page_h,
+                w: w_pt / page_w,
+                h: h_pt / page_h,
+            },
+        };
+        // Straight 0° table: Row 1 starts with normal words (cy ~ 202.5) and ends with a descender
+        // word at x=100 (y=200, h=14 -> prev_cy=207, tail_cy~204). Row 2 Col 1 is empty, so Row 2
+        // begins in Col 2 at x=250 (y=208, h=12 -> cy=214). Pass 1 must NOT merge Row 2 into Row 1!
+        let words = vec![
+            mk("STT", 40.0, 197.0, 28.0, 11.0),
+            mk("Muc", 72.0, 197.0, 24.0, 11.0),
+            mk("quyet", 100.0, 200.0, 40.0, 14.0),
+            mk("200", 250.0, 208.0, 32.0, 12.0),
+        ];
+        let groups = group_ocr_words_into_lines(&words);
+        assert_eq!(
+            groups.len(),
+            2,
+            "straight OCR table wrongly merged Row 2 Col 2 into Row 1 across column gap: {groups:?}"
+        );
+        assert_eq!(groups[0], vec![0, 1, 2]);
+        assert_eq!(groups[1], vec![3]);
     }
 }
