@@ -4,7 +4,7 @@ use crate::update_state::{
     clear_marker, has_marker, is_trusted_dir, read_state, write_state, InstallOutcome, MachineDirs,
     Marker, REMINDER_TASK,
 };
-use crate::updater::{UpdateError, Updater, UPDATE_URL};
+use crate::updater::{parse_version, UpdateError, Updater, UPDATE_URL};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -30,6 +30,7 @@ pub struct ServiceOpts {
 
 pub trait Installer {
     fn install(&self, setup: &Path, version: &str) -> bool;
+    fn works(&self) -> bool;
 }
 
 pub struct NsisInstaller {
@@ -75,6 +76,45 @@ fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus>
     }
 }
 
+impl NsisInstaller {
+    fn query_version(&self) -> Option<String> {
+        let exe = self.install_dir.join("rustpdf.exe");
+        let mut ver_cmd = hidden_cmd(Command::new(exe));
+        ver_cmd
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut ver_child = ver_cmd.spawn().ok()?;
+        let reader = ver_child.stdout.take().map(|stdout| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stdout.take(MAX_VERSION_STDOUT_BYTES).read_to_end(&mut buf);
+                buf
+            })
+        });
+        let ver_status = match wait_with_timeout(&mut ver_child, VERSION_TIMEOUT) {
+            Some(status) => status,
+            None => {
+                if let Some(handle) = reader {
+                    let _ = handle.join();
+                }
+                return None;
+            }
+        };
+        let stdout = reader
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        if !ver_status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&stdout);
+        let ver = text.trim().strip_prefix("rustpdf ")?;
+        parse_version(ver)?;
+        Some(ver.to_string())
+    }
+}
+
 impl Installer for NsisInstaller {
     fn install(&self, setup: &Path, version: &str) -> bool {
         let mut cmd = hidden_cmd(Command::new(setup));
@@ -89,37 +129,11 @@ impl Installer for NsisInstaller {
         let Some(status) = wait_with_timeout(&mut child, INSTALL_TIMEOUT) else {
             return false;
         };
-        if !status.success() {
-            return false;
-        }
+        status.success() && self.query_version().as_deref() == Some(version)
+    }
 
-        let exe = self.install_dir.join("rustpdf.exe");
-        let mut ver_cmd = hidden_cmd(Command::new(exe));
-        ver_cmd
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let Ok(mut ver_child) = ver_cmd.spawn() else {
-            return false;
-        };
-        let reader = ver_child.stdout.take().map(|stdout| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = stdout.take(MAX_VERSION_STDOUT_BYTES).read_to_end(&mut buf);
-                buf
-            })
-        });
-        let Some(ver_status) = wait_with_timeout(&mut ver_child, VERSION_TIMEOUT) else {
-            if let Some(handle) = reader {
-                let _ = handle.join();
-            }
-            return false;
-        };
-        let stdout = reader
-            .and_then(|handle| handle.join().ok())
-            .unwrap_or_default();
-        ver_status.success() && String::from_utf8_lossy(&stdout).trim() == format!("rustpdf {version}")
+    fn works(&self) -> bool {
+        self.query_version().is_some()
     }
 }
 
@@ -206,10 +220,19 @@ fn backup_rank(path: &Path, suffix: &str) -> (SystemTime, u64, String) {
     (mtime, num, name)
 }
 
-/// Restores `rustpdf.exe` or any missing `bin\*.dll` from its newest `.old*` backup.
-pub fn restore_missing(install_dir: &Path) {
+fn replace_from_backup(backup: &Path, target: &Path, overwrite_existing: bool) -> bool {
+    if fs::rename(backup, target).is_ok() {
+        return true;
+    }
+    if overwrite_existing && target.exists() && fs::remove_file(target).is_ok() {
+        return fs::rename(backup, target).is_ok();
+    }
+    false
+}
+
+fn restore_entries(install_dir: &Path, overwrite_existing: bool) {
     let exe_target = install_dir.join("rustpdf.exe");
-    if !exe_target.exists() {
+    if overwrite_existing || !exe_target.exists() {
         if let Ok(entries) = fs::read_dir(install_dir) {
             let mut backups: Vec<((SystemTime, u64, String), PathBuf)> = entries
                 .flatten()
@@ -225,7 +248,7 @@ pub fn restore_missing(install_dir: &Path) {
                 .collect();
             backups.sort_by(|a, b| b.0.cmp(&a.0));
             for (_, backup) in backups {
-                if fs::rename(&backup, &exe_target).is_ok() {
+                if replace_from_backup(&backup, &exe_target, overwrite_existing) {
                     break;
                 }
             }
@@ -263,17 +286,28 @@ pub fn restore_missing(install_dir: &Path) {
 
         for (_, (base_name, mut backups)) in grouped {
             let target = bin_dir.join(&base_name);
-            if target.exists() {
+            if !overwrite_existing && target.exists() {
                 continue;
             }
             backups.sort_by(|a, b| b.0.cmp(&a.0));
             for (_, backup) in backups {
-                if fs::rename(&backup, &target).is_ok() {
+                if replace_from_backup(&backup, &target, overwrite_existing) {
                     break;
                 }
             }
         }
     }
+}
+
+/// Restores `rustpdf.exe` or any missing `bin\*.dll` from its newest `.old*` backup.
+pub fn restore_missing(install_dir: &Path) {
+    restore_entries(install_dir, false);
+}
+
+/// Replaces `rustpdf.exe` and every `bin\*.dll` that has a `.old*` backup with its newest backup,
+/// removing the broken current file.
+pub fn restore_all(install_dir: &Path) {
+    restore_entries(install_dir, true);
 }
 
 fn error_kind_label(e: &UpdateError) -> &'static str {
@@ -432,6 +466,9 @@ pub fn run_once(opts: &ServiceOpts, installer: &dyn Installer) -> Result<Report,
                         append_log(&opts.dirs, opts.now, &format!("installed {}", rel.version));
                     } else {
                         restore_missing(&opts.install_dir);
+                        if !installer.works() {
+                            restore_all(&opts.install_dir);
+                        }
                         append_log(
                             &opts.dirs,
                             opts.now,
@@ -586,6 +623,7 @@ mod tests {
     struct FakeInstaller {
         calls: AtomicUsize,
         action: Mutex<Box<dyn FnMut(&Path, &str) -> bool + Send>>,
+        works_fn: Mutex<Box<dyn FnMut() -> bool + Send>>,
     }
 
     impl FakeInstaller {
@@ -594,9 +632,20 @@ mod tests {
         }
 
         fn with_fn<F: FnMut(&Path, &str) -> bool + Send + 'static>(f: F) -> Self {
+            Self::with_hooks(f, || true)
+        }
+
+        fn with_hooks<
+            F: FnMut(&Path, &str) -> bool + Send + 'static,
+            W: FnMut() -> bool + Send + 'static,
+        >(
+            f: F,
+            w: W,
+        ) -> Self {
             Self {
                 calls: AtomicUsize::new(0),
                 action: Mutex::new(Box::new(f)),
+                works_fn: Mutex::new(Box::new(w)),
             }
         }
 
@@ -609,6 +658,10 @@ mod tests {
         fn install(&self, setup: &Path, version: &str) -> bool {
             self.calls.fetch_add(1, Ordering::SeqCst);
             (self.action.lock().unwrap())(setup, version)
+        }
+
+        fn works(&self) -> bool {
+            (self.works_fn.lock().unwrap())()
         }
     }
 
@@ -717,6 +770,59 @@ mod tests {
         assert_eq!(outcome.version, "1.0.1");
         assert_eq!(state.ready.as_ref().map(|r| r.version.as_str()), Some("1.0.1"));
         assert!(!exes_in(&env.dirs.updates()).is_empty());
+    }
+
+    #[test]
+    fn broken_new_version_is_rolled_back() {
+        let env = TempEnv::new("broken-rollback");
+        let site = Site::start();
+        site.publish("1.0.1", b"installer-1.0.1");
+        let now = unix_now();
+        let noop = FakeInstaller::returning(true);
+        run_once(&env.opts(&site.url, now - 60), &noop).unwrap();
+
+        put_marker(&env.dirs, Marker::Install).unwrap();
+        let install_dir = env.install_dir.clone();
+        let works_dir = env.install_dir.clone();
+        let broken = FakeInstaller::with_hooks(
+            move |_setup, _version| {
+                fs::rename(
+                    install_dir.join("rustpdf.exe"),
+                    install_dir.join("rustpdf.exe.old1"),
+                )
+                .unwrap();
+                fs::rename(
+                    install_dir.join("bin").join("pdfium.dll"),
+                    install_dir.join("bin").join("pdfium.dll.old1"),
+                )
+                .unwrap();
+                fs::write(install_dir.join("rustpdf.exe"), b"broken").unwrap();
+                fs::write(install_dir.join("bin").join("pdfium.dll"), b"broken").unwrap();
+                false
+            },
+            move || fs::read(works_dir.join("rustpdf.exe")).ok().as_deref() != Some(b"broken"),
+        );
+
+        let report = run_once(&env.opts(&site.url, now), &broken).unwrap();
+        assert_eq!(report, Report { remind: false });
+        assert_eq!(broken.calls(), 1);
+
+        // Both exe and DLL are rolled back to their previous contents, with no .old1 left.
+        assert_eq!(
+            fs::read(env.install_dir.join("rustpdf.exe")).unwrap(),
+            b"old-app-exe"
+        );
+        assert_eq!(
+            fs::read(env.install_dir.join("bin").join("pdfium.dll")).unwrap(),
+            b"old-pdfium"
+        );
+        assert!(!env.install_dir.join("rustpdf.exe.old1").exists());
+        assert!(!env.install_dir.join("bin").join("pdfium.dll.old1").exists());
+
+        let state = read_state(&env.dirs);
+        let outcome = state.installed.expect("installed outcome");
+        assert!(!outcome.ok);
+        assert_eq!(state.ready.as_ref().map(|r| r.version.as_str()), Some("1.0.1"));
     }
 
     #[test]
