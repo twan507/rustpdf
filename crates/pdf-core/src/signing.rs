@@ -1778,6 +1778,24 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+fn trim_trailing_zeros(bytes: &[u8]) -> &[u8] {
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == 0 {
+        end -= 1;
+    }
+    &bytes[..end]
+}
+
+pub(crate) fn contents_gap_matches(gap: &[u8], entry_contents: &[u8]) -> bool {
+    let trimmed_entry = trim_trailing_zeros(entry_contents);
+    if trimmed_entry.is_empty() {
+        return false;
+    }
+    decode_pdf_contents_gap(gap)
+        .map(|decoded| trim_trailing_zeros(&decoded) == trimmed_entry)
+        .unwrap_or(false)
+}
+
 /// Decodes the raw PDF string token inside a signature's `ByteRange` gap (`pdf_bytes[l1..o2]`),
 /// accepting a single hex string `<...>` or a single literal string `(...)` per ISO 32000-1 §7.3.4.
 /// Returns `None` if the gap is not a single well-formed PDF string token.
@@ -3659,9 +3677,7 @@ pub fn verify_pdf_signatures_with_doc_pw(
                 let in_bounds = o1 == 0 && l1 > 0 && o2 > l1 && end <= pdf_bytes.len();
                 if in_bounds {
                     let gap = &pdf_bytes[l1..o2];
-                    let gap_valid = !entry.contents.is_empty()
-                        && decode_pdf_contents_gap(gap).as_deref()
-                            == Some(entry.contents.as_slice());
+                    let gap_valid = contents_gap_matches(gap, &entry.contents);
                     let whole_doc =
                         gap_valid && pdf_bytes[end..].iter().all(|b| b.is_ascii_whitespace());
                     if gap_valid {
@@ -3865,13 +3881,14 @@ pub fn verify_pdf_signatures_with_doc_pw(
                 continue;
             };
             let Some(ref target_doc) = full_doc else {
-                entry.status.subsequent_changes = "content_modified".to_string();
-                entry.status.status_detail = "valid_content_modified".to_string();
+                entry.status.subsequent_changes = "unsigned_updates".to_string();
+                entry.status.status_detail = "valid_partial_revision".to_string();
                 continue;
             };
 
             if last_covers_whole_doc && end_i < last_valid_end {
                 match classify_incremental_diff(
+                    api,
                     &pdf_bytes[..end_i],
                     target_doc,
                     entry.status.doc_mdp_permission,
@@ -3881,6 +3898,10 @@ pub fn verify_pdf_signatures_with_doc_pw(
                         entry.status.subsequent_changes = "subsequent_signatures".to_string();
                         entry.status.status_detail = "valid_subsequent_signatures".to_string();
                     }
+                    DiffVerdict::Unverifiable => {
+                        entry.status.subsequent_changes = "unsigned_updates".to_string();
+                        entry.status.status_detail = "valid_partial_revision".to_string();
+                    }
                     DiffVerdict::ContentModified => {
                         entry.status.subsequent_changes = "content_modified".to_string();
                         entry.status.status_detail = "valid_content_modified".to_string();
@@ -3889,6 +3910,7 @@ pub fn verify_pdf_signatures_with_doc_pw(
             } else {
                 let _ = &last_sig_doc;
                 match classify_incremental_diff(
+                    api,
                     &pdf_bytes[..end_i],
                     target_doc,
                     entry.status.doc_mdp_permission,
@@ -3898,7 +3920,7 @@ pub fn verify_pdf_signatures_with_doc_pw(
                         entry.status.subsequent_changes = "content_modified".to_string();
                         entry.status.status_detail = "valid_content_modified".to_string();
                     }
-                    DiffVerdict::PermittedForSigning => {
+                    DiffVerdict::PermittedForSigning | DiffVerdict::Unverifiable => {
                         entry.status.subsequent_changes = "unsigned_updates".to_string();
                         entry.status.status_detail = "valid_partial_revision".to_string();
                     }
@@ -3913,6 +3935,7 @@ pub fn verify_pdf_signatures_with_doc_pw(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiffVerdict {
     PermittedForSigning,
+    Unverifiable,
     ContentModified,
 }
 
@@ -4333,18 +4356,83 @@ fn widget_has_visible_appearance(doc: &Document, dict: &Dictionary) -> bool {
     false
 }
 
-fn catalog_need_appearances(doc: &Document, root: &Dictionary) -> bool {
-    let Ok(acro_raw) = root.get(b"AcroForm") else {
-        return false;
+fn extract_dict_rect_box(doc: &Document, dict: &Dictionary) -> Option<[f32; 4]> {
+    let raw = dict.get(b"Rect").ok()?;
+    let Some(Object::Array(arr)) = resolve_obj(doc, raw) else {
+        return None;
     };
-    let Some(Object::Dictionary(acro)) = resolve_obj(doc, acro_raw) else {
-        return false;
+    if arr.len() != 4 {
+        return None;
+    }
+    let x1 = pdf_num_f64(&arr[0])? as f32;
+    let y1 = pdf_num_f64(&arr[1])? as f32;
+    let x2 = pdf_num_f64(&arr[2])? as f32;
+    let y2 = pdf_num_f64(&arr[3])? as f32;
+    Some([x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)])
+}
+
+fn widget_rect_overlaps_page_text(
+    api: &PdfiumApi,
+    rev_a_doc: &OwnedDoc,
+    page_idx: usize,
+    widget_rect: [f32; 4],
+) -> bool {
+    let Ok(page) = OwnedPage::load(api, rev_a_doc.doc, page_idx) else {
+        return true;
     };
-    acro.get(b"NeedAppearances")
-        .ok()
-        .and_then(|o| resolve_obj(doc, o))
-        .and_then(|o| o.as_bool().ok())
-        .unwrap_or(false)
+    let text_page = unsafe { (api.fpdf_text_load_page)(page.page) };
+    if text_page.is_null() {
+        return false;
+    }
+    let count = unsafe { (api.fpdf_text_count_chars)(text_page) };
+    let mut overlaps = false;
+    for i in 0..count {
+        let ch = unsafe { (api.fpdf_text_get_unicode)(text_page, i) };
+        if ch == 0 || char::from_u32(ch).map(|c| c.is_whitespace()).unwrap_or(false) {
+            continue;
+        }
+        let mut r = crate::pdfium_ffi::FsRectF::default();
+        let ok = unsafe { (api.fpdf_text_get_loose_char_box)(text_page, i, &mut r) };
+        let mut box_pdf = if ok != 0 {
+            let min_x = r.left.min(r.right);
+            let max_x = r.left.max(r.right);
+            let min_y = r.bottom.min(r.top);
+            let max_y = r.bottom.max(r.top);
+            if max_x - min_x > 0.01 && max_y - min_y > 0.01 {
+                Some([min_x, min_y, max_x, max_y])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if box_pdf.is_none() {
+            if let Some(get_char_box) = api.fpdf_text_get_char_box {
+                let (mut l, mut ri, mut b, mut t) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                if unsafe { get_char_box(text_page, i, &mut l, &mut ri, &mut b, &mut t) } != 0 {
+                    let min_x = (l as f32).min(ri as f32);
+                    let max_x = (l as f32).max(ri as f32);
+                    let min_y = (b as f32).min(t as f32);
+                    let max_y = (b as f32).max(t as f32);
+                    if max_x - min_x > 0.01 && max_y - min_y > 0.01 {
+                        box_pdf = Some([min_x, min_y, max_x, max_y]);
+                    }
+                }
+            }
+        }
+        if let Some([cx0, cy0, cx1, cy1]) = box_pdf {
+            if cx0 < widget_rect[2]
+                && cx1 > widget_rect[0]
+                && cy0 < widget_rect[3]
+                && cy1 > widget_rect[1]
+            {
+                overlaps = true;
+                break;
+            }
+        }
+    }
+    unsafe { (api.fpdf_text_close_page)(text_page) };
+    overlaps
 }
 
 enum AnnotItem<'a> {
@@ -4408,21 +4496,38 @@ fn widget_ft_is_sig(doc: &Document, dict: &Dictionary) -> bool {
 }
 
 fn annot_has_sig_value(doc: &Document, dict: &Dictionary) -> bool {
-    dict.get(b"V")
-        .ok()
-        .and_then(|o| resolve_obj(doc, o))
-        .map(|o| !matches!(o, Object::Null))
-        .unwrap_or(false)
+    if let Some(v) = dict.get(b"V").ok().and_then(|o| resolve_obj(doc, o)) {
+        if !matches!(v, Object::Null) {
+            return true;
+        }
+    }
+    let mut cur_parent = dict.get(b"Parent").ok();
+    for _ in 0..4 {
+        let Some(p_raw) = cur_parent else {
+            break;
+        };
+        let Some(Object::Dictionary(p_dict)) = resolve_obj(doc, p_raw) else {
+            break;
+        };
+        if let Some(v) = p_dict.get(b"V").ok().and_then(|o| resolve_obj(doc, o)) {
+            if !matches!(v, Object::Null) {
+                return true;
+            }
+        }
+        cur_parent = p_dict.get(b"Parent").ok();
+    }
+    false
 }
 
 fn classify_incremental_diff(
+    api: &PdfiumApi,
     rev_a_bytes: &[u8],
     rev_b_doc: &Document,
     mdp_perm: u32,
     password: Option<&str>,
 ) -> DiffVerdict {
     let Some(rev_a) = load_lopdf_for_verify(rev_a_bytes, password) else {
-        return DiffVerdict::ContentModified;
+        return DiffVerdict::Unverifiable;
     };
     let pages_a = rev_a.get_pages();
     let pages_b = rev_b_doc.get_pages();
@@ -4430,7 +4535,7 @@ fn classify_incremental_diff(
         return DiffVerdict::ContentModified;
     }
 
-    // 0. Check Catalog-level visual controls: /OCProperties and /AcroForm /NeedAppearances
+    // 0. Check Catalog-level visual controls: /OCProperties (do NOT flag /NeedAppearances)
     let root_a = rev_a
         .trailer
         .get(b"Root")
@@ -4444,7 +4549,7 @@ fn classify_incremental_diff(
         .and_then(|o| resolve_obj(rev_b_doc, o))
         .and_then(|o| o.as_dict().ok());
     let (Some(root_a), Some(root_b)) = (root_a, root_b) else {
-        return DiffVerdict::ContentModified;
+        return DiffVerdict::Unverifiable;
     };
     let oc_same = match (root_a.get(b"OCProperties").ok(), root_b.get(b"OCProperties").ok()) {
         (None, None) => true,
@@ -4456,10 +4561,8 @@ fn classify_incremental_diff(
     if !oc_same {
         return DiffVerdict::ContentModified;
     }
-    if catalog_need_appearances(&rev_a, root_a) != catalog_need_appearances(rev_b_doc, root_b) {
-        return DiffVerdict::ContentModified;
-    }
 
+    let mut rev_a_pdfium: Option<Option<OwnedDoc>> = None;
     let mut added_sig_widget = false;
     let mut added_form_widget = false;
     let mut added_non_sig_annot = false;
@@ -4468,6 +4571,7 @@ fn classify_incremental_diff(
         let Some(&page_id_b) = pages_b.get(&page_num) else {
             return DiffVerdict::ContentModified;
         };
+        let page_idx = page_num.saturating_sub(1) as usize;
 
         // 1. Page geometry, boxes, rotation, UserUnit & transparency Group must remain identical
         let mut visible_box_obj: Option<Object> = None;
@@ -4606,15 +4710,17 @@ fn classify_incremental_diff(
 
         let mut matched_ids: HashSet<ObjectId> = HashSet::new();
         let mut direct_a_count = 0usize;
-        let check_fill_sig_rect = |dict_a: &Dictionary, dict_b: &Dictionary| -> bool {
-            let same_rect = match (dict_a.get(b"Rect").ok(), dict_b.get(b"Rect").ok()) {
+        let same_annot_rect = |dict_a: &Dictionary, dict_b: &Dictionary| -> bool {
+            match (dict_a.get(b"Rect").ok(), dict_b.get(b"Rect").ok()) {
                 (Some(ra), Some(rb)) => {
                     canonical_obj_hash(&rev_a, ra) == canonical_obj_hash(rev_b_doc, rb)
                 }
                 (None, None) => true,
                 _ => false,
-            };
-            if same_rect {
+            }
+        };
+        let check_fill_sig_rect = |dict_a: &Dictionary, dict_b: &Dictionary| -> bool {
+            if same_annot_rect(dict_a, dict_b) {
                 return true;
             }
             // If rect changed while filling, reject if > 50% of page
@@ -4625,6 +4731,56 @@ fn classify_incremental_diff(
             }
             true
         };
+        let mut widget_covers_existing_text = |dict_b: &Dictionary| -> bool {
+            let Some(rect) = extract_dict_rect_box(rev_b_doc, dict_b) else {
+                return true;
+            };
+            let doc_opt = rev_a_pdfium.get_or_insert_with(|| {
+                OwnedDoc::from_bytes(api, rev_a_bytes.to_vec(), password).ok()
+            });
+            match doc_opt {
+                Some(d) => widget_rect_overlaps_page_text(api, d, page_idx, rect),
+                None => true,
+            }
+        };
+        let mut check_modified_existing = |dict_a: &Dictionary, dict_b: &Dictionary| -> bool {
+            // Allow an existing unsigned /FT /Sig field to transition into a signed field
+            let allowed_fill_sig = dict_is_widget(dict_a)
+                && dict_is_widget(dict_b)
+                && widget_ft_is_sig(&rev_a, dict_a)
+                && widget_ft_is_sig(rev_b_doc, dict_b)
+                && !annot_has_sig_value(&rev_a, dict_a)
+                && annot_has_sig_value(rev_b_doc, dict_b)
+                && check_fill_sig_rect(dict_a, dict_b);
+            if allowed_fill_sig {
+                added_sig_widget = true;
+                return true;
+            }
+            // Allow filling an existing non-signature form field (keeping its /Rect; if it was
+            // previously hidden and becomes visible, also verify it doesn't cover existing text).
+            // DocMDP P=1 rejects `added_form_widget` below.
+            let is_existing_form = dict_is_widget(dict_a)
+                && dict_is_widget(dict_b)
+                && !widget_ft_is_sig(&rev_a, dict_a)
+                && !widget_ft_is_sig(rev_b_doc, dict_b)
+                && same_annot_rect(dict_a, dict_b);
+            if is_existing_form {
+                let flags_a = dict_a
+                    .get(b"F")
+                    .ok()
+                    .and_then(|o| resolve_obj(&rev_a, o))
+                    .and_then(|o| o.as_i64().ok())
+                    .unwrap_or(0);
+                let unhidden_covering_text = (flags_a & 0x02) != 0
+                    && widget_has_visible_appearance(rev_b_doc, dict_b)
+                    && widget_covers_existing_text(dict_b);
+                if !unhidden_covering_text {
+                    added_form_widget = true;
+                    return true;
+                }
+            }
+            false
+        };
         for item_a in &annots_a {
             match item_a {
                 AnnotItem::Indirect(id_a, obj_a, dict_a) => {
@@ -4632,20 +4788,10 @@ fn classify_incremental_diff(
                         return DiffVerdict::ContentModified;
                     };
                     matched_ids.insert(*id_a);
-                    if canonical_obj_hash(&rev_a, obj_a) != canonical_obj_hash(rev_b_doc, obj_b) {
-                        // Allow an existing unsigned /FT /Sig field to transition into a signed field
-                        let allowed_fill_sig = dict_is_widget(dict_a)
-                            && dict_is_widget(dict_b)
-                            && widget_ft_is_sig(&rev_a, dict_a)
-                            && widget_ft_is_sig(rev_b_doc, dict_b)
-                            && !annot_has_sig_value(&rev_a, dict_a)
-                            && annot_has_sig_value(rev_b_doc, dict_b)
-                            && check_fill_sig_rect(dict_a, dict_b);
-                        if allowed_fill_sig {
-                            added_sig_widget = true;
-                        } else {
-                            return DiffVerdict::ContentModified;
-                        }
+                    if canonical_obj_hash(&rev_a, obj_a) != canonical_obj_hash(rev_b_doc, obj_b)
+                        && !check_modified_existing(dict_a, dict_b)
+                    {
+                        return DiffVerdict::ContentModified;
                     }
                 }
                 AnnotItem::Direct(obj_a, dict_a) => {
@@ -4653,19 +4799,10 @@ fn classify_incremental_diff(
                         return DiffVerdict::ContentModified;
                     };
                     direct_a_count += 1;
-                    if canonical_obj_hash(&rev_a, obj_a) != canonical_obj_hash(rev_b_doc, obj_b) {
-                        let allowed_fill_sig = dict_is_widget(dict_a)
-                            && dict_is_widget(dict_b)
-                            && widget_ft_is_sig(&rev_a, dict_a)
-                            && widget_ft_is_sig(rev_b_doc, dict_b)
-                            && !annot_has_sig_value(&rev_a, dict_a)
-                            && annot_has_sig_value(rev_b_doc, dict_b)
-                            && check_fill_sig_rect(dict_a, dict_b);
-                        if allowed_fill_sig {
-                            added_sig_widget = true;
-                        } else {
-                            return DiffVerdict::ContentModified;
-                        }
+                    if canonical_obj_hash(&rev_a, obj_a) != canonical_obj_hash(rev_b_doc, obj_b)
+                        && !check_modified_existing(dict_a, dict_b)
+                    {
+                        return DiffVerdict::ContentModified;
                     }
                 }
             }
@@ -4681,7 +4818,9 @@ fn classify_incremental_diff(
                     }
                     added_sig_widget = true;
                 } else {
-                    if widget_has_visible_appearance(rev_b_doc, dict_b) {
+                    if widget_has_visible_appearance(rev_b_doc, dict_b)
+                        && widget_covers_existing_text(dict_b)
+                    {
                         return false;
                     }
                     added_form_widget = true;

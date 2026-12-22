@@ -10823,7 +10823,7 @@ fn build_two_color_stamp_png() -> Vec<u8> {
             );
         }
 
-        // (25.2b) /AcroForm /NeedAppearances true
+        // (25.2b) /AcroForm /NeedAppearances true (Lượt 5 A7: toggling NeedAppearances is NOT content_modified)
         {
             let prev = Document::load_mem(&signed1).unwrap();
             let root_id = prev.trailer.get(b"Root").unwrap().as_reference().unwrap();
@@ -10844,8 +10844,8 @@ fn build_two_color_stamp_png() -> Vec<u8> {
             inc.save_to(&mut attacked).unwrap();
             let sigs = crate::signing::verify_pdf_signatures(&attacked).unwrap();
             assert_eq!(
-                sigs[0].subsequent_changes, "content_modified",
-                "25.2b: /NeedAppearances change MUST be content_modified, got {:?}",
+                sigs[0].subsequent_changes, "unsigned_updates",
+                "25.2b (updated for L5 A7): /NeedAppearances change must NOT be content_modified, got {:?}",
                 sigs[0]
             );
         }
@@ -10990,9 +10990,9 @@ fn build_two_color_stamp_png() -> Vec<u8> {
             );
         }
 
-        // (25.3b) When `load_lopdf_for_verify` cannot parse/decrypt the updated PDF (returns None)
-        // — e.g. encrypted signed PDF with trailing update when lopdf cannot decrypt —
-        // verification MUST fail closed to "content_modified", NEVER "unsigned_updates"!
+        // (25.3b) When `load_lopdf_for_verify` cannot parse/decrypt the updated PDF (returns None),
+        // Lượt 5 A7 reverts to 5129c35 behavior: report "unsigned_updates" / "valid_partial_revision"
+        // rather than falsely claiming "content_modified".
         {
             let plain = build_plain_text_and_image_pdf();
             let enc = crate::security::encrypt_pdf_bytes(&plain, "sigpw25b", "sigpw25b").unwrap();
@@ -11027,11 +11027,11 @@ fn build_two_color_stamp_png() -> Vec<u8> {
             .unwrap();
             assert_eq!(sigs.len(), 1);
             assert_eq!(
-                sigs[0].subsequent_changes, "content_modified",
-                "25.3b: unreadable lopdf update MUST fail closed to content_modified (not unsigned_updates), got {:?}",
+                sigs[0].subsequent_changes, "unsigned_updates",
+                "25.3b (updated for L5 A7): unreadable lopdf diff must report unsigned_updates, got {:?}",
                 sigs[0]
             );
-            assert_eq!(sigs[0].status_detail, "valid_content_modified");
+            assert_eq!(sigs[0].status_detail, "valid_partial_revision");
         }
     }
 
@@ -12900,5 +12900,494 @@ fn build_two_color_stamp_png() -> Vec<u8> {
         assert!(
             after_note.starts_with(&signed_bytes),
             "A6: edit after redo of signed doc must still save incrementally!"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_l5_a7_b3_signature_verify_fixes() {
+        use crate::types::{SignCertSource, SignPdfReq};
+        use lopdf::{dictionary, Document, Object, Stream, StringFormat};
+
+        let make_sign_req = |label: &str, rect: NormRect| SignPdfReq {
+            source: SignCertSource::SelfSigned {
+                common_name: label.to_string(),
+            },
+            page_index: 0,
+            rect,
+            signer_label: label.to_string(),
+            reason: "Approve".to_string(),
+            location: "VN".to_string(),
+            stamp_png_bytes: None,
+        };
+
+        // Helper: build a 1-page PDF with text at (72, 720), an existing /FT /Tx field at [72, 500, 250, 525],
+        // and an unsigned split parent-child /FT /Sig field (parent has /FT /Sig /T, widget child has only /Parent).
+        let build_form_pdf = || -> (Vec<u8>, lopdf::ObjectId, lopdf::ObjectId, lopdf::ObjectId) {
+            let mut doc = Document::with_version("1.7");
+            let pages_id = doc.new_object_id();
+            let font_id = doc.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            });
+            let cid = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                b"BT /F1 14 Tf 72 720 Td (Original Signed Contract Text) Tj ET\n".to_vec(),
+            ));
+            let page_id = doc.new_object_id();
+            // Existing text field widget
+            let tx_widget_id = doc.add_object(dictionary! {
+                "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+                "T" => Object::String(b"FullName".to_vec(), StringFormat::Literal),
+                "V" => Object::String(b"".to_vec(), StringFormat::Literal),
+                "Rect" => vec![72.into(), 500.into(), 250.into(), 525.into()],
+                "P" => page_id,
+                "F" => 4i64,
+            });
+            // Split parent-child unsigned signature field (parent has /FT /Sig, child widget only has /Parent)
+            let sig_parent_id = doc.new_object_id();
+            let sig_widget_id = doc.add_object(dictionary! {
+                "Type" => "Annot", "Subtype" => "Widget",
+                "Parent" => sig_parent_id,
+                "Rect" => vec![300.into(), 80.into(), 480.into(), 140.into()],
+                "P" => page_id,
+                "F" => 132i64,
+            });
+            doc.objects.insert(
+                sig_parent_id,
+                Object::Dictionary(dictionary! {
+                    "FT" => "Sig",
+                    "T" => Object::String(b"SplitSig2".to_vec(), StringFormat::Literal),
+                    "Kids" => vec![sig_widget_id.into()],
+                }),
+            );
+            doc.objects.insert(
+                page_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Page", "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                    "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+                    "Contents" => cid,
+                    "Annots" => vec![tx_widget_id.into(), sig_widget_id.into()],
+                }),
+            );
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1,
+                }),
+            );
+            let acro_id = doc.add_object(dictionary! {
+                "Fields" => vec![tx_widget_id.into(), sig_parent_id.into()],
+            });
+            let root_id = doc.add_object(dictionary! {
+                "Type" => "Catalog", "Pages" => pages_id, "AcroForm" => acro_id,
+            });
+            doc.trailer.set(b"Root", root_id);
+            let mut out = Vec::new();
+            doc.save_to(&mut out).unwrap();
+            (out, tx_widget_id, sig_parent_id, sig_widget_id)
+        };
+
+        let (base_pdf, tx_widget_id, sig_parent_id, sig_widget_id) = build_form_pdf();
+        // Sign #1 with RustPDF
+        let mgr1 = DocumentManager::new();
+        let info1 = mgr1.open_bytes("a7_base.pdf", base_pdf).unwrap();
+        mgr1.sign_pdf(
+            &info1.doc_id,
+            &make_sign_req("Signer 1", NormRect { x: 0.08, y: 0.80, w: 0.30, h: 0.08 }),
+        )
+        .unwrap();
+        let signed1 = mgr1.get_raw_bytes(&info1.doc_id).unwrap();
+
+        // (A7.1) Fill the split parent-child signature field (/V set on parent_id, NOT on child widget)
+        // in an incremental update with a valid detached signature covering the whole doc:
+        {
+            let prev = Document::load_mem(&signed1).unwrap();
+            let mut inc = lopdf::IncrementalDocument::create_from(signed1.clone(), prev);
+            let placeholder_contents = vec![0u8; 4096];
+            let sig_id = inc.new_document.add_object(dictionary! {
+                "Type" => "Sig",
+                "Filter" => "Adobe.PPKLite",
+                "SubFilter" => "adbe.pkcs7.detached",
+                "Name" => Object::String(b"Split Signer 2".to_vec(), StringFormat::Literal),
+                "ByteRange" => vec![
+                    Object::Integer(0),
+                    Object::Integer(1_000_000_000),
+                    Object::Integer(1_000_000_000),
+                    Object::Integer(1_000_000_000),
+                ],
+                "Contents" => Object::String(placeholder_contents.clone(), StringFormat::Hexadecimal),
+            });
+            inc.opt_clone_object_to_new_document(sig_parent_id).unwrap();
+            inc.new_document
+                .get_dictionary_mut(sig_parent_id)
+                .unwrap()
+                .set(b"V", sig_id);
+            // Also update the child widget's /AP (exactly like Adobe/iText/VGCA do when signing
+            // a split parent-child signature field), so canonical_obj_hash detects the widget diff
+            // and MUST check /V via /Parent!
+            let sig_ap = inc.new_document.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Form", "FormType" => 1i64,
+                    "BBox" => vec![0.into(), 0.into(), 180.into(), 60.into()],
+                },
+                b"0.1 0.4 0.1 rg 0 0 180 60 re S\n".to_vec(),
+            )));
+            inc.opt_clone_object_to_new_document(sig_widget_id).unwrap();
+            inc.new_document
+                .get_dictionary_mut(sig_widget_id)
+                .unwrap()
+                .set(b"AP", dictionary! { "N" => sig_ap });
+            let mut pdf2 = Vec::new();
+            inc.save_to(&mut pdf2).unwrap();
+            // Patch ByteRange & Contents in the appended incremental section
+            let br_needle = b"[0 1000000000 1000000000 1000000000]";
+            let br_pos = pdf2[signed1.len()..]
+                .windows(br_needle.len())
+                .position(|w| w == br_needle)
+                .unwrap()
+                + signed1.len();
+            let c_needle = format!("<{}>", "00".repeat(4096));
+            let c_pos = pdf2[signed1.len()..]
+                .windows(c_needle.len())
+                .position(|w| w == c_needle.as_bytes())
+                .unwrap()
+                + signed1.len();
+            let l1 = c_pos;
+            let o2 = c_pos + c_needle.len();
+            let l2 = pdf2.len() - o2;
+            let br_actual = format!("[0 {} {} {}]", l1, o2, l2);
+            let br_padded = format!("{:<width$}", br_actual, width = br_needle.len());
+            pdf2[br_pos..br_pos + br_needle.len()].copy_from_slice(br_padded.as_bytes());
+            let der = crate::signing::sign_detached_for_test(
+                "Split Signer 2",
+                &pdf2[0..l1],
+                &pdf2[o2..o2 + l2],
+            )
+            .unwrap();
+            let mut hex_str = String::with_capacity(c_needle.len());
+            hex_str.push('<');
+            for b in &der {
+                use std::fmt::Write;
+                let _ = write!(&mut hex_str, "{:02X}", b);
+            }
+            while hex_str.len() < c_needle.len() - 1 {
+                hex_str.push('0');
+            }
+            hex_str.push('>');
+            pdf2[c_pos..c_pos + c_needle.len()].copy_from_slice(hex_str.as_bytes());
+
+            let sigs = crate::signing::verify_pdf_signatures(&pdf2).unwrap();
+            assert_eq!(sigs.len(), 2, "A7.1: should detect both signatures");
+            assert!(sigs[0].byte_range_valid && sigs[0].crypto_valid);
+            assert!(sigs[1].byte_range_valid && sigs[1].crypto_valid);
+            assert_eq!(
+                sigs[0].subsequent_changes, "subsequent_signatures",
+                "A7.1: filling split parent-child /FT /Sig field must be subsequent_signatures, got {:?}",
+                sigs[0]
+            );
+        }
+
+        // (A7.2) Incremental update toggling /AcroForm /NeedAppearances true + 2nd sig -> NOT content_modified
+        {
+            let prev = Document::load_mem(&signed1).unwrap();
+            let root_id = prev.trailer.get(b"Root").unwrap().as_reference().unwrap();
+            let acro_ref = prev
+                .get_dictionary(root_id)
+                .unwrap()
+                .get(b"AcroForm")
+                .unwrap()
+                .as_reference()
+                .unwrap();
+            let mut inc = lopdf::IncrementalDocument::create_from(signed1.clone(), prev);
+            inc.opt_clone_object_to_new_document(acro_ref).unwrap();
+            inc.new_document
+                .get_dictionary_mut(acro_ref)
+                .unwrap()
+                .set(b"NeedAppearances", true);
+            let mut with_na = Vec::new();
+            inc.save_to(&mut with_na).unwrap();
+
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("a7_na.pdf", with_na).unwrap();
+            mgr.sign_pdf(
+                &info.doc_id,
+                &make_sign_req("Signer NA", NormRect { x: 0.55, y: 0.80, w: 0.30, h: 0.08 }),
+            )
+            .unwrap();
+            let sigs = mgr.verify_pdf_signatures(&info.doc_id).unwrap();
+            assert_eq!(
+                sigs[0].subsequent_changes, "subsequent_signatures",
+                "A7.2: toggling /NeedAppearances must NOT be content_modified, got {:?}",
+                sigs[0]
+            );
+        }
+
+        // (A7.3) Unreadable lopdf update -> unsigned_updates / valid_partial_revision (like 5129c35)
+        {
+            let enc = crate::security::encrypt_pdf_bytes(&signed1, "a7pw", "a7pw").unwrap();
+            let mgr = DocumentManager::new();
+            let info = mgr
+                .open_detached_bytes(enc, "a7_enc.pdf".into(), None, false, Some("a7pw".into()))
+                .unwrap();
+            mgr.sign_pdf(
+                &info.doc_id,
+                &make_sign_req("Enc Signer", NormRect { x: 0.55, y: 0.80, w: 0.30, h: 0.08 }),
+            )
+            .unwrap();
+            let mut updated_enc = mgr.get_raw_bytes(&info.doc_id).unwrap();
+            updated_enc.extend_from_slice(b"\n% trailing update\n%%EOF\n");
+            let sigs = crate::pdfium_ffi::with_pdfium(|api| {
+                let doc = crate::pdfium_ffi::OwnedDoc::from_bytes(
+                    api,
+                    updated_enc.clone(),
+                    Some("a7pw"),
+                )?;
+                crate::signing::verify_pdf_signatures_with_doc_pw(api, &doc, &updated_enc, None)
+            })
+            .unwrap();
+            assert_eq!(
+                sigs[0].subsequent_changes, "unsigned_updates",
+                "A7.3: unreadable lopdf diff must report unsigned_updates, got {:?}",
+                sigs[0]
+            );
+            assert_eq!(sigs[0].status_detail, "valid_partial_revision");
+        }
+
+        // (A7.4a) Filling an existing /FT /Tx form field (same /Rect):
+        // allowed under normal approval sig (NOT content_modified), still rejected under DocMDP P=1.
+        {
+            let prev = Document::load_mem(&signed1).unwrap();
+            let mut inc = lopdf::IncrementalDocument::create_from(signed1.clone(), prev);
+            let ap_stream = inc.new_document.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Form", "FormType" => 1i64,
+                    "BBox" => vec![0.into(), 0.into(), 178.into(), 25.into()],
+                },
+                b"0 g 2 5 Td (Nguyen Van A) Tj\n".to_vec(),
+            )));
+            inc.opt_clone_object_to_new_document(tx_widget_id).unwrap();
+            {
+                let d = inc.new_document.get_dictionary_mut(tx_widget_id).unwrap();
+                d.set(b"V", Object::String(b"Nguyen Van A".to_vec(), StringFormat::Literal));
+                d.set(b"AP", dictionary! { "N" => ap_stream });
+            }
+            let mut filled = Vec::new();
+            inc.save_to(&mut filled).unwrap();
+            let sigs = crate::signing::verify_pdf_signatures(&filled).unwrap();
+            assert_eq!(
+                sigs[0].subsequent_changes, "unsigned_updates",
+                "A7.4a: filling existing /FT /Tx form field must NOT be content_modified, got {:?}",
+                sigs[0]
+            );
+        }
+
+        // (A7.4b) Adding a NEW visible non-sig /FT /Tx widget in BLANK margin (NOT overlapping text at y=720)
+        // followed by 2nd sig -> subsequent_signatures (NOT content_modified);
+        // overlapping existing text -> STILL content_modified!
+        {
+            let prev = Document::load_mem(&signed1).unwrap();
+            let page_id = *prev.get_pages().get(&1).unwrap();
+            let mut inc = lopdf::IncrementalDocument::create_from(signed1.clone(), prev);
+            let ap_stream = inc.new_document.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Form", "FormType" => 1i64,
+                    "BBox" => vec![0.into(), 0.into(), 140.into(), 25.into()],
+                },
+                b"0.95 0.95 0.95 rg 0 0 140 25 re f\n".to_vec(),
+            )));
+            // Blank region [350, 200, 490, 225] — far from text at (72, 720)
+            let blank_widget = inc.new_document.add_object(dictionary! {
+                "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+                "T" => Object::String(b"MarginField".to_vec(), StringFormat::Literal),
+                "Rect" => vec![350.into(), 200.into(), 490.into(), 225.into()],
+                "P" => page_id,
+                "AP" => dictionary! { "N" => ap_stream },
+            });
+            inc.opt_clone_object_to_new_document(page_id).unwrap();
+            let mut annots = inc
+                .get_prev_documents()
+                .get_dictionary(page_id)
+                .ok()
+                .and_then(|d| d.get(b"Annots").ok())
+                .and_then(|o| o.as_array().ok())
+                .cloned()
+                .unwrap_or_default();
+            annots.push(blank_widget.into());
+            inc.new_document
+                .get_dictionary_mut(page_id)
+                .unwrap()
+                .set(b"Annots", annots);
+            let mut with_blank_widget = Vec::new();
+            inc.save_to(&mut with_blank_widget).unwrap();
+
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("a7_blank_w.pdf", with_blank_widget).unwrap();
+            mgr.sign_pdf(
+                &info.doc_id,
+                &make_sign_req("Signer BlankW", NormRect { x: 0.55, y: 0.80, w: 0.30, h: 0.08 }),
+            )
+            .unwrap();
+            let sigs = mgr.verify_pdf_signatures(&info.doc_id).unwrap();
+            assert_eq!(
+                sigs[0].subsequent_changes, "subsequent_signatures",
+                "A7.4b: new visible non-sig widget NOT covering existing text must NOT be content_modified, got {:?}",
+                sigs[0]
+            );
+        }
+
+        // (A7.4a-P1) DocMDP P=1 certifying sig: filling existing /FT /Tx MUST STILL be content_modified
+        {
+            let (base_p1, tx_p1, _, _) = build_form_pdf();
+            let prev0 = Document::load_mem(&base_p1).unwrap();
+            let page_id = *prev0.get_pages().get(&1).unwrap();
+            let root_id = prev0.trailer.get(b"Root").unwrap().as_reference().unwrap();
+            let acro_id = prev0
+                .get_dictionary(root_id)
+                .unwrap()
+                .get(b"AcroForm")
+                .unwrap()
+                .as_reference()
+                .unwrap();
+            let mut inc = lopdf::IncrementalDocument::create_from(base_p1.clone(), prev0);
+            let placeholder_contents = vec![0u8; 4096];
+            let sig_id = inc.new_document.add_object(dictionary! {
+                "Type" => "Sig",
+                "Filter" => "Adobe.PPKLite",
+                "SubFilter" => "adbe.pkcs7.detached",
+                "Name" => Object::String(b"Certifier P1".to_vec(), StringFormat::Literal),
+                "Reference" => vec![Object::Dictionary(dictionary! {
+                    "Type" => "SigRef",
+                    "TransformMethod" => "DocMDP",
+                    "TransformParams" => dictionary! {
+                        "Type" => "TransformParams", "V" => "1.2", "P" => 1i64,
+                    },
+                })],
+                "ByteRange" => vec![
+                    Object::Integer(0),
+                    Object::Integer(1_000_000_000),
+                    Object::Integer(1_000_000_000),
+                    Object::Integer(1_000_000_000),
+                ],
+                "Contents" => Object::String(placeholder_contents, StringFormat::Hexadecimal),
+            });
+            let w_id = inc.new_document.add_object(dictionary! {
+                "Type" => "Annot", "Subtype" => "Widget", "FT" => "Sig",
+                "T" => Object::String(b"CertP1".to_vec(), StringFormat::Literal),
+                "V" => sig_id, "P" => page_id,
+                "Rect" => vec![50.into(), 50.into(), 200.into(), 100.into()],
+                "F" => 132i64,
+            });
+            inc.opt_clone_object_to_new_document(page_id).unwrap();
+            let mut annots = inc
+                .get_prev_documents()
+                .get_dictionary(page_id)
+                .unwrap()
+                .get(b"Annots")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .clone();
+            annots.push(w_id.into());
+            inc.new_document
+                .get_dictionary_mut(page_id)
+                .unwrap()
+                .set(b"Annots", annots);
+            inc.opt_clone_object_to_new_document(acro_id).unwrap();
+            let mut fields = inc
+                .get_prev_documents()
+                .get_dictionary(acro_id)
+                .unwrap()
+                .get(b"Fields")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .clone();
+            fields.push(w_id.into());
+            inc.new_document
+                .get_dictionary_mut(acro_id)
+                .unwrap()
+                .set(b"Fields", fields);
+            let mut cert_pdf = Vec::new();
+            inc.save_to(&mut cert_pdf).unwrap();
+            let br_needle = b"[0 1000000000 1000000000 1000000000]";
+            let br_pos = cert_pdf[base_p1.len()..]
+                .windows(br_needle.len())
+                .position(|w| w == br_needle)
+                .unwrap()
+                + base_p1.len();
+            let c_needle = format!("<{}>", "00".repeat(4096));
+            let c_pos = cert_pdf[base_p1.len()..]
+                .windows(c_needle.len())
+                .position(|w| w == c_needle.as_bytes())
+                .unwrap()
+                + base_p1.len();
+            let l1 = c_pos;
+            let o2 = c_pos + c_needle.len();
+            let l2 = cert_pdf.len() - o2;
+            let br_actual = format!("[0 {} {} {}]", l1, o2, l2);
+            let br_padded = format!("{:<width$}", br_actual, width = br_needle.len());
+            cert_pdf[br_pos..br_pos + br_needle.len()].copy_from_slice(br_padded.as_bytes());
+            let der = crate::signing::sign_detached_for_test(
+                "Certifier P1",
+                &cert_pdf[0..l1],
+                &cert_pdf[o2..o2 + l2],
+            )
+            .unwrap();
+            let mut hex_str = String::with_capacity(c_needle.len());
+            hex_str.push('<');
+            for b in &der {
+                use std::fmt::Write;
+                let _ = write!(&mut hex_str, "{:02X}", b);
+            }
+            while hex_str.len() < c_needle.len() - 1 {
+                hex_str.push('0');
+            }
+            hex_str.push('>');
+            cert_pdf[c_pos..c_pos + c_needle.len()].copy_from_slice(hex_str.as_bytes());
+
+            // Now fill existing /FT /Tx after DocMDP P=1 certification:
+            let prev1 = Document::load_mem(&cert_pdf).unwrap();
+            let mut inc2 = lopdf::IncrementalDocument::create_from(cert_pdf.clone(), prev1);
+            inc2.opt_clone_object_to_new_document(tx_p1).unwrap();
+            inc2.new_document
+                .get_dictionary_mut(tx_p1)
+                .unwrap()
+                .set(b"V", Object::String(b"Disallowed under P=1".to_vec(), StringFormat::Literal));
+            let mut p1_filled = Vec::new();
+            inc2.save_to(&mut p1_filled).unwrap();
+            let sigs = crate::signing::verify_pdf_signatures(&p1_filled).unwrap();
+            assert_eq!(sigs[0].doc_mdp_permission, 1);
+            assert_eq!(
+                sigs[0].subsequent_changes, "content_modified",
+                "A7.4a-P1: filling existing form field under DocMDP P=1 MUST be content_modified, got {:?}",
+                sigs[0]
+            );
+        }
+
+        // (B3) /Contents gap comparison trims trailing 0x00 padding on both sides while still
+        // rejecting genuine byte mismatches (Point 24) and all-zero placeholders:
+        assert!(
+            crate::signing::contents_gap_matches(b"<308201020000>", &[0x30, 0x82, 0x01, 0x02]),
+            "B3: trailing zero padding in hex gap must match unpadded entry.contents"
+        );
+        assert!(
+            crate::signing::contents_gap_matches(b"<30820102>", &[0x30, 0x82, 0x01, 0x02, 0x00, 0x00]),
+            "B3: trailing zero padding in entry.contents must match unpadded hex gap"
+        );
+        assert!(
+            crate::signing::contents_gap_matches(
+                b"(0\\202\\001\\002\\000\\000)",
+                &[0x30, 0x82, 0x01, 0x02]
+            ),
+            "B3: trailing zero padding in literal string gap must match"
+        );
+        assert!(
+            !crate::signing::contents_gap_matches(b"<11223344>", &[0x30, 0x82, 0x01, 0x02]),
+            "B3: genuine byte mismatch must still be rejected"
+        );
+        assert!(
+            !crate::signing::contents_gap_matches(b"<0000>", &[0x00, 0x00]),
+            "B3: all-zero contents must be rejected"
         );
     }
