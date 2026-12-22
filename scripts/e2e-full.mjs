@@ -4177,7 +4177,7 @@ async function main() {
     await evalJs(`window.__E2E_CALLS__ = []`);
     await emitUpdate({ mode: "service", state: "installed", new_version: "9.8.7", error: null });
     assert(
-      await waitForCond(`(document.querySelector('[data-tool="update-pill"]')?.innerText || "").includes("save")`),
+      await waitForCond(`(document.querySelector('[data-tool="update-pill"]')?.innerText || "").includes("Save to switch")`),
       `Suite 32: waiting-for-save pill missing, got: ${await evalJs(`document.querySelector('[data-tool="update-pill"]')?.innerText`)}`
     );
     await sleep(2300);

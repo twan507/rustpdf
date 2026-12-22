@@ -27,8 +27,8 @@ export function formatUserError(
   } else if (code === 5 && isWriteOp) {
     reason =
       lang === "vi"
-        ? "Không có quyền ghi vào tệp này."
-        : "No permission to write this file.";
+        ? "Tệp bị khóa hoặc không có quyền ghi."
+        : "The file is locked or read-only.";
   } else if (code === 112) {
     reason = lang === "vi" ? "Ổ đĩa đã đầy." : "The disk is full.";
   } else if (code === 2 || code === 3) {
@@ -776,11 +776,11 @@ export const strings = {
     updateInstalling: (v: string) => `Đang cập nhật lên bản\u00A0${v}…`,
     updateInstalledReady: (v: string) => `Đã cài bản\u00A0${v}. Đang chờ chuyển sang bản mới.`,
     updateWaitUnsaved: (v: string) => `Đã cài bản\u00A0${v} · Lưu tệp để chuyển`,
-    updateWaitBusy: (v: string) => `Đã cài bản\u00A0${v} · Chuyển khi xong thao tác`,
+    updateWaitBusy: (v: string) => `Đã cài bản\u00A0${v} · Chờ thao tác xong`,
     updateSwitching: (_v: string) => "Đang chuyển sang bản mới…",
     updateSwitchFailed: (v: string) =>
       `Không chuyển được sang bản\u00A0${v}. Vẫn dùng bản cũ.`,
-    updateSwitchFailedPill: (v: string) => `Không chuyển được sang bản\u00A0${v} · Thử lại`,
+    updateSwitchFailedPill: (_v: string) => "Không chuyển được · Thử lại",
     updateResumeReopenFailed: (names: string) => `Không mở lại được: ${names}`,
     promptNewTitle: (v: string) => `Có bản mới\u00A0${v}`,
     promptCurrentDesc: (v: string) => `Đang dùng bản\u00A0${v}. Dữ liệu được giữ nguyên.`,
@@ -793,8 +793,8 @@ export const strings = {
     promptFailedTitle: "Không cập nhật được",
     promptFailedCurrentDesc: (v: string) => `Vẫn dùng bản\u00A0${v}.`,
     updateErrorNetwork: "Không kết nối được máy chủ cập nhật. Kiểm tra mạng rồi thử lại.",
-    updateErrorService: "Không gọi được tác vụ cập nhật. Tải bản mới tại\u00A0rustpdf.twan.io.vn.",
-    updateErrorInstall: "Không cập nhật được. Thử lại hoặc tải bản mới tại\u00A0rustpdf.twan.io.vn.",
+    updateErrorService: "Không gọi được tác vụ cập nhật.",
+    updateErrorInstall: (v: string) => `Không cập nhật được. Vẫn dùng bản\u00A0${v}.`,
     updateErrorOther: "Không tải được bản mới. Sẽ tự thử lại sau.",
     updateDownloadLink: "Mở trang tải rustpdf.twan.io.vn",
     updateUnavailable: "Bản dựng này không có tự động cập nhật.",
@@ -855,7 +855,7 @@ export const strings = {
     toastCompressed: (beforeKb: number, afterKb: number, pct: number) =>
       `Đã nén: ${beforeKb} → ${afterKb}\u00A0KB (giảm ${pct}%).`,
     toastCompressedTargetMet: (beforeKb: number, afterKb: number, targetKb: number, pct: number) =>
-      `Đã nén < ${targetKb}\u00A0KB: ${beforeKb} → ${afterKb}\u00A0KB (-${pct}%).`,
+      `Đã nén < ${targetKb}\u00A0KB: ${beforeKb} → ${afterKb}\u00A0KB (giảm ${pct}%).`,
     toastCompressedTargetPartial: (beforeKb: number, afterKb: number, targetKb: number) =>
       `Đã nén ${beforeKb} → ${afterKb}\u00A0KB (chưa dưới ${targetKb}\u00A0KB).`,
     toastCompressedSavedCopy: (path: string, beforeKb: number, afterKb: number) =>
@@ -879,7 +879,7 @@ export const strings = {
     errInsertRect: (e: string) => formatUserError("Không vẽ được hình.", e, "vi"),
     errDeleteObj: (e: string) => formatUserError("Không xóa được đối tượng.", e, "vi"),
     errReorderZ: (e: string) => formatUserError("Không đổi được thứ tự lớp.", e, "vi"),
-    errTransformObj: (e: string) => formatUserError("Không di chuyển được đối tượng.", e, "vi"),
+    errTransformObj: (e: string) => formatUserError("Không thay đổi được đối tượng.", e, "vi"),
     errStyleObj: (e: string) => formatUserError("Không đổi được kiểu đối tượng.", e, "vi"),
     errReplaceText: (e: string) => formatUserError("Không sửa được văn bản.", e, "vi"),
     errAddText: (e: string) => formatUserError("Không thêm được văn bản.", e, "vi"),
@@ -951,9 +951,9 @@ export const strings = {
     toastExtractedTab: (count: number) =>
       `Đã trích xuất ${count}\u00A0trang sang thẻ mới.`,
     toastNupTabCreated: (sheets: number) =>
-      `Đã dàn trang (${sheets}\u00A0tờ) trong thẻ mới.`,
+      `Đã tạo bản dàn trang (${sheets}\u00A0tờ).`,
     toastBookletTabCreated: (sheets: number) =>
-      `Đã đóng sách (${sheets}\u00A0mặt) trong thẻ mới.`,
+      `Đã tạo bản đóng sách (${sheets}\u00A0mặt).`,
     previewSheetsTitle: (sheets: number) => `Xem trước bố cục (${sheets} tờ)`,
     sheetLabel: (n: number) => `Tờ ${n}`,
     sheetFrontLabel: (n: number) => `Tờ ${n} · Mặt trước`,
@@ -1767,12 +1767,12 @@ export const strings = {
     updateReady: (v: string) => `Version ${v} is downloaded and ready to install.`,
     updateInstalling: (v: string) => `Updating to version ${v}…`,
     updateInstalledReady: (v: string) => `Version ${v} is installed and ready to switch.`,
-    updateWaitUnsaved: (v: string) => `Version ${v} installed, will switch after you save`,
-    updateWaitBusy: (v: string) => `Version ${v} installed, will switch when idle`,
+    updateWaitUnsaved: (v: string) => `Version\u00A0${v} installed · Save to switch`,
+    updateWaitBusy: (v: string) => `Version\u00A0${v} installed · Finishing up`,
     updateSwitching: (v: string) => `Switching to version ${v}…`,
     updateSwitchFailed: (v: string) =>
       `Could not switch to version ${v}. Your window and open files were kept.`,
-    updateSwitchFailedPill: (v: string) => `Could not switch to ${v} · Retry`,
+    updateSwitchFailedPill: (_v: string) => "Could not switch · Retry",
     updateResumeReopenFailed: (names: string) => `Could not reopen file(s) after updating: ${names}`,
     promptNewTitle: (v: string) => `New version\u00A0${v} available`,
     promptCurrentDesc: (v: string) => `Using version\u00A0${v}. Your data is kept.`,
@@ -1785,8 +1785,8 @@ export const strings = {
     promptFailedTitle: "Update failed",
     promptFailedCurrentDesc: (v: string) => `Still using version\u00A0${v}.`,
     updateErrorNetwork: "Could not reach the update server. Check your connection and try again.",
-    updateErrorService: "Could not run the update task. Download the new version from\u00A0rustpdf.twan.io.vn.",
-    updateErrorInstall: "The update could not be installed. Try again or download from\u00A0rustpdf.twan.io.vn.",
+    updateErrorService: "Could not run the update task.",
+    updateErrorInstall: (v: string) => `Could not update. Still using version\u00A0${v}.`,
     updateErrorOther: "The new version could not be downloaded. RustPDF will try again later.",
     updateDownloadLink: "Open rustpdf.twan.io.vn",
     updateUnavailable: "This build has no automatic updates.",

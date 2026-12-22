@@ -1737,6 +1737,7 @@ textarea {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 0 12px;
   font-size: 11px;
   color: var(--text-muted);
@@ -1746,6 +1747,8 @@ textarea {
   display: flex;
   align-items: center;
   gap: 8px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .status-pill-btn {
@@ -1779,6 +1782,18 @@ textarea {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+@media (max-width: 1080px) {
+  .status-bar {
+    padding: 0 8px;
+    gap: 6px;
+  }
+  .status-bar-group {
+    gap: 5px;
+  }
 }
 
 .status-page-input {
@@ -3714,6 +3729,7 @@ textarea {
   border-radius: 4px;
   overflow: hidden;
   height: 18px;
+  flex-shrink: 0;
 }
 
 .status-zoom-btn {

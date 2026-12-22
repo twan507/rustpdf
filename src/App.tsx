@@ -5127,7 +5127,7 @@ export const App: React.FC = () => {
                 />
               </div>
               {passwordPrompt.error && (
-                <div className="confirm-dialog-message" style={{ color: "var(--danger)", fontSize: 12 }}>
+                <div style={{ color: "var(--danger)", fontSize: 12 }}>
                   {passwordPrompt.error}
                 </div>
               )}

@@ -289,7 +289,7 @@ export const UpdatePanel: React.FC<{ lang: Lang; updates: UpdateController; onIn
       case "error":
         if (info.error === "network") return t.updateErrorNetwork;
         if (info.error === "service") return t.updateErrorService;
-        if (info.error === "install") return t.updateErrorInstall;
+        if (info.error === "install") return t.updateErrorInstall(info.current_version);
         return t.updateErrorOther;
       default:
         return null;
