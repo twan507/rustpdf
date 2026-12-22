@@ -157,7 +157,6 @@ const UpdatePromptApp: React.FC = () => {
 
   let title = "";
   let body = "";
-  let isError = false;
   let showProgress = false;
   let showLink = false;
 
@@ -173,11 +172,6 @@ const UpdatePromptApp: React.FC = () => {
     body = t.promptDoneDesc;
   } else {
     title = t.promptFailedTitle;
-    body =
-      phase.code === "service"
-        ? t.updateErrorService
-        : t.promptFailedCurrentDesc(info.current);
-    isError = true;
     showLink = true;
   }
 
@@ -185,19 +179,15 @@ const UpdatePromptApp: React.FC = () => {
     <main className="prompt" data-tauri-drag-region>
       <div className="prompt-main" data-tauri-drag-region>
         <img className="prompt-logo" src="/logo.png" alt="" />
-        <div className="prompt-body" data-tauri-drag-region>
+        <div className="prompt-body" role="status" aria-live="polite" data-tauri-drag-region>
           <h1 className="prompt-title" data-tool="prompt-title" data-tauri-drag-region>
             {title}
           </h1>
-          <p
-            className={`prompt-text${isError ? " is-error" : ""}`}
-            data-tool="prompt-text"
-            role="status"
-            aria-live="polite"
-            data-tauri-drag-region
-          >
-            {body}
-          </p>
+          {body && (
+            <p className="prompt-text" data-tool="prompt-text" data-tauri-drag-region>
+              {body}
+            </p>
+          )}
           {showLink && (
             <a
               href={DOWNLOAD_PAGE_URL}

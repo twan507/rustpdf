@@ -4955,7 +4955,7 @@ export const App: React.FC = () => {
           >
             <PanelRight size={12} />
           </button>
-          <span>{t.engineBadge}</span>
+          <span className="status-app-name">{t.engineBadge}</span>
         </div>
       </div>
       )}

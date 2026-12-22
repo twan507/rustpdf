@@ -4530,7 +4530,7 @@ async function main() {
     })`);
     assert(
       viOffer.title === "Có bản mới\u00A01.0.1" &&
-        viOffer.text === "Đang dùng bản\u00A01.0.0. Dữ liệu được giữ nguyên." &&
+        viOffer.text === "Phiên bản hiện tại:\u00A01.0.0" &&
         viOffer.later === "Nhắc sau" &&
         viOffer.upd === "Cập nhật ngay" &&
         viOffer.theme === "dark",

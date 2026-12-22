@@ -1794,6 +1794,10 @@ textarea {
   .status-bar-group {
     gap: 5px;
   }
+  /* The "will update after..." notice needs this room in a narrow window */
+  .status-bar-group:has([data-tool="update-pill"][data-state="installed"]) .status-app-name {
+    display: none;
+  }
 }
 
 .status-page-input {
