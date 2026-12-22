@@ -673,14 +673,30 @@ fn is_photo_like_raw(raw: &[u8], w: u32, h: u32, channels: usize) -> bool {
     let total = sw * sh;
     for sy in 0..sh {
         let y = (y0 as u64 + ((sy as u64 * ch as u64) / sh as u64).min((ch - 1) as u64)) as usize;
-        let row_off = y * wu * channels;
+        let y2 = (y + 1).min(h as usize - 1);
+        let row0 = y * wu * channels;
+        let row1 = y2 * wu * channels;
         for sx in 0..sw {
             let x = (x0 as u64 + ((sx as u64 * cw as u64) / sw as u64).min((cw - 1) as u64)) as usize;
-            let off = row_off + x * channels;
+            let x2 = (x + 1).min(wu - 1);
+            // Average a 2x2 pixel patch to suppress high-frequency scan grain noise on dark paper
+            // without blurring real photo structure across the coarse 160x220 sampling grid.
             let cf = if channels == 3 {
-                [raw[off] as f32, raw[off + 1] as f32, raw[off + 2] as f32]
+                let o00 = row0 + x * 3;
+                let o01 = row0 + x2 * 3;
+                let o10 = row1 + x * 3;
+                let o11 = row1 + x2 * 3;
+                [
+                    (raw[o00] as f32 + raw[o01] as f32 + raw[o10] as f32 + raw[o11] as f32) * 0.25,
+                    (raw[o00 + 1] as f32 + raw[o01 + 1] as f32 + raw[o10 + 1] as f32 + raw[o11 + 1] as f32) * 0.25,
+                    (raw[o00 + 2] as f32 + raw[o01 + 2] as f32 + raw[o10 + 2] as f32 + raw[o11 + 2] as f32) * 0.25,
+                ]
             } else {
-                let g = raw[off] as f32;
+                let g = (raw[row0 + x] as f32
+                    + raw[row0 + x2] as f32
+                    + raw[row1 + x] as f32
+                    + raw[row1 + x2] as f32)
+                    * 0.25;
                 [g, g, g]
             };
             let l = luma_f(cf);
@@ -714,7 +730,7 @@ fn is_photo_like_raw(raw: &[u8], w: u32, h: u32, channels: usize) -> bool {
                 let l0 = grid_l[idx] as i32;
                 let gx = (l0 - grid_l[idx + 1] as i32).abs();
                 let gy = (l0 - grid_l[idx + sw] as i32).abs();
-                if gx + gy < 18 {
+                if gx + gy < 24 {
                     bins[(grid_l[idx] as usize) >> 4] += 1;
                 }
             }
@@ -2143,9 +2159,41 @@ fn skew_angle(img: &RgbImage) -> (f32, bool) {
     // When the projection peak is very sharp (real text lines, best >= 1.25 * median), a smaller
     // margin over 0° suffices because 0° sits on the shoulder of a 0.3°-0.5° peak.
     let min_zero_gain = if best_score >= med_score * 1.25 { 1.015 } else { 1.06 };
-    let confident = best_angle.abs() >= 0.15
+    let mut confident = best_angle.abs() >= 0.15
         && best_score >= zero_score * min_zero_gain
         && best_score >= med_score * 1.08;
+    // Guard against straight 0° multi-column pages where a small vertical shift (4-10 px) between
+    // independent columns creates a spurious whole-page phase match at 0.15°-0.45°: split the ink
+    // span along the text-line axis into 2 halves (and 3 thirds on wide spans) and require the
+    // candidate angle to beat 0° within the local strips too.
+    if confident {
+        let (mut min_a, mut max_a) = (f32::INFINITY, f32::NEG_INFINITY);
+        for &(x, y) in &pts {
+            let a = if vertical { y } else { x };
+            min_a = min_a.min(a);
+            max_a = max_a.max(a);
+        }
+        let span = max_a - min_a;
+        let strip_score = |ang: f32, k: usize| -> f64 {
+            let (sn, cs) = ang.to_radians().sin_cos();
+            let mut hists = vec![0u32; k * nb];
+            let inv_span = k as f32 / span.max(1.0);
+            for &(x, y) in &pts {
+                let axis = if vertical { y } else { x };
+                let s_idx = (((axis - min_a) * inv_span) as usize).min(k - 1);
+                let proj = if vertical { x * cs + y * sn } else { -x * sn + y * cs };
+                let bin = (((proj + diag / 2.0) / 2.0) as usize).min(nb - 1);
+                hists[s_idx * nb + bin] += 1;
+            }
+            hists.iter().map(|&c| (c as f64) * (c as f64)).sum::<f64>()
+        };
+        if span >= 900.0 && strip_score(best_angle, 2) <= strip_score(0.0, 2) {
+            confident = false;
+        }
+        if confident && span >= 1400.0 && strip_score(best_angle, 3) <= strip_score(0.0, 3) {
+            confident = false;
+        }
+    }
     if confident {
         (best_angle, vertical)
     } else {
@@ -7399,6 +7447,248 @@ mod tests {
                 mask_ink_in(&page.mask, 180, 150, 1040, 960) > 10_000,
                 "straighten={straighten}: body text on dark paper was lost"
             );
+        }
+    }
+
+    #[test]
+    fn straight_zero_degree_pages_are_never_rotated() {
+        let render_pdf_300dpi = |ops: &str| -> RgbImage {
+            let mut doc = Document::with_version("1.5");
+            let font = doc.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            });
+            let content = doc.add_object(Stream::new(Dictionary::new(), ops.as_bytes().to_vec()));
+            let tree = doc.new_object_id();
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => tree, "Contents" => content,
+                "MediaBox" => vec![0.into(), 0.into(), 595.28f32.into(), 841.89f32.into()],
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            });
+            doc.objects.insert(
+                tree,
+                Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![Object::Reference(page_id)], "Count" => 1 }),
+            );
+            let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+            doc.trailer.set("Root", root);
+            let mut pdf_bytes = Vec::new();
+            doc.save_to(&mut pdf_bytes).unwrap();
+            crate::pdfium_ffi::with_pdfium(|api| {
+                let odoc = crate::pdfium_ffi::OwnedDoc::from_bytes(api, pdf_bytes, None)?;
+                let (rw, rh, bgra) = crate::render::render_page_bgra(api, &odoc, 0, 300.0 / 72.0, 4096)?;
+                let mut rgb = Vec::with_capacity((rw * rh * 3) as usize);
+                for px in bgra.chunks_exact(4) {
+                    rgb.push(px[2]);
+                    rgb.push(px[1]);
+                    rgb.push(px[0]);
+                }
+                Ok(RgbImage::from_raw(rw, rh, rgb).unwrap())
+            })
+            .unwrap()
+        };
+
+        // (a1) Straight 0° Case D sparse 4-line text
+        let ops_sparse = "\
+            BT /F1 11 Tf 1 0 0 1 72 720 Tm (Short memo header line one) Tj ET\n\
+            BT /F1 11 Tf 1 0 0 1 72 700 Tm (Second short line with descenders g p q y) Tj ET\n\
+            BT /F1 11 Tf 1 0 0 1 72 680 Tm (Third brief note line on sparse page) Tj ET\n\
+            BT /F1 11 Tf 1 0 0 1 72 660 Tm (Signature line) Tj ET\n";
+        let img_a1 = render_pdf_300dpi(ops_sparse);
+        let (ang_a1, _) = skew_angle(&img_a1);
+
+        // (a2) Straight 0° sparse 4-line text with uppercase-left + descenders-right (worst-case centroid bias)
+        let ops_sparse_bias = "\
+            BT /F1 11 Tf 1 0 0 1 72 720 Tm (HEADING LINE START g p q y j g p q y) Tj ET\n\
+            BT /F1 11 Tf 1 0 0 1 72 700 Tm (SECOND UPPER LEFT g p q y j g p q y) Tj ET\n\
+            BT /F1 11 Tf 1 0 0 1 72 680 Tm (THIRD UPPER LEFT g p q y j g p q y) Tj ET\n\
+            BT /F1 11 Tf 1 0 0 1 72 660 Tm (FOURTH UPPER LEFT g p q y j g p q y) Tj ET\n";
+        let img_a2 = render_pdf_300dpi(ops_sparse_bias);
+        let (ang_a2, _) = skew_angle(&img_a2);
+
+        // (b) Straight 0° 2-column page with right column shifted down by 4 px, 6 px, and 10 px
+        let mut two_col_angles = Vec::new();
+        for &shift_px in &[4.0f32, 6.0, 10.0] {
+            let shift_pt = shift_px * 72.0 / 300.0;
+            let mut ops = String::new();
+            for row in 0..24 {
+                let y_l = 760.0 - row as f32 * 24.0;
+                let y_r = y_l - shift_pt;
+                ops.push_str(&format!(
+                    "BT /F1 11 Tf 1 0 0 1 55 {y_l:.2} Tm (Left column straight body line number {row:02}) Tj ET\n"
+                ));
+                ops.push_str(&format!(
+                    "BT /F1 11 Tf 1 0 0 1 320 {y_r:.2} Tm (Right column shifted slightly line {row:02}) Tj ET\n"
+                ));
+            }
+            let img = render_pdf_300dpi(&ops);
+            two_col_angles.push((shift_px, skew_angle(&img).0));
+        }
+
+        // (c) Straight 0° table with merged cells
+        let mut ops_tbl = String::from("0.8 w\n");
+        let xs = [50.0f32, 130.0, 310.0, 440.0, 545.0];
+        let mut y = 740.0f32;
+        for row in 0..14 {
+            let h_row = if row % 3 == 0 { 36.0 } else { 22.0 };
+            ops_tbl.push_str(&format!("50 {y:.1} m 545 {y:.1} l S\n"));
+            if row % 3 == 0 {
+                // Merged cell spanning cols 0..2 vertically centered, separate sub-rows in cols 2..4
+                let y_mid = y - h_row * 0.5;
+                ops_tbl.push_str(&format!("310 {y_mid:.1} m 545 {y_mid:.1} l S\n"));
+                ops_tbl.push_str(&format!(
+                    "BT /F1 10 Tf 1 0 0 1 60 {:.1} Tm (Merged group {row}) Tj ET\n",
+                    y - h_row * 0.62
+                ));
+                ops_tbl.push_str(&format!(
+                    "BT /F1 10 Tf 1 0 0 1 320 {:.1} Tm (Sub item A) Tj ET\n",
+                    y - 13.0
+                ));
+                ops_tbl.push_str(&format!(
+                    "BT /F1 10 Tf 1 0 0 1 320 {:.1} Tm (Sub item B) Tj ET\n",
+                    y - 31.0
+                ));
+            } else {
+                ops_tbl.push_str(&format!(
+                    "BT /F1 10 Tf 1 0 0 1 60 {:.1} Tm ({row}) Tj ET\n",
+                    y - 15.0
+                ));
+                ops_tbl.push_str(&format!(
+                    "BT /F1 10 Tf 1 0 0 1 140 {:.1} Tm (Description of table entry {row}) Tj ET\n",
+                    y - 15.0
+                ));
+                ops_tbl.push_str(&format!(
+                    "BT /F1 10 Tf 1 0 0 1 450 {:.1} Tm (12,500) Tj ET\n",
+                    y - 15.0
+                ));
+            }
+            y -= h_row;
+        }
+        ops_tbl.push_str(&format!("50 {y:.1} m 545 {y:.1} l S\n"));
+        for &x in &xs {
+            ops_tbl.push_str(&format!("{x:.1} 740 m {x:.1} {y:.1} l S\n"));
+        }
+        let img_c = render_pdf_300dpi(&ops_tbl);
+        let (ang_c, _) = skew_angle(&img_c);
+
+        // (d) Straight 0° technical drawing with orthogonal frame/grid + 2°..3° diagonal lines
+        let mut ops_cad = String::from("1.0 w\n");
+        // Outer drawing border and title block (straight 0°)
+        ops_cad.push_str("40 60 515 720 re S\n40 60 515 90 re S\n");
+        for gx in (80..540).step_by(60) {
+            ops_cad.push_str(&format!("{gx} 150 m {gx} 760 l S\n"));
+        }
+        for gy in (180..760).step_by(60) {
+            ops_cad.push_str(&format!("40 {gy} m 555 {gy} l S\n"));
+        }
+        // Several 2.5° shallow roof/slope diagonal lines across the drawing
+        let slope = 2.5f32.to_radians().tan();
+        for k in 0..8 {
+            let y0 = 240.0 + k as f32 * 55.0;
+            let y1 = y0 + 420.0 * slope;
+            ops_cad.push_str(&format!("70 {y0:.2} m 490 {y1:.2} l S\n"));
+        }
+        ops_cad.push_str("BT /F1 10 Tf 1 0 0 1 60 110 Tm (TECHNICAL DRAWING SHEET A4 - SCALE 1:100) Tj ET\n");
+        ops_cad.push_str("BT /F1 10 Tf 1 0 0 1 60 85 Tm (SLOPE 2.5 DEG ROOF BEAM SECTION) Tj ET\n");
+        let img_d = render_pdf_300dpi(&ops_cad);
+        let (ang_d, _) = skew_angle(&img_d);
+
+        eprintln!(
+            "straight_zero_degree: a1={ang_a1:.3}°, a2={ang_a2:.3}°, two_col={two_col_angles:?}, table={ang_c:.3}°, cad={ang_d:.3}°"
+        );
+        assert_eq!(ang_a1, 0.0, "straight sparse 4-line page falsely rotated {ang_a1:.3}°");
+        assert_eq!(ang_a2, 0.0, "straight sparse upper+descender page falsely rotated {ang_a2:.3}°");
+        for (shift_px, ang) in two_col_angles {
+            assert_eq!(
+                ang, 0.0,
+                "straight 2-column page (shift={shift_px}px) falsely rotated {ang:.3}°"
+            );
+        }
+        assert_eq!(ang_c, 0.0, "straight merged-cell table falsely rotated {ang_c:.3}°");
+        assert_eq!(ang_d, 0.0, "straight technical drawing with 2.5° diagonals falsely rotated {ang_d:.3}°");
+    }
+
+    #[test]
+    fn dark_noisy_paper_with_dense_text_is_not_photo_like() {
+        // Render 28 dense lines of real 10 pt Helvetica via PDFium (1200x1200 at 300 dpi -> 288x288 pt)
+        let mut ops = String::new();
+        for line in 0..28u32 {
+            let y_pt = 274.0 - line as f32 * 9.5;
+            ops.push_str(&format!(
+                "BT /F1 10 Tf 1 0 0 1 14 {y_pt:.1} Tm (Line {line:02}: Dense scanned document text on dark noisy recycled paper sheet.) Tj ET\n"
+            ));
+        }
+        let mut doc = Document::with_version("1.5");
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let content = doc.add_object(Stream::new(Dictionary::new(), ops.into_bytes()));
+        let tree = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => tree, "Contents" => content,
+            "MediaBox" => vec![0.into(), 0.into(), 288.0f32.into(), 288.0f32.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+        });
+        doc.objects.insert(
+            tree,
+            Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![Object::Reference(page_id)], "Count" => 1 }),
+        );
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+        doc.trailer.set("Root", root);
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).unwrap();
+        let clean_text = crate::pdfium_ffi::with_pdfium(|api| {
+            let odoc = crate::pdfium_ffi::OwnedDoc::from_bytes(api, pdf_bytes, None)?;
+            let (rw, rh, bgra) = crate::render::render_page_bgra(api, &odoc, 0, 300.0 / 72.0, 2048)?;
+            let mut rgb = Vec::with_capacity((rw * rh * 3) as usize);
+            for px in bgra.chunks_exact(4) {
+                rgb.push(px[2]);
+                rgb.push(px[1]);
+                rgb.push(px[0]);
+            }
+            Ok(RgbImage::from_raw(rw, rh, rgb).unwrap())
+        })
+        .unwrap();
+        let (w, h) = clean_text.dimensions();
+
+        // Test both correlated monochrome ±12 grain and per-channel RGB ±12 grain,
+        // and both black ink and faded dark-grey photocopy ink on dark paper 135..165.
+        for &correlated in &[true, false] {
+            for &ink_floor in &[22i32, 68] {
+                for &base in &[135u8, 138, 150, 165] {
+                    let mut img = RgbImage::new(w, h);
+                    let mut rng: u64 = 0x5EED_BEEF_1234_5678
+                        ^ ((base as u64) << 8)
+                        ^ (ink_floor as u64)
+                        ^ ((correlated as u64) << 16);
+                    let mut next_noise = || -> i32 {
+                        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        ((rng >> 33) % 25) as i32 - 12
+                    };
+                    for y in 0..h {
+                        for x in 0..w {
+                            let t = clean_text.get_pixel(x, y).0[0] as f32 / 255.0; // 1.0 = paper, 0.0 = ink
+                            let c = if correlated {
+                                let v = ((ink_floor as f32 + t * (base as f32 - ink_floor as f32)).round() as i32
+                                    + next_noise())
+                                .clamp(0, 255) as u8;
+                                [v, v, v]
+                            } else {
+                                let mut arr = [0u8; 3];
+                                for ch in 0..3 {
+                                    let val = (ink_floor as f32 + t * (base as f32 - ink_floor as f32)).round() as i32
+                                        + next_noise();
+                                    arr[ch] = val.clamp(0, 255) as u8;
+                                }
+                                arr
+                            };
+                            img.put_pixel(x, y, Rgb(c));
+                        }
+                    }
+                    assert!(
+                        !is_photo_like(&img),
+                        "dark noisy paper (luma={base} ±12, correlated={correlated}, ink={ink_floor}) with 28 dense 10pt lines was wrongly flagged photo_like"
+                    );
+                }
+            }
         }
     }
 }
