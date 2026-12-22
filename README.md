@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/Framework-Tauri%20v2-24C8DB?logo=tauri&logoColor=white" alt="Framework: Tauri v2" />
     <a href="https://rustpdf.twan.io.vn/"><img src="https://img.shields.io/badge/Download-v1.0.0%20Setup-16A34A?logo=windows&logoColor=white" alt="Download v1.0.0" /></a>
     <img src="https://img.shields.io/badge/Installer-~18%20MB-16A34A" alt="Installer: ~18 MB" />
-    <img src="https://img.shields.io/badge/Tests-96%20Rust%20%C2%B7%2031%20E2E-10B981" alt="Tests: 96 Rust · 31 E2E" />
+    <img src="https://img.shields.io/badge/Tests-137%20Rust%20%C2%B7%2034%20E2E-10B981" alt="Tests: 137 Rust · 34 E2E" />
   </p>
 
   <p>
