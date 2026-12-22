@@ -2181,7 +2181,13 @@ impl Background {
                 }
                 let bw = max_gx - min_gx + 1;
                 let bh = max_gy - min_gy + 1;
-                if comp.len() < 120 || bw.min(bh) < 6 {
+                // Express minimum content component size in physical mm (~4.0 mm side, ~55 mm²)
+                // so 100-dpi scans (where `block` is clamped to 4 px = 1.02 mm) keep 5 mm fills
+                // consistently with 150-600 dpi scans.
+                let block_mm = block as f32 * 25.4 / dpi.max(1.0);
+                let min_side_blocks = (4.06 / block_mm).round().clamp(3.0, 6.0) as usize;
+                let min_area_blocks = (55.0 / (block_mm * block_mm)).round().clamp(40.0, 120.0) as usize;
+                if comp.len() < min_area_blocks || bw.min(bh) < min_side_blocks {
                     continue;
                 }
                 // Check pixel-level tonal content inside this component: pure binary black+white
@@ -2261,10 +2267,12 @@ impl Background {
                             }
                         }
                     }
-                    // Also fill 3-sided pockets inside the component's bounding box (e.g. a row of
-                    // white letters "LOGO" spanning across a coloured badge and grazing one side).
-                    let max_narrow = 16usize;
-                    let mut pocket_fill = Vec::new();
+                    // Also fill narrow 3-sided pockets inside the component's bounding box (e.g. a
+                    // row of white letters "LOGO" spanning across a coloured badge and grazing one
+                    // side), EXCEPT pockets that contain dark neutral black text sitting on bright
+                    // paper (e.g. a C-shaped grey table frame wrapping around black body text).
+                    let max_narrow = (6.0 / block_mm).round().clamp(5.0, 9.0) as usize;
+                    let mut is_pocket = vec![false; pw * ph];
                     for ly in 1..=bh {
                         for lx in 1..=bw {
                             let pi = ly * pw + lx;
@@ -2284,12 +2292,80 @@ impl Background {
                                 && ((1..ly).any(|d| in_comp[(ly - d) * pw + lx])
                                     || (1..=(bh - ly)).any(|d| in_comp[(ly + d) * pw + lx]));
                             if h_pocket || v_pocket {
-                                pocket_fill.push((min_gy + ly - 1) * gw + (min_gx + lx - 1));
+                                is_pocket[pi] = true;
                             }
                         }
                     }
-                    for u in pocket_fill {
-                        core[u] = true;
+                    let mut p_vis = vec![false; pw * ph];
+                    let mut p_stack = Vec::new();
+                    for ly in 1..=bh {
+                        for lx in 1..=bw {
+                            let start_pi = ly * pw + lx;
+                            if !is_pocket[start_pi] || p_vis[start_pi] {
+                                continue;
+                            }
+                            p_vis[start_pi] = true;
+                            p_stack.push(start_pi);
+                            let mut p_cells = Vec::new();
+                            while let Some(pi) = p_stack.pop() {
+                                let (plx, ply) = (pi % pw, pi / pw);
+                                p_cells.push((min_gy + ply - 1) * gw + (min_gx + plx - 1));
+                                let nbrs = [
+                                    (plx > 1).then(|| pi - 1),
+                                    (plx < bw).then(|| pi + 1),
+                                    (ply > 1).then(|| pi - pw),
+                                    (ply < bh).then(|| pi + pw),
+                                ];
+                                for nb in nbrs.into_iter().flatten() {
+                                    if is_pocket[nb] && !p_vis[nb] {
+                                        p_vis[nb] = true;
+                                        p_stack.push(nb);
+                                    }
+                                }
+                            }
+                            let mut p_tot = 0usize;
+                            let mut p_paper = 0usize;
+                            let mut p_dark_ink = 0usize;
+                            for &u in &p_cells {
+                                let (gx, gy) = (u % gw, u / gw);
+                                let b = surf[u];
+                                let inv = [
+                                    255.0 / b[0].max(60.0),
+                                    255.0 / b[1].max(60.0),
+                                    255.0 / b[2].max(60.0),
+                                ];
+                                let x0 = (gx as u32 * block) as usize;
+                                let y0 = (gy as u32 * block) as usize;
+                                let x1 = ((gx as u32 + 1) * block).min(w) as usize;
+                                let y1 = ((gy as u32 + 1) * block).min(h) as usize;
+                                for y in (y0..y1).step_by(2) {
+                                    let row = y * wu * 3;
+                                    for x in (x0..x1).step_by(2) {
+                                        let o = row + x * 3;
+                                        let np = [
+                                            (raw[o] as f32 * inv[0]).min(255.0),
+                                            (raw[o + 1] as f32 * inv[1]).min(255.0),
+                                            (raw[o + 2] as f32 * inv[2]).min(255.0),
+                                        ];
+                                        let s = sat_of(np);
+                                        let l = luma_f(np);
+                                        p_tot += 1;
+                                        if l >= 215.0 && s <= 22.0 {
+                                            p_paper += 1;
+                                        } else if l < 85.0 && s <= 25.0 {
+                                            p_dark_ink += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            let has_paper_with_black_text =
+                                p_tot > 0 && p_paper * 100 >= p_tot * 25 && p_dark_ink >= 8;
+                            if !has_paper_with_black_text {
+                                for u in p_cells {
+                                    core[u] = true;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2928,7 +3004,8 @@ fn strip_solid_edge_borders_mask(
     let is_dark_neutral_border_px = |u: usize, v: usize| -> bool {
         let p = img.get_pixel(u as u32, v as u32).0;
         let cf = [p[0] as f32, p[1] as f32, p[2] as f32];
-        if luma_f(cf) >= 120.0 || sat_of(cf) > 28.0 {
+        let cf_l = luma_f(cf);
+        if cf_l >= 175.0 || sat_of(cf) > 28.0 {
             return false;
         }
         let (x, y) = geo.map(u as f32, v as f32);
@@ -2942,7 +3019,8 @@ fn strip_solid_edge_borders_mask(
         let ncf_l = luma_f(ncf);
         let bg_l = luma_f(bg.at(x, y));
         let raw_l = ncf_l * bg_l / 255.0;
-        (ncf_l < 125.0 || (raw_l < 110.0 && ncf_l < 175.0 && bg_l - raw_l >= 35.0))
+        ((cf_l < 120.0 && ncf_l < 125.0)
+            || (raw_l < 110.0 && ncf_l < 175.0 && bg_l - raw_l >= 35.0))
             && sat_of(ncf) <= 28.0
     };
 
@@ -3378,8 +3456,10 @@ fn strip_solid_edge_borders_mask(
 }
 
 /// Remove specks, faint dirt, isolated dots and small scanner-edge residue while preserving
-/// content regions, coloured ink, and standalone long straight rules near edges. Returns #removed.
-fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool) -> usize {
+/// content regions, coloured ink, faint pencil strokes/diacritics, dotted fill lines, isolated
+/// checkboxes, and standalone long straight rules near edges. Edge bands are bounded in physical
+/// millimetres (matching A4) and pixel thresholds scale with effective working DPI (`eff_dpi`).
+fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool, eff_dpi: f32) -> usize {
     let (w, h) = img.dimensions();
     let w_us = w as usize;
     let n = w_us * (h as usize);
@@ -3411,7 +3491,8 @@ fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool) -
             let (x, y) = ((i % w_us) as u32, (i / w_us) as u32);
             c.area += 1;
             c.dark += (lum[i] < 160) as u32;
-            c.mid += (lum[i] < 190) as u32;
+            // 212 matches `tone_px(thr_seed=205)` so 10-12 pt faint pencil strokes survive to `faint_mode`.
+            c.mid += (lum[i] < 212) as u32;
             let p3 = i * 3;
             let sat = sat_of([raw[p3] as f32, raw[p3 + 1] as f32, raw[p3 + 2] as f32]);
             c.colored += (sat > 40.0) as u32;
@@ -3435,7 +3516,9 @@ fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool) -
         }
         comps.push(c);
     }
-    let cell = 20u32;
+    let dpi_scale = (eff_dpi / WORK_DPI).clamp(0.25, 1.0);
+    let area_scale = dpi_scale * dpi_scale;
+    let cell = (20.0 * dpi_scale).round().max(8.0) as u32;
     let gw = w.div_ceil(cell) as usize;
     let gh = h.div_ceil(cell) as usize;
     let mut grid = vec![0u32; gw * gh];
@@ -3444,9 +3527,79 @@ fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool) -
             grid[(i / w_us / cell as usize) * gw + (i % w_us) / cell as usize] += 1;
         }
     }
-    let (band_x, band_y) = ((w as f32 * 0.012) as u32, (h as f32 * 0.012) as u32);
-    let rad = 40u32;
-    let kill: Vec<bool> = comps
+    // Physical mm edge bands (2.5 mm horizontal, 3.5 mm vertical — matching A4 at 300 dpi) so
+    // A3/A0 sheets never lose 1-4.3 cm along their margins, capped to 1.2% on small sheets.
+    let band_x = ((2.5 * eff_dpi / 25.4).round().min(w as f32 * 0.012)) as u32;
+    let band_y = ((3.5 * eff_dpi / 25.4).round().min(h as f32 * 0.012)) as u32;
+    let rad = (40.0 * dpi_scale).round().max(16.0) as u32;
+    let min_dark = (6.0 * area_scale).round().max(2.0) as u32;
+    let iso_area = (80.0 * area_scale).round().max(24.0) as u32;
+    let iso_neighbor = (60.0 * area_scale).round().max(18.0) as u32;
+    let min_rule_len = (55.0 * dpi_scale).round().max(24.0) as u32;
+    let min_rule_dark = (45.0 * dpi_scale).round().max(18.0) as u32;
+    let edge_junk_dark = (150.0 * area_scale).round().max(40.0) as u32;
+    let faint_min_len = (12.0 * dpi_scale).round().max(6.0) as u32;
+    let faint_min_area = (18.0 * area_scale).round().max(8.0) as u32;
+    let faint_min_mid = (6.0 * area_scale).round().max(3.0) as u32;
+    let faint_diac_min_area = (8.0 * area_scale).round().max(4.0) as u32;
+    let faint_diac_min_mid = (4.0 * area_scale).round().max(2.0) as u32;
+    let cb_min = (8.0 * dpi_scale).round().max(5.0) as u32;
+    let cb_max = (28.0 * dpi_scale).round().max(12.0) as u32;
+    let cb_min_dark = (20.0 * area_scale).round().max(8.0) as u32;
+    let dot_max = (10.0 * dpi_scale).round().max(5.0) as u32;
+    let dot_max_dx = (90.0 * dpi_scale).round().max(36.0) as u32;
+    let dot_max_dy = (4.0 * dpi_scale).round().max(2.0) as u32;
+
+    // Identify collinear horizontal dotted fill lines (e.g. ". . . .") so sparse form leader dots
+    // are not treated as isolated dust specks.
+    let mut dot_cands: Vec<(usize, u32, u32)> = Vec::new();
+    for (id, c) in comps.iter().enumerate().skip(1) {
+        let (bw, bh) = (c.x1 - c.x0 + 1, c.y1 - c.y0 + 1);
+        if c.dark >= min_dark && bw <= dot_max && bh <= dot_max && c.area < iso_area {
+            dot_cands.push((id, (c.x0 + c.x1) / 2, (c.y0 + c.y1) / 2));
+        }
+    }
+    let mut is_dotted_line = vec![false; comps.len()];
+    if dot_cands.len() >= 3 {
+        dot_cands.sort_unstable_by_key(|&(_, cx, cy)| (cy, cx));
+        for a in 0..dot_cands.len() {
+            let (id_a, ax, ay) = dot_cands[a];
+            let mut peers = 0usize;
+            for b in (0..a).rev() {
+                let (_, bx, by) = dot_cands[b];
+                if ay.saturating_sub(by) > dot_max_dy {
+                    break;
+                }
+                let dx = ax.abs_diff(bx);
+                if dx > 0 && dx <= dot_max_dx {
+                    peers += 1;
+                    if peers >= 2 {
+                        break;
+                    }
+                }
+            }
+            if peers < 2 {
+                for &(_, bx, by) in dot_cands.iter().skip(a + 1) {
+                    if by.saturating_sub(ay) > dot_max_dy {
+                        break;
+                    }
+                    let dx = ax.abs_diff(bx);
+                    if dx > 0 && dx <= dot_max_dx {
+                        peers += 1;
+                        if peers >= 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if peers >= 2 {
+                is_dotted_line[id_a] = true;
+            }
+        }
+    }
+
+    let mut is_faint_primary_vec = vec![false; comps.len()];
+    let mut kill: Vec<bool> = comps
         .iter()
         .enumerate()
         .map(|(id, c)| {
@@ -3460,19 +3613,26 @@ fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool) -
             let short_side = bw.min(bh);
             let long_side = bw.max(bh);
             let avg_thick_ok = c.area <= long_side * 10;
-            let is_straight_rule = long_side >= 55
+            let is_straight_rule = long_side >= min_rule_len
                 && long_side >= short_side * 6
                 && avg_thick_ok
-                && c.dark >= 45
+                && c.dark >= min_rule_dark
                 && c.dark * 2 >= long_side
                 && (short_side <= 16
                     || (short_side <= (long_side / 16).max(16).min(64) && c.area * 2 <= bw * bh));
             let in_band = !is_straight_rule
                 && (c.x1 < band_x || c.y1 < band_y || c.x0 + band_x > w || c.y0 + band_y > h);
             let in_wide = c.x1 < 3 * band_x || c.y1 < 3 * band_y || c.x0 + 3 * band_x > w || c.y0 + 3 * band_y > h;
-            let edge_junk = in_wide && !is_straight_rule && c.dark < 150;
+            let edge_junk = in_wide && !is_straight_rule && c.dark < edge_junk_dark;
+            let is_hollow_checkbox = !in_band
+                && bw >= cb_min
+                && bh >= cb_min
+                && bw <= cb_max
+                && bh <= cb_max
+                && c.dark >= cb_min_dark
+                && c.area * 3 <= bw * bh * 2;
             let mut isolated = false;
-            if c.area < 80 {
+            if c.area < iso_area && !is_hollow_checkbox && !is_dotted_line[id] {
                 let (gx0, gy0) = ((c.x0.saturating_sub(rad) / cell) as usize, (c.y0.saturating_sub(rad) / cell) as usize);
                 let gx1 = (((c.x1 + rad).min(w - 1)) / cell) as usize;
                 let gy1 = (((c.y1 + rad).min(h - 1)) / cell) as usize;
@@ -3482,15 +3642,68 @@ fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool) -
                         sum += grid[gy * gw + gx];
                     }
                 }
-                isolated = sum <= c.area + 60;
+                isolated = sum <= c.area + iso_neighbor;
             }
-            let is_faint_long_stroke =
-                !in_band && !isolated && long_side >= 22 && c.area <= long_side * 6 && c.mid >= 16;
-            let tiny = c.dark < 6 && !is_faint_long_stroke;
-            let faint = c.dark == 0 && !is_faint_long_stroke;
-            in_band || edge_junk || tiny || faint || isolated
+            let is_faint_primary = !in_band
+                && !isolated
+                && (long_side >= faint_min_len || c.area >= faint_min_area)
+                && c.area <= long_side * 10
+                && c.mid >= faint_min_mid
+                && c.mid * 3 >= c.area;
+            if is_faint_primary {
+                is_faint_primary_vec[id] = true;
+            }
+            let tiny = c.dark < min_dark && !is_faint_primary;
+            in_band || edge_junk || tiny || isolated
         })
         .collect();
+
+    // Second lightweight pass: spare small faint diacritics / dots directly beside a surviving
+    // primary faint pencil stroke so `faint_mode`'s `small_faint_cands` can recover them.
+    if is_faint_primary_vec.iter().any(|&v| v) {
+        let fcell = (32.0 * dpi_scale).round().max(12.0) as u32;
+        let fgw = w.div_ceil(fcell) as usize;
+        let fgh = h.div_ceil(fcell) as usize;
+        let mut fgrid = vec![false; fgw * fgh];
+        for (id, &is_fp) in is_faint_primary_vec.iter().enumerate() {
+            if !is_fp || kill[id] {
+                continue;
+            }
+            let c = &comps[id];
+            let gx0 = (c.x0 / fcell) as usize;
+            let gx1 = (c.x1 / fcell) as usize;
+            let gy0 = (c.y0 / fcell) as usize;
+            let gy1 = (c.y1 / fcell) as usize;
+            for gy in gy0..=gy1.min(fgh - 1) {
+                for gx in gx0..=gx1.min(fgw - 1) {
+                    fgrid[gy * fgw + gx] = true;
+                }
+            }
+        }
+        for (id, c) in comps.iter().enumerate().skip(1) {
+            if !kill[id] {
+                continue;
+            }
+            let in_band = c.x1 < band_x || c.y1 < band_y || c.x0 + band_x > w || c.y0 + band_y > h;
+            if in_band || c.area < faint_diac_min_area || c.mid < faint_diac_min_mid || c.mid * 3 < c.area {
+                continue;
+            }
+            let cgx = (((c.x0 + c.x1) / 2) / fcell) as usize;
+            let cgy = (((c.y0 + c.y1) / 2) / fcell) as usize;
+            let mut near_fp = false;
+            for gy in cgy.saturating_sub(1)..=(cgy + 1).min(fgh - 1) {
+                for gx in cgx.saturating_sub(1)..=(cgx + 1).min(fgw - 1) {
+                    if fgrid[gy * fgw + gx] {
+                        near_fp = true;
+                        break;
+                    }
+                }
+            }
+            if near_fp {
+                kill[id] = false;
+            }
+        }
+    }
     let removed = kill.iter().filter(|k| **k).count();
     img.par_chunks_mut(3 * w_us).enumerate().for_each(|(y, row)| {
         for x in 0..w_us {
@@ -3552,7 +3765,11 @@ fn paper_border(raw_small: &RgbImage, ww: u32, wh: u32, bg: &Background, geo: &G
     }
     let paper = median(paper_samples) as i32;
     let dark_thr = (paper - 30).min(125);
-    let bright_thr = (paper - 60).max(150);
+    let bright_thr = if paper >= 210 {
+        (paper - 60).max(150)
+    } else {
+        (paper - 25).max(dark_thr + 12).min((paper - 8).max(dark_thr + 1))
+    };
     let ink_thr = (paper - 45).max(0);
     let mm = WORK_DPI / 25.4;
 
@@ -3750,6 +3967,26 @@ pub(crate) fn clean_page(src: RgbImage, src_dpi: f32, page_index: usize, opts: &
     clean_page_with_overlays(src, src_dpi, page_index, opts, false)
 }
 
+/// Compute clamped safe source DPI and 300-dpi working dimensions bounded by `MAX_DECOMPRESS_BYTES`.
+fn compute_work_dims(ow: u32, oh: u32, src_dpi: f32) -> (f32, u32, u32) {
+    let safe_dpi = if src_dpi.is_finite() && src_dpi > 1.0 { src_dpi } else { WORK_DPI };
+    let k = (WORK_DPI / safe_dpi).clamp(0.05, 8.0);
+    let (mut sw, mut sh) = (
+        ((ow as f64 * k as f64).round().clamp(1.0, u32::MAX as f64)) as u32,
+        ((oh as f64 * k as f64).round().clamp(1.0, u32::MAX as f64)) as u32,
+    );
+    // Cap resized working dimensions BEFORE any allocation or `resize` so corrupted DPI metadata
+    // or low-DPI A0 sheets cannot trigger huge working buffers exceeding `MAX_DECOMPRESS_BYTES`.
+    let max_work_px = (MAX_DECOMPRESS_BYTES / 3) as f64;
+    let work_px = (sw as f64) * (sh as f64);
+    if work_px > max_work_px {
+        let shrink = (max_work_px / work_px).sqrt();
+        sw = ((sw as f64 * shrink).floor() as u32).max(1);
+        sh = ((sh as f64 * shrink).floor() as u32).max(1);
+    }
+    (safe_dpi, sw, sh)
+}
+
 pub(crate) fn clean_page_with_overlays(
     src: RgbImage,
     src_dpi: f32,
@@ -3758,28 +3995,15 @@ pub(crate) fn clean_page_with_overlays(
     has_overlays: bool,
 ) -> CleanedPage {
     let (ow, oh) = src.dimensions();
-    let safe_dpi = if src_dpi.is_finite() && src_dpi > 1.0 { src_dpi } else { WORK_DPI };
-    let k = (WORK_DPI / safe_dpi).clamp(0.05, 8.0);
-    let (mut sw, mut sh) = (
-        ((ow as f64 * k as f64).round().clamp(1.0, u32::MAX as f64)) as u32,
-        ((oh as f64 * k as f64).round().clamp(1.0, u32::MAX as f64)) as u32,
-    );
-    // Cap resized working dimensions BEFORE any allocation or `resize` so corrupted DPI metadata
-    // cannot trigger huge working buffers exceeding `MAX_DECOMPRESS_BYTES`.
-    let max_work_px = (MAX_DECOMPRESS_BYTES / 3) as f64;
-    let work_px = (sw as f64) * (sh as f64);
-    if work_px > max_work_px {
-        let shrink = (max_work_px / work_px).sqrt();
-        sw = ((sw as f64 * shrink).floor() as u32).max(1);
-        sh = ((sh as f64 * shrink).floor() as u32).max(1);
-    }
+    let (safe_dpi, sw, sh) = compute_work_dims(ow, oh, src_dpi);
+    let eff_dpi = (safe_dpi * (sw as f32 / ow.max(1) as f32)).clamp(50.0, WORK_DPI);
     let mut norm = src;
 
     let straighten_skipped = opts.straighten && has_overlays;
     let do_straighten = opts.straighten && !has_overlays;
 
-    // Estimate background illumination ONCE on raw source pixels.
-    let bg = Background::estimate(&norm, src_dpi);
+    // Estimate background illumination ONCE on raw source pixels using validated `safe_dpi`.
+    let bg = Background::estimate(&norm, safe_dpi);
 
     // Keep raw 300-dpi copy only when border detection needs raw pixels after normalization.
     let mut raw_small = if opts.remove_borders && (do_straighten || sw != ow || sh != oh) {
@@ -3948,7 +4172,7 @@ pub(crate) fn clean_page_with_overlays(
         specks_removed += strip_solid_edge_borders(&mut clean, &norm, &bg, &geo);
     }
     if opts.despeckle {
-        specks_removed += despeckle(&mut clean, &bg, &geo, opts.keep_color);
+        specks_removed += despeckle(&mut clean, &bg, &geo, opts.keep_color, eff_dpi);
     }
     let [bt, bb, bl, br] = border;
     if border != [0; 4] {
@@ -4292,8 +4516,10 @@ pub(crate) fn clean_page_with_overlays(
             colour_px += 1;
         }
     }
-    let has_colour = colour_px > 300;
-    let has_bg = nonwhite > 200;
+    // Never discard any remaining coloured ink pixels after despeckle (small blue signatures / red
+    // checkmarks <= 300 px must remain full colour in the background layer).
+    let has_colour = colour_px > 0;
+    let has_bg = nonwhite > 200 || colour_px > 0;
     let (mask, clean) = if vertical { (unorient(&mask), unorient(&clean)) } else { (mask, clean) };
     let layers = match (has_bg, has_colour) {
         (false, _) => "text",
@@ -4450,20 +4676,22 @@ pub fn preview_scan_clean(
         .ok_or_else(|| PdfError::Other(format!("page {} is not a scanned page", page_index + 1)))?;
     let src = decode_candidate(&doc, &cand)?;
     let (sw, sh) = src.dimensions();
-    let k = WORK_DPI / cand.dpi;
-    let before = image::imageops::resize(
-        &src,
-        ((sw as f32 * k).round() as u32).max(1),
-        ((sh as f32 * k).round() as u32).max(1),
-        image::imageops::FilterType::Triangle,
-    );
-    let page = clean_page_with_overlays(src, cand.dpi, page_index, opts, cand.has_overlays);
-    let after = composite_for_display(&page, cand.display_quarter_turns);
-    let before = rotate_quarter(before, cand.display_quarter_turns);
+    let (_, bw, bh) = compute_work_dims(sw, sh, cand.dpi);
+    let before = if bw == sw && bh == sh {
+        rotate_quarter(src.clone(), cand.display_quarter_turns)
+    } else {
+        rotate_quarter(
+            image::imageops::resize(&src, bw, bh, image::imageops::FilterType::Triangle),
+            cand.display_quarter_turns,
+        )
+    };
     let mut before_jpg = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut before_jpg, 85)
         .encode_image(&before)
         .map_err(|e| PdfError::Other(format!("preview JPEG encode failed: {e}")))?;
+    drop(before);
+    let page = clean_page_with_overlays(src, cand.dpi, page_index, opts, cand.has_overlays);
+    let after = composite_for_display(&page, cand.display_quarter_turns);
     Ok((page.report, before_jpg, png_bytes(&after)?))
 }
 
@@ -8540,5 +8768,579 @@ mod tests {
                 p.report.warp_px
             );
         }
+    }
+
+    #[test]
+    fn preview_caps_before_dimensions_like_clean_and_clean_uses_safe_dpi() {
+        // Điểm 15: infinite src_dpi must fall back to WORK_DPI before Background::estimate
+        let (w, h) = (1200u32, 1200u32);
+        let mut uneven = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let v = (165.0 + 75.0 * (x as f32 / w as f32)).clamp(0.0, 255.0) as u8;
+                uneven.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+        for line in 0..6u32 {
+            let y0 = 150 + line * 140;
+            for x in 150..1050 {
+                if (x / 24) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..10 {
+                    uneven.put_pixel(x, y0 + dy, Rgb([25, 25, 25]));
+                }
+            }
+        }
+        let opts_fast = ScanCleanOptions {
+            straighten: false,
+            despeckle: false,
+            remove_borders: false,
+            ..Default::default()
+        };
+        let p_inf = clean_page(uneven, f32::INFINITY, 0, &opts_fast);
+        let comp_inf = composite_for_display(&p_inf, 0);
+        let left_mean = mean_rgb_in(&comp_inf, 40, 200, 120, 600);
+        assert!(
+            left_mean[0] >= 245.0,
+            "src_dpi=INF broke Background::estimate (left shaded paper mean={left_mean:?})"
+        );
+
+        // Điểm 5: preview_scan_clean must cap `before` identically to `clean_page_with_overlays`
+        // At 100 dpi (k=3.0), 2400x2400 -> 7200x7200 = 51.8M px > MAX_DECOMPRESS_BYTES/3 (44.7M px).
+        let big = RgbImage::from_pixel(2400, 2400, Rgb([242, 240, 236]));
+        let mut jpg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 60)
+            .encode_image(&big)
+            .unwrap();
+        let mut doc = Document::with_version("1.5");
+        let mut d = Dictionary::new();
+        d.set("Type", "XObject");
+        d.set("Subtype", "Image");
+        d.set("Width", 2400i64);
+        d.set("Height", 2400i64);
+        d.set("ColorSpace", "DeviceRGB");
+        d.set("BitsPerComponent", 8i64);
+        d.set("Filter", "DCTDecode");
+        let mut st = Stream::new(d, jpg);
+        st.allows_compression = false;
+        let img_id = doc.add_object(Object::Stream(st));
+        let tree = doc.new_object_id();
+        // 2400 px / (1728 pt / 72) = 100.0 dpi
+        let content = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"q 1728 0 0 1728 0 0 cm /Im0 Do Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => tree, "Contents" => content,
+            "MediaBox" => vec![0.into(), 0.into(), 1728.into(), 1728.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => img_id } },
+        });
+        doc.objects.insert(
+            tree,
+            Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![Object::Reference(page_id)], "Count" => 1 }),
+        );
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+        doc.trailer.set("Root", root);
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+
+        let (_, before_jpg, after_png) = preview_scan_clean(&pdf, 0, &opts_fast).unwrap();
+        let before_im = image::load_from_memory(&before_jpg).unwrap();
+        let after_im = image::load_from_memory(&after_png).unwrap();
+        assert_eq!(
+            (before_im.width(), before_im.height()),
+            (after_im.width(), after_im.height()),
+            "preview before/after dimensions diverged on capped 100-dpi page: before=({},{}) after=({},{})",
+            before_im.width(),
+            before_im.height(),
+            after_im.width(),
+            after_im.height()
+        );
+        assert!(
+            (before_im.width() as usize) * (before_im.height() as usize) <= MAX_DECOMPRESS_BYTES / 3,
+            "preview before image exceeded MAX_DECOMPRESS_BYTES/3 pixel cap"
+        );
+    }
+
+    #[test]
+    fn low_dpi_100_preserves_5mm_table_header_fill() {
+        // Điểm 14: 100 dpi A4 scan (827x1169) with a 5.0 mm tall (20 px), 50 mm wide (197 px)
+        // mid-grey/blue-grey table header fill [170, 185, 205].
+        let (w, h) = (827u32, 1169u32);
+        let mut src = RgbImage::from_pixel(w, h, Rgb([242, 240, 236]));
+        for y in 260..280 {
+            for x in 120..317 {
+                src.put_pixel(x, y, Rgb([170, 185, 205]));
+            }
+        }
+        // Body text lines
+        for line in 0..10u32 {
+            let y0 = 320 + line * 60;
+            for x in 120..700 {
+                if (x / 10) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..4 {
+                    src.put_pixel(x, y0 + dy, Rgb([28, 28, 30]));
+                }
+            }
+        }
+        let bg = Background::estimate(&src, 100.0);
+        assert!(
+            bg.has_content,
+            "100-dpi 5.0 mm x 50 mm table header fill was missed by Background::estimate"
+        );
+        let opts = ScanCleanOptions {
+            straighten: false,
+            remove_borders: false,
+            ..Default::default()
+        };
+        let page = clean_page(src, 100.0, 0, &opts);
+        let comp = composite_for_display(&page, 0);
+        // Header scaled 3x to 300 dpi: x=360..951, y=780..840
+        let kept = pixel_match_frac(&comp, 375, 790, 935, 830, |p| p[2] > p[0] + 15 && luma(&Rgb(p)) < 225);
+        assert!(
+            kept >= 0.90,
+            "100-dpi 5.0 mm table header fill was lost/mottled (kept={kept:.3})"
+        );
+    }
+
+    #[test]
+    fn faint_11pt_pencil_letters_and_diacritics_survive_despeckle() {
+        // Điểm 6: 11 pt faint pencil letters (long_side = 16 px, c.dark = 0) plus faint Vietnamese
+        // diacritic strokes (9x3 px) directly above them, with despeckle=true:
+        //   (a) default text_weight=0 (thr_seed=186): pencil [170,170,170] -> nlum~178, clean_l~168 (c.dark=0)
+        //   (b) darker text_weight=+2 (thr_seed=206): pencil [188,187,185] -> nlum~197, clean_l~198 (c.dark=0)
+        for &(text_weight, pencil_rgb) in &[(0i32, Rgb([170, 170, 170])), (2i32, Rgb([188, 187, 185]))] {
+            let (w, h) = (1200u32, 800u32);
+            let mut src = RgbImage::from_pixel(w, h, Rgb([244, 242, 238]));
+            // Draw 8 small 11-pt-sized 'o'/'e'-like pencil letters (16x16 hollow loops, 3 px stroke) + diacritics above
+            let mut letter_pts = Vec::new();
+            let mut diac_pts = Vec::new();
+            for k in 0..8u32 {
+                let x0 = 200 + k * 24;
+                let y0 = 300;
+                for dy in 0..16u32 {
+                    for dx in 0..16u32 {
+                        if dx < 3 || dx >= 13 || dy < 3 || dy >= 13 {
+                            src.put_pixel(x0 + dx, y0 + dy, pencil_rgb);
+                            if dx == 1 || dy == 1 {
+                                letter_pts.push((x0 + dx, y0 + dy));
+                            }
+                        }
+                    }
+                }
+                // Faint diacritic stroke (9x3 px) 5 px above every even letter
+                if k % 2 == 0 {
+                    for dy in 0..3u32 {
+                        for dx in 0..9u32 {
+                            let px = x0 + 3 + dx;
+                            let py = y0 - 8 + dy;
+                            src.put_pixel(px, py, pencil_rgb);
+                            if dy == 1 {
+                                diac_pts.push((px, py));
+                            }
+                        }
+                    }
+                }
+            }
+            // Empty lower paper with 20 isolated 3x3 faint noise specks -> must stay clean!
+            for k in 0..20u32 {
+                let sx = 120 + (k * 173) % (w - 240);
+                let sy = 540 + (k * 67) % 180;
+                for dy in 0..3 {
+                    for dx in 0..3 {
+                        src.put_pixel(sx + dx, sy + dy, Rgb([175, 175, 175]));
+                    }
+                }
+            }
+            let opts = ScanCleanOptions {
+                straighten: false,
+                despeckle: true,
+                remove_borders: false,
+                text_weight,
+                ..Default::default()
+            };
+            let page = clean_page(src, 300.0, 0, &opts);
+            let comp = composite_for_display(&page, 0);
+            let letter_hits = letter_pts
+                .iter()
+                .filter(|&&(x, y)| {
+                    (0..2).any(|dy| (0..2).any(|dx| page.mask.get_pixel(x * 2 + dx, y * 2 + dy)[0] == 0))
+                })
+                .count();
+            let letter_pct = 100.0 * letter_hits as f64 / letter_pts.len() as f64;
+            let diac_hits = diac_pts
+                .iter()
+                .filter(|&&(x, y)| {
+                    (0..2).any(|dy| (0..2).any(|dx| page.mask.get_pixel(x * 2 + dx, y * 2 + dy)[0] == 0))
+                })
+                .count();
+            let diac_pct = 100.0 * diac_hits as f64 / diac_pts.len() as f64;
+            assert!(
+                letter_pct >= 75.0,
+                "text_weight={text_weight}: 11-pt faint pencil letters deleted by despeckle before faint_mode: kept {letter_pct:.1}%"
+            );
+            assert!(
+                diac_pct >= 65.0,
+                "text_weight={text_weight}: faint pencil diacritics deleted by despeckle before faint_mode: kept {diac_pct:.1}%"
+            );
+            let lower_dirty = (520..760u32)
+                .flat_map(|y| (80..(w - 80)).map(move |x| (x, y)))
+                .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 245)
+                .count();
+            assert_eq!(lower_dirty, 0, "text_weight={text_weight}: empty paper below pencil note got dirty ({lower_dirty} px)");
+        }
+    }
+
+    #[test]
+    fn dark_gray_border_on_noisy_dark_paper_is_removed_without_straighten() {
+        // Điểm 7: dark noisy paper (bg_l ~ 155, noise ±18 -> pushes adaptive white down to ~202)
+        // with a partial dark-grey scanner border raw_l = 100 (ncf_l ~ 164.5) and straighten=false.
+        let (w, h) = (1200u32, 1200u32);
+        let mut src = RgbImage::new(w, h);
+        let mut rng = 0x1234_ABCD_9876_5432u64;
+        for y in 0..h {
+            for x in 0..w {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let n = ((rng >> 33) % 37) as i32 - 18;
+                let v = (155 + n).clamp(0, 255) as u8;
+                src.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+        // Partial left scanner border raw_l = 106 (ncf_l = 174.4 -> cf_l >= 120 even at white=232),
+        // 28 px wide, top half only
+        for y in 0..500 {
+            for x in 0..28 {
+                src.put_pixel(x, y, Rgb([106, 106, 106]));
+            }
+        }
+        // Body text
+        for line in 0..8u32 {
+            let y0 = 150 + line * 100;
+            for x in 200..1040 {
+                if (x / 24) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..10 {
+                    src.put_pixel(x, y0 + dy, Rgb([22, 22, 22]));
+                }
+            }
+        }
+        let opts = ScanCleanOptions {
+            straighten: false,
+            despeckle: true,
+            remove_borders: true,
+            ..Default::default()
+        };
+        let page = clean_page(src, 300.0, 0, &opts);
+        let comp = composite_for_display(&page, 0);
+        let white_frac = pixel_match_frac(&comp, 0, 0, 28, 500, |p| luma(&Rgb(p)) >= 245);
+        assert!(
+            white_frac >= 0.98,
+            "dark-grey border [100] on noisy dark paper [155±18] survived when straighten=false (white_frac={white_frac:.3})"
+        );
+    }
+
+    #[test]
+    fn dark_paper_top_black_banner_with_paper_colored_text_is_preserved() {
+        // Điểm 8: dark paper (luma=145) with a black banner [30,30,30] touching top edge y=0..64
+        // containing paper-colored [145,145,145] lettering. paper_border must not wipe the banner!
+        let (w, h) = (1200u32, 1200u32);
+        let mut src = RgbImage::from_pixel(w, h, Rgb([145, 145, 145]));
+        for y in 0..64 {
+            for x in 0..w {
+                src.put_pixel(x, y, Rgb([30, 30, 30]));
+            }
+        }
+        // Draw paper-colored [145] letters inside banner y=16..48
+        for k in 0..18u32 {
+            let x0 = 180 + k * 44;
+            for y in 16..48 {
+                for dx in 0..6 {
+                    src.put_pixel(x0 + dx, y, Rgb([145, 145, 145]));
+                    src.put_pixel(x0 + 18 + dx, y, Rgb([145, 145, 145]));
+                }
+                if y < 22 || (30..36).contains(&y) {
+                    for dx in 6..18 {
+                        src.put_pixel(x0 + dx, y, Rgb([145, 145, 145]));
+                    }
+                }
+            }
+        }
+        // Body text below
+        for line in 0..8u32 {
+            let y0 = 160 + line * 95;
+            for x in 140..1060 {
+                if (x / 24) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..10 {
+                    src.put_pixel(x, y0 + dy, Rgb([20, 20, 20]));
+                }
+            }
+        }
+        let opts = ScanCleanOptions {
+            straighten: false,
+            despeckle: true,
+            remove_borders: true,
+            ..Default::default()
+        };
+        let page = clean_page(src, 300.0, 0, &opts);
+        let comp = composite_for_display(&page, 0);
+        let dark_frac = pixel_match_frac(&comp, 180, 0, 1000, 64, |p| luma(&Rgb(p)) < 80);
+        assert!(
+            dark_frac >= 0.50,
+            "black title banner with paper-colored text on dark paper [145] was wiped by paper_border (dark_frac={dark_frac:.3})"
+        );
+    }
+
+    #[test]
+    fn despeckle_uses_mm_edge_bands_scales_for_low_eff_dpi_and_keeps_dotted_lines_and_checkbox() {
+        // Điểm 11 + Nghi ngờ 4:
+        // (a) Large sheet (4000x5600 at eff_dpi=200 -> 508x711 mm):
+        //     - Axis label (14x20 px, c.dark ~ 70 < 150) at x=32 (4.1 mm from left edge, < 0.012*4000=48!)
+        //     - 7-pt small glyph (c.dark = 4) and 1-px 42-px rule at eff_dpi=200 (Nghi ngờ 4)
+        let (lw, lh) = (4000u32, 5600u32);
+        let mut large = RgbImage::from_pixel(lw, lh, Rgb([255, 255, 255]));
+        // Axis label at x=32..46, y=1000..1020 (hollow '0', ~80 dark px)
+        for y in 1000..1020 {
+            for x in 32..46 {
+                if x < 35 || x >= 43 || y < 1003 || y >= 1017 {
+                    large.put_pixel(x, y, Rgb([15, 15, 15]));
+                }
+            }
+        }
+        // Small 7-pt cluster of 5 tight glyphs (each 4 dark px) at x=1200, y=1200
+        for g in 0..6u32 {
+            let gx = 1200 + g * 8;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    large.put_pixel(gx + dx, 1200 + dy, Rgb([15, 15, 15]));
+                }
+            }
+        }
+        // 1-px thin horizontal rule, 44 px long at x=1400..1444, y=1400 (near left edge x=6..50, y=800)
+        for x in 6..50 {
+            large.put_pixel(x, 800, Rgb([15, 15, 15]));
+        }
+        let dummy_bg = Background {
+            gw: 1,
+            gh: 1,
+            block: 8.0,
+            cells: vec![[255.0; 3]],
+            core: vec![false],
+            content: vec![false],
+            has_content: false,
+        };
+        let dummy_geo = Geo {
+            vertical: false,
+            small_h: lh as f32,
+            ww: lw as f32,
+            wh: lh as f32,
+            sn: 0.0,
+            cs: 1.0,
+            scale: 1.0,
+            field: Field::flat(lw as f32 / 2.0),
+        };
+        despeckle(&mut large, &dummy_bg, &dummy_geo, true, 200.0);
+        let axis_kept = (1000..1020u32)
+            .flat_map(|y| (32..46u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| luma(large.get_pixel(x, y)) < 128)
+            .count();
+        assert!(
+            axis_kept >= 60,
+            "large-sheet axis label 4.1 mm from left edge was wiped by % edge band (kept={axis_kept})"
+        );
+        let small7_kept = (1198..1205u32)
+            .flat_map(|y| (1198..1260u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| luma(large.get_pixel(x, y)) < 128)
+            .count();
+        assert!(
+            small7_kept >= 20,
+            "7-pt small glyphs at capped eff_dpi=200 were wiped by unscaled despeckle (kept={small7_kept})"
+        );
+        let rule_kept = (6..50u32).filter(|&x| luma(large.get_pixel(x, 800)) < 128).count();
+        assert!(
+            rule_kept >= 40,
+            "1-px 44-px rule near edge at eff_dpi=200 was wiped by unscaled despeckle (kept={rule_kept})"
+        );
+
+        // (b) 300-dpi form: sparse dotted fill line (. . . . spaced 28 px apart, 4x4 dark dots)
+        //     + isolated 12x12 hollow checkbox + 20 random 3x3 dust specks
+        let (fw, fh) = (1200u32, 800u32);
+        let mut form = RgbImage::from_pixel(fw, fh, Rgb([255, 255, 255]));
+        for k in 0..20u32 {
+            let x0 = 200 + k * 28;
+            for dy in 0..4 {
+                for dx in 0..4 {
+                    form.put_pixel(x0 + dx, 250 + dy, Rgb([20, 20, 20]));
+                }
+            }
+        }
+        // Isolated 12x12 hollow checkbox (2 px border, area=80 -> make 10x10 with 2 px border = 64 < 80!)
+        for dy in 0..10 {
+            for dx in 0..10 {
+                if dx < 2 || dx >= 8 || dy < 2 || dy >= 8 {
+                    form.put_pixel(600 + dx, 450 + dy, Rgb([20, 20, 20]));
+                }
+            }
+        }
+        // 20 isolated 3x3 dust specks (area=9)
+        for k in 0..20u32 {
+            let sx = 120 + (k * 197) % (fw - 240);
+            let sy = 560 + (k * 43) % 180;
+            for dy in 0..3 {
+                for dx in 0..3 {
+                    form.put_pixel(sx + dx, sy + dy, Rgb([45, 45, 45]));
+                }
+            }
+        }
+        let form_geo = Geo {
+            vertical: false,
+            small_h: fh as f32,
+            ww: fw as f32,
+            wh: fh as f32,
+            sn: 0.0,
+            cs: 1.0,
+            scale: 1.0,
+            field: Field::flat(fw as f32 / 2.0),
+        };
+        despeckle(&mut form, &dummy_bg, &form_geo, true, 300.0);
+        let dots_kept = (0..20u32)
+            .filter(|&k| luma(form.get_pixel(200 + k * 28 + 1, 251)) < 128)
+            .count();
+        assert!(
+            dots_kept >= 18,
+            "sparse dotted fill line (. . . .) was wiped by despeckle (kept {dots_kept}/20 dots)"
+        );
+        let cb_kept = (450..460u32)
+            .flat_map(|y| (600..610u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| luma(form.get_pixel(x, y)) < 128)
+            .count();
+        assert!(
+            cb_kept >= 50,
+            "isolated 10x10 hollow checkbox was wiped by despeckle (kept={cb_kept})"
+        );
+        let dust_left = (555..750u32)
+            .flat_map(|y| (100..(fw - 100)).map(move |x| (x, y)))
+            .filter(|&(x, y)| luma(form.get_pixel(x, y)) < 245)
+            .count();
+        assert_eq!(dust_left, 0, "random 3x3 dust specks survived despeckle ({dust_left} px)");
+    }
+
+    #[test]
+    fn small_colored_signature_under_200px_and_250px_stay_color() {
+        // Điểm 16: small colored checkmark/signature (120 px and 250 px) on B&W page must NEVER
+        // be dropped (has_bg) or downgraded to grayscale (has_colour)!
+        for &stroke_len in &[40u32, 85u32] {
+            // 3 px thick blue stroke -> ~120 px (<=200) and ~255 px (201..300)
+            let (w, h) = (1000u32, 1000u32);
+            let mut src = RgbImage::from_pixel(w, h, Rgb([242, 240, 236]));
+            // Black printed text
+            for line in 0..6u32 {
+                let y0 = 150 + line * 90;
+                for x in 140..860 {
+                    if (x / 24) % 4 == 3 {
+                        continue;
+                    }
+                    for dy in 0..10 {
+                        src.put_pixel(x, y0 + dy, Rgb([25, 25, 25]));
+                    }
+                }
+            }
+            // Small vivid blue checkmark/signature at (300, 760)
+            for i in 0..stroke_len {
+                let x = 300 + i;
+                let y = 760 + if i < stroke_len / 3 { i / 2 } else { (stroke_len / 3) - (i - stroke_len / 3) / 2 };
+                for dy in 0..3 {
+                    src.put_pixel(x, y + dy, Rgb([25, 55, 210]));
+                }
+            }
+            let opts = ScanCleanOptions {
+                straighten: false,
+                despeckle: true,
+                remove_borders: false,
+                keep_color: true,
+                ..Default::default()
+            };
+            let page = clean_page(src, 300.0, 0, &opts);
+            assert_eq!(
+                page.report.layers, "text+color",
+                "colored mark (len={stroke_len}, ~{} px) lost color layer: got {}",
+                stroke_len * 3,
+                page.report.layers
+            );
+            let comp = composite_for_display(&page, 0);
+            let blue_px = (720..820u32)
+                .flat_map(|y| (290..(310 + stroke_len)).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let p = comp.get_pixel(x, y).0;
+                    (p[2] as i32) > (p[0] as i32) + 60 && (p[2] as i32) > (p[1] as i32) + 40
+                })
+                .count();
+            assert!(
+                blue_px >= (stroke_len as usize) * 2,
+                "colored mark (len={stroke_len}) lost blue pixels in composite: {blue_px}"
+            );
+        }
+    }
+
+    #[test]
+    fn c_shaped_gray_frame_around_black_text_keeps_text_in_600dpi_mask() {
+        // Nghi ngờ 2: grey [190,190,190] C-shaped frame (60 px thick on top/bottom/left) wrapping
+        // 3 sides around 2 lines of black text (80 px opening) on cream paper [225, 222, 215].
+        let (w, h) = (1200u32, 1200u32);
+        let mut src = RgbImage::from_pixel(w, h, Rgb([225, 222, 215]));
+        // Top bar y=400..460, bottom bar y=540..600, left bar x=200..260 (all x=200..900)
+        for y in 400..600 {
+            for x in 200..900 {
+                if y < 460 || y >= 540 || x < 260 {
+                    src.put_pixel(x, y, Rgb([190, 190, 190]));
+                }
+            }
+        }
+        // Two lines of black text inside the 80-px C-pocket (y=476..490 and y=510..524)
+        for &y0 in &[476u32, 510u32] {
+            for x in 290..860 {
+                if (x / 20) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..12 {
+                    src.put_pixel(x, y0 + dy, Rgb([25, 25, 25]));
+                }
+            }
+        }
+        // Body text below
+        for line in 0..4u32 {
+            let y0 = 700 + line * 75;
+            for x in 200..900 {
+                if (x / 24) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..10 {
+                    src.put_pixel(x, y0 + dy, Rgb([25, 25, 25]));
+                }
+            }
+        }
+        let opts = ScanCleanOptions {
+            straighten: false,
+            despeckle: true,
+            remove_borders: false,
+            ..Default::default()
+        };
+        let page = clean_page(src, 300.0, 0, &opts);
+        let pocket_mask_ink = mask_ink_in(&page.mask, 290, 474, 860, 526);
+        assert!(
+            pocket_mask_ink >= 20_000,
+            "black text inside C-shaped grey frame was swallowed into bg.content (mask_ink={pocket_mask_ink})"
+        );
+        let comp = composite_for_display(&page, 0);
+        let between_lines = mean_rgb_in(&comp, 290, 494, 860, 506);
+        assert!(
+            between_lines[0] >= 245.0 && between_lines[1] >= 245.0 && between_lines[2] >= 245.0,
+            "paper inside C-shaped grey frame did not whiten (mean={between_lines:?})"
+        );
     }
 }
