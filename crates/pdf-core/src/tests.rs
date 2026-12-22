@@ -5265,3 +5265,922 @@ fn test_protected_sign_pdf_preserves_protection_and_valid_signature() {
         let _ = std::fs::remove_file(&p);
     }
 }
+
+/// Build a synthetic 1200x1200 Scan Clean PDF (1 page) with known black ink + red colour blocks
+/// at top-left (norm x=0.10..0.35, y=0.10..0.35) and bottom-right (norm x=0.65..0.90, y=0.65..0.90).
+fn build_two_corner_scan_clean_pdf() -> Vec<u8> {
+    let (w, h) = (1200u32, 1200u32);
+    let mut img = image::RgbImage::from_pixel(w, h, image::Rgb([244, 242, 238]));
+    for &(x0, y0) in &[(140u32, 140u32), (800u32, 800u32)] {
+        // Black grid (goes into Fg)
+        for y in y0..(y0 + 140) {
+            for x in x0..(x0 + 260) {
+                if (x / 20) % 2 == 0 && (y / 20) % 2 == 0 {
+                    img.put_pixel(x, y, image::Rgb([20, 20, 25]));
+                }
+            }
+        }
+        // Bright red block (goes into Bg)
+        for y in (y0 + 150)..(y0 + 260) {
+            for x in x0..(x0 + 260) {
+                img.put_pixel(x, y, image::Rgb([220, 25, 35]));
+            }
+        }
+    }
+    let raw = build_scan_pdf_for_redact(&img, 360.0, 360.0, 0, [360.0, 0.0, 0.0, 360.0, 0.0, 0.0]);
+    let opts = crate::ScanCleanOptions {
+        straighten: false,
+        ..Default::default()
+    };
+    crate::scan_clean::clean_scanned_pages(
+        &raw,
+        &opts,
+        &std::sync::atomic::AtomicBool::new(false),
+        |_, _, _| {},
+    )
+    .expect("clean_scanned_pages")
+    .0
+}
+
+/// Count dark ink pixels in a mask stream (`ImageMask`) and strong-red pixels in an RGB stream
+/// inside a normalized top-down region `(nx0..nx1, ny0..ny1)`.
+fn count_image_region_markers(
+    doc: &lopdf::Document,
+    stream: &lopdf::Stream,
+    nx0: f32,
+    ny0: f32,
+    nx1: f32,
+    ny1: f32,
+) -> (usize, usize) {
+    let iw = stream.dict.get(b"Width").and_then(|o| o.as_i64()).unwrap_or(0) as u32;
+    let ih = stream.dict.get(b"Height").and_then(|o| o.as_i64()).unwrap_or(0) as u32;
+    if iw == 0 || ih == 0 {
+        return (0, 0);
+    }
+    let x0 = (nx0 * iw as f32).floor().max(0.0) as u32;
+    let x1 = (nx1 * iw as f32).ceil().min(iw as f32) as u32;
+    let y0 = (ny0 * ih as f32).floor().max(0.0) as u32;
+    let y1 = (ny1 * ih as f32).ceil().min(ih as f32) as u32;
+
+    let is_mask = stream.dict.get(b"ImageMask").and_then(|o| o.as_bool()).unwrap_or(false);
+    if is_mask {
+        let mask = decode_ccitt_g4_mask(stream, iw, ih);
+        let mut ink = 0usize;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                if mask[(py * iw + px) as usize] == 0 {
+                    ink += 1;
+                }
+            }
+        }
+        return (ink, 0);
+    }
+    let Some(cs) = crate::compress::resolve_colorspace(doc, &stream.dict) else {
+        return (0, 0);
+    };
+    let Some(px) = crate::compress::decode_image_stream(doc, stream, iw, ih, &cs) else {
+        return (0, 0);
+    };
+    match px {
+        crate::compress::DecodedPixels::Rgb(rgb) => {
+            let mut red = 0usize;
+            for py in y0..y1 {
+                for px_ in x0..x1 {
+                    let o = ((py * iw + px_) * 3) as usize;
+                    if rgb[o] > 160 && rgb[o + 1] < 80 && rgb[o + 2] < 80 {
+                        red += 1;
+                    }
+                }
+            }
+            (0, red)
+        }
+        crate::compress::DecodedPixels::Gray(g) => {
+            let mut dark = 0usize;
+            for py in y0..y1 {
+                for px_ in x0..x1 {
+                    if g[(py * iw + px_) as usize] < 80 {
+                        dark += 1;
+                    }
+                }
+            }
+            (dark, 0)
+        }
+    }
+}
+
+/// Inspect the `Fg` and `Bg` streams referenced by the first Scan Clean form on `page_num` (1-based).
+fn page_scan_clean_form_streams(
+    doc: &lopdf::Document,
+    page_num: u32,
+) -> Vec<(lopdf::ObjectId, Option<lopdf::ObjectId>)> {
+    let pages = doc.get_pages();
+    let pid = *pages.get(&page_num).expect("page id");
+    let xobjs = crate::compress::collect_page_xobjects(doc, pid);
+    let mut out = Vec::new();
+    for &id in xobjs.values() {
+        let Ok(lopdf::Object::Stream(fs)) = doc.get_object(id) else { continue };
+        if fs.dict.get(b"Subtype").and_then(|o| o.as_name()).ok() != Some(b"Form".as_slice()) {
+            continue;
+        }
+        let res = match fs.dict.get(b"Resources").ok() {
+            Some(lopdf::Object::Reference(r)) => doc.get_dictionary(*r).ok(),
+            Some(lopdf::Object::Dictionary(d)) => Some(d),
+            _ => None,
+        };
+        let Some(res) = res else { continue };
+        let xo = match res.get(b"XObject").ok() {
+            Some(lopdf::Object::Reference(r)) => doc.get_dictionary(*r).ok(),
+            Some(lopdf::Object::Dictionary(d)) => Some(d),
+            _ => None,
+        };
+        let Some(xo) = xo else { continue };
+        if let Ok(fg_id) = xo.get(b"Fg").and_then(|o| o.as_reference()) {
+            let bg_id = xo.get(b"Bg").and_then(|o| o.as_reference()).ok();
+            out.push((fg_id, bg_id));
+        }
+    }
+    out
+}
+
+#[test]
+fn test_redact_a1_inherited_and_shared_resources_and_streams_never_leak_or_corrupt() {
+    use lopdf::{Dictionary, Document, Object, Stream};
+    let single = build_two_corner_scan_clean_pdf();
+    let base_doc = Document::load_mem(&single).unwrap();
+    let base_pages = base_doc.get_pages();
+    let base_p1 = *base_pages.get(&1).unwrap();
+    let base_xobjs = crate::compress::collect_page_xobjects(&base_doc, base_p1);
+    let (form_name, &form_id) = base_xobjs.iter().next().expect("cleaned form xobj");
+    let form_stream = match base_doc.get_object(form_id).unwrap() {
+        Object::Stream(s) => s.clone(),
+        _ => panic!("expected form stream"),
+    };
+    let (fg_id, bg_id) = page_scan_clean_form_streams(&base_doc, 1)[0];
+
+    // Helper: construct a 2-page PDF from `base_doc` with 4 different sharing topologies.
+    #[derive(Clone, Copy, Debug)]
+    enum ShareMode {
+        InheritedResourcesFromPages,
+        SharedIndirectResourcesDict,
+        SharedIndirectXObjectDict,
+        SeparateFormsSharingFgBgAndFormRes,
+    }
+    for mode in [
+        ShareMode::InheritedResourcesFromPages,
+        ShareMode::SharedIndirectResourcesDict,
+        ShareMode::SharedIndirectXObjectDict,
+        ShareMode::SeparateFormsSharingFgBgAndFormRes,
+    ] {
+        let mut doc = base_doc.clone();
+        let tree_id = doc
+            .get_dictionary(base_p1)
+            .unwrap()
+            .get(b"Parent")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let content_op = format!("q 360 0 0 360 0 0 cm /{} Do Q", String::from_utf8_lossy(form_name));
+        let c1 = doc.add_object(Stream::new(Dictionary::new(), content_op.as_bytes().to_vec()));
+        let c2 = doc.add_object(Stream::new(Dictionary::new(), content_op.as_bytes().to_vec()));
+
+        let mut xobj_dict = Dictionary::new();
+        xobj_dict.set(form_name.clone(), Object::Reference(form_id));
+        let mut res_dict = Dictionary::new();
+        res_dict.set("XObject", Object::Dictionary(xobj_dict.clone()));
+
+        let mut p1_dict = doc.get_dictionary(base_p1).unwrap().clone();
+        p1_dict.set("Contents", Object::Reference(c1));
+        let mut p2_dict = p1_dict.clone();
+        p2_dict.set("Contents", Object::Reference(c2));
+
+        match mode {
+            ShareMode::InheritedResourcesFromPages => {
+                p1_dict.remove(b"Resources");
+                p2_dict.remove(b"Resources");
+                doc.get_dictionary_mut(tree_id)
+                    .unwrap()
+                    .set("Resources", Object::Dictionary(res_dict));
+            }
+            ShareMode::SharedIndirectResourcesDict => {
+                let shared_res = doc.add_object(Object::Dictionary(res_dict));
+                p1_dict.set("Resources", Object::Reference(shared_res));
+                p2_dict.set("Resources", Object::Reference(shared_res));
+            }
+            ShareMode::SharedIndirectXObjectDict => {
+                let shared_xobj = doc.add_object(Object::Dictionary(xobj_dict));
+                let mut r1 = Dictionary::new();
+                r1.set("XObject", Object::Reference(shared_xobj));
+                let mut r2 = Dictionary::new();
+                r2.set("XObject", Object::Reference(shared_xobj));
+                p1_dict.set("Resources", Object::Dictionary(r1));
+                p2_dict.set("Resources", Object::Dictionary(r2));
+            }
+            ShareMode::SeparateFormsSharingFgBgAndFormRes => {
+                // Two distinct Form XObjects whose indirect /Resources dict AND Fg/Bg streams are shared
+                // (reproducing compress_pdf deduplicate_streams).
+                let mut f_xobj = Dictionary::new();
+                f_xobj.set("Fg", Object::Reference(fg_id));
+                if let Some(bid) = bg_id {
+                    f_xobj.set("Bg", Object::Reference(bid));
+                }
+                let mut f_res = Dictionary::new();
+                f_res.set("XObject", Object::Dictionary(f_xobj));
+                let shared_f_res = doc.add_object(Object::Dictionary(f_res));
+
+                let mut fs1 = form_stream.clone();
+                fs1.dict.set("Resources", Object::Reference(shared_f_res));
+                let fid1 = doc.add_object(Object::Stream(fs1));
+
+                let mut fs2 = form_stream.clone();
+                fs2.dict.set("Resources", Object::Reference(shared_f_res));
+                let fid2 = doc.add_object(Object::Stream(fs2));
+
+                let mut x1 = Dictionary::new();
+                x1.set(form_name.clone(), Object::Reference(fid1));
+                let mut r1 = Dictionary::new();
+                r1.set("XObject", Object::Dictionary(x1));
+                p1_dict.set("Resources", Object::Dictionary(r1));
+
+                let mut x2 = Dictionary::new();
+                x2.set(form_name.clone(), Object::Reference(fid2));
+                let mut r2 = Dictionary::new();
+                r2.set("XObject", Object::Dictionary(x2));
+                p2_dict.set("Resources", Object::Dictionary(r2));
+            }
+        }
+
+        let p2_id = doc.add_object(Object::Dictionary(p2_dict));
+        doc.objects.insert(base_p1, Object::Dictionary(p1_dict));
+        let tree = doc.get_dictionary_mut(tree_id).unwrap();
+        tree.set(
+            "Kids",
+            Object::Array(vec![Object::Reference(base_p1), Object::Reference(p2_id)]),
+        );
+        tree.set("Count", Object::Integer(2));
+
+        let mut in_bytes = Vec::new();
+        doc.save_to(&mut in_bytes).unwrap();
+
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("share_test.pdf", in_bytes).unwrap();
+        assert_eq!(info.page_count, 2);
+
+        // Redact ONLY top-left secret corner of page 0.
+        let redact_rect = NormRect { x: 0.08, y: 0.08, w: 0.30, h: 0.30 };
+        mgr.apply_redactions(&info.doc_id, 0, &[redact_rect], [0, 0, 0, 255])
+            .unwrap_or_else(|e| panic!("{mode:?}: apply_redactions failed: {e}"));
+
+        let out_bytes = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        let out_doc = Document::load_mem(&out_bytes).unwrap();
+
+        // Page 1 (index 0) Fg & Bg must have ZERO secret ink/red in top-left, while keeping bottom-right.
+        let p1_forms = page_scan_clean_form_streams(&out_doc, 1);
+        assert_eq!(p1_forms.len(), 1, "{mode:?}: expected 1 form on page 1");
+        let (p1_fg, p1_bg) = p1_forms[0];
+        let Object::Stream(fg1_s) = out_doc.get_object(p1_fg).unwrap() else { panic!() };
+        let (p1_secret_ink, _) = count_image_region_markers(&out_doc, fg1_s, 0.11, 0.11, 0.34, 0.24);
+        let (p1_kept_ink, _) = count_image_region_markers(&out_doc, fg1_s, 0.66, 0.66, 0.89, 0.79);
+        assert_eq!(p1_secret_ink, 0, "{mode:?}: page 1 Fg still has secret ink ({p1_secret_ink})!");
+        assert!(p1_kept_ink > 100, "{mode:?}: page 1 Fg lost kept ink ({p1_kept_ink})");
+        if let Some(bid) = p1_bg {
+            let Object::Stream(bg1_s) = out_doc.get_object(bid).unwrap() else { panic!() };
+            let (_, p1_secret_red) = count_image_region_markers(&out_doc, bg1_s, 0.12, 0.24, 0.33, 0.34);
+            let (_, p1_kept_red) = count_image_region_markers(&out_doc, bg1_s, 0.67, 0.79, 0.88, 0.89);
+            assert_eq!(p1_secret_red, 0, "{mode:?}: page 1 Bg still has secret red ({p1_secret_red})!");
+            assert!(p1_kept_red > 50, "{mode:?}: page 1 Bg lost kept red ({p1_kept_red})");
+        }
+
+        // Page 2 (index 1) must be 100% UNTOUCHED (both top-left and bottom-right intact)!
+        let p2_forms = page_scan_clean_form_streams(&out_doc, 2);
+        assert_eq!(p2_forms.len(), 1, "{mode:?}: expected 1 form on page 2");
+        let (p2_fg, p2_bg) = p2_forms[0];
+        assert_ne!(p1_fg, p2_fg, "{mode:?}: page 1 and page 2 still share Fg stream!");
+        let Object::Stream(fg2_s) = out_doc.get_object(p2_fg).unwrap() else { panic!() };
+        let (p2_tl_ink, _) = count_image_region_markers(&out_doc, fg2_s, 0.11, 0.11, 0.34, 0.24);
+        assert!(p2_tl_ink > 100, "{mode:?}: page 2 Fg was corrupted by redacting page 1 ({p2_tl_ink})!");
+        if let Some(bid) = p2_bg {
+            let Object::Stream(bg2_s) = out_doc.get_object(bid).unwrap() else { panic!() };
+            let (_, p2_tl_red) = count_image_region_markers(&out_doc, bg2_s, 0.12, 0.24, 0.33, 0.34);
+            assert!(p2_tl_red > 50, "{mode:?}: page 2 Bg was corrupted by redacting page 1 ({p2_tl_red})!");
+        }
+    }
+}
+
+#[test]
+fn test_redact_a2_same_form_drawn_twice_on_page() {
+    use lopdf::{Dictionary, Document, Object, Stream};
+    let single = build_two_corner_scan_clean_pdf();
+    let base_doc = Document::load_mem(&single).unwrap();
+    let p1 = *base_doc.get_pages().get(&1).unwrap();
+    let xobjs = crate::compress::collect_page_xobjects(&base_doc, p1);
+    let (form_name, _) = xobjs.iter().next().unwrap();
+    let fname = String::from_utf8_lossy(form_name).to_string();
+
+    // Draw the exact same Form XObject TWICE on page 1:
+    // Left half [0..180, 0..360] (scale 0.5x in x) and Right half [180..360, 0..360].
+    let mut doc = base_doc.clone();
+    let ops = format!(
+        "q 180 0 0 360 0 0 cm /{fname} Do Q q 180 0 0 360 180 0 cm /{fname} Do Q"
+    );
+    let cid = doc.add_object(Stream::new(Dictionary::new(), ops.into_bytes()));
+    doc.get_dictionary_mut(p1).unwrap().set("Contents", Object::Reference(cid));
+    let mut in_bytes = Vec::new();
+    doc.save_to(&mut in_bytes).unwrap();
+
+    // Case A: redact ONLY the left drawing's top-left corner -> right drawing must NOT lose its top-left corner.
+    {
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("twice_a.pdf", in_bytes.clone()).unwrap();
+        mgr.apply_redactions(
+            &info.doc_id,
+            0,
+            &[NormRect { x: 0.04, y: 0.08, w: 0.15, h: 0.30 }],
+            [0, 0, 0, 255],
+        )
+        .expect("apply_redactions twice_a");
+        let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        let ldoc = Document::load_mem(&out).unwrap();
+        let forms = page_scan_clean_form_streams(&ldoc, 1);
+        assert_eq!(forms.len(), 2, "expected 2 distinct forms after redacting one of two draws");
+        let mut scrubbed_cnt = 0;
+        let mut intact_cnt = 0;
+        for (fid, _) in forms {
+            let Object::Stream(s) = ldoc.get_object(fid).unwrap() else { panic!() };
+            let (tl, _) = count_image_region_markers(&ldoc, s, 0.11, 0.11, 0.34, 0.24);
+            let (br, _) = count_image_region_markers(&ldoc, s, 0.66, 0.66, 0.89, 0.79);
+            assert!(br > 100, "bottom-right should remain intact in both draws");
+            if tl == 0 { scrubbed_cnt += 1; } else if tl > 100 { intact_cnt += 1; }
+        }
+        assert_eq!((scrubbed_cnt, intact_cnt), (1, 1), "left draw must be scrubbed and right draw untouched");
+    }
+
+    // Case B: redact top-left of left draw AND bottom-right of right draw -> BOTH scrubbed,
+    // opposite corners intact, and NO orphan stream with both corners unredacted remains in file.
+    {
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("twice_b.pdf", in_bytes).unwrap();
+        mgr.apply_redactions(
+            &info.doc_id,
+            0,
+            &[
+                NormRect { x: 0.04, y: 0.08, w: 0.15, h: 0.30 },
+                NormRect { x: 0.81, y: 0.64, w: 0.16, h: 0.30 },
+            ],
+            [0, 0, 0, 255],
+        )
+        .expect("apply_redactions twice_b");
+        let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        let ldoc = Document::load_mem(&out).unwrap();
+        // Check EVERY ImageMask stream in the entire file (including any unreferenced orphan!)
+        let mut tl_only_scrubbed = 0;
+        let mut br_only_scrubbed = 0;
+        for obj in ldoc.objects.values() {
+            let Object::Stream(s) = obj else { continue };
+            if s.dict.get(b"Subtype").and_then(|o| o.as_name()).ok() != Some(b"Image".as_slice()) {
+                continue;
+            }
+            if !s.dict.get(b"ImageMask").and_then(|o| o.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let (tl, _) = count_image_region_markers(&ldoc, s, 0.11, 0.11, 0.34, 0.24);
+            let (br, _) = count_image_region_markers(&ldoc, s, 0.66, 0.66, 0.89, 0.79);
+            assert!(
+                !(tl > 0 && br > 0),
+                "orphan or unredacted Fg stream survived with BOTH corners intact (tl={tl}, br={br})!"
+            );
+            if tl == 0 && br > 100 { tl_only_scrubbed += 1; }
+            if br == 0 && tl > 100 { br_only_scrubbed += 1; }
+        }
+        assert_eq!(
+            (tl_only_scrubbed, br_only_scrubbed),
+            (1, 1),
+            "both draws must be independently scrubbed without cross-erasing"
+        );
+    }
+}
+
+#[test]
+fn test_redact_a3_same_ctm_unrelated_form_rejected_and_non_identity_form_matrix() {
+    use lopdf::{Dictionary, Document, Object, Stream};
+    let single = build_two_corner_scan_clean_pdf();
+
+    // 3a: Unrelated Form XObject (containing 1 image) drawn at the EXACT SAME CTM as Scan Clean Form
+    // MUST still be rejected with REDACT_NESTED and leave the document untouched.
+    {
+        let mut doc = Document::load_mem(&single).unwrap();
+        let p1 = *doc.get_pages().get(&1).unwrap();
+        let xobjs = crate::compress::collect_page_xobjects(&doc, p1);
+        let (sc_name, &sc_id) = xobjs.iter().next().unwrap();
+        let sc_name_s = String::from_utf8_lossy(sc_name).to_string();
+
+        // Build an unrelated Form XObject containing 1 secret RGB image (NOT a Scan Clean form).
+        let mut secret_img_dict = Dictionary::new();
+        secret_img_dict.set("Type", "XObject");
+        secret_img_dict.set("Subtype", "Image");
+        secret_img_dict.set("Width", 8i64);
+        secret_img_dict.set("Height", 8i64);
+        secret_img_dict.set("ColorSpace", "DeviceRGB");
+        secret_img_dict.set("BitsPerComponent", 8i64);
+        let mut rgb = Vec::with_capacity(8 * 8 * 3);
+        for _ in 0..64 {
+            rgb.extend_from_slice(&[250, 10, 10]);
+        }
+        let sec_img_id = doc.add_object(Stream::new(secret_img_dict, rgb));
+
+        let mut sec_xobj = Dictionary::new();
+        sec_xobj.set("SecretPic", Object::Reference(sec_img_id));
+        let mut sec_res = Dictionary::new();
+        sec_res.set("XObject", Object::Dictionary(sec_xobj));
+        let mut sec_form_dict = Dictionary::new();
+        sec_form_dict.set("Type", "XObject");
+        sec_form_dict.set("Subtype", "Form");
+        sec_form_dict.set("BBox", vec![0.into(), 0.into(), 1.into(), 1.into()]);
+        sec_form_dict.set("Resources", Object::Dictionary(sec_res));
+        let sec_form_id = doc.add_object(Stream::new(sec_form_dict, b"q 1 0 0 1 0 0 cm /SecretPic Do Q".to_vec()));
+
+        // Put both Scan Clean Form and SecretForm at IDENTICAL page CTM `[360 0 0 360 0 0]`.
+        let mut new_xo = Dictionary::new();
+        new_xo.set(sc_name.clone(), Object::Reference(sc_id));
+        new_xo.set("OtherForm", Object::Reference(sec_form_id));
+        let mut new_res = Dictionary::new();
+        new_res.set("XObject", Object::Dictionary(new_xo));
+        let ops = format!("q 360 0 0 360 0 0 cm /{sc_name_s} Do /OtherForm Do Q");
+        let cid = doc.add_object(Stream::new(Dictionary::new(), ops.into_bytes()));
+        let pdict = doc.get_dictionary_mut(p1).unwrap();
+        pdict.set("Resources", Object::Dictionary(new_res));
+        pdict.set("Contents", Object::Reference(cid));
+
+        let mut in_bytes = Vec::new();
+        doc.save_to(&mut in_bytes).unwrap();
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("same_ctm.pdf", in_bytes.clone()).unwrap();
+        let res = mgr.apply_redactions(
+            &info.doc_id,
+            0,
+            &[NormRect { x: 0.08, y: 0.08, w: 0.30, h: 0.30 }],
+            [0, 0, 0, 255],
+        );
+        assert!(
+            res.is_err(),
+            "unrelated Form XObject at same CTM as Scan Clean Form must be rejected, not silently covered!"
+        );
+        assert!(
+            res.unwrap_err().to_string().contains("REDACT_NESTED"),
+            "expected REDACT_NESTED error"
+        );
+        assert_eq!(mgr.get_raw_bytes(&info.doc_id).unwrap(), in_bytes, "document must stay untouched on error");
+    }
+
+    // 3b: Scan Clean Form with non-identity /Matrix `[0.5 0 0 0.5 0.25 0.25]` must still redact accurately.
+    {
+        let mut doc = Document::load_mem(&single).unwrap();
+        let p1 = *doc.get_pages().get(&1).unwrap();
+        let xobjs = crate::compress::collect_page_xobjects(&doc, p1);
+        let (sc_name, &sc_id) = xobjs.iter().next().unwrap();
+        let sc_name_s = String::from_utf8_lossy(sc_name).to_string();
+        if let Ok(Object::Stream(ref mut fs)) = doc.get_object_mut(sc_id) {
+            fs.dict.set(
+                "Matrix",
+                Object::Array(vec![
+                    Object::Real(0.5),
+                    Object::Real(0.0),
+                    Object::Real(0.0),
+                    Object::Real(0.5),
+                    Object::Real(0.25),
+                    Object::Real(0.25),
+                ]),
+            );
+        }
+        let ops = format!("q 360 0 0 360 0 0 cm /{sc_name_s} Do Q");
+        let cid = doc.add_object(Stream::new(Dictionary::new(), ops.into_bytes()));
+        doc.get_dictionary_mut(p1).unwrap().set("Contents", Object::Reference(cid));
+
+        let mut in_bytes = Vec::new();
+        doc.save_to(&mut in_bytes).unwrap();
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("non_id_mat.pdf", in_bytes).unwrap();
+        // Form occupies page norm [0.25..0.75, 0.25..0.75]; its top-left secret corner [0.10..0.35] maps to [0.30..0.425].
+        mgr.apply_redactions(
+            &info.doc_id,
+            0,
+            &[NormRect { x: 0.28, y: 0.28, w: 0.18, h: 0.18 }],
+            [0, 0, 0, 255],
+        )
+        .expect("apply_redactions on Scan Clean Form with non-identity /Matrix");
+
+        let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        let ldoc = Document::load_mem(&out).unwrap();
+        // Verify temporary scrub identity nonce mark was stripped before saving.
+        for obj in ldoc.objects.values() {
+            if let Object::Stream(s) = obj {
+                let raw = s.decompressed_content().unwrap_or_else(|_| s.content.clone());
+                assert!(
+                    !raw.windows(8).any(|w| w == b"RpScrub_"),
+                    "temporary RpScrub_ mark tag leaked into saved PDF stream!"
+                );
+            }
+        }
+        for obj in ldoc.objects.values() {
+            let Object::Stream(s) = obj else { continue };
+            if s.dict.get(b"ImageMask").and_then(|o| o.as_bool()).unwrap_or(false) {
+                let (tl, _) = count_image_region_markers(&ldoc, s, 0.11, 0.11, 0.34, 0.24);
+                let (br, _) = count_image_region_markers(&ldoc, s, 0.66, 0.66, 0.89, 0.79);
+                assert_eq!(tl, 0, "non-identity /Matrix form Fg secret corner not scrubbed ({tl})");
+                assert!(br > 100, "non-identity /Matrix form Fg outside ink lost ({br})");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_redact_a4_a5_a6_a8_top_level_images_transforms_smask_cmyk_imagemask_rotate_and_overflow() {
+    use lopdf::{Dictionary, Document, Object, Stream};
+
+    // Helper: create a 1-page 360x360 PDF with a single top-level image stream placed via `ctm` and optional `/Rotate`.
+    let make_img_pdf = |img_stream: Stream, extra_objs: Vec<(&str, Stream)>, ctm: [f32; 6], rotate: i64| -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let mut stream = img_stream;
+        for (key, extra) in extra_objs {
+            let eid = doc.add_object(Object::Stream(extra));
+            stream.dict.set(key, Object::Reference(eid));
+        }
+        let img_id = doc.add_object(Object::Stream(stream));
+        let ops = format!(
+            "q {} {} {} {} {} {} cm /Im0 Do Q",
+            ctm[0], ctm[1], ctm[2], ctm[3], ctm[4], ctm[5]
+        );
+        let cid = doc.add_object(Stream::new(Dictionary::new(), ops.into_bytes()));
+        let mut xo = Dictionary::new();
+        xo.set("Im0", Object::Reference(img_id));
+        let mut res = Dictionary::new();
+        res.set("XObject", Object::Dictionary(xo));
+        let tree_id = doc.new_object_id();
+        let mut pdict = Dictionary::new();
+        pdict.set("Type", "Page");
+        pdict.set("Parent", Object::Reference(tree_id));
+        pdict.set("MediaBox", vec![0.into(), 0.into(), 360.into(), 360.into()]);
+        if rotate != 0 {
+            pdict.set("Rotate", rotate);
+        }
+        pdict.set("Resources", Object::Dictionary(res));
+        pdict.set("Contents", Object::Reference(cid));
+        let pid = doc.add_object(Object::Dictionary(pdict));
+        let mut pages = Dictionary::new();
+        pages.set("Type", "Pages");
+        pages.set("Kids", vec![Object::Reference(pid)]);
+        pages.set("Count", 1i64);
+        doc.objects.insert(tree_id, Object::Dictionary(pages));
+        let mut cat = Dictionary::new();
+        cat.set("Type", "Catalog");
+        cat.set("Pages", Object::Reference(tree_id));
+        let root_id = doc.add_object(Object::Dictionary(cat));
+        doc.trailer.set("Root", Object::Reference(root_id));
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    };
+
+    // Build an 80x80 RGB image with a bright RED secret square in its top-left pixel quadrant (x in 8..28, y in 8..28)
+    // and a bright GREEN safe square in its bottom-right pixel quadrant (x in 52..72, y in 52..72).
+    let make_rgb_stream = || -> Stream {
+        let mut data = vec![240u8; 80 * 80 * 3];
+        for y in 8..28 {
+            for x in 8..28 {
+                let o = (y * 80 + x) * 3;
+                data[o] = 240; data[o + 1] = 10; data[o + 2] = 10; // RED secret
+            }
+        }
+        for y in 52..72 {
+            for x in 52..72 {
+                let o = (y * 80 + x) * 3;
+                data[o] = 10; data[o + 1] = 220; data[o + 2] = 20; // GREEN safe
+            }
+        }
+        let mut d = Dictionary::new();
+        d.set("Type", "XObject");
+        d.set("Subtype", "Image");
+        d.set("Width", 80i64);
+        d.set("Height", 80i64);
+        d.set("ColorSpace", "DeviceRGB");
+        d.set("BitsPerComponent", 8i64);
+        Stream::new(d, data)
+    };
+
+    // Map image pixel box [px0..px1, py0..py1] (top-down in 80x80) through CTM & page /Rotate into UI NormRect.
+    let pixel_box_to_ui_norm = |ctm: [f32; 6], rotate: i64, px0: f32, py0: f32, px1: f32, py1: f32| -> NormRect {
+        let u0 = px0 / 80.0;
+        let u1 = px1 / 80.0;
+        let v0 = 1.0 - py1 / 80.0;
+        let v1 = 1.0 - py0 / 80.0;
+        let pts = [(u0, v0), (u1, v0), (u0, v1), (u1, v1)]
+            .map(|(u, v)| (ctm[0] * u + ctm[2] * v + ctm[4], ctm[1] * u + ctm[3] * v + ctm[5]));
+        let geom = crate::coords::PageGeometry {
+            media_box: [0.0, 0.0, 360.0, 360.0],
+            crop_box: [0.0, 0.0, 360.0, 360.0],
+            rotation: (rotate / 90) as i32,
+        };
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for (x, y) in pts {
+            let (nx, ny) = geom.pdf_point_to_norm_ui(x, y);
+            min_x = min_x.min(nx);
+            min_y = min_y.min(ny);
+            max_x = max_x.max(nx);
+            max_y = max_y.max(ny);
+        }
+        NormRect {
+            x: (min_x - 0.01).max(0.0),
+            y: (min_y - 0.01).max(0.0),
+            w: (max_x - min_x + 0.02).min(1.0),
+            h: (max_y - min_y + 0.02).min(1.0),
+        }
+    };
+
+    // 1. Test rotated 90°, 180°, 270°, horizontally flipped, skewed 10°, and /Rotate 90 page!
+    let rad10 = 10.0f32.to_radians();
+    let (s10, c10) = (rad10.sin(), rad10.cos());
+    let cases: &[(&str, [f32; 6], i64)] = &[
+        ("rot90", [0.0, 200.0, -200.0, 0.0, 280.0, 80.0], 0),
+        ("rot180", [-200.0, 0.0, 0.0, -200.0, 280.0, 280.0], 0),
+        ("rot270", [0.0, -200.0, 200.0, 0.0, 80.0, 280.0], 0),
+        ("flip_h", [-200.0, 0.0, 0.0, 200.0, 280.0, 80.0], 0),
+        ("skew_10deg", [180.0 * c10, 180.0 * s10, -180.0 * s10, 180.0 * c10, 100.0, 70.0], 0),
+        ("page_rotate_90_and_img_rot90", [0.0, 200.0, -200.0, 0.0, 280.0, 80.0], 90),
+    ];
+    for &(label, ctm, rot) in cases {
+        let pdf = make_img_pdf(make_rgb_stream(), vec![], ctm, rot);
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes(&format!("{label}.pdf"), pdf).unwrap();
+        // Redact ONLY the RED secret square in pixel coords (8..28, 8..28) mapped through CTM + /Rotate.
+        let nr = pixel_box_to_ui_norm(ctm, rot, 8.0, 8.0, 28.0, 28.0);
+        mgr.apply_redactions(&info.doc_id, 0, &[nr], [0, 0, 0, 255])
+            .unwrap_or_else(|e| panic!("{label}: apply_redactions failed: {e}"));
+        let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        let ldoc = Document::load_mem(&out).unwrap();
+        let mut saw_image = false;
+        // Inspect EVERY Image stream in the file (including unreferenced orphans)
+        for obj in ldoc.objects.values() {
+            let Object::Stream(s) = obj else { continue };
+            if s.dict.get(b"Subtype").and_then(|o| o.as_name()).ok() != Some(b"Image".as_slice()) {
+                continue;
+            }
+            let iw = s.dict.get(b"Width").and_then(|o| o.as_i64()).unwrap() as u32;
+            let ih = s.dict.get(b"Height").and_then(|o| o.as_i64()).unwrap() as u32;
+            let cs = crate::compress::resolve_colorspace(&ldoc, &s.dict).unwrap();
+            let crate::compress::DecodedPixels::Rgb(rgb) =
+                crate::compress::decode_image_stream(&ldoc, s, iw, ih, &cs).unwrap()
+            else {
+                continue;
+            };
+            saw_image = true;
+            // ZERO red pixels should survive ANYWHERE in the entire image!
+            let mut red_px = 0usize;
+            let mut green_px = 0usize;
+            for chunk in rgb.chunks_exact(3) {
+                if chunk[0] > 180 && chunk[1] < 60 && chunk[2] < 60 {
+                    red_px += 1;
+                }
+                if chunk[1] > 170 && chunk[0] < 60 && chunk[2] < 60 {
+                    green_px += 1;
+                }
+            }
+            assert_eq!(red_px, 0, "{label}: RED secret pixels survived under redaction ({red_px})!");
+            assert!(green_px >= 200, "{label}: GREEN safe pixels were mistakenly erased ({green_px})!");
+        }
+        assert!(saw_image, "{label}: no image stream found in output");
+    }
+
+    // 2. Image with /SMask where secret pattern lives EXCLUSIVELY inside the /SMask alpha channel!
+    {
+        let mut rgb_d = Dictionary::new();
+        rgb_d.set("Type", "XObject");
+        rgb_d.set("Subtype", "Image");
+        rgb_d.set("Width", 80i64);
+        rgb_d.set("Height", 80i64);
+        rgb_d.set("ColorSpace", "DeviceRGB");
+        rgb_d.set("BitsPerComponent", 8i64);
+        let rgb_data = vec![20u8; 80 * 80 * 3]; // uniform dark RGB
+
+        let mut sm_d = Dictionary::new();
+        sm_d.set("Type", "XObject");
+        sm_d.set("Subtype", "Image");
+        sm_d.set("Width", 80i64);
+        sm_d.set("Height", 80i64);
+        sm_d.set("ColorSpace", "DeviceGray");
+        sm_d.set("BitsPerComponent", 8i64);
+        let mut sm_data = vec![0u8; 80 * 80];
+        // Secret opaque glyph inside top-left (8..28, 8..28) in SMask; safe opaque square in bottom-right (52..72, 52..72)
+        for y in 8..28 {
+            for x in 8..28 {
+                sm_data[y * 80 + x] = if (x + y) % 2 == 0 { 255 } else { 0 };
+            }
+        }
+        for y in 52..72 {
+            for x in 52..72 {
+                sm_data[y * 80 + x] = 255;
+            }
+        }
+        let pdf = make_img_pdf(
+            Stream::new(rgb_d, rgb_data),
+            vec![("SMask", Stream::new(sm_d, sm_data))],
+            [200.0, 0.0, 0.0, 200.0, 80.0, 80.0],
+            0,
+        );
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("smask.pdf", pdf).unwrap();
+        let nr = pixel_box_to_ui_norm([200.0, 0.0, 0.0, 200.0, 80.0, 80.0], 0, 6.0, 6.0, 30.0, 30.0);
+        mgr.apply_redactions(&info.doc_id, 0, &[nr], [0, 0, 0, 255])
+            .expect("apply_redactions on SMask image");
+        let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        let ldoc = Document::load_mem(&out).unwrap();
+        // Check EVERY Gray stream (any SMask, referenced or orphan): top-left checkerboard pattern MUST be gone!
+        for obj in ldoc.objects.values() {
+            let Object::Stream(s) = obj else { continue };
+            if s.dict.get(b"Subtype").and_then(|o| o.as_name()).ok() != Some(b"Image".as_slice()) {
+                continue;
+            }
+            let cs = crate::compress::resolve_colorspace(&ldoc, &s.dict);
+            if let Some(cs) = cs {
+                let iw = s.dict.get(b"Width").and_then(|o| o.as_i64()).unwrap() as u32;
+                let ih = s.dict.get(b"Height").and_then(|o| o.as_i64()).unwrap() as u32;
+                if let Some(crate::compress::DecodedPixels::Gray(g)) =
+                    crate::compress::decode_image_stream(&ldoc, s, iw, ih, &cs)
+                {
+                    // Inside the redacted top-left (10..26, 10..26), all alpha values must be constant (no secret checkerboard)!
+                    let first = g[(10 * iw + 10) as usize];
+                    let mut diffs = 0usize;
+                    for y in 10..26 {
+                        for x in 10..26 {
+                            if g[(y * iw + x) as usize] != first {
+                                diffs += 1;
+                            }
+                        }
+                    }
+                    assert_eq!(diffs, 0, "SMask still preserves secret checkerboard pattern ({diffs} differing pixels)!");
+                }
+            }
+        }
+    }
+
+    // 3. CMYK top-level image
+    {
+        let mut cmyk_d = Dictionary::new();
+        cmyk_d.set("Type", "XObject");
+        cmyk_d.set("Subtype", "Image");
+        cmyk_d.set("Width", 80i64);
+        cmyk_d.set("Height", 80i64);
+        cmyk_d.set("ColorSpace", "DeviceCMYK");
+        cmyk_d.set("BitsPerComponent", 8i64);
+        let mut data = vec![0u8; 80 * 80 * 4]; // pure white paper in CMYK
+        // Secret pure Magenta+Yellow (= red) in top-left (8..28, 8..28)
+        for y in 8..28 {
+            for x in 8..28 {
+                let o = (y * 80 + x) * 4;
+                data[o] = 0; data[o + 1] = 240; data[o + 2] = 240; data[o + 3] = 0;
+            }
+        }
+        // Safe pure Cyan in bottom-right (52..72, 52..72)
+        for y in 52..72 {
+            for x in 52..72 {
+                let o = (y * 80 + x) * 4;
+                data[o] = 240; data[o + 1] = 0; data[o + 2] = 0; data[o + 3] = 0;
+            }
+        }
+        let ctm = [200.0, 0.0, 0.0, 200.0, 80.0, 80.0];
+        let pdf = make_img_pdf(Stream::new(cmyk_d, data), vec![], ctm, 0);
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("cmyk.pdf", pdf).unwrap();
+        let nr = pixel_box_to_ui_norm(ctm, 0, 8.0, 8.0, 28.0, 28.0);
+        mgr.apply_redactions(&info.doc_id, 0, &[nr], [0, 0, 0, 255])
+            .expect("apply_redactions on CMYK image");
+        let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        let ldoc = Document::load_mem(&out).unwrap();
+        let mut saw_cmyk_or_rgb = false;
+        for obj in ldoc.objects.values() {
+            let Object::Stream(s) = obj else { continue };
+            if s.dict.get(b"Subtype").and_then(|o| o.as_name()).ok() != Some(b"Image".as_slice()) {
+                continue;
+            }
+            let iw = s.dict.get(b"Width").and_then(|o| o.as_i64()).unwrap() as u32;
+            let ih = s.dict.get(b"Height").and_then(|o| o.as_i64()).unwrap() as u32;
+            let cs = crate::compress::resolve_colorspace(&ldoc, &s.dict).unwrap();
+            if let Some(crate::compress::DecodedPixels::Rgb(rgb)) =
+                crate::compress::decode_image_stream(&ldoc, s, iw, ih, &cs)
+            {
+                saw_cmyk_or_rgb = true;
+                // Redacted top-left (10..26, 10..26) must now be black (no red/magenta surviving)
+                let mut red_px = 0usize;
+                for y in 10..26 {
+                    for x in 10..26 {
+                        let o = ((y * iw + x) * 3) as usize;
+                        if rgb[o] > 80 || rgb[o + 1] > 80 || rgb[o + 2] > 80 {
+                            red_px += 1;
+                        }
+                    }
+                }
+                assert_eq!(red_px, 0, "CMYK secret pixels survived ({red_px})!");
+            }
+        }
+        assert!(saw_cmyk_or_rgb, "no decoded image stream found after CMYK redaction");
+    }
+
+    // 4. Top-level 1-bit /ImageMask true
+    {
+        let mut mask_d = Dictionary::new();
+        mask_d.set("Type", "XObject");
+        mask_d.set("Subtype", "Image");
+        mask_d.set("Width", 80i64);
+        mask_d.set("Height", 80i64);
+        mask_d.set("BitsPerComponent", 1i64);
+        mask_d.set("ImageMask", true);
+        let row_bytes = 10usize;
+        let mut bits = vec![0xFFu8; row_bytes * 80]; // 1 = transparent, 0 = painted ink
+        // Secret ink in top-left (8..28, 8..28) and safe ink in bottom-right (52..72, 52..72)
+        for y in 8..28 {
+            for x in 8..28 {
+                bits[y * row_bytes + x / 8] &= !(1u8 << (7 - (x % 8)));
+            }
+        }
+        for y in 52..72 {
+            for x in 52..72 {
+                bits[y * row_bytes + x / 8] &= !(1u8 << (7 - (x % 8)));
+            }
+        }
+        let ctm = [200.0, 0.0, 0.0, 200.0, 80.0, 80.0];
+        let pdf = make_img_pdf(Stream::new(mask_d, bits), vec![], ctm, 0);
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("imagemask.pdf", pdf).unwrap();
+        let nr = pixel_box_to_ui_norm(ctm, 0, 8.0, 8.0, 28.0, 28.0);
+        mgr.apply_redactions(&info.doc_id, 0, &[nr], [255, 255, 255, 255])
+            .expect("apply_redactions on top-level ImageMask");
+        let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        let ldoc = Document::load_mem(&out).unwrap();
+        // Verify temporary scrub identity nonce mark was stripped before saving.
+        for obj in ldoc.objects.values() {
+            if let Object::Stream(s) = obj {
+                let raw = s.decompressed_content().unwrap_or_else(|_| s.content.clone());
+                assert!(
+                    !raw.windows(8).any(|w| w == b"RpScrub_"),
+                    "temporary RpScrub_ mark tag leaked into saved PDF stream!"
+                );
+            }
+        }
+        for obj in ldoc.objects.values() {
+            let Object::Stream(s) = obj else { continue };
+            if s.dict.get(b"Subtype").and_then(|o| o.as_name()).ok() != Some(b"Image".as_slice()) {
+                continue;
+            }
+            let iw = s.dict.get(b"Width").and_then(|o| o.as_i64()).unwrap() as u32;
+            let ih = s.dict.get(b"Height").and_then(|o| o.as_i64()).unwrap() as u32;
+            if s.dict.get(b"ImageMask").and_then(|o| o.as_bool()).unwrap_or(false) {
+                panic!("original unredacted ImageMask stream survived in output!");
+            }
+            if let Some(cs) = crate::compress::resolve_colorspace(&ldoc, &s.dict) {
+                if let Some(crate::compress::DecodedPixels::Rgb(rgb)) =
+                    crate::compress::decode_image_stream(&ldoc, s, iw, ih, &cs)
+                {
+                    // Redacted with WHITE fill -> top-left must be bright white (>= 240), bottom-right still dark ink
+                    let mut dark_secret = 0usize;
+                    let mut dark_safe = 0usize;
+                    for y in 10..26 {
+                        for x in 10..26 {
+                            let o = ((y * iw + x) * 3) as usize;
+                            if rgb[o] < 200 { dark_secret += 1; }
+                        }
+                    }
+                    for y in 54..70 {
+                        for x in 54..70 {
+                            let o = ((y * iw + x) * 3) as usize;
+                            if rgb[o] < 80 { dark_safe += 1; }
+                        }
+                    }
+                    assert_eq!(dark_secret, 0, "ImageMask secret ink survived ({dark_secret})!");
+                    assert!(dark_safe > 100, "ImageMask safe ink was lost ({dark_safe})!");
+                }
+            }
+        }
+    }
+
+    // 5. A.8: Negative dimensions & u32 overflow in decode_mask_stream / Width / Height must return Err, never panic.
+    {
+        let single = build_two_corner_scan_clean_pdf();
+        for &(bad_w, bad_h) in &[(-1i64, 100i64), (100i64, -5i64), (65536i64, 65536i64)] {
+            let mut doc = Document::load_mem(&single).unwrap();
+            let (fg_id, _) = page_scan_clean_form_streams(&doc, 1)[0];
+            if let Ok(Object::Stream(ref mut fs)) = doc.get_object_mut(fg_id) {
+                fs.dict.set("Width", bad_w);
+                fs.dict.set("Height", bad_h);
+                fs.dict.remove(b"Filter");
+                fs.content = vec![0u8; 16];
+            }
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+            let res = crate::redact::scrub_scan_clean_forms_in_bytes(
+                &bytes,
+                0,
+                &[[0.0, 0.0, 360.0, 360.0]],
+                [0, 0, 0, 255],
+            );
+            assert!(res.is_err(), "expected Err for invalid dimensions ({bad_w}, {bad_h}), got Ok");
+        }
+    }
+}

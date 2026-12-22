@@ -4,16 +4,17 @@ use crate::compress::{
 };
 use crate::objects::mul_fs_matrix;
 use crate::pdfium_ffi::{
-    FpdfPage, FpdfPageObject, FsMatrix, OwnedDoc, OwnedPage, PdfiumApi, FPDF_BITMAP_BGRA,
-    FPDF_FILLMODE_WINDING, FPDF_PAGEOBJ_FORM, FPDF_PAGEOBJ_IMAGE, FPDF_PAGEOBJ_PATH,
-    FPDF_PAGEOBJ_TEXT,
+    FpdfDocument, FpdfImageObjMetadata, FpdfPage, FpdfPageObject, FsMatrix, OwnedDoc, OwnedPage,
+    PdfiumApi, FPDF_BITMAP_BGRA, FPDF_FILLMODE_WINDING, FPDF_PAGEOBJ_FORM, FPDF_PAGEOBJ_IMAGE,
+    FPDF_PAGEOBJ_PATH, FPDF_PAGEOBJ_SHADING, FPDF_PAGEOBJ_TEXT,
 };
 use crate::scan_clean::{encode_background, encode_mask_g4, SCAN_CLEAN_FORM_KEY};
 use crate::types::{NormRect, PdfError, PdfResult};
 use image::{GrayImage, Luma, Rgb, RgbImage};
-use lopdf::content::Content;
+use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
-use std::collections::HashMap;
+use rand::RngExt as _;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_uint, c_ulong, c_void};
 
 fn lopdf_num(o: &Object) -> Option<f32> {
@@ -29,6 +30,17 @@ fn resolve_dict<'a>(doc: &'a Document, o: &'a Object) -> Option<&'a Dictionary> 
         Object::Reference(r) => doc.get_dictionary(*r).ok(),
         other => other.as_dict().ok(),
     }
+}
+
+fn read_positive_dim(dict: &Dictionary, key: &[u8]) -> PdfResult<u32> {
+    let v = dict
+        .get(key)
+        .and_then(|o| o.as_i64())
+        .map_err(|_| PdfError::Other("Missing or non-integer image dimension".into()))?;
+    if v <= 0 || v > u32::MAX as i64 {
+        return Err(PdfError::Other(format!("Invalid image dimension: {v}")));
+    }
+    Ok(v as u32)
 }
 
 fn is_image_stream(doc: &Document, id: ObjectId) -> bool {
@@ -107,6 +119,18 @@ fn identify_scan_clean_form(
 }
 
 fn decode_mask_stream(doc: &Document, stream: &Stream, w: u32, h: u32) -> PdfResult<GrayImage> {
+    if w == 0 || h == 0 {
+        return Err(PdfError::Other("Invalid zero Fg mask dimensions".into()));
+    }
+    let total_px = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or_else(|| PdfError::Other("Fg mask dimensions overflow".into()))?;
+    if total_px > MAX_DECOMPRESS_BYTES {
+        return Err(PdfError::Other(
+            "Fg mask pixel count exceeds safety limit".into(),
+        ));
+    }
+
     let black_is_1 = stream
         .dict
         .get(b"DecodeParms")
@@ -126,7 +150,7 @@ fn decode_mask_stream(doc: &Document, stream: &Stream, w: u32, h: u32) -> PdfRes
         if w > u16::MAX as u32 || h > u16::MAX as u32 {
             return Err(PdfError::Other("CCITT mask dimensions exceed u16".into()));
         }
-        let mut raw = Vec::with_capacity((w * h) as usize);
+        let mut raw = Vec::with_capacity(total_px);
         fax::decoder::decode_g4(
             stream.content.iter().copied(),
             w as u16,
@@ -162,10 +186,13 @@ fn decode_mask_stream(doc: &Document, stream: &Stream, w: u32, h: u32) -> PdfRes
     };
 
     let row_bytes = (w as usize).div_ceil(8);
-    if bytes.len() < row_bytes * h as usize {
+    let need_bytes = row_bytes
+        .checked_mul(h as usize)
+        .ok_or_else(|| PdfError::Other("1-bit Fg mask byte size overflow".into()))?;
+    if bytes.len() < need_bytes {
         return Err(PdfError::Other("1-bit Fg mask buffer too short".into()));
     }
-    let mut raw = vec![255u8; (w * h) as usize];
+    let mut raw = vec![255u8; total_px];
     for y in 0..h as usize {
         let row = &bytes[y * row_bytes..(y + 1) * row_bytes];
         for x in 0..w as usize {
@@ -194,7 +221,7 @@ fn mat_mul_6(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
 /// Invert affine CTM `[a, b, c, d, e, f]` mapping unit-square `(u, v)` to PDF `(x, y)`.
 fn invert_ctm(m: [f32; 6]) -> Option<[f32; 6]> {
     let det = m[0] * m[3] - m[1] * m[2];
-    if det.abs() < 1e-8 {
+    if !det.is_finite() || det.abs() < 1e-8 {
         return None;
     }
     let inv = 1.0 / det;
@@ -213,7 +240,7 @@ fn apply_ctm(m: [f32; 6], x: f32, y: f32) -> (f32, f32) {
 }
 
 /// Compute pixel bounding box `[px0, py0, px1, py1]` in a `w x h` image (top-down `py`)
-/// covered by PDF user-space box `rb = [rl, rb_, rr, rt]` under Form CTM `m`.
+/// covered by PDF user-space box `rb = [rl, rb_, rr, rt]` under CTM `m` (inverted as `inv_m`).
 fn pdf_box_to_image_pixels(
     inv_m: [f32; 6],
     rb: [f32; 4],
@@ -248,17 +275,90 @@ fn pdf_box_to_image_pixels(
     }
 }
 
-fn pixel_inside_pdf_box(m: [f32; 6], rb: [f32; 4], px: u32, py: u32, w: u32, h: u32) -> bool {
-    let u = (px as f32 + 0.5) / w as f32;
-    let v = 1.0 - (py as f32 + 0.5) / h as f32;
-    let (x, y) = apply_ctm(m, u, v);
-    x >= rb[0] && x <= rb[2] && y >= rb[1] && y <= rb[3]
+/// True if the center or any corner of pixel `(px, py)` (top-down in `w x h`) maps inside `rb`.
+#[inline]
+fn pixel_touches_pdf_box(m: [f32; 6], rb: [f32; 4], px: u32, py: u32, w: u32, h: u32) -> bool {
+    let wf = w as f32;
+    let hf = h as f32;
+    let samples = [
+        ((px as f32 + 0.5) / wf, 1.0 - (py as f32 + 0.5) / hf),
+        (px as f32 / wf, 1.0 - py as f32 / hf),
+        ((px as f32 + 1.0) / wf, 1.0 - py as f32 / hf),
+        (px as f32 / wf, 1.0 - (py as f32 + 1.0) / hf),
+        ((px as f32 + 1.0) / wf, 1.0 - (py as f32 + 1.0) / hf),
+    ];
+    samples.iter().any(|&(u, v)| {
+        let (x, y) = apply_ctm(m, u, v);
+        x >= rb[0] && x <= rb[2] && y >= rb[1] && y <= rb[3]
+    })
 }
 
-fn clone_scan_clean_form_for_page(
+/// Materialize an unshared, direct `/Resources` dictionary with an unshared direct `/XObject`
+/// sub-dictionary on `page_id`, merging any inherited `/Pages` resources and resolving any
+/// shared indirect `/Resources` or `/XObject` references so mutating this page's XObjects can
+/// never affect another page.
+fn ensure_owned_page_resources(doc: &mut Document, page_id: ObjectId) -> PdfResult<()> {
+    let (direct_res, res_ids) = doc
+        .get_page_resources(page_id)
+        .map_err(|e| PdfError::Other(format!("Cannot inspect page resources: {e}")))?;
+
+    // Collect effective resource dictionaries ordered from furthest ancestor down to the page itself
+    // so closer definitions win.
+    let mut chain: Vec<Dictionary> = Vec::new();
+    for rid in res_ids.into_iter().rev() {
+        if let Ok(d) = doc.get_dictionary(rid) {
+            chain.push(d.clone());
+        }
+    }
+    if let Some(d) = direct_res {
+        chain.push(d.clone());
+    }
+
+    let mut owned_res = Dictionary::new();
+    let mut owned_xobj = Dictionary::new();
+
+    for res_dict in chain {
+        for (k, v) in res_dict.iter() {
+            if k.as_slice() == b"XObject" {
+                if let Some(xd) = resolve_dict(doc, v) {
+                    for (xk, xv) in xd.iter() {
+                        owned_xobj.set(xk.clone(), xv.clone());
+                    }
+                }
+            } else {
+                // Clone sub-dictionary entries if both ancestor and descendant define the same category
+                match resolve_dict(doc, v) {
+                    Some(sub) => {
+                        let mut merged = match owned_res.get(k) {
+                            Ok(Object::Dictionary(existing)) => existing.clone(),
+                            _ => Dictionary::new(),
+                        };
+                        for (sk, sv) in sub.iter() {
+                            merged.set(sk.clone(), sv.clone());
+                        }
+                        owned_res.set(k.clone(), Object::Dictionary(merged));
+                    }
+                    None => {
+                        owned_res.set(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    owned_res.set("XObject", Object::Dictionary(owned_xobj));
+    let page_dict = doc
+        .get_dictionary_mut(page_id)
+        .map_err(|e| PdfError::Other(format!("Missing target page dictionary: {e}")))?;
+    page_dict.set("Resources", Object::Dictionary(owned_res));
+    Ok(())
+}
+
+/// Clone a RustPDF Scan Clean Form XObject together with brand-new copies of its `Fg`, optional
+/// `Bg`, and an unshared `/Resources` dictionary on the cloned Form so edits never touch any
+/// shared streams or dictionaries.
+fn clone_scan_clean_form_isolated(
     doc: &mut Document,
-    page_id: ObjectId,
-    xobj_name: &[u8],
     form_id: ObjectId,
     fg_id: ObjectId,
     bg_id: Option<ObjectId>,
@@ -282,80 +382,79 @@ fn clone_scan_clean_form_for_page(
         .get_object(form_id)
         .map_err(|e| PdfError::Other(format!("Missing Form stream: {e}")))?
         .clone();
-    if let Object::Stream(ref mut fs) = form_obj {
-        let mut xobj_dict = Dictionary::new();
-        xobj_dict.set("Fg", Object::Reference(new_fg_id));
-        if let Some(nb) = new_bg_id {
-            xobj_dict.set("Bg", Object::Reference(nb));
+    match form_obj {
+        Object::Stream(ref mut fs) => {
+            let mut xobj_dict = Dictionary::new();
+            xobj_dict.set("Fg", Object::Reference(new_fg_id));
+            if let Some(nb) = new_bg_id {
+                xobj_dict.set("Bg", Object::Reference(nb));
+            }
+            let mut res_dict = Dictionary::new();
+            res_dict.set("XObject", Object::Dictionary(xobj_dict));
+            fs.dict.set("Resources", Object::Dictionary(res_dict));
         }
-        let mut res_dict = Dictionary::new();
-        res_dict.set("XObject", Object::Dictionary(xobj_dict));
-        fs.dict.set("Resources", Object::Dictionary(res_dict));
+        _ => return Err(PdfError::Other("Scan Clean Form object is not a stream".into())),
     }
     let new_form_id = doc.add_object(form_obj);
-
-    // Update page /Resources /XObject /<xobj_name> to point to the cloned Form.
-    let res_ref = doc
-        .get_dictionary(page_id)
-        .ok()
-        .and_then(|d| d.get(b"Resources").ok())
-        .and_then(|o| o.as_reference().ok());
-    if let Some(rr) = res_ref {
-        if let Ok(Object::Dictionary(ref mut rd)) = doc.get_object_mut(rr) {
-            if let Ok(Object::Dictionary(ref mut xd)) = rd.get_mut(b"XObject") {
-                xd.set(xobj_name.to_vec(), Object::Reference(new_form_id));
-            } else if let Ok(xr) = rd.get(b"XObject").and_then(|o| o.as_reference()) {
-                if let Ok(Object::Dictionary(ref mut xd)) = doc.get_object_mut(xr) {
-                    xd.set(xobj_name.to_vec(), Object::Reference(new_form_id));
-                }
-            }
-        }
-    } else if let Ok(Object::Dictionary(ref mut pd)) = doc.get_object_mut(page_id) {
-        if let Ok(Object::Dictionary(ref mut rd)) = pd.get_mut(b"Resources") {
-            if let Ok(Object::Dictionary(ref mut xd)) = rd.get_mut(b"XObject") {
-                xd.set(xobj_name.to_vec(), Object::Reference(new_form_id));
-            } else if let Ok(xr) = rd.get(b"XObject").and_then(|o| o.as_reference()) {
-                if let Ok(Object::Dictionary(ref mut xd)) = doc.get_object_mut(xr) {
-                    xd.set(xobj_name.to_vec(), Object::Reference(new_form_id));
-                }
-            }
-        }
-    }
     Ok((new_form_id, new_fg_id, new_bg_id))
 }
 
-/// Scrub the pixel streams (`Fg` and optional `Bg`) of any RustPDF Scan Clean Form XObject on
-/// `page_index` that overlaps `pdf_boxes`. Returns `(Some(updated_pdf_bytes), scrubbed_ctms)`
-/// when at least one Scan Clean form was modified, or `(None, vec![])` otherwise.
+fn pick_unique_xobj_name(existing: &Dictionary, counter: &mut usize) -> Vec<u8> {
+    loop {
+        let cand = format!("RpSc{}", *counter).into_bytes();
+        *counter += 1;
+        if !existing.has(&cand) {
+            return cand;
+        }
+    }
+}
+
+/// Scrub the pixel streams (`Fg` and optional `Bg`) of any RustPDF Scan Clean Form XObject
+/// invocation on `page_index` that overlaps `pdf_boxes`.
+///
+/// Guarantees:
+/// - Materializes an unshared `/Resources` & `/XObject` dict on the target page first.
+/// - Isolates each overlapping `Do` invocation into its own cloned Form + `Fg` + `Bg` + Form
+///   `/Resources` so other pages and other draws of the same Form are never affected.
+/// - Wraps each scrubbed `Do` invocation with a per-call random Marked Content nonce tag so the
+///   PDFium pass identifies scrubbed forms strictly by identity (never by approximate CTM).
+/// - Prunes orphaned unreferenced copies of scrubbed streams before serializing.
 pub(crate) fn scrub_scan_clean_forms_in_bytes(
     pdf_bytes: &[u8],
     page_index: usize,
     pdf_boxes: &[[f32; 4]],
     fill_rgba: [u8; 4],
-) -> PdfResult<(Option<Vec<u8>>, Vec<[f32; 6]>)> {
-    let Ok(mut doc) = Document::load_mem(pdf_bytes) else {
-        return Ok((None, Vec::new()));
-    };
+) -> PdfResult<(Option<Vec<u8>>, Option<String>)> {
+    let mut doc = Document::load_mem(pdf_bytes)
+        .map_err(|e| PdfError::Other(format!("Failed to parse PDF for redaction: {e}")))?;
     let pages = doc.get_pages();
     let Some(&page_id) = pages.get(&((page_index + 1) as u32)) else {
-        return Ok((None, Vec::new()));
+        return Err(PdfError::PageOutOfRange(page_index, pages.len()));
     };
     let xobjs = collect_page_xobjects(&doc, page_id);
     if xobjs.is_empty() {
-        return Ok((None, Vec::new()));
+        return Ok((None, None));
     }
-    let Ok(content_bytes) = doc.get_page_content_with_limit(page_id, MAX_DECOMPRESS_BYTES) else {
-        return Ok((None, Vec::new()));
-    };
-    let Ok(ops) = Content::decode(&content_bytes) else {
-        return Ok((None, Vec::new()));
-    };
+    let content_bytes = doc
+        .get_page_content_with_limit(page_id, MAX_DECOMPRESS_BYTES)
+        .map_err(|e| PdfError::Other(format!("Failed to read page content stream: {e}")))?;
+    let ops = Content::decode(&content_bytes)
+        .map_err(|e| PdfError::Other(format!("Failed to decode page content stream: {e}")))?;
 
-    // Walk page content stream to find every RustPDF Scan Clean Form draw and its CTM.
+    // Walk page content stream to find every RustPDF Scan Clean Form draw that overlaps `pdf_boxes`.
     let mut ctm = [1f32, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut stack = Vec::new();
-    let mut hits: Vec<(Vec<u8>, ObjectId, ObjectId, Option<ObjectId>, [f32; 6], [f32; 6])> = Vec::new();
-    for op in &ops.operations {
+    struct ScanCleanHit {
+        op_idx: usize,
+        orig_name: Vec<u8>,
+        form_id: ObjectId,
+        fg_id: ObjectId,
+        bg_id: Option<ObjectId>,
+        total_m: [f32; 6],
+    }
+    let mut hits: Vec<ScanCleanHit> = Vec::new();
+
+    for (op_idx, op) in ops.operations.iter().enumerate() {
         match op.operator.as_str() {
             "q" => stack.push(ctm),
             "Q" => ctm = stack.pop().unwrap_or(ctm),
@@ -382,20 +481,30 @@ pub(crate) fn scrub_scan_clean_forms_in_bytes(
                     .dict
                     .get(b"Matrix")
                     .ok()
+                    .and_then(|o| match o {
+                        Object::Reference(r) => doc.get_object(*r).ok(),
+                        other => Some(other),
+                    })
                     .and_then(|o| o.as_array().ok())
                     .map(|a| a.iter().filter_map(lopdf_num).collect::<Vec<f32>>())
                     .filter(|v| v.len() == 6)
                     .map(|v| [v[0], v[1], v[2], v[3], v[4], v[5]])
                     .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
                 let total_m = mat_mul_6(form_mat, ctm);
-                let Some(inv_m) = invert_ctm(total_m) else {
-                    continue;
-                };
+                let inv_m = invert_ctm(total_m)
+                    .ok_or_else(|| PdfError::Other("Singular Scan Clean Form matrix".into()))?;
                 let overlaps = pdf_boxes
                     .iter()
                     .any(|&rb| pdf_box_to_image_pixels(inv_m, rb, 1000, 1000).is_some());
                 if overlaps {
-                    hits.push((name.to_vec(), form_id, fg_id, bg_id, ctm, total_m));
+                    hits.push(ScanCleanHit {
+                        op_idx,
+                        orig_name: name.to_vec(),
+                        form_id,
+                        fg_id,
+                        bg_id,
+                        total_m,
+                    });
                 }
             }
             _ => {}
@@ -403,42 +512,42 @@ pub(crate) fn scrub_scan_clean_forms_in_bytes(
     }
 
     if hits.is_empty() {
-        return Ok((None, Vec::new()));
+        return Ok((None, None));
     }
 
-    // Count how many pages reference each Form XObject so shared forms are cloned before scrubbing.
-    let mut form_ref_count: HashMap<ObjectId, usize> = HashMap::new();
-    for &pid in pages.values() {
-        let px = collect_page_xobjects(&doc, pid);
-        for &id in px.values() {
-            *form_ref_count.entry(id).or_default() += 1;
-        }
+    // Ensure `page_id` owns its own direct /Resources and /XObject dictionaries before any edits.
+    ensure_owned_page_resources(&mut doc, page_id)?;
+
+    let mut nonce_bytes = [0u8; 8];
+    rand::rng().fill(&mut nonce_bytes);
+    let mut nonce_tag = String::from("RpScrub_");
+    for b in nonce_bytes {
+        nonce_tag.push_str(&format!("{b:02x}"));
     }
 
-    let mut scrubbed_ctms = Vec::new();
-    for (name, form_id, mut fg_id, mut bg_id, page_ctm, total_m) in hits {
-        let Some(inv_m) = invert_ctm(total_m) else {
-            continue;
-        };
-        if form_ref_count.get(&form_id).copied().unwrap_or(0) > 1 {
-            let (_, nfg, nbg) =
-                clone_scan_clean_form_for_page(&mut doc, page_id, &name, form_id, fg_id, bg_id)?;
-            fg_id = nfg;
-            bg_id = nbg;
-        }
-        let axis_aligned = (total_m[1].abs() < 1e-3 && total_m[2].abs() < 1e-3)
-            || (total_m[0].abs() < 1e-3 && total_m[3].abs() < 1e-3);
+    let mut name_seq = 0usize;
+    let mut replacements: HashMap<usize, Vec<u8>> = HashMap::new();
+    let mut touched_orig_names: HashSet<Vec<u8>> = HashSet::new();
+
+    for hit in hits {
+        let inv_m = invert_ctm(hit.total_m)
+            .ok_or_else(|| PdfError::Other("Singular Scan Clean Form matrix".into()))?;
+
+        // Always clone Form + Fg + Bg + Form /Resources so shared pages, shared deduplicated
+        // streams, and other draws of the same Form on this page stay 100% untouched.
+        let (new_form_id, fg_id, bg_id) =
+            clone_scan_clean_form_isolated(&mut doc, hit.form_id, hit.fg_id, hit.bg_id)?;
+
+        let axis_aligned = (hit.total_m[1].abs() < 1e-3 && hit.total_m[2].abs() < 1e-3)
+            || (hit.total_m[0].abs() < 1e-3 && hit.total_m[3].abs() < 1e-3);
 
         // 1. Decode Fg (1-bit CCITT G4 /ImageMask), clear ink (255 = transparent) inside redaction boxes, re-encode.
         let (fw, fh, mut fg_mask) = {
             let Ok(Object::Stream(fg_stream)) = doc.get_object(fg_id) else {
                 return Err(PdfError::Other("Scan Clean Fg stream missing".into()));
             };
-            let fw = fg_stream.dict.get(b"Width").and_then(|o| o.as_i64()).unwrap_or(0) as u32;
-            let fh = fg_stream.dict.get(b"Height").and_then(|o| o.as_i64()).unwrap_or(0) as u32;
-            if fw == 0 || fh == 0 {
-                return Err(PdfError::Other("Invalid Scan Clean Fg dimensions".into()));
-            }
+            let fw = read_positive_dim(&fg_stream.dict, b"Width")?;
+            let fh = read_positive_dim(&fg_stream.dict, b"Height")?;
             let mask = decode_mask_stream(&doc, fg_stream, fw, fh)?;
             (fw, fh, mask)
         };
@@ -448,14 +557,17 @@ pub(crate) fn scrub_scan_clean_forms_in_bytes(
             };
             for py in py0..py1 {
                 for px in px0..px1 {
-                    if axis_aligned || pixel_inside_pdf_box(total_m, rb, px, py, fw, fh) {
+                    if axis_aligned || pixel_touches_pdf_box(hit.total_m, rb, px, py, fw, fh) {
                         fg_mask.put_pixel(px, py, Luma([255]));
                     }
                 }
             }
         }
         let encoded_fg = encode_mask_g4(&fg_mask)?;
-        if let Ok(Object::Stream(ref mut fg_stream)) = doc.get_object_mut(fg_id) {
+        {
+            let Ok(Object::Stream(ref mut fg_stream)) = doc.get_object_mut(fg_id) else {
+                return Err(PdfError::Other("Failed to update Scan Clean Fg stream".into()));
+            };
             let mut dp = Dictionary::new();
             dp.set("K", -1i64);
             dp.set("Columns", fw as i64);
@@ -476,10 +588,17 @@ pub(crate) fn scrub_scan_clean_forms_in_bytes(
                 let Ok(Object::Stream(bg_stream)) = doc.get_object(bid) else {
                     return Err(PdfError::Other("Scan Clean Bg stream missing".into()));
                 };
-                let bw = bg_stream.dict.get(b"Width").and_then(|o| o.as_i64()).unwrap_or(0) as u32;
-                let bh = bg_stream.dict.get(b"Height").and_then(|o| o.as_i64()).unwrap_or(0) as u32;
-                let cs = resolve_colorspace(&doc, &bg_stream.dict)
-                    .ok_or_else(|| PdfError::Other("Unsupported Scan Clean Bg colour space".into()))?;
+                let bw = read_positive_dim(&bg_stream.dict, b"Width")?;
+                let bh = read_positive_dim(&bg_stream.dict, b"Height")?;
+                let total_px = (bw as usize)
+                    .checked_mul(bh as usize)
+                    .ok_or_else(|| PdfError::Other("Bg dimensions overflow".into()))?;
+                if total_px > MAX_DECOMPRESS_BYTES {
+                    return Err(PdfError::Other("Bg pixel count exceeds safety limit".into()));
+                }
+                let cs = resolve_colorspace(&doc, &bg_stream.dict).ok_or_else(|| {
+                    PdfError::Other("Unsupported Scan Clean Bg colour space".into())
+                })?;
                 let px = decode_image_stream(&doc, bg_stream, bw, bh, &cs)
                     .ok_or_else(|| PdfError::Other("Failed to decode Scan Clean Bg image".into()))?;
                 match px {
@@ -502,68 +621,172 @@ pub(crate) fn scrub_scan_clean_forms_in_bytes(
                 };
                 for py in py0..py1 {
                     for px in px0..px1 {
-                        if axis_aligned || pixel_inside_pdf_box(total_m, rb, px, py, bw, bh) {
+                        if axis_aligned || pixel_touches_pdf_box(hit.total_m, rb, px, py, bw, bh) {
                             bg_rgb.put_pixel(px, py, fill_px);
                         }
                     }
                 }
             }
             let encoded_bg = encode_background(&bg_rgb, is_gray)?;
-            if let Ok(Object::Stream(ref mut bg_stream)) = doc.get_object_mut(bid) {
+            {
+                let Ok(Object::Stream(ref mut bg_stream)) = doc.get_object_mut(bid) else {
+                    return Err(PdfError::Other("Failed to update Scan Clean Bg stream".into()));
+                };
                 bg_stream.content = encoded_bg;
                 bg_stream.dict.set("Length", bg_stream.content.len() as i64);
                 bg_stream.dict.set("Filter", "DCTDecode");
                 bg_stream.dict.remove(b"DecodeParms");
-                bg_stream.dict.set("ColorSpace", if is_gray { "DeviceGray" } else { "DeviceRGB" });
+                bg_stream
+                    .dict
+                    .set("ColorSpace", if is_gray { "DeviceGray" } else { "DeviceRGB" });
                 bg_stream.dict.set("BitsPerComponent", 8i64);
                 bg_stream.allows_compression = false;
             }
         }
 
-        scrubbed_ctms.push(page_ctm);
+        // Attach the isolated Form onto this page's owned /Resources /XObject under a unique name.
+        let new_name = {
+            let page_dict = doc
+                .get_dictionary_mut(page_id)
+                .map_err(|e| PdfError::Other(format!("Missing target page dictionary: {e}")))?;
+            let Object::Dictionary(ref mut res_dict) = page_dict
+                .get_mut(b"Resources")
+                .map_err(|_| PdfError::Other("Owned page /Resources missing".into()))?
+            else {
+                return Err(PdfError::Other("Owned page /Resources is not a dictionary".into()));
+            };
+            let Object::Dictionary(ref mut xobj_dict) = res_dict
+                .get_mut(b"XObject")
+                .map_err(|_| PdfError::Other("Owned page /XObject missing".into()))?
+            else {
+                return Err(PdfError::Other("Owned page /XObject is not a dictionary".into()));
+            };
+            let new_name = pick_unique_xobj_name(xobj_dict, &mut name_seq);
+            xobj_dict.set(new_name.clone(), Object::Reference(new_form_id));
+            new_name
+        };
+
+        replacements.insert(hit.op_idx, new_name);
+        touched_orig_names.insert(hit.orig_name);
     }
+
+    // Rewrite page content stream: wrap each scrubbed `Do` with `/<nonce_tag> BMC ... EMC`.
+    let mut new_ops: Vec<Operation> = Vec::with_capacity(ops.operations.len() + replacements.len() * 2);
+    let mut still_used_names: HashSet<Vec<u8>> = HashSet::new();
+    for (idx, op) in ops.operations.into_iter().enumerate() {
+        if let Some(new_name) = replacements.remove(&idx) {
+            still_used_names.insert(new_name.clone());
+            new_ops.push(Operation::new(
+                "BMC",
+                vec![Object::Name(nonce_tag.as_bytes().to_vec())],
+            ));
+            new_ops.push(Operation::new("Do", vec![Object::Name(new_name)]));
+            new_ops.push(Operation::new("EMC", vec![]));
+        } else {
+            if op.operator == "Do" {
+                if let Some(n) = op.operands.first().and_then(|o| o.as_name().ok()) {
+                    still_used_names.insert(n.to_vec());
+                }
+            }
+            new_ops.push(op);
+        }
+    }
+
+    let encoded_content = Content { operations: new_ops }
+        .encode()
+        .map_err(|e| PdfError::Other(format!("Failed to encode updated page content: {e}")))?;
+    let new_content_id = doc.add_object(Stream::new(Dictionary::new(), encoded_content));
+
+    // Remove original XObject entries from this page's owned /XObject dictionary when no remaining
+    // `Do` on this page references them, so orphaned pre-redaction streams can be pruned.
+    {
+        let page_dict = doc
+            .get_dictionary_mut(page_id)
+            .map_err(|e| PdfError::Other(format!("Missing target page dictionary: {e}")))?;
+        page_dict.set("Contents", Object::Reference(new_content_id));
+        if let Ok(Object::Dictionary(ref mut res_dict)) = page_dict.get_mut(b"Resources") {
+            if let Ok(Object::Dictionary(ref mut xobj_dict)) = res_dict.get_mut(b"XObject") {
+                for orig_name in &touched_orig_names {
+                    if !still_used_names.contains(orig_name) {
+                        xobj_dict.remove(orig_name);
+                    }
+                }
+            }
+        }
+    }
+
+    // Prune unreferenced pre-redaction Form/Fg/Bg/Content objects so no secret pixels survive
+    // anywhere in the file (even as unreferenced objects).
+    doc.prune_objects();
 
     let out = serialize_lopdf_doc(&mut doc)?;
-    Ok((Some(out), scrubbed_ctms))
+    Ok((Some(out), Some(nonce_tag)))
 }
 
-fn form_matches_scrubbed_scan_clean(
-    api: &PdfiumApi,
-    form: FpdfPageObject,
-    scrubbed_ctms: &[[f32; 6]],
-) -> bool {
-    if scrubbed_ctms.is_empty() {
-        return false;
+fn read_mark_name(api: &PdfiumApi, mark: crate::pdfium_ffi::FpdfPageObjectMark) -> Option<String> {
+    let mut out_len: c_ulong = 0;
+    if unsafe {
+        (api.fpdf_page_obj_mark_get_name)(mark, std::ptr::null_mut(), 0, &mut out_len)
+    } == 0
+        || out_len < 2
+    {
+        return None;
     }
+    let mut buf = vec![0u16; (out_len as usize).div_ceil(2)];
+    let mut got: c_ulong = 0;
+    if unsafe {
+        (api.fpdf_page_obj_mark_get_name)(
+            mark,
+            buf.as_mut_ptr() as *mut c_void,
+            (buf.len() * 2) as c_ulong,
+            &mut got,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+/// Remove and confirm the exact per-call Marked Content nonce tag on a Form XObject that was
+/// scrubbed by `scrub_scan_clean_forms_in_bytes`. Rejects any unrelated Form XObject regardless
+/// of CTM overlap.
+fn consume_scrubbed_form_mark(api: &PdfiumApi, form: FpdfPageObject, expected_tag: &str) -> bool {
     let (Some(count_fn), Some(get_fn)) =
         (api.fpdf_form_obj_count_objects, api.fpdf_form_obj_get_object)
     else {
         return false;
     };
-    let mut own = FsMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
-    if unsafe { (api.fpdf_page_obj_get_matrix)(form, &mut own) } == 0 {
-        return false;
-    }
-    let mat_ok = scrubbed_ctms.iter().any(|m| {
-        (own.a - m[0]).abs() < 0.05
-            && (own.b - m[1]).abs() < 0.05
-            && (own.c - m[2]).abs() < 0.05
-            && (own.d - m[3]).abs() < 0.05
-            && (own.e - m[4]).abs() < 0.05
-            && (own.f - m[5]).abs() < 0.05
-    });
-    if !mat_ok {
-        return false;
-    }
-    // Verify the form only contains 1 or 2 image children (Fg and optional Bg).
+
+    // Confirm the Form itself only contains 1 or 2 image children (Fg and optional Bg).
     let n = unsafe { count_fn(form) };
     if !(1..=2).contains(&n) {
         return false;
     }
-    (0..n as c_ulong).all(|i| {
+    let children_ok = (0..n as c_ulong).all(|i| {
         let child = unsafe { get_fn(form, i) };
         !child.is_null() && unsafe { (api.fpdf_page_obj_get_type)(child) } == FPDF_PAGEOBJ_IMAGE
-    })
+    });
+    if !children_ok {
+        return false;
+    }
+
+    let mark_count = unsafe { (api.fpdf_page_obj_count_marks)(form) };
+    if mark_count <= 0 {
+        return false;
+    }
+    for mi in 0..mark_count as c_ulong {
+        let mark = unsafe { (api.fpdf_page_obj_get_mark)(form, mi) };
+        if mark.is_null() {
+            continue;
+        }
+        if read_mark_name(api, mark).as_deref() == Some(expected_tag) {
+            unsafe { (api.fpdf_page_obj_remove_mark)(form, mark) };
+            return true;
+        }
+    }
+    false
 }
 
 fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
@@ -589,6 +812,17 @@ fn transformed_bounds(api: &PdfiumApi, obj: FpdfPageObject, m: &FsMatrix) -> Opt
     ])
 }
 
+/// Bounds of unit-square `[0, 1] x [0, 1]` transformed by `m`.
+fn unit_square_bounds(m: [f32; 6]) -> [f32; 4] {
+    let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+        .map(|(u, v)| apply_ctm(m, u, v));
+    let min_x = corners.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
+    let min_y = corners.iter().map(|c| c.1).fold(f32::INFINITY, f32::min);
+    let max_x = corners.iter().map(|c| c.0).fold(f32::NEG_INFINITY, f32::max);
+    let max_y = corners.iter().map(|c| c.1).fold(f32::NEG_INFINITY, f32::max);
+    [min_x, min_y, max_x, max_y]
+}
+
 /// Whether anything drawn inside a Form XObject falls under a redaction box. Content that cannot
 /// be inspected counts as a hit, so redaction never claims to have removed it.
 fn form_content_under_boxes(
@@ -606,10 +840,15 @@ fn form_content_under_boxes(
         return true;
     }
     let mut own = FsMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
-    unsafe { (api.fpdf_page_obj_get_matrix)(form, &mut own) };
+    if unsafe { (api.fpdf_page_obj_get_matrix)(form, &mut own) } == 0 {
+        return true;
+    }
     let total = mul_fs_matrix(parent, &own);
-    let n = unsafe { count(form) }.max(0) as c_ulong;
-    (0..n).any(|i| {
+    let n = unsafe { count(form) };
+    if n < 0 {
+        return true;
+    }
+    (0..n as c_ulong).any(|i| {
         let child = unsafe { get(form, i) };
         if child.is_null() {
             return true;
@@ -624,33 +863,134 @@ fn form_content_under_boxes(
 
 fn scrub_image_object(
     api: &PdfiumApi,
+    doc_ptr: FpdfDocument,
     page_ptr: FpdfPage,
     obj: FpdfPageObject,
-    obj_bounds: [f32; 4],
     redact_boxes: &[[f32; 4]],
     fill_rgba: [u8; 4],
-) {
-    let bmp = unsafe { (api.fpdf_image_obj_get_bitmap)(obj) };
-    if bmp.is_null() {
-        return;
+) -> PdfResult<()> {
+    let mut mat = FsMatrix {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        e: 0.0,
+        f: 0.0,
+    };
+    if unsafe { (api.fpdf_page_obj_get_matrix)(obj, &mut mat) } == 0 {
+        return Err(PdfError::Other(
+            "Failed to read image matrix during redaction".into(),
+        ));
     }
+    let m = [mat.a, mat.b, mat.c, mat.d, mat.e, mat.f];
+    let inv_m = invert_ctm(m)
+        .ok_or_else(|| PdfError::Other("Singular image matrix during redaction".into()))?;
+
+    // Try raw FPDFImageObj_GetBitmap first (preserves native image pixels in unit-square space
+    // matching `inv_m`). Fall back to FPDFImageObj_GetRenderedBitmap (which bakes CTM, SMask,
+    // ImageMask, and exotic colour spaces into a page-aligned bitmap) if GetBitmap fails.
+    let mut from_rendered = false;
+    let raw_bmp = unsafe { (api.fpdf_image_obj_get_bitmap)(obj) };
+    let bmp = if !raw_bmp.is_null() {
+        let f = unsafe { (api.fpdf_bitmap_get_format)(raw_bmp) };
+        let w = unsafe { (api.fpdf_bitmap_get_width)(raw_bmp) };
+        let h = unsafe { (api.fpdf_bitmap_get_height)(raw_bmp) };
+        if w > 0 && h > 0 && matches!(f, 1..=4) {
+            raw_bmp
+        } else {
+            unsafe { (api.fpdf_bitmap_destroy)(raw_bmp) };
+            from_rendered = true;
+            api.fpdf_image_obj_get_rendered_bitmap
+                .map(|rf| unsafe { rf(doc_ptr, page_ptr, obj) })
+                .unwrap_or(std::ptr::null_mut())
+        }
+    } else {
+        from_rendered = true;
+        api.fpdf_image_obj_get_rendered_bitmap
+            .map(|rf| unsafe { rf(doc_ptr, page_ptr, obj) })
+            .unwrap_or(std::ptr::null_mut())
+    };
+    if bmp.is_null() {
+        return Err(PdfError::Other(
+            "Failed to extract bitmap from image object during redaction".into(),
+        ));
+    }
+
     let fmt = unsafe { (api.fpdf_bitmap_get_format)(bmp) };
-    let bw = unsafe { (api.fpdf_bitmap_get_width)(bmp) } as usize;
-    let bh = unsafe { (api.fpdf_bitmap_get_height)(bmp) } as usize;
-    let stride = unsafe { (api.fpdf_bitmap_get_stride)(bmp) } as usize;
+    let bw_raw = unsafe { (api.fpdf_bitmap_get_width)(bmp) };
+    let bh_raw = unsafe { (api.fpdf_bitmap_get_height)(bmp) };
+    let stride_raw = unsafe { (api.fpdf_bitmap_get_stride)(bmp) };
     let buf_ptr = unsafe { (api.fpdf_bitmap_get_buffer)(bmp) } as *const u8;
 
-    if buf_ptr.is_null() || bw == 0 || bh == 0 || (fmt != 1 && fmt != 2 && fmt != 3 && fmt != 4) {
+    let bpp: usize = match fmt {
+        1 => 1,
+        2 => 3,
+        3 | 4 => 4,
+        _ => 0,
+    };
+    if buf_ptr.is_null() || bw_raw <= 0 || bh_raw <= 0 || stride_raw <= 0 || bpp == 0 {
         unsafe { (api.fpdf_bitmap_destroy)(bmp) };
-        return;
+        return Err(PdfError::Other(format!(
+            "Unsupported or unreadable image bitmap during redaction (fmt={fmt}, {bw_raw}x{bh_raw})"
+        )));
     }
+    let bw = bw_raw as usize;
+    let bh = bh_raw as usize;
+    let stride = stride_raw as usize;
+    let min_row_bytes = bw
+        .checked_mul(bpp)
+        .ok_or_else(|| PdfError::Other("Image row size overflow during redaction".into()))?;
+    if stride < min_row_bytes {
+        unsafe { (api.fpdf_bitmap_destroy)(bmp) };
+        return Err(PdfError::Other(
+            "Invalid image bitmap stride during redaction".into(),
+        ));
+    }
+    let bgra_len = bw
+        .checked_mul(bh)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| PdfError::Other("Image buffer size overflow during redaction".into()))?;
+    let mut bgra = vec![0u8; bgra_len];
 
-    let mut bgra = vec![0u8; bw * bh * 4];
+    // Distinguish 1-bit stencil ImageMask (FPDF_COLORSPACE_UNKNOWN == 0) from regular DeviceGray.
+    let is_stencil_mask = if !from_rendered && fmt == 1 {
+        api.fpdf_image_obj_get_image_metadata
+            .map(|f| {
+                let mut meta = FpdfImageObjMetadata::default();
+                unsafe { f(obj, page_ptr, &mut meta) != 0 && meta.colorspace == 0 }
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let stencil_fill = if is_stencil_mask {
+        let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 255u32);
+        if unsafe { (api.fpdf_page_obj_get_fill_color)(obj, &mut r, &mut g, &mut b, &mut a) } != 0 {
+            [r as u8, g as u8, b as u8, a as u8]
+        } else {
+            [0, 0, 0, 255]
+        }
+    } else {
+        [0, 0, 0, 255]
+    };
+
     unsafe {
         for y in 0..bh {
             let src_row = std::slice::from_raw_parts(buf_ptr.add(y * stride), stride);
             let dst_row = &mut bgra[y * bw * 4..(y + 1) * bw * 4];
             match fmt {
+                1 if is_stencil_mask => {
+                    // 1-bit stencil ImageMask: PDFium returns opacity in [0..255], paint with fill color.
+                    for x in 0..bw {
+                        let mask_a = src_row[x];
+                        let o = x * 4;
+                        let eff_a = ((mask_a as u16 * stencil_fill[3] as u16) / 255) as u8;
+                        dst_row[o] = stencil_fill[2];
+                        dst_row[o + 1] = stencil_fill[1];
+                        dst_row[o + 2] = stencil_fill[0];
+                        dst_row[o + 3] = eff_a;
+                    }
+                }
                 1 => {
                     // Grayscale 1 bpp
                     for x in 0..bw {
@@ -692,76 +1032,83 @@ fn scrub_image_object(
         (api.fpdf_bitmap_destroy)(bmp);
     }
 
-    let [ol, ob, or_, ot] = obj_bounds;
-    let ow = (or_ - ol).abs().max(0.01);
-    let oh = (ot - ob).abs().max(0.01);
+    let (eff_m, eff_inv_m, restore_mat) = if from_rendered {
+        // Rendered bitmap is already transformed into page space covering the object's AABB.
+        let ob = unit_square_bounds(m);
+        let rm = [ob[2] - ob[0], 0.0, 0.0, ob[3] - ob[1], ob[0], ob[1]];
+        let r_inv = invert_ctm(rm)
+            .ok_or_else(|| PdfError::Other("Singular rendered image bounds".into()))?;
+        (
+            rm,
+            r_inv,
+            FsMatrix { a: rm[0], b: rm[1], c: rm[2], d: rm[3], e: rm[4], f: rm[5] },
+        )
+    } else {
+        (m, inv_m, mat)
+    };
+    let axis_aligned = (eff_m[1].abs() < 1e-3 && eff_m[2].abs() < 1e-3)
+        || (eff_m[0].abs() < 1e-3 && eff_m[3].abs() < 1e-3);
 
     let mut scrubbed = false;
     for &rb in redact_boxes {
-        if !rects_overlap(obj_bounds, rb) {
+        let Some((px0, py0, px1, py1)) =
+            pdf_box_to_image_pixels(eff_inv_m, rb, bw as u32, bh as u32)
+        else {
             continue;
-        }
-        let ix0 = ol.max(rb[0]);
-        let iy0 = ob.max(rb[1]);
-        let ix1 = or_.min(rb[2]);
-        let iy1 = ot.min(rb[3]);
-        if ix1 <= ix0 || iy1 <= iy0 {
-            continue;
-        }
-
-        let u0 = ((ix0 - ol) / ow).clamp(0.0, 1.0);
-        let u1 = ((ix1 - ol) / ow).clamp(0.0, 1.0);
-        let v0 = ((ot - iy1) / oh).clamp(0.0, 1.0);
-        let v1 = ((ot - iy0) / oh).clamp(0.0, 1.0);
-
-        let px0 = (u0 * bw as f32).floor().max(0.0) as usize;
-        let px1 = (u1 * bw as f32).ceil().min(bw as f32) as usize;
-        let py0 = (v0 * bh as f32).floor().max(0.0) as usize;
-        let py1 = (v1 * bh as f32).ceil().min(bh as f32) as usize;
-
-        for y in py0..py1 {
-            for x in px0..px1 {
-                let o = (y * bw + x) * 4;
-                bgra[o] = fill_rgba[2];
-                bgra[o + 1] = fill_rgba[1];
-                bgra[o + 2] = fill_rgba[0];
-                bgra[o + 3] = 255;
+        };
+        for py in py0..py1 {
+            for px in px0..px1 {
+                if axis_aligned || pixel_touches_pdf_box(eff_m, rb, px, py, bw as u32, bh as u32) {
+                    let o = (py as usize * bw + px as usize) * 4;
+                    bgra[o] = fill_rgba[2];
+                    bgra[o + 1] = fill_rgba[1];
+                    bgra[o + 2] = fill_rgba[0];
+                    bgra[o + 3] = 255;
+                    scrubbed = true;
+                }
             }
         }
-        scrubbed = true;
     }
 
     if !scrubbed {
-        return;
+        return Ok(());
     }
 
-    let mut mat = FsMatrix {
-        a: 1.0,
-        b: 0.0,
-        c: 0.0,
-        d: 1.0,
-        e: 0.0,
-        f: 0.0,
-    };
-    let has_mat = unsafe { (api.fpdf_page_obj_get_matrix)(obj, &mut mat) } != 0;
-
+    let bgra_stride = i32::try_from(bw * 4)
+        .map_err(|_| PdfError::Other("Image stride exceeds i32 during redaction".into()))?;
     unsafe {
         let new_bmp = (api.fpdf_bitmap_create_ex)(
-            bw as c_int,
-            bh as c_int,
+            bw_raw,
+            bh_raw,
             FPDF_BITMAP_BGRA,
             bgra.as_mut_ptr() as *mut c_void,
-            (bw * 4) as c_int,
+            bgra_stride,
         );
-        if !new_bmp.is_null() {
-            let mut p = page_ptr;
-            (api.fpdf_image_obj_set_bitmap)(&mut p, 1, obj, new_bmp);
-            if has_mat {
-                (api.fpdf_page_obj_set_matrix)(obj, &mat);
-            }
-            (api.fpdf_bitmap_destroy)(new_bmp);
+        if new_bmp.is_null() {
+            return Err(PdfError::Other(
+                "FPDFBitmap_CreateEx failed during image redaction".into(),
+            ));
+        }
+        let mut p = page_ptr;
+        let set_ok = (api.fpdf_image_obj_set_bitmap)(&mut p, 1, obj, new_bmp);
+        let mat_ok = if set_ok != 0 {
+            (api.fpdf_page_obj_set_matrix)(obj, &restore_mat)
+        } else {
+            0
+        };
+        (api.fpdf_bitmap_destroy)(new_bmp);
+        if set_ok == 0 {
+            return Err(PdfError::Other(
+                "FPDFImageObj_SetBitmap failed during image redaction".into(),
+            ));
+        }
+        if mat_ok == 0 {
+            return Err(PdfError::Other(
+                "FPDFPageObj_SetMatrix failed after image redaction".into(),
+            ));
         }
     }
+    Ok(())
 }
 
 pub fn apply_redactions(
@@ -771,7 +1118,7 @@ pub fn apply_redactions(
     rects: &[NormRect],
     fill_rgba: [u8; 4],
 ) -> PdfResult<()> {
-    apply_redactions_with_scrubbed_forms(api, doc, page_index, rects, fill_rgba, &[])
+    apply_redactions_with_scrubbed_forms(api, doc, page_index, rects, fill_rgba, None)
 }
 
 pub(crate) fn apply_redactions_with_scrubbed_forms(
@@ -780,7 +1127,7 @@ pub(crate) fn apply_redactions_with_scrubbed_forms(
     page_index: usize,
     rects: &[NormRect],
     fill_rgba: [u8; 4],
-    scrubbed_form_ctms: &[[f32; 6]],
+    scrubbed_mark_tag: Option<&str>,
 ) -> PdfResult<()> {
     if rects.is_empty() {
         return Err(PdfError::Other("Redaction rects cannot be empty".into()));
@@ -793,35 +1140,92 @@ pub(crate) fn apply_redactions_with_scrubbed_forms(
         .map(|&nr| geom.norm_ui_rect_to_pdf(nr))
         .collect();
 
-    let count = unsafe { (api.fpdf_page_count_objects)(page.page) }.max(0) as usize;
+    let count = unsafe { (api.fpdf_page_count_objects)(page.page) };
+    if count < 0 {
+        return Err(PdfError::Other(
+            "Failed to count page objects during redaction".into(),
+        ));
+    }
     let mut to_remove: Vec<FpdfPageObject> = Vec::new();
-    let mut images_to_scrub: Vec<(FpdfPageObject, [f32; 4])> = Vec::new();
+    let mut images_to_scrub: Vec<FpdfPageObject> = Vec::new();
 
-    for oi in 0..count {
+    for oi in 0..count as usize {
         let obj = unsafe { (api.fpdf_page_get_object)(page.page, oi as c_int) };
         if obj.is_null() {
-            continue;
+            return Err(PdfError::Other(
+                "Null page object encountered during redaction".into(),
+            ));
         }
+        let otype = unsafe { (api.fpdf_page_obj_get_type)(obj) };
         let mut l = 0.0f32;
         let mut b = 0.0f32;
         let mut r = 0.0f32;
         let mut t = 0.0f32;
-        if unsafe { (api.fpdf_page_obj_get_bounds)(obj, &mut l, &mut b, &mut r, &mut t) } == 0 {
-            continue;
-        }
-        let ob = [l.min(r), b.min(t), l.max(r), b.max(t)];
+        let has_bounds =
+            unsafe { (api.fpdf_page_obj_get_bounds)(obj, &mut l, &mut b, &mut r, &mut t) } != 0;
+
+        let ob = if has_bounds {
+            [l.min(r), b.min(t), l.max(r), b.max(t)]
+        } else {
+            // Never silently skip an object whose bounds cannot be read unless it is provably empty.
+            match otype {
+                FPDF_PAGEOBJ_FORM => {
+                    let is_empty = api
+                        .fpdf_form_obj_count_objects
+                        .map(|f| unsafe { f(obj) } == 0)
+                        .unwrap_or(false);
+                    if is_empty {
+                        continue;
+                    }
+                    // Inspect the form anyway (may be a scrubbed Scan Clean form or a nested form hit).
+                    [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY]
+                }
+                FPDF_PAGEOBJ_IMAGE => {
+                    let mut mat = FsMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
+                    if unsafe { (api.fpdf_page_obj_get_matrix)(obj, &mut mat) } == 0 {
+                        return Err(PdfError::Other(
+                            "Cannot determine bounds or matrix of image object during redaction"
+                                .into(),
+                        ));
+                    }
+                    unit_square_bounds([mat.a, mat.b, mat.c, mat.d, mat.e, mat.f])
+                }
+                FPDF_PAGEOBJ_PATH => {
+                    let is_empty = api
+                        .fpdf_path_count_segments
+                        .map(|f| unsafe { f(obj) } == 0)
+                        .unwrap_or(false);
+                    if is_empty {
+                        continue;
+                    }
+                    return Err(PdfError::Other(
+                        "Cannot determine bounds of path object during redaction".into(),
+                    ));
+                }
+                _ => {
+                    return Err(PdfError::Other(format!(
+                        "Cannot determine bounds of page object (type={otype}) during redaction"
+                    )));
+                }
+            }
+        };
+
         if !pdf_boxes.iter().any(|&rb| rects_overlap(ob, rb)) {
             continue;
         }
 
-        let otype = unsafe { (api.fpdf_page_obj_get_type)(obj) };
-        if otype == FPDF_PAGEOBJ_TEXT || otype == FPDF_PAGEOBJ_PATH {
+        if otype == FPDF_PAGEOBJ_TEXT
+            || otype == FPDF_PAGEOBJ_PATH
+            || otype == FPDF_PAGEOBJ_SHADING
+        {
             to_remove.push(obj);
         } else if otype == FPDF_PAGEOBJ_IMAGE {
-            images_to_scrub.push((obj, ob));
+            images_to_scrub.push(obj);
         } else if otype == FPDF_PAGEOBJ_FORM {
-            if form_matches_scrubbed_scan_clean(api, obj, scrubbed_form_ctms) {
-                continue;
+            if let Some(tag) = scrubbed_mark_tag {
+                if consume_scrubbed_form_mark(api, obj, tag) {
+                    continue;
+                }
             }
             let identity = FsMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
             if form_content_under_boxes(api, obj, &identity, &pdf_boxes, 0) {
@@ -831,18 +1235,25 @@ pub(crate) fn apply_redactions_with_scrubbed_forms(
                     page_index + 1
                 )));
             }
+        } else {
+            return Err(PdfError::Other(format!(
+                "Unsupported page object type ({otype}) under redaction area"
+            )));
         }
     }
 
-    for (img_obj, ob) in images_to_scrub {
-        scrub_image_object(api, page.page, img_obj, ob, &pdf_boxes, fill_rgba);
+    for img_obj in images_to_scrub {
+        scrub_image_object(api, doc.doc, page.page, img_obj, &pdf_boxes, fill_rgba)?;
     }
 
     for obj in to_remove {
         unsafe {
-            if (api.fpdf_page_remove_object)(page.page, obj) != 0 {
-                (api.fpdf_page_obj_destroy)(obj);
+            if (api.fpdf_page_remove_object)(page.page, obj) == 0 {
+                return Err(PdfError::Other(
+                    "FPDFPage_RemoveObject failed during redaction".into(),
+                ));
             }
+            (api.fpdf_page_obj_destroy)(obj);
         }
     }
 
@@ -851,22 +1262,29 @@ pub(crate) fn apply_redactions_with_scrubbed_forms(
         let rh = (rt - rb).abs().max(0.5);
         unsafe {
             let rect_obj = (api.fpdf_page_obj_create_new_rect)(rl, rb, rw, rh);
-            if !rect_obj.is_null() {
-                (api.fpdf_page_obj_set_fill_color)(
-                    rect_obj,
-                    fill_rgba[0] as c_uint,
-                    fill_rgba[1] as c_uint,
-                    fill_rgba[2] as c_uint,
-                    fill_rgba[3] as c_uint,
-                );
-                (api.fpdf_path_set_draw_mode)(rect_obj, FPDF_FILLMODE_WINDING, 0);
-                (api.fpdf_page_insert_object)(page.page, rect_obj);
+            if rect_obj.is_null() {
+                return Err(PdfError::Other(
+                    "FPDFPageObj_CreateNewRect failed during redaction".into(),
+                ));
             }
+            (api.fpdf_page_obj_set_fill_color)(
+                rect_obj,
+                fill_rgba[0] as c_uint,
+                fill_rgba[1] as c_uint,
+                fill_rgba[2] as c_uint,
+                fill_rgba[3] as c_uint,
+            );
+            (api.fpdf_path_set_draw_mode)(rect_obj, FPDF_FILLMODE_WINDING, 0);
+            (api.fpdf_page_insert_object)(page.page, rect_obj);
         }
     }
 
     unsafe {
-        (api.fpdf_page_generate_content)(page.page);
+        if (api.fpdf_page_generate_content)(page.page) == 0 {
+            return Err(PdfError::Other(
+                "FPDFPage_GenerateContent failed during redaction".into(),
+            ));
+        }
     }
     Ok(())
 }

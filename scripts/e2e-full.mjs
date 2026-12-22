@@ -1172,6 +1172,11 @@ async function main() {
               return null;
             }
             if (cmd === "apply_redactions") {
+              if (window.__E2E_REDACT_FAIL_PAGE__ !== undefined && window.__E2E_REDACT_FAIL_PAGE__ === args.pageIndex) {
+                const pg = args.pageIndex + 1;
+                window.__E2E_REDACT_FAIL_PAGE__ = undefined;
+                throw "REDACT_NESTED: page " + pg + " has content inside a grouped object";
+              }
               const st = docs.get(args.docId);
               mutate(st);
               return toDocInfo(st);
@@ -2924,6 +2929,66 @@ async function main() {
     await evalJs(`document.querySelector('.sidebar-right .danger-btn').click()`); // Apply Redactions
     await sleep(160);
     assert(await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'apply_redactions')`), "Suite 21: apply_redactions not called");
+
+    // Multi-page redaction partial failure: page 1 succeeds, page 2 fails with REDACT_NESTED ->
+    // doc must update for page 1, only page 2 pending mark stays, and error toast appears.
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await mouseMove(redactStage.left + redactStage.w * 0.2, redactStage.top + 140, 0);
+    await mouseDown(redactStage.left + redactStage.w * 0.2, redactStage.top + 140);
+    await mouseMove(redactStage.left + redactStage.w * 0.45, redactStage.top + 180, 1);
+    await mouseUp(redactStage.left + redactStage.w * 0.45, redactStage.top + 180);
+    await sleep(100);
+    // Go to page 2 and draw a second redaction mark there
+    await evalJs(`(() => {
+      const inp = document.querySelector('.status-page-input');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(inp, '2');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      inp.blur();
+    })()`);
+    await sleep(160);
+    const redactStageP2 = await evalJs(`(() => {
+      const stages = document.querySelectorAll('.page-stage');
+      const s = stages[1] || stages[0];
+      const vp = document.querySelector('.canvas-viewport').getBoundingClientRect();
+      const r = s.getBoundingClientRect();
+      const top = Math.max(vp.top + 20, r.top + 20);
+      return { left: r.left, top, w: r.width };
+    })()`);
+    await mouseMove(redactStageP2.left + redactStageP2.w * 0.2, redactStageP2.top + 40, 0);
+    await mouseDown(redactStageP2.left + redactStageP2.w * 0.2, redactStageP2.top + 40);
+    await mouseMove(redactStageP2.left + redactStageP2.w * 0.45, redactStageP2.top + 80, 1);
+    await mouseUp(redactStageP2.left + redactStageP2.w * 0.45, redactStageP2.top + 80);
+    await sleep(120);
+    await evalJs(`window.__E2E_REDACT_FAIL_PAGE__ = 1`);
+    await evalJs(`document.querySelector('.sidebar-right .danger-btn').click()`);
+    await sleep(220);
+    const partialRedactCheck = await evalJs(`(() => {
+      const calls = window.__E2E_CALLS__.filter(c => c.cmd === 'apply_redactions').map(c => c.args.pageIndex);
+      const remaining = document.querySelectorAll('.redact-box').length;
+      const toast = document.querySelector('.toast')?.textContent?.trim() || '';
+      return { calls, remaining, toast };
+    })()`);
+    assert(
+      partialRedactCheck.calls.includes(0) &&
+        partialRedactCheck.calls.includes(1) &&
+        partialRedactCheck.remaining === 1 &&
+        partialRedactCheck.toast.includes("2"),
+      `Suite 21: Multi-page partial redaction failure handling broken: ${JSON.stringify(partialRedactCheck)}`
+    );
+    // Clean up remaining pending mark and return to page 1
+    await evalJs(`Array.from(document.querySelectorAll('.sidebar-right button')).find(b => b.textContent?.includes('Clear') || b.textContent?.includes('Xóa'))?.click()`);
+    await evalJs(`(() => {
+      const inp = document.querySelector('.status-page-input');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(inp, '1');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      inp.blur();
+    })()`);
+    await keyPress("Escape", "Escape");
+    await sleep(100);
     console.log("SUITE 21 PASS: 2-Column Print Preview, Backstage Save As Variant & Protect/Sign/Redact");
 
     // =========================================================================

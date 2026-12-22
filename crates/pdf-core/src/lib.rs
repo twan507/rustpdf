@@ -2053,7 +2053,7 @@ impl DocumentManager {
                 rects.iter().map(|&nr| geom.norm_ui_rect_to_pdf(nr)).collect()
             };
 
-            let (scrubbed_bytes, scrubbed_ctms) = redact::scrub_scan_clean_forms_in_bytes(
+            let (scrubbed_bytes, scrubbed_mark_tag) = redact::scrub_scan_clean_forms_in_bytes(
                 &work_bytes,
                 page_index,
                 &pdf_boxes,
@@ -2070,7 +2070,7 @@ impl DocumentManager {
                 page_index,
                 rects,
                 fill_rgba,
-                &scrubbed_ctms,
+                scrubbed_mark_tag.as_deref(),
             )?;
             doc.save_to_bytes_full()
         })?;

@@ -91,6 +91,18 @@ pub const FPDF_SEGMENT_MOVETO: c_int = 2;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
+pub struct FpdfImageObjMetadata {
+    pub width: c_uint,
+    pub height: c_uint,
+    pub horizontal_dpi: c_float,
+    pub vertical_dpi: c_float,
+    pub bits_per_pixel: c_uint,
+    pub colorspace: c_int,
+    pub marked_content_id: c_int,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct FsRectF {
     pub left: c_float,
     pub top: c_float,
@@ -455,6 +467,11 @@ pub struct PdfiumApi {
     pub fpdf_bitmap_get_height: unsafe extern "C" fn(FpdfBitmap) -> c_int,
     pub fpdf_bitmap_get_stride: unsafe extern "C" fn(FpdfBitmap) -> c_int,
     pub fpdf_image_obj_get_bitmap: unsafe extern "C" fn(FpdfPageObject) -> FpdfBitmap,
+    pub fpdf_image_obj_get_rendered_bitmap:
+        Option<unsafe extern "C" fn(FpdfDocument, FpdfPage, FpdfPageObject) -> FpdfBitmap>,
+    pub fpdf_image_obj_get_image_metadata: Option<
+        unsafe extern "C" fn(FpdfPageObject, FpdfPage, *mut FpdfImageObjMetadata) -> FpdfBool,
+    >,
     pub fpdf_image_obj_get_image_pixel_size:
         unsafe extern "C" fn(FpdfPageObject, *mut c_uint, *mut c_uint) -> FpdfBool,
     pub fpdf_image_obj_load_jpeg_file_inline: unsafe extern "C" fn(
@@ -802,6 +819,14 @@ impl PdfiumApi {
                 fpdf_bitmap_get_height: load_sym!(lib, b"FPDFBitmap_GetHeight\0"),
                 fpdf_bitmap_get_stride: load_sym!(lib, b"FPDFBitmap_GetStride\0"),
                 fpdf_image_obj_get_bitmap: load_sym!(lib, b"FPDFImageObj_GetBitmap\0"),
+                fpdf_image_obj_get_rendered_bitmap: lib
+                    .get(b"FPDFImageObj_GetRenderedBitmap\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_image_obj_get_image_metadata: lib
+                    .get(b"FPDFImageObj_GetImageMetadata\0")
+                    .ok()
+                    .map(|s| *s),
                 fpdf_image_obj_get_image_pixel_size: load_sym!(
                     lib,
                     b"FPDFImageObj_GetImagePixelSize\0"

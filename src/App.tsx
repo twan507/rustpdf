@@ -2451,10 +2451,12 @@ export const App: React.FC = () => {
       list.push(item.rect);
       byPage.set(item.pageIndex, list);
     }
+    let lastUpdated: DocInfo | null = null;
+    const succeededPages = new Set<number>();
     try {
-      let lastUpdated: DocInfo | null = null;
       for (const [pg, rects] of byPage.entries()) {
         lastUpdated = await pdfApi.applyRedactions(tb.doc.doc_id, pg, rects, fillRgba);
+        succeededPages.add(pg);
       }
       setPendingRedactions([]);
       if (lastUpdated) {
@@ -2465,6 +2467,14 @@ export const App: React.FC = () => {
         );
       }
     } catch (err) {
+      if (lastUpdated) {
+        setPendingRedactions((prev) => prev.filter((item) => !succeededPages.has(item.pageIndex)));
+        updateActiveDoc(
+          lastUpdated,
+          undefined,
+          succeededPages.size === 1 ? Array.from(succeededPages)[0] : undefined
+        );
+      }
       const msg = String(err);
       const nestedPage = msg.match(/REDACT_NESTED: page (\d+)/)?.[1];
       notify(nestedPage ? tRef.current.errRedactNested(Number(nestedPage)) : tRef.current.errGeneric(msg));
