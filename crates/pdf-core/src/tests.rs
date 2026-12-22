@@ -8844,7 +8844,9 @@ fn build_v4_eff_or_absent_stmf_pdf(
             enc_dict.remove(b"StrF");
         }
         if with_eff {
-            enc_dict.set(b"EFF", Object::Name(b"StdCF".to_vec()));
+            // Set `/EFF /Identity` (distinct from `/StmF /StdCF`) so lopdf cannot preserve it.
+            // (Per Lượt 5 A9(3), `/EFF` matching `/StmF` is handled normally.)
+            enc_dict.set(b"EFF", Object::Name(b"Identity".to_vec()));
         }
     }
 
@@ -13856,5 +13858,251 @@ fn build_two_color_stamp_png() -> Vec<u8> {
                 !rep_doc.get_dictionary(rep_p1).unwrap().has(b"Thumb"),
                 "A8(5): post-redaction PDF must have /Thumb stripped!"
             );
+        }
+    }
+
+    #[test]
+    fn test_l5_a9_b4_encrypted_bom_direct_eff_xrefstm_and_owner_pw() {
+        use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
+        use lopdf::{
+            dictionary, Document, EncryptionState, EncryptionVersion, Object, Permissions,
+            SaveOptions,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let plain = build_plain_text_and_image_pdf();
+
+        // --- A9(1): UTF-8 BOM before %PDF- on encrypted PDF ---
+        {
+            let enc = crate::security::encrypt_pdf_bytes(&plain, "bompw", "bomowner").unwrap();
+            let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+            with_bom.extend_from_slice(&enc);
+            let prot = crate::security::extract_protection(&with_bom, Some("bompw"))
+                .expect("A9(1): extract_protection must handle leading UTF-8 BOM before %PDF-");
+            assert!(prot.is_some(), "A9(1): BOM encrypted PDF must yield Some(prot)");
+            let mgr = DocumentManager::new();
+            let info = mgr
+                .open_detached_bytes(
+                    with_bom,
+                    "bom_enc.pdf".into(),
+                    None,
+                    false,
+                    Some("bompw".into()),
+                )
+                .unwrap();
+            let ext = mgr.extract_pages_to_doc(&info.doc_id, &[0]).unwrap();
+            let ext_bytes = mgr.get_raw_bytes(&ext.doc_id).unwrap();
+            crate::pdfium_ffi::with_pdfium(|api| {
+                assert!(crate::pdfium_ffi::OwnedDoc::from_bytes(api, ext_bytes.clone(), None).is_err());
+                let d = crate::pdfium_ffi::OwnedDoc::from_bytes(api, ext_bytes, Some("bompw"))?;
+                assert!(d.is_encrypted());
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        // --- A9(2): Owner-only PDF with DIRECT inline `/Encrypt <<...>>` in trailer ---
+        {
+            let enc_owner =
+                crate::security::encrypt_pdf_bytes(&plain, "", "DirectOwner9").unwrap();
+            let mut d = Document::load_mem_with_options(
+                &enc_owner,
+                lopdf::LoadOptions::with_password(""),
+            )
+            .unwrap();
+            let enc_state = d.encryption_state.clone().unwrap();
+            // Re-encrypt and replace trailer `/Encrypt N 0 R` with DIRECT inline `/Encrypt <<...>>`
+            d.encrypt(&enc_state).unwrap();
+            let enc_ref = d.trailer.get(b"Encrypt").unwrap().as_reference().unwrap();
+            let enc_dict = d.get_dictionary(enc_ref).unwrap().clone();
+            d.trailer.set(b"Encrypt", Object::Dictionary(enc_dict));
+            d.objects.remove(&enc_ref);
+            let mut direct_enc_pdf = Vec::new();
+            d.save_with_options(
+                &mut direct_enc_pdf,
+                SaveOptions::builder().use_xref_streams(false).build(),
+            )
+            .unwrap();
+            let prot = crate::security::extract_protection(&direct_enc_pdf, None)
+                .expect("A9(2): owner-only PDF with direct inline /Encrypt must succeed");
+            assert!(
+                prot.is_some(),
+                "A9(2): owner-only direct /Encrypt must return Some(prot)"
+            );
+        }
+
+        // --- A9(3a): `/EFF /StdCF` matching `/StmF /StdCF` handled normally ---
+        {
+            let enc = crate::security::encrypt_pdf_bytes(&plain, "EffSameU", "EffSameO").unwrap();
+            let mut d = Document::load_mem(&enc).unwrap();
+            let enc_ref = d.trailer.get(b"Encrypt").unwrap().as_reference().unwrap();
+            d.get_dictionary_mut(enc_ref)
+                .unwrap()
+                .set(b"EFF", Object::Name(b"StdCF".to_vec()));
+            let mut eff_same = Vec::new();
+            d.save_to(&mut eff_same).unwrap();
+            let prot = crate::security::extract_protection(&eff_same, Some("EffSameU"))
+                .expect("A9(3a): /EFF matching /StmF must be accepted normally");
+            assert!(prot.is_some());
+        }
+
+        // --- A9(3b): Indirect `/CF`, `/O`, `/U` inside `/Encrypt` ---
+        {
+            let enc = crate::security::encrypt_pdf_bytes(&plain, "indcfU", "indcfO").unwrap();
+            let mut d = Document::load_mem(&enc).unwrap();
+            let enc_ref = d.trailer.get(b"Encrypt").unwrap().as_reference().unwrap();
+            let cf_obj = d.get_dictionary(enc_ref).unwrap().get(b"CF").unwrap().clone();
+            let o_obj = d.get_dictionary(enc_ref).unwrap().get(b"O").unwrap().clone();
+            let u_obj = d.get_dictionary(enc_ref).unwrap().get(b"U").unwrap().clone();
+            let cf_id = d.add_object(cf_obj);
+            let o_id = d.add_object(o_obj);
+            let u_id = d.add_object(u_obj);
+            {
+                let ed = d.get_dictionary_mut(enc_ref).unwrap();
+                ed.set(b"CF", Object::Reference(cf_id));
+                ed.set(b"O", Object::Reference(o_id));
+                ed.set(b"U", Object::Reference(u_id));
+            }
+            let mut ind_cf_pdf = Vec::new();
+            d.save_to(&mut ind_cf_pdf).unwrap();
+            let prot = crate::security::extract_protection(&ind_cf_pdf, Some("indcfU"))
+                .expect("A9(3b): indirect /CF, /O, /U in /Encrypt must succeed");
+            assert!(prot.is_some());
+        }
+
+        // --- A9(3c): V4 PDF with `/CFM /None` crypt filter ---
+        {
+            let enc = crate::security::encrypt_pdf_bytes(&plain, "noneU", "noneO").unwrap();
+            let mut d = Document::load_mem(&enc).unwrap();
+            let enc_ref = d.trailer.get(b"Encrypt").unwrap().as_reference().unwrap();
+            {
+                let ed = d.get_dictionary_mut(enc_ref).unwrap();
+                ed.set(
+                    b"CF",
+                    dictionary! {
+                        "NoneCF" => dictionary! { "Type" => "CryptFilter", "CFM" => "None" },
+                    },
+                );
+                ed.set(b"StmF", Object::Name(b"NoneCF".to_vec()));
+                ed.set(b"StrF", Object::Name(b"NoneCF".to_vec()));
+            }
+            let mut cfm_none_pdf = Vec::new();
+            d.save_to(&mut cfm_none_pdf).unwrap();
+            let prot = crate::security::extract_protection(&cfm_none_pdf, Some("noneU"))
+                .expect("A9(3c): /CFM /None must be accepted cleanly");
+            assert!(prot.is_some());
+        }
+
+        // --- A9(4): Encrypted XRefStream (`/Type /XRef`) PDF with indirect `/ID` ---
+        {
+            let enc = crate::security::encrypt_pdf_bytes(&plain, "xrefU", "xrefO").unwrap();
+            let mut d = Document::load_mem(&enc).unwrap();
+            let id_val = d.trailer.get(b"ID").unwrap().clone();
+            let id_ref = d.add_object(id_val);
+            d.trailer.set(b"ID", Object::Reference(id_ref));
+            let mut xref_ind_id = Vec::new();
+            d.save_with_options(
+                &mut xref_ind_id,
+                SaveOptions::builder().use_xref_streams(true).build(),
+            )
+            .unwrap();
+            let loaded = crate::security::load_lopdf_decrypted(&xref_ind_id, "xrefU")
+                .expect("A9(4): load_lopdf_decrypted must handle XRefStream + indirect /ID");
+            assert!(
+                matches!(
+                    loaded.reference_table.cross_reference_type,
+                    lopdf::xref::XrefType::CrossReferenceStream
+                ),
+                "A9(4): patched trailer must preserve CrossReferenceStream type"
+            );
+        }
+
+        // --- B4: V4 (AES-128) and V5 (AES-256 R6) with restricted perms opened by user AND owner pw ---
+        for (label, is_v5) in [("V4-AES128", false), ("V5-AES256", true)] {
+            let mut d = Document::load_mem(&plain).unwrap();
+            let perms = Permissions::PRINTABLE; // restricted: no COPYABLE, no MODIFIABLE
+            let state = if is_v5 {
+                let mut cf: BTreeMap<Vec<u8>, Arc<dyn CryptFilter>> = BTreeMap::new();
+                cf.insert(b"StdCF".to_vec(), Arc::new(Aes256CryptFilter));
+                let key = [0x42u8; 32];
+                d.version = "2.0".to_string();
+                EncryptionState::try_from(EncryptionVersion::V5 {
+                    encrypt_metadata: true,
+                    crypt_filters: cf,
+                    file_encryption_key: &key,
+                    stream_filter: b"StdCF".to_vec(),
+                    string_filter: b"StdCF".to_vec(),
+                    owner_password: "OwnerB4Password!",
+                    user_password: "UserB4Password!",
+                    permissions: perms,
+                })
+                .unwrap()
+            } else {
+                let mut cf: BTreeMap<Vec<u8>, Arc<dyn CryptFilter>> = BTreeMap::new();
+                cf.insert(b"StdCF".to_vec(), Arc::new(Aes128CryptFilter));
+                d.version = "1.6".to_string();
+                EncryptionState::try_from(EncryptionVersion::V4 {
+                    document: &d,
+                    encrypt_metadata: true,
+                    crypt_filters: cf,
+                    stream_filter: b"StdCF".to_vec(),
+                    string_filter: b"StdCF".to_vec(),
+                    owner_password: "OwnerB4Password!",
+                    user_password: "UserB4Password!",
+                    permissions: perms,
+                })
+                .unwrap()
+            };
+            d.encrypt(&state).unwrap();
+            let mut enc_pdf = Vec::new();
+            d.save_to(&mut enc_pdf).unwrap();
+
+            for (pw_role, open_pw) in [("user", "UserB4Password!"), ("owner", "OwnerB4Password!")] {
+                let mgr = DocumentManager::new();
+                let info = mgr
+                    .open_detached_bytes(
+                        enc_pdf.clone(),
+                        format!("{label}_{pw_role}.pdf"),
+                        None,
+                        false,
+                        Some(open_pw.to_string()),
+                    )
+                    .unwrap_or_else(|e| panic!("B4 {label}/{pw_role}: open failed: {e}"));
+                mgr.add_page_annotation(
+                    &info.doc_id,
+                    0,
+                    &crate::CreateAnnotationReq::Note {
+                        x: 0.2,
+                        y: 0.2,
+                        contents: format!("Note {label} {pw_role}"),
+                        color_rgba: [255, 220, 0, 255],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("B4 {label}/{pw_role}: add_page_annotation failed: {e}"));
+                mgr.rotate_pages(&info.doc_id, &[0], 90)
+                    .unwrap_or_else(|e| panic!("B4 {label}/{pw_role}: rotate_pages failed: {e}"));
+                let after = mgr.get_raw_bytes(&info.doc_id).unwrap();
+                crate::pdfium_ffi::with_pdfium(|api| {
+                    assert!(
+                        crate::pdfium_ffi::OwnedDoc::from_bytes(api, after.clone(), None).is_err(),
+                        "B4 {label}/{pw_role}: saved PDF must still reject empty password"
+                    );
+                    let du = crate::pdfium_ffi::OwnedDoc::from_bytes(
+                        api,
+                        after.clone(),
+                        Some("UserB4Password!"),
+                    )?;
+                    assert!(du.is_encrypted());
+                    let do_ = crate::pdfium_ffi::OwnedDoc::from_bytes(
+                        api,
+                        after.clone(),
+                        Some("OwnerB4Password!"),
+                    )?;
+                    assert!(do_.is_encrypted());
+                    Ok(())
+                })
+                .unwrap();
+            }
         }
     }

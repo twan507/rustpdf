@@ -572,7 +572,6 @@ impl DocumentManager {
         let new_bytes = with_pdfium(|api| {
             let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), password.as_deref())?;
             let orig_enc = doc.is_encrypted();
-            let orig_perms = doc.doc_permissions();
             let orig_needs_pw = orig_enc
                 && password.is_some()
                 && OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), None).is_err();
@@ -586,7 +585,7 @@ impl DocumentManager {
                 api,
                 orig_enc,
                 orig_needs_pw,
-                orig_perms,
+                &bytes,
                 &saved,
                 password.as_deref(),
             )?;
@@ -644,7 +643,6 @@ impl DocumentManager {
         let (new_bytes, result) = with_pdfium(|api| {
             let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), password.as_deref())?;
             let orig_enc = doc.is_encrypted();
-            let orig_perms = doc.doc_permissions();
             let orig_needs_pw = orig_enc
                 && password.is_some()
                 && OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), None).is_err();
@@ -658,7 +656,7 @@ impl DocumentManager {
                 api,
                 orig_enc,
                 orig_needs_pw,
-                orig_perms,
+                &bytes,
                 &saved,
                 password.as_deref(),
             )?;
@@ -706,14 +704,13 @@ impl DocumentManager {
             None
         };
 
-        let (new_plain, orig_perms, orig_needs_pw) = with_pdfium(|api| {
+        let (new_plain, orig_needs_pw) = with_pdfium(|api| {
             let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), password.as_deref())?;
-            let orig_perms = doc.doc_permissions();
             let orig_needs_pw = is_encrypted
                 && password.is_some()
                 && OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), None).is_err();
             let out = op(api, &doc)?;
-            Ok((out, orig_perms, orig_needs_pw))
+            Ok((out, orig_needs_pw))
         })?;
         let new_bytes = security::maybe_reapply_protection(new_plain, prot.as_ref())?;
         if is_encrypted {
@@ -722,7 +719,7 @@ impl DocumentManager {
                     api,
                     true,
                     orig_needs_pw,
-                    orig_perms,
+                    &bytes,
                     &new_bytes,
                     password.as_deref(),
                 )
@@ -1404,7 +1401,6 @@ impl DocumentManager {
         let new_bytes = with_pdfium(|api| {
             let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&prep_bytes), password.as_deref())?;
             let orig_enc = doc.is_encrypted();
-            let orig_perms = doc.doc_permissions();
             let orig_needs_pw = orig_enc
                 && password.is_some()
                 && OwnedDoc::from_arc_bytes(api, Arc::clone(&prep_bytes), None).is_err();
@@ -1418,7 +1414,7 @@ impl DocumentManager {
                 api,
                 orig_enc,
                 orig_needs_pw,
-                orig_perms,
+                &prep_bytes,
                 &saved,
                 password.as_deref(),
             )?;
@@ -2440,11 +2436,10 @@ impl DocumentManager {
 
         // Step 1 (PDFium): inspect page geometry, overlapping Forms (raw image bytes), and
         // overlapping top-level images directly via PDFium with the original password — no lopdf yet!
-        let (pdf_boxes, form_hits, has_overlapping_images, page_count, orig_perms, orig_needs_pw) =
+        let (pdf_boxes, form_hits, has_overlapping_images, page_count, orig_needs_pw) =
             with_pdfium(|api| {
                 let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), password.as_deref())?;
                 let page_count = doc.page_count();
-                let orig_perms = doc.doc_permissions();
                 let orig_needs_pw = is_encrypted
                     && password.is_some()
                     && OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), None).is_err();
@@ -2460,7 +2455,6 @@ impl DocumentManager {
                     form_hits,
                     has_overlapping_images,
                     page_count,
-                    orig_perms,
                     orig_needs_pw,
                 ))
             })?;
@@ -2488,7 +2482,7 @@ impl DocumentManager {
                     api,
                     true,
                     orig_needs_pw,
-                    orig_perms,
+                    &bytes,
                     &saved_enc,
                     password.as_deref(),
                 )?;
@@ -2506,7 +2500,7 @@ impl DocumentManager {
                         api,
                         true,
                         orig_needs_pw,
-                        orig_perms,
+                        &bytes,
                         &re_enc,
                         password.as_deref(),
                     )
@@ -2522,7 +2516,7 @@ impl DocumentManager {
                 let (plain, prot) = security::decrypt_for_edit(&bytes, password.as_deref())?;
                 (Arc::new(plain), prot)
             } else {
-                (bytes, None)
+                (Arc::clone(&bytes), None)
             };
 
             if needs_shared_img_isolation {
@@ -2567,7 +2561,7 @@ impl DocumentManager {
                         api,
                         true,
                         orig_needs_pw,
-                        orig_perms,
+                        &bytes,
                         &out,
                         password.as_deref(),
                     )
@@ -2709,7 +2703,6 @@ impl DocumentManager {
         let (run_out, maybe_new_bytes) = with_pdfium(|api| {
             let doc = OwnedDoc::from_bytes(api, bytes.clone(), pw.as_deref())?;
             let orig_enc = doc.is_encrypted();
-            let orig_perms = doc.doc_permissions();
             let orig_needs_pw = orig_enc
                 && pw.is_some()
                 && OwnedDoc::from_bytes(api, bytes.clone(), None).is_err();
@@ -2730,7 +2723,7 @@ impl DocumentManager {
                     api,
                     orig_enc,
                     orig_needs_pw,
-                    orig_perms,
+                    &bytes,
                     &saved,
                     pw.as_deref(),
                 )?;
