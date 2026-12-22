@@ -11636,3 +11636,195 @@ fn build_two_color_stamp_png() -> Vec<u8> {
         );
         let _ = std::fs::remove_file(&out_path2);
     }
+
+    // =========================================================================
+    // Lượt 5 — A1: Incremental signing on /Type /XRef, /ObjStm, hybrid,
+    // encrypted, and RustPDF-compressed PDFs
+    // =========================================================================
+
+    #[cfg(windows)]
+    #[test]
+    fn test_l5_a1_incremental_sign_on_xref_stream_objstm_hybrid_encrypted_and_compressed() {
+        use crate::types::{SignCertSource, SignPdfReq};
+        use lopdf::{Document, SaveOptions};
+
+        let make_req = |label: &str, y: f32| SignPdfReq {
+            source: SignCertSource::SelfSigned {
+                common_name: label.to_string(),
+            },
+            page_index: 0,
+            rect: NormRect { x: 0.08, y, w: 0.32, h: 0.08 },
+            signer_label: label.to_string(),
+            reason: "L5 A1".to_string(),
+            location: "VN".to_string(),
+            stamp_png_bytes: None,
+        };
+
+        let verify_double_sign = |label: &str, input_bytes: Vec<u8>, pw: Option<&str>| {
+            let mgr = DocumentManager::new();
+            let info = mgr
+                .open_detached_bytes(
+                    input_bytes,
+                    format!("{label}.pdf"),
+                    None,
+                    false,
+                    pw.map(|s| s.to_string()),
+                )
+                .unwrap_or_else(|e| panic!("A1 ({label}): open failed: {e}"));
+            // If already has 1 sig, just sign a 2nd time; otherwise sign twice
+            let existing = mgr.verify_pdf_signatures(&info.doc_id).unwrap();
+            if existing.is_empty() {
+                mgr.sign_pdf(&info.doc_id, &make_req("Signer One", 0.72))
+                    .unwrap_or_else(|e| panic!("A1 ({label}): 1st sign failed: {e}"));
+            }
+            let signed1 = mgr.get_raw_bytes(&info.doc_id).unwrap();
+            mgr.sign_pdf(&info.doc_id, &make_req("Signer Two", 0.84))
+                .unwrap_or_else(|e| panic!("A1 ({label}): 2nd incremental sign failed: {e}"));
+            let signed2 = mgr.get_raw_bytes(&info.doc_id).unwrap();
+            assert!(
+                signed2.starts_with(&signed1),
+                "A1 ({label}): 2nd signature must preserve signed1 verbatim"
+            );
+            let sigs = mgr.verify_pdf_signatures(&info.doc_id).unwrap();
+            assert_eq!(sigs.len(), 2, "A1 ({label}): expected 2 sigs, got {sigs:?}");
+            assert!(
+                sigs[0].byte_range_valid && sigs[0].crypto_valid,
+                "A1 ({label}): sig1 invalid: {:?}",
+                sigs[0]
+            );
+            assert_eq!(
+                sigs[0].subsequent_changes, "subsequent_signatures",
+                "A1 ({label}): sig1 subsequent_changes: {:?}",
+                sigs[0]
+            );
+            assert!(
+                sigs[1].byte_range_valid && sigs[1].crypto_valid && sigs[1].covers_whole_document,
+                "A1 ({label}): sig2 invalid: {:?}",
+                sigs[1]
+            );
+            if let Some(p) = pw {
+                crate::pdfium_ffi::with_pdfium(|api| {
+                    assert!(
+                        crate::pdfium_ffi::OwnedDoc::from_bytes(api, signed2.clone(), None).is_err(),
+                        "A1 ({label}): encrypted output lost open password"
+                    );
+                    let _ = crate::pdfium_ffi::OwnedDoc::from_bytes(api, signed2.clone(), Some(p))?;
+                    Ok(())
+                })
+                .unwrap();
+            }
+        };
+
+        // Helper: re-save a signed PDF using CrossReferenceStream + /ObjStm, preserving valid sig1
+        // by first creating an unsigned /Type /XRef + /ObjStm PDF, signing it (wait: sign1 uses
+        // lopdf::save_to which writes classic xref unless we re-sign an already XRefStream-signed PDF!).
+        // Even better: build a signed PDF whose OWN sig1 ends in a `/Type /XRef` stream (exactly
+        // like Adobe/VGCA/VNPT-CA/iText/PDFBox produce)!
+        let build_signed_with_xref_stream = |base_plain: &[u8], pw: Option<&str>| -> Vec<u8> {
+            // Take a clean PDF, save with CrossReferenceStream + ObjStm, then use IncrementalDocument
+            // (which preserves CrossReferenceStream!) to append sig1, OR save via save_with_options!
+            let mut d = Document::load_mem(base_plain).unwrap();
+            d.version = "1.6".to_string();
+            let mut xref_stm_pdf = Vec::new();
+            let opts = SaveOptions::builder()
+                .use_object_streams(true)
+                .use_xref_streams(true)
+                .build();
+            d.save_with_options(&mut xref_stm_pdf, opts.clone()).unwrap();
+            assert!(
+                xref_stm_pdf.windows(10).any(|w| w == b"/Type/XRef" || w == b"/Type /XRef")
+                    || xref_stm_pdf.windows(5).any(|w| w == b"/XRef"),
+                "fixture must use CrossReferenceStream"
+            );
+            let input = if let Some(p) = pw {
+                let enc_classic = crate::security::encrypt_pdf_bytes(&xref_stm_pdf, p, p).unwrap();
+                let mut ed = crate::security::load_lopdf_decrypted(&enc_classic, p).unwrap();
+                let state = ed.encryption_state.take().unwrap();
+                ed.version = "1.6".to_string();
+                ed.encrypt(&state).unwrap();
+                let mut out = Vec::new();
+                ed.save_with_options(&mut out, opts).unwrap();
+                out
+            } else {
+                xref_stm_pdf
+            };
+            // Sign incrementally right onto the CrossReferenceStream PDF (so the signed PDF ITSELF
+            // uses CrossReferenceStream!)
+            crate::pdfium_ffi::with_pdfium(|api| {
+                crate::signing::sign_pdf_bytes_incremental(
+                    api,
+                    &input,
+                    &make_req("XRefStream Signer 1", 0.72),
+                    pw,
+                )
+            })
+            .expect("A1: incremental signing directly onto /Type /XRef + /ObjStm PDF must succeed")
+        };
+
+        let plain = build_plain_text_and_image_pdf();
+
+        // (1) PDF with /Type /XRef + /ObjStm (signed once via XRefStream, then signed a 2nd time!)
+        let xref_signed1 = build_signed_with_xref_stream(&plain, None);
+        verify_double_sign("xref_stream_objstm", xref_signed1, None);
+
+        // (2) Encrypted PDF with /Type /XRef + /ObjStm
+        let enc_xref_signed1 = build_signed_with_xref_stream(&plain, Some("a1pw123"));
+        verify_double_sign("enc_xref_stream_objstm", enc_xref_signed1, Some("a1pw123"));
+
+        // (3) Hybrid-reference PDF (classic xref table + /XRefStm pointing to a /Type /XRef stream)
+        {
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("hybrid_base.pdf", plain.clone()).unwrap();
+            mgr.sign_pdf(&info.doc_id, &make_req("Hybrid Base Signer", 0.60)).unwrap();
+            let base_signed = mgr.get_raw_bytes(&info.doc_id).unwrap();
+            // Append an incremental update formatted as a hybrid-reference section: classic xref
+            // table + trailer containing `/XRefStm <offset>` pointing to a `/Type /XRef` stream.
+            let prev = Document::load_mem(&base_signed).unwrap();
+            let root_ref = prev.trailer.get(b"Root").unwrap().as_reference().unwrap();
+            let max_id = prev.max_id;
+            let stm_id = max_id + 1;
+            let mut hybrid = base_signed.clone();
+            if !hybrid.ends_with(b"\n") {
+                hybrid.push(b'\n');
+            }
+            let xref_stm_off = hybrid.len();
+            // Minimal valid 0-entry /Type /XRef stream object
+            let stm_obj = format!(
+                "{stm_id} 0 obj\n<< /Type /XRef /Size {} /W [1 2 1] /Index [0 0] /Root {} {} R /Length 0 >>\nstream\n\nendstream\nendobj\n",
+                stm_id + 1,
+                root_ref.0,
+                root_ref.1
+            );
+            hybrid.extend_from_slice(stm_obj.as_bytes());
+            let classic_xref_off = hybrid.len();
+            let classic_trailer = format!(
+                "xref\n0 1\n0000000000 65535 f \n{stm_id} 1\n{xref_stm_off:010} 00000 n \ntrailer\n<< /Size {} /Root {} {} R /Prev {} /XRefStm {} >>\nstartxref\n{classic_xref_off}\n%%EOF\n",
+                stm_id + 1,
+                root_ref.0,
+                root_ref.1,
+                prev.xref_start,
+                xref_stm_off
+            );
+            hybrid.extend_from_slice(classic_trailer.as_bytes());
+            verify_double_sign("hybrid_xref", hybrid, None);
+        }
+
+        // (4) PDF compressed by RustPDF itself (which enables /Type /XRef + /ObjStm), then signed twice!
+        {
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("to_compress.pdf", plain.clone()).unwrap();
+            let _ = mgr.compress_pdf(&info.doc_id, crate::CompressPreset::Balanced).unwrap();
+            let compressed = mgr.get_raw_bytes(&info.doc_id).unwrap();
+            // Also verify direct incremental signing on the compressed PDF right away!
+            let compressed_inc_sig1 = crate::pdfium_ffi::with_pdfium(|api| {
+                crate::signing::sign_pdf_bytes_incremental(
+                    api,
+                    &compressed,
+                    &make_req("Compressed Signer 1", 0.72),
+                    None,
+                )
+            })
+            .expect("A1: incremental sign on RustPDF-compressed PDF must succeed");
+            verify_double_sign("rustpdf_compressed", compressed_inc_sig1, None);
+        }
+    }

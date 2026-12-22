@@ -2062,102 +2062,28 @@ fn skip_pdf_value(bytes: &[u8], i: usize, depth: usize) -> Option<usize> {
     }
 }
 
-fn parse_ascii_usize(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
-    let start = skip_pdf_ws_and_comments(bytes, i);
-    let mut end = start;
-    while end < bytes.len() && bytes[end].is_ascii_digit() {
-        end += 1;
-    }
-    if end == start {
-        return None;
-    }
-    let val = std::str::from_utf8(&bytes[start..end]).ok()?.parse::<usize>().ok()?;
-    Some((val, end))
-}
-
-/// Parses the final classic `xref` table written by `lopdf` to find the exact byte offset of
-/// `target` (`(obj_num, gen)`).
-fn find_object_offset_in_last_xref(pdf_bytes: &[u8], target: ObjectId) -> Option<usize> {
-    let tail_start = pdf_bytes.len().saturating_sub(2048);
-    let tail = &pdf_bytes[tail_start..];
-    let sx_rel = tail
-        .windows(9)
-        .rposition(|w| w == b"startxref")?;
-    let (xref_off, _) = parse_ascii_usize(pdf_bytes, tail_start + sx_rel + 9)?;
-    if xref_off >= pdf_bytes.len() {
-        return None;
-    }
-    let mut p = skip_pdf_ws_and_comments(pdf_bytes, xref_off);
-    if !pdf_bytes[p..].starts_with(b"xref") {
-        return None;
-    }
-    p += 4;
-    loop {
-        p = skip_pdf_ws_and_comments(pdf_bytes, p);
-        if p >= pdf_bytes.len() || pdf_bytes[p..].starts_with(b"trailer") {
-            return None;
-        }
-        let (first_id, p1) = parse_ascii_usize(pdf_bytes, p)?;
-        let (count, mut p2) = parse_ascii_usize(pdf_bytes, p1)?;
-        for idx in 0..count {
-            let (offset, q1) = parse_ascii_usize(pdf_bytes, p2)?;
-            let (gen, q2) = parse_ascii_usize(pdf_bytes, q1)?;
-            let q3 = skip_pdf_ws_and_comments(pdf_bytes, q2);
-            if q3 >= pdf_bytes.len() {
-                return None;
-            }
-            let flag = pdf_bytes[q3];
-            p2 = q3 + 1;
-            if first_id + idx == target.0 as usize && gen == target.1 as usize && flag == b'n' {
-                return Some(offset);
-            }
-        }
-        p = p2;
-    }
-}
-
-/// Locates the exact byte offsets of `/Contents` and `/ByteRange` placeholder values strictly
-/// inside the serialized indirect object `sig_id` (looked up via the final xref table and parsed
-/// as top-level PDF dictionary entries, so collisions in `/Reason`, `/Location`, `/Name`, or prior
-/// objects are impossible).
-fn locate_sig_dict_placeholders(
+/// Checks whether an indirect object header `"{id} {gen} obj"` at `obj_off` opens a `/Type /Sig`
+/// dictionary whose top-level `/Contents` and `/ByteRange` entries match the exact placeholder
+/// byte slices. Because it tokenizes top-level dictionary entries, collisions inside `/Reason`,
+/// `/Location`, `/Name`, or other objects are impossible.
+fn parse_sig_dict_placeholders_at(
     pdf_bytes: &[u8],
-    sig_id: ObjectId,
-    min_offset: usize,
+    obj_off: usize,
+    header_len: usize,
     contents_needle: &[u8],
     br_needle: &[u8],
-) -> PdfResult<(usize, usize)> {
-    let obj_off = find_object_offset_in_last_xref(pdf_bytes, sig_id).ok_or_else(|| {
-        PdfError::Other(format!(
-            "Failed to locate serialized signature object {} {} in xref",
-            sig_id.0, sig_id.1
-        ))
-    })?;
-    if obj_off < min_offset || obj_off >= pdf_bytes.len() {
-        return Err(PdfError::Other(
-            "Signature object offset outside newly written region".into(),
-        ));
-    }
-    let header = format!("{} {} obj", sig_id.0, sig_id.1);
-    if !pdf_bytes[obj_off..].starts_with(header.as_bytes()) {
-        return Err(PdfError::Other(
-            "Signature xref offset does not start with expected indirect object header".into(),
-        ));
-    }
-    let after_hdr = obj_off + header.len();
+) -> Option<(usize, usize)> {
+    let after_hdr = obj_off + header_len;
     if after_hdr < pdf_bytes.len() && !is_pdf_delim_or_ws(pdf_bytes[after_hdr]) {
-        return Err(PdfError::Other(
-            "Malformed indirect object header for signature dictionary".into(),
-        ));
+        return None;
     }
     let mut p = skip_pdf_ws_and_comments(pdf_bytes, after_hdr);
     if p + 1 >= pdf_bytes.len() || pdf_bytes[p] != b'<' || pdf_bytes[p + 1] != b'<' {
-        return Err(PdfError::Other(
-            "Signature object does not contain a dictionary".into(),
-        ));
+        return None;
     }
     p += 2;
 
+    let mut is_sig = false;
     let mut contents_pos: Option<usize> = None;
     let mut br_pos: Option<usize> = None;
 
@@ -2166,14 +2092,16 @@ fn locate_sig_dict_placeholders(
         if p + 1 < pdf_bytes.len() && pdf_bytes[p] == b'>' && pdf_bytes[p + 1] == b'>' {
             break;
         }
-        let (key, next_p) = read_pdf_name(pdf_bytes, p).ok_or_else(|| {
-            PdfError::Other("Failed to parse key inside signature dictionary".into())
-        })?;
+        let (key, next_p) = read_pdf_name(pdf_bytes, p)?;
         let val_start = skip_pdf_ws_and_comments(pdf_bytes, next_p);
-        let val_end = skip_pdf_value(pdf_bytes, val_start, 0).ok_or_else(|| {
-            PdfError::Other("Failed to parse value inside signature dictionary".into())
-        })?;
-        if key == b"Contents" && &pdf_bytes[val_start..val_end] == contents_needle {
+        let val_end = skip_pdf_value(pdf_bytes, val_start, 0)?;
+        if key == b"Type" {
+            if let Some((t_name, _)) = read_pdf_name(pdf_bytes, val_start) {
+                if t_name == b"Sig" {
+                    is_sig = true;
+                }
+            }
+        } else if key == b"Contents" && &pdf_bytes[val_start..val_end] == contents_needle {
             contents_pos = Some(val_start);
         } else if key == b"ByteRange" && &pdf_bytes[val_start..val_end] == br_needle {
             br_pos = Some(val_start);
@@ -2181,13 +2109,63 @@ fn locate_sig_dict_placeholders(
         p = val_end;
     }
 
-    let c_pos = contents_pos.ok_or_else(|| {
-        PdfError::Other("Failed to locate signature /Contents placeholder in sig object".into())
-    })?;
-    let b_pos = br_pos.ok_or_else(|| {
-        PdfError::Other("Failed to locate signature /ByteRange placeholder in sig object".into())
-    })?;
-    Ok((c_pos, b_pos))
+    if is_sig {
+        Some((contents_pos?, br_pos?))
+    } else {
+        None
+    }
+}
+
+/// Locates the exact byte offsets of `/Contents` and `/ByteRange` placeholder values strictly
+/// inside the newly serialized indirect object `sig_id` at or after `min_offset`. Works uniformly
+/// for classic `xref` tables, `/Type /XRef` cross-reference streams, and hybrid-reference PDFs.
+fn locate_sig_dict_placeholders(
+    pdf_bytes: &[u8],
+    sig_id: ObjectId,
+    min_offset: usize,
+    contents_needle: &[u8],
+    br_needle: &[u8],
+) -> PdfResult<(usize, usize)> {
+    let header = format!("{} {} obj", sig_id.0, sig_id.1);
+    let hdr = header.as_bytes();
+    if min_offset >= pdf_bytes.len() || hdr.len() > pdf_bytes.len() - min_offset {
+        return Err(PdfError::Other(
+            "Signature object offset outside newly written region".into(),
+        ));
+    }
+
+    let search = &pdf_bytes[min_offset..];
+    let mut pos = 0usize;
+    let mut found: Option<(usize, usize)> = None;
+    while pos + hdr.len() <= search.len() {
+        let Some(rel) = search[pos..].windows(hdr.len()).position(|w| w == hdr) else {
+            break;
+        };
+        let abs_off = min_offset + pos + rel;
+        let line_start = abs_off == min_offset
+            || abs_off == 0
+            || pdf_bytes[abs_off - 1] == b'\n'
+            || pdf_bytes[abs_off - 1] == b'\r';
+        if line_start {
+            if let Some(pair) = parse_sig_dict_placeholders_at(
+                pdf_bytes,
+                abs_off,
+                hdr.len(),
+                contents_needle,
+                br_needle,
+            ) {
+                found = Some(pair);
+            }
+        }
+        pos += rel + hdr.len();
+    }
+
+    found.ok_or_else(|| {
+        PdfError::Other(format!(
+            "Failed to locate /Contents and /ByteRange placeholders in signature object {} {}",
+            sig_id.0, sig_id.1
+        ))
+    })
 }
 
 /// Sound pre-filter: returns `false` ONLY if the raw bytes cannot possibly contain a `/Sig`,
