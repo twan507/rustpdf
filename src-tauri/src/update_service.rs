@@ -13,6 +13,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CLEAN_SETTLE_AGE: Duration = Duration::from_secs(10 * 60);
+const MAX_INSTALL_REQUEST_SKEW_SECS: u64 = 10 * 60;
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_LOG_BYTES: usize = 256 * 1024;
@@ -331,6 +332,26 @@ fn append_log(dirs: &MachineDirs, now: i64, event: &str) {
     }
 }
 
+fn drop_stale_install_marker(dirs: &MachineDirs, now: i64) {
+    if !has_marker(dirs, Marker::Install) {
+        return;
+    }
+    let path = dirs.requests().join("install");
+    let mtime_secs = fs::symlink_metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64);
+    let stale = match mtime_secs {
+        Some(ts) => now.abs_diff(ts) > MAX_INSTALL_REQUEST_SKEW_SECS,
+        None => true,
+    };
+    if stale {
+        clear_marker(dirs, Marker::Install);
+        append_log(dirs, now, "dropped stale install request");
+    }
+}
+
 pub fn run_once(opts: &ServiceOpts, installer: &dyn Installer) -> Result<Report, ServiceError> {
     for dir in [
         opts.dirs.root().to_path_buf(),
@@ -351,6 +372,7 @@ pub fn run_once(opts: &ServiceOpts, installer: &dyn Installer) -> Result<Report,
 
     let mut state = read_state(&opts.dirs);
     let mut ready = updater.pending();
+    drop_stale_install_marker(&opts.dirs, opts.now);
     let mut state_dirty = state.ready != ready;
     state.ready = ready.clone();
 
@@ -625,9 +647,10 @@ mod tests {
         let site = Site::start();
         site.publish("1.0.1", b"installer-1.0.1");
         let url = site.url.clone();
+        let now = unix_now();
         let noop = FakeInstaller::returning(true);
 
-        run_once(&env.opts(&url, 1_700_000_100), &noop).unwrap();
+        run_once(&env.opts(&url, now - 60), &noop).unwrap();
         assert_eq!(noop.calls(), 0);
 
         // Shut down the server completely before requesting install.
@@ -635,7 +658,7 @@ mod tests {
         put_marker(&env.dirs, Marker::Install).unwrap();
 
         let installer = FakeInstaller::returning(true);
-        let report = run_once(&env.opts(&url, 1_700_000_200), &installer).unwrap();
+        let report = run_once(&env.opts(&url, now), &installer).unwrap();
         assert_eq!(report, Report { remind: false });
         assert_eq!(installer.calls(), 1);
         assert!(!has_marker(&env.dirs, Marker::Install));
@@ -646,7 +669,7 @@ mod tests {
         let outcome = state.installed.expect("installed outcome");
         assert!(outcome.ok);
         assert_eq!(outcome.version, "1.0.1");
-        assert_eq!(outcome.at, 1_700_000_200);
+        assert_eq!(outcome.at, now);
     }
 
     #[test]
@@ -654,8 +677,9 @@ mod tests {
         let env = TempEnv::new("failed-install");
         let site = Site::start();
         site.publish("1.0.1", b"installer-1.0.1");
+        let now = unix_now();
         let noop = FakeInstaller::returning(true);
-        run_once(&env.opts(&site.url, 1_700_000_100), &noop).unwrap();
+        run_once(&env.opts(&site.url, now - 60), &noop).unwrap();
 
         put_marker(&env.dirs, Marker::Install).unwrap();
         let install_dir = env.install_dir.clone();
@@ -673,7 +697,7 @@ mod tests {
             false
         });
 
-        let report = run_once(&env.opts(&site.url, 1_700_000_200), &broken).unwrap();
+        let report = run_once(&env.opts(&site.url, now), &broken).unwrap();
         assert_eq!(report, Report { remind: false });
         assert_eq!(broken.calls(), 1);
 
@@ -693,6 +717,48 @@ mod tests {
         assert_eq!(outcome.version, "1.0.1");
         assert_eq!(state.ready.as_ref().map(|r| r.version.as_str()), Some("1.0.1"));
         assert!(!exes_in(&env.dirs.updates()).is_empty());
+    }
+
+    #[test]
+    fn stale_install_request_is_dropped() {
+        let env = TempEnv::new("stale-install");
+        let site = Site::start();
+        site.publish("1.0.1", b"installer-1.0.1");
+        let now = unix_now();
+        let noop = FakeInstaller::returning(true);
+        run_once(&env.opts(&site.url, now - 60), &noop).unwrap();
+
+        // Install marker modified 11 minutes in the past must be dropped without installing.
+        put_marker(&env.dirs, Marker::Install).unwrap();
+        let marker_path = env.dirs.requests().join("install");
+        let stale_time = SystemTime::now() - Duration::from_secs(11 * 60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&marker_path)
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+
+        let installer = FakeInstaller::returning(true);
+        let report = run_once(&env.opts(&site.url, now), &installer).unwrap();
+        assert_eq!(report, Report { remind: true });
+        assert_eq!(installer.calls(), 0);
+        assert!(!has_marker(&env.dirs, Marker::Install));
+
+        // Install marker skewed 11 minutes into the future must also be dropped.
+        put_marker(&env.dirs, Marker::Install).unwrap();
+        let future_time = SystemTime::now() + Duration::from_secs(11 * 60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&marker_path)
+            .unwrap()
+            .set_modified(future_time)
+            .unwrap();
+
+        let report2 = run_once(&env.opts(&site.url, now), &installer).unwrap();
+        assert_eq!(report2, Report { remind: true });
+        assert_eq!(installer.calls(), 0);
+        assert!(!has_marker(&env.dirs, Marker::Install));
     }
 
     #[test]
@@ -781,8 +847,9 @@ mod tests {
         let env = TempEnv::new("no-swap");
         let site = Site::start();
         site.publish("1.0.1", b"installer-1.0.1");
+        let now = unix_now();
         let noop = FakeInstaller::returning(true);
-        run_once(&env.opts(&site.url, 1_700_000_100), &noop).unwrap();
+        run_once(&env.opts(&site.url, now - 60), &noop).unwrap();
 
         put_marker(&env.dirs, Marker::Install).unwrap();
         let swap_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -795,7 +862,7 @@ mod tests {
             true
         });
 
-        run_once(&env.opts(&site.url, 1_700_000_200), &installer).unwrap();
+        run_once(&env.opts(&site.url, now), &installer).unwrap();
         assert_eq!(installer.calls(), 1);
         assert!(swap_failed.load(Ordering::SeqCst));
     }
