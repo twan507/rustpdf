@@ -16123,3 +16123,207 @@ fn build_two_color_stamp_png() -> Vec<u8> {
             assert!(out_doc.get_dictionary(out_pages[&3]).unwrap().has(b"Thumb"));
         }
     }
+
+    #[test]
+    fn test_l7_2_only_split_overlapping_multi_draw_images() {
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        let make_rgb = |w: usize, h: usize, rgb: [u8; 3]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(w * h * 3);
+            for _ in 0..(w * h) {
+                v.extend_from_slice(&rgb);
+            }
+            v
+        };
+
+        // --- (2a) Image A overlapped (drawn once), Image B untouched (drawn 6 times) ---
+        // Must NOT patch `/Contents`, must NOT clone Image B, and must run 0 render-verify passes!
+        {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let im_a_bytes = make_rgb(32, 32, [220, 30, 30]);
+            let im_b_bytes = make_rgb(32, 32, [20, 120, 230]);
+            let im_a = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => 32i64, "Height" => 32i64,
+                    "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8i64,
+                },
+                im_a_bytes,
+            )));
+            let im_b = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => 32i64, "Height" => 32i64,
+                    "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8i64,
+                },
+                im_b_bytes.clone(),
+            )));
+            let mut cs = String::from("q 80 0 0 80 50 700 cm /ImA Do Q\n");
+            for i in 0..6 {
+                let x = 50 + i * 80;
+                cs.push_str(&format!("q 40 0 0 40 {x} 100 cm /ImB Do Q\n"));
+            }
+            let cid = doc.add_object(Stream::new(lopdf::Dictionary::new(), cs.into_bytes()));
+            let p1 = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "ImA" => im_a, "ImB" => im_b },
+                },
+                "Contents" => cid,
+            });
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![p1.into()], "Count" => 1,
+            }));
+            let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set(b"Root", root);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("l7_2a.pdf", bytes).unwrap();
+            let before_verifies =
+                crate::redact::SAME_PAGE_SPLIT_RENDER_VERIFY_COUNT.with(|c| c.get());
+            // Redact ONLY over Image A [50..130, 700..780]
+            let r_a = NormRect {
+                x: 50.0 / 595.0,
+                y: (842.0 - 750.0) / 842.0,
+                w: 50.0 / 595.0,
+                h: 50.0 / 842.0,
+            };
+            mgr.apply_redactions(&info.doc_id, 0, &[r_a], [0, 0, 0, 255])
+                .expect("L7.2a redaction must succeed");
+            let after_verifies =
+                crate::redact::SAME_PAGE_SPLIT_RENDER_VERIFY_COUNT.with(|c| c.get());
+            assert_eq!(
+                after_verifies - before_verifies,
+                0,
+                "L7.2a: must NOT run pre-redaction render-verify when no multi-draw image is overlapped!"
+            );
+
+            let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
+            let out_doc = Document::load_mem(&out).unwrap();
+            let im_b_copies = out_doc
+                .objects
+                .values()
+                .filter(|o| {
+                    o.as_stream().ok().is_some_and(|s| {
+                        s.dict.get(b"Subtype").and_then(|v| v.as_name()).ok()
+                            == Some(b"Image".as_slice())
+                            && s.decompressed_content()
+                                .unwrap_or_else(|_| s.content.clone())
+                                == im_b_bytes
+                    })
+                })
+                .count();
+            assert_eq!(
+                im_b_copies, 1,
+                "L7.2a: untouched multi-draw Image B must NOT be duplicated (found {im_b_copies} copies)!"
+            );
+        }
+
+        // --- (2b) Image A overlapped (drawn TWICE with clip) + Image B untouched (drawn 5 times) ---
+        // Must split ONLY Image A (preventing blackening leak on A's 2nd draw) and keep Image B at 1 copy!
+        {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let im_a_bytes = make_rgb(32, 32, [220, 30, 30]);
+            let im_b_bytes = make_rgb(32, 32, [20, 120, 230]);
+            let im_a = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => 32i64, "Height" => 32i64,
+                    "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8i64,
+                },
+                im_a_bytes,
+            )));
+            let im_b = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => 32i64, "Height" => 32i64,
+                    "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8i64,
+                },
+                im_b_bytes.clone(),
+            )));
+            let mut cs = String::from(
+                "q 55 605 90 90 re W n 100 0 0 100 50 600 cm /ImA Do Q\n\
+                 q 355 605 90 90 re W n 100 0 0 100 350 600 cm /ImA Do Q\n",
+            );
+            for i in 0..5 {
+                let x = 50 + i * 90;
+                cs.push_str(&format!("q 40 0 0 40 {x} 100 cm /ImB Do Q\n"));
+            }
+            let cid = doc.add_object(Stream::new(lopdf::Dictionary::new(), cs.into_bytes()));
+            let p1 = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "ImA" => im_a, "ImB" => im_b },
+                },
+                "Contents" => cid,
+            });
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![p1.into()], "Count" => 1,
+            }));
+            let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set(b"Root", root);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("l7_2b.pdf", bytes).unwrap();
+            let before_verifies =
+                crate::redact::SAME_PAGE_SPLIT_RENDER_VERIFY_COUNT.with(|c| c.get());
+            let r_a1 = NormRect {
+                x: 50.0 / 595.0,
+                y: (842.0 - 650.0) / 842.0,
+                w: 50.0 / 595.0,
+                h: 50.0 / 842.0,
+            };
+            mgr.apply_redactions(&info.doc_id, 0, &[r_a1], [0, 0, 0, 255])
+                .expect("L7.2b redaction must succeed");
+            let after_verifies =
+                crate::redact::SAME_PAGE_SPLIT_RENDER_VERIFY_COUNT.with(|c| c.get());
+            assert!(
+                after_verifies > before_verifies,
+                "L7.2b: expected render-verify when overlapped multi-draw Image A is split"
+            );
+
+            // Draw #2 of Image A at (380, 630) MUST stay bright red (NOT blackened)!
+            let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
+            let (w, h, bgra) = crate::with_pdfium(|api| {
+                let d = crate::pdfium_ffi::OwnedDoc::from_bytes(api, out.clone(), None)?;
+                crate::render::render_page_bgra(api, &d, 0, 1.0, 16384)
+            })
+            .unwrap();
+            let px = ((380.0 / 595.0) * w as f32).round() as usize;
+            let py = (((842.0 - 630.0) / 842.0) * h as f32).round() as usize;
+            let off = (py * w as usize + px) * 4;
+            let (r, g, b) = (bgra[off + 2], bgra[off + 1], bgra[off]);
+            assert!(
+                r > 180 && g < 80 && b < 80,
+                "L7.2b: Image A draw #2 was blackened! rgb=({r},{g},{b})"
+            );
+
+            // Untouched Image B MUST still have only 1 stream copy in the output PDF!
+            let out_doc = Document::load_mem(&out).unwrap();
+            let im_b_copies = out_doc
+                .objects
+                .values()
+                .filter(|o| {
+                    o.as_stream().ok().is_some_and(|s| {
+                        s.dict.get(b"Subtype").and_then(|v| v.as_name()).ok()
+                            == Some(b"Image".as_slice())
+                            && s.decompressed_content()
+                                .unwrap_or_else(|_| s.content.clone())
+                                == im_b_bytes
+                    })
+                })
+                .count();
+            assert_eq!(
+                im_b_copies, 1,
+                "L7.2b: untouched multi-draw Image B must NOT be duplicated (found {im_b_copies} copies)!"
+            );
+        }
+    }

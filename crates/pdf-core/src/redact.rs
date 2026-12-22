@@ -17,6 +17,12 @@ use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_float, c_int, c_uint, c_ulong, c_void};
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SAME_PAGE_SPLIT_RENDER_VERIFY_COUNT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 fn lopdf_num(o: &Object) -> Option<f32> {
     match o {
         Object::Integer(i) => Some(*i as f32),
@@ -558,24 +564,34 @@ pub(crate) struct ScrubbedFormSignature {
     pub raw_streams: Vec<Vec<u8>>,
 }
 
+/// Summary of top-level `FPDF_PAGEOBJ_IMAGE` objects overlapping the redaction boxes on a page,
+/// used to restrict cross-page and same-page image isolation strictly to images actually touched
+/// by the redaction area.
+#[derive(Default)]
+pub(crate) struct OverlappingImagesSummary {
+    pub has_any: bool,
+    pub raw_streams: HashSet<Vec<u8>>,
+    pub has_unknown_raw: bool,
+}
+
 /// Step 1 (PDFium): enumerate all Form XObjects on `page_index` overlapping `pdf_boxes` that
 /// consist solely of 1 or 2 child images (capturing their effective CTM and raw image stream
-/// bytes via `FPDFImageObj_GetImageDataRaw`), and also report whether any top-level Image XObject
-/// overlaps `pdf_boxes`. Never touches `lopdf` or rewrites `/Contents`.
+/// bytes via `FPDFImageObj_GetImageDataRaw`), and also collect the raw stream bytes of every
+/// top-level Image XObject overlapping `pdf_boxes`. Never touches `lopdf` or rewrites `/Contents`.
 pub(crate) fn collect_overlapping_forms_via_pdfium(
     api: &PdfiumApi,
     doc: &OwnedDoc,
     page_index: usize,
     pdf_boxes: &[[f32; 4]],
-) -> PdfResult<(Vec<ScanCleanFormHit>, bool)> {
+) -> PdfResult<(Vec<ScanCleanFormHit>, OverlappingImagesSummary)> {
     let page = OwnedPage::load(api, doc.doc, page_index)?;
     let count = unsafe { (api.fpdf_page_count_objects)(page.page) };
     if count <= 0 {
-        return Ok((Vec::new(), false));
+        return Ok((Vec::new(), OverlappingImagesSummary::default()));
     }
     let identity = FsMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
     let mut hits = Vec::new();
-    let mut has_overlapping_images = false;
+    let mut overlapping_imgs = OverlappingImagesSummary::default();
 
     for oi in 0..count as usize {
         let obj = unsafe { (api.fpdf_page_get_object)(page.page, oi as c_int) };
@@ -584,23 +600,26 @@ pub(crate) fn collect_overlapping_forms_via_pdfium(
         }
         let otype = unsafe { (api.fpdf_page_obj_get_type)(obj) };
         if otype == FPDF_PAGEOBJ_IMAGE {
-            if !has_overlapping_images {
-                let (mut l, mut b, mut r, mut t) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-                let ob = if unsafe {
-                    (api.fpdf_page_obj_get_bounds)(obj, &mut l, &mut b, &mut r, &mut t)
-                } != 0
-                {
-                    [l.min(r), b.min(t), l.max(r), b.max(t)]
+            let (mut l, mut b, mut r, mut t) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            let ob = if unsafe {
+                (api.fpdf_page_obj_get_bounds)(obj, &mut l, &mut b, &mut r, &mut t)
+            } != 0
+            {
+                [l.min(r), b.min(t), l.max(r), b.max(t)]
+            } else {
+                let mut m = identity;
+                if unsafe { (api.fpdf_page_obj_get_matrix)(obj, &mut m) } != 0 {
+                    unit_square_bounds([m.a, m.b, m.c, m.d, m.e, m.f])
                 } else {
-                    let mut m = identity;
-                    if unsafe { (api.fpdf_page_obj_get_matrix)(obj, &mut m) } != 0 {
-                        unit_square_bounds([m.a, m.b, m.c, m.d, m.e, m.f])
-                    } else {
-                        [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY]
-                    }
-                };
-                if pdf_boxes.iter().any(|&rb| rects_overlap(ob, rb)) {
-                    has_overlapping_images = true;
+                    [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY]
+                }
+            };
+            if pdf_boxes.iter().any(|&rb| rects_overlap(ob, rb)) {
+                overlapping_imgs.has_any = true;
+                if let Some(raw) = read_image_data_raw(api, obj).filter(|b| !b.is_empty()) {
+                    overlapping_imgs.raw_streams.insert(raw);
+                } else {
+                    overlapping_imgs.has_unknown_raw = true;
                 }
             }
             continue;
@@ -663,7 +682,45 @@ pub(crate) fn collect_overlapping_forms_via_pdfium(
         });
     }
 
-    Ok((hits, has_overlapping_images))
+    Ok((hits, overlapping_imgs))
+}
+
+fn select_overlapping_image_ids(
+    doc: &Document,
+    img_xobjs: &HashMap<Vec<u8>, ObjectId>,
+    overlapping: &OverlappingImagesSummary,
+) -> HashSet<ObjectId> {
+    if !overlapping.has_any {
+        return HashSet::new();
+    }
+    if overlapping.has_unknown_raw {
+        return img_xobjs.values().copied().collect();
+    }
+    let mut matched: HashSet<ObjectId> = HashSet::new();
+    for &xid in img_xobjs.values() {
+        let Ok(Object::Stream(s)) = doc.get_object(xid) else {
+            continue;
+        };
+        if overlapping.raw_streams.contains(&s.content) {
+            matched.insert(xid);
+            continue;
+        }
+        let trimmed = s
+            .content
+            .strip_suffix(b"\r\n")
+            .or_else(|| s.content.strip_suffix(b"\n"))
+            .or_else(|| s.content.strip_suffix(b"\r"));
+        if let Some(t) = trimmed {
+            if overlapping.raw_streams.contains(t) {
+                matched.insert(xid);
+            }
+        }
+    }
+    if matched.is_empty() && !overlapping.raw_streams.is_empty() {
+        // Conservative fallback if raw bytes could not be matched directly (e.g. non-standard padding)
+        return img_xobjs.values().copied().collect();
+    }
+    matched
 }
 
 fn clone_image_stream_with_masks(doc: &mut Document, old_id: ObjectId) -> Option<ObjectId> {
@@ -702,7 +759,11 @@ fn load_doc_with_pdfium_fallback(pdf_bytes: &[u8]) -> Option<Document> {
 pub(crate) fn isolate_shared_page_images_in_bytes(
     pdf_bytes: &[u8],
     page_index: usize,
+    overlapping_imgs: &OverlappingImagesSummary,
 ) -> PdfResult<Option<Vec<u8>>> {
+    if !overlapping_imgs.has_any {
+        return Ok(None);
+    }
     let Some(mut doc) = load_doc_with_pdfium_fallback(pdf_bytes) else {
         return Ok(None);
     };
@@ -712,6 +773,23 @@ pub(crate) fn isolate_shared_page_images_in_bytes(
     };
     let my_xobjs = crate::compress::collect_page_xobjects(&doc, page_id);
     if my_xobjs.is_empty() {
+        return Ok(None);
+    }
+
+    let img_xobjs: HashMap<Vec<u8>, ObjectId> = my_xobjs
+        .iter()
+        .filter(|(_, xid)| {
+            doc.get_object(**xid)
+                .ok()
+                .and_then(|o| o.as_stream().ok())
+                .and_then(|s| s.dict.get(b"Subtype").ok())
+                .and_then(|o| o.as_name().ok())
+                == Some(b"Image".as_slice())
+        })
+        .map(|(k, &v)| (k.clone(), v))
+        .collect();
+    let target_img_ids = select_overlapping_image_ids(&doc, &img_xobjs, overlapping_imgs);
+    if target_img_ids.is_empty() {
         return Ok(None);
     }
 
@@ -762,6 +840,9 @@ pub(crate) fn isolate_shared_page_images_in_bytes(
     let shared_imgs: Vec<(Vec<u8>, ObjectId)> = my_xobjs
         .into_iter()
         .filter(|(_, xid)| {
+            if !target_img_ids.contains(xid) {
+                return false;
+            }
             let Some(s) = doc.get_object(*xid).ok().and_then(|o| o.as_stream().ok()) else {
                 return false;
             };
@@ -945,14 +1026,19 @@ fn scan_image_do_tokens(
     Some(hits)
 }
 
-/// Splits any Image XObject drawn multiple times on `page_index` into distinct cloned Image
-/// XObjects by splicing ONLY the `/Name` bytes right before the 2nd+ `Do` operator in the
-/// decompressed content stream (no `Content::decode`/`Content::encode`), then verifies that the
-/// pre-redaction rendered page matches the original pixel-for-pixel before returning `Some`.
+/// Splits ONLY those Image XObjects that are ACTUALLY overlapped by the redaction area AND drawn
+/// multiple times on `page_index` into distinct cloned Image XObjects, by allocating new content
+/// stream objects with ONLY the `/Name` bytes right before the 2nd+ `Do` operator spliced (no
+/// `Content::decode`/`Content::encode`). If no overlapped image is drawn >= 2 times, returns
+/// `Ok(None)` immediately without patching `/Contents` or running render comparison.
 pub(crate) fn split_same_page_multi_draw_images_byte_level(
     pdf_bytes: &[u8],
     page_index: usize,
+    overlapping_imgs: &OverlappingImagesSummary,
 ) -> PdfResult<Option<Vec<u8>>> {
+    if !overlapping_imgs.has_any {
+        return Ok(None);
+    }
     let Some(mut doc) = load_doc_with_pdfium_fallback(pdf_bytes) else {
         return Ok(None);
     };
@@ -981,12 +1067,21 @@ pub(crate) fn split_same_page_multi_draw_images_byte_level(
         return Ok(None);
     }
 
+    let target_img_ids = select_overlapping_image_ids(&doc, &img_xobjs, overlapping_imgs);
+    if target_img_ids.is_empty() {
+        return Ok(None);
+    }
+
     let content_ids = doc.get_page_contents(page_id);
     if content_ids.is_empty() {
         return Ok(None);
     }
 
-    let img_name_refs: HashSet<&[u8]> = img_xobjs.keys().map(|k| k.as_slice()).collect();
+    let target_img_name_refs: HashSet<&[u8]> = img_xobjs
+        .iter()
+        .filter(|(_, xid)| target_img_ids.contains(*xid))
+        .map(|(k, _)| k.as_slice())
+        .collect();
     let mut streams_raw: Vec<(ObjectId, Vec<u8>, bool)> = Vec::with_capacity(content_ids.len());
     // (stream_idx, name_start, name_end, img_obj_id)
     let mut all_draws: Vec<(usize, usize, usize, ObjectId)> = Vec::new();
@@ -1006,13 +1101,15 @@ pub(crate) fn split_same_page_multi_draw_images_byte_level(
         } else {
             s.content.clone()
         };
-        let Some(hits) = scan_image_do_tokens(&raw, &img_name_refs) else {
+        let Some(hits) = scan_image_do_tokens(&raw, &target_img_name_refs) else {
             return Ok(None);
         };
         for (ns, ne, name) in hits {
             if let Some(&xid) = img_xobjs.get(&name) {
-                *obj_counts.entry(xid).or_insert(0) += 1;
-                all_draws.push((s_idx, ns, ne, xid));
+                if target_img_ids.contains(&xid) {
+                    *obj_counts.entry(xid).or_insert(0) += 1;
+                    all_draws.push((s_idx, ns, ne, xid));
+                }
             }
         }
         streams_raw.push((cid, raw, was_flate));
@@ -1137,6 +1234,8 @@ pub(crate) fn split_same_page_multi_draw_images_byte_level(
 
     // Verify pre-redaction rendering matches pixel-for-pixel; if anything differs, keep the
     // original bytes untouched (5129c35 behavior).
+    #[cfg(test)]
+    SAME_PAGE_SPLIT_RENDER_VERIFY_COUNT.with(|c| c.set(c.get() + 1));
     let exact_match = crate::pdfium_ffi::with_pdfium(|api| {
         let d_before = OwnedDoc::from_bytes(api, pdf_bytes.to_vec(), None)?;
         let d_after = OwnedDoc::from_bytes(api, isolated_bytes.clone(), None)?;

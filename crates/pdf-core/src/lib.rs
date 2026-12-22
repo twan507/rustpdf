@@ -2511,7 +2511,7 @@ impl DocumentManager {
 
         // Step 1 (PDFium): inspect page geometry, overlapping Forms (raw image bytes), and
         // overlapping top-level images directly via PDFium with the original password — no lopdf yet!
-        let (pdf_boxes, form_hits, has_overlapping_images, orig_needs_pw) =
+        let (pdf_boxes, form_hits, overlapping_imgs, orig_needs_pw) =
             with_pdfium(|api| {
                 let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), password.as_deref())?;
                 let orig_needs_pw = is_encrypted
@@ -2522,17 +2522,17 @@ impl DocumentManager {
                     let geom = page.geometry();
                     rects.iter().map(|&nr| geom.norm_ui_rect_to_pdf(nr)).collect()
                 };
-                let (form_hits, has_overlapping_images) =
+                let (form_hits, overlapping_imgs) =
                     redact::collect_overlapping_forms_via_pdfium(api, &doc, page_index, &pdf_boxes)?;
                 Ok((
                     pdf_boxes,
                     form_hits,
-                    has_overlapping_images,
+                    overlapping_imgs,
                     orig_needs_pw,
                 ))
             })?;
 
-        let needs_shared_img_isolation = has_overlapping_images;
+        let needs_shared_img_isolation = overlapping_imgs.has_any;
 
         let new_bytes_arc = if is_encrypted && form_hits.is_empty() && !needs_shared_img_isolation {
             // PDFium-first path on encrypted PDFs with no overlapping Form XObjects and no
@@ -2598,14 +2598,18 @@ impl DocumentManager {
             };
 
             if needs_shared_img_isolation {
-                if let Some(isolated) =
-                    redact::isolate_shared_page_images_in_bytes(&work_bytes, page_index)?
-                {
+                if let Some(isolated) = redact::isolate_shared_page_images_in_bytes(
+                    &work_bytes,
+                    page_index,
+                    &overlapping_imgs,
+                )? {
                     work_bytes = Arc::new(isolated);
                 }
-                if let Some(split) =
-                    redact::split_same_page_multi_draw_images_byte_level(&work_bytes, page_index)?
-                {
+                if let Some(split) = redact::split_same_page_multi_draw_images_byte_level(
+                    &work_bytes,
+                    page_index,
+                    &overlapping_imgs,
+                )? {
                     work_bytes = Arc::new(split);
                 }
             }
