@@ -3,9 +3,10 @@
 //! 1. The old window verifies the newly installed exe with `--version` before changing anything.
 //! 2. It writes the open tab list (paths, pages, zooms, passwords) and window placement to
 //!    `%LOCALAPPDATA%\RustPDF\resume\<uuid>.json` and launches `<exe> --resume <file>`.
-//! 3. The new process reads and deletes the resume file (signaling takeover), waits for the old
-//!    PID to exit, claims the single-instance mutex/pipe if free, loads the active tab while hidden,
-//!    then reveals the window at the exact previous position.
+//! 3. The new process verifies PDFium can load and parses the resume file before deleting it
+//!    (signaling takeover), waits for the old PID to exit, claims the single-instance mutex/pipe
+//!    if free, loads the active tab while hidden, then reveals the window via `SetWindowPlacement`
+//!    at the exact previous position and Z-order.
 //! 4. If the new process crashes or fails to take over within 60 seconds, the old window kills it,
 //!    deletes the resume file, stays open with all tabs intact, and reports the error.
 
@@ -45,7 +46,7 @@ pub fn startup_exe() -> Option<PathBuf> {
     STARTUP_EXE.get().cloned()
 }
 
-/// Main window placement in physical pixels.
+/// Main window placement captured via `GetWindowPlacement` (workspace coordinates).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowPlace {
     pub x: i32,
@@ -55,6 +56,8 @@ pub struct WindowPlace {
     pub maximized: bool,
     pub minimized: bool,
     pub visible: bool,
+    #[serde(default)]
+    pub foreground: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -128,15 +131,134 @@ pub fn write_resume(dir: &Path, r: &Resume) -> io::Result<PathBuf> {
     Ok(final_path)
 }
 
-/// Reads and deletes the resume file. Always deletes it (even when corrupt or expired),
-/// because the old process watches for the file's disappearance.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TakeResumeOutcome {
+    Ready(Resume),
+    Expired,
+    Invalid,
+}
+
+/// Validates PDFium availability and resume file integrity BEFORE removing the file.
+///
+/// - If PDFium fails to load or the file cannot be read / parsed as valid JSON, returns `Invalid`
+///   without deleting `file`, so the caller exits non-zero and the old window keeps all tabs.
+/// - If the file is older than 5 minutes, removes it and returns `Expired` so the app launches
+///   normally.
+/// - Otherwise removes `file` (signaling takeover to the old window) and returns `Ready(resume)`.
+pub fn take_resume_checked(
+    file: &Path,
+    now: i64,
+    pdfium_ok: impl FnOnce() -> bool,
+) -> TakeResumeOutcome {
+    if !pdfium_ok() {
+        return TakeResumeOutcome::Invalid;
+    }
+    let Ok(bytes) = fs::read(file) else {
+        return TakeResumeOutcome::Invalid;
+    };
+    let Ok(resume) = serde_json::from_slice::<Resume>(&bytes) else {
+        return TakeResumeOutcome::Invalid;
+    };
+    if (now - resume.at).abs() > RESUME_MAX_AGE_SECS {
+        let _ = fs::remove_file(file);
+        return TakeResumeOutcome::Expired;
+    }
+    if fs::remove_file(file).is_err() {
+        return TakeResumeOutcome::Invalid;
+    }
+    TakeResumeOutcome::Ready(resume)
+}
+
+/// Reads and deletes a valid fresh resume file (or deletes an expired one). Leaves corrupt or
+/// unreadable files untouched.
+#[cfg(test)]
 pub fn take_resume(file: &Path, now: i64) -> Option<Resume> {
-    let parsed = fs::read(file)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Resume>(&bytes).ok())
-        .filter(|r| (now - r.at).abs() <= RESUME_MAX_AGE_SECS);
-    let _ = fs::remove_file(file);
-    parsed
+    match take_resume_checked(file, now, || true) {
+        TakeResumeOutcome::Ready(r) => Some(r),
+        TakeResumeOutcome::Expired | TakeResumeOutcome::Invalid => None,
+    }
+}
+
+fn is_real_dir_no_follow(path: &Path) -> bool {
+    #[cfg(windows)]
+    let clean = {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        while wide.len() > 1
+            && matches!(wide.last(), Some(&0x005C) | Some(&0x002F))
+            && wide[wide.len() - 2] != b':' as u16
+        {
+            wide.pop();
+        }
+        PathBuf::from(std::ffi::OsString::from_wide(&wide))
+    };
+    #[cfg(not(windows))]
+    let clean = path.to_path_buf();
+
+    let Ok(meta) = fs::symlink_metadata(&clean) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let attrs = meta.file_attributes();
+        meta.file_type().is_dir()
+            && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+            && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_dir()
+    }
+}
+
+/// Removes stale `.json` and `.json.tmp` resume files older than 5 minutes without following
+/// directory junctions or file symlinks (resume files may contain PDF passwords).
+pub fn cleanup_stale_resume_files(dir: &Path, now_unix: i64) {
+    if !is_real_dir_no_follow(dir) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let lower = name_str.to_ascii_lowercase();
+        if !lower.ends_with(".json") && !lower.ends_with(".json.tmp") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !crate::update_state::is_plain_file(&meta) {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let Ok(mtime) = modified.duration_since(UNIX_EPOCH) else {
+            continue;
+        };
+        if now_unix.saturating_sub(mtime.as_secs() as i64) > RESUME_MAX_AGE_SECS {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Verifies every open tab still points to an existing regular file on disk before handoff.
+pub fn validate_tab_files_exist(tabs: &[SwitchTabInput]) -> Result<(), String> {
+    for tab in tabs {
+        if !Path::new(&tab.path).is_file() {
+            return Err("missing_file".to_string());
+        }
+    }
+    Ok(())
 }
 
 fn hidden_cmd(mut cmd: Command) -> Command {
@@ -227,11 +349,24 @@ pub fn wait_taken(file: &Path, child: &mut Child, timeout: Duration) -> bool {
     }
 }
 
-/// New process: consumes the resume file (signaling the old process to exit), then waits for `old_pid`.
+/// New process: verifies PDFium and resume JSON before consuming the resume file (signaling the
+/// old process to exit), then waits for `old_pid`.
+pub fn take_over_checked(file: &Path, pdfium_ok: impl FnOnce() -> bool) -> TakeResumeOutcome {
+    match take_resume_checked(file, unix_now(), pdfium_ok) {
+        TakeResumeOutcome::Ready(resume) => {
+            wait_process_exit(resume.old_pid, OLD_EXIT_TIMEOUT);
+            TakeResumeOutcome::Ready(resume)
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
 pub fn take_over(file: &Path) -> Option<Resume> {
-    let resume = take_resume(file, unix_now())?;
-    wait_process_exit(resume.old_pid, OLD_EXIT_TIMEOUT);
-    Some(resume)
+    match take_over_checked(file, || true) {
+        TakeResumeOutcome::Ready(r) => Some(r),
+        TakeResumeOutcome::Expired | TakeResumeOutcome::Invalid => None,
+    }
 }
 
 #[cfg(windows)]
@@ -260,9 +395,55 @@ pub fn wait_process_exit(pid: u32, timeout: Duration) {
 #[cfg(not(windows))]
 pub fn wait_process_exit(_pid: u32, _timeout: Duration) {}
 
+pub const SW_SHOWMAXIMIZED: u32 = 3;
+pub const SW_SHOWNOACTIVATE: u32 = 4;
+pub const SW_SHOW: u32 = 5;
+pub const SW_SHOWMINNOACTIVE: u32 = 7;
+
+pub fn target_show_cmd(place: &WindowPlace) -> u32 {
+    if place.minimized {
+        SW_SHOWMINNOACTIVE
+    } else if place.maximized {
+        SW_SHOWMAXIMIZED
+    } else if place.foreground {
+        SW_SHOW
+    } else {
+        SW_SHOWNOACTIVATE
+    }
+}
+
+/// Converts a `WINDOWPLACEMENT::rcNormalPosition` (workspace coords) into a slightly inset screen
+/// probe rect for `MonitorFromRect`, so a few pixels of DWM drop shadow from an unplugged monitor
+/// do not falsely pass the on-monitor check.
+pub fn workspace_place_to_screen_probe(
+    place: &WindowPlace,
+    work_origin: (i32, i32),
+) -> (i32, i32, i32, i32) {
+    let left = place.x.saturating_add(work_origin.0);
+    let top = place.y.saturating_add(work_origin.1);
+    let right = left.saturating_add(place.w.min(i32::MAX as u32) as i32);
+    let bottom = top.saturating_add(place.h.min(i32::MAX as u32) as i32);
+    let inset_x = if right.saturating_sub(left) > 64 { 16 } else { 0 };
+    let inset_y = if bottom.saturating_sub(top) > 64 { 16 } else { 0 };
+    (
+        left.saturating_add(inset_x),
+        top.saturating_add(inset_y),
+        right.saturating_sub(inset_x),
+        bottom.saturating_sub(inset_y),
+    )
+}
+
 #[cfg(windows)]
-pub fn capture_window_place(win: &tauri::WebviewWindow) -> Option<WindowPlace> {
+mod win_place {
+    use super::*;
     use std::ffi::c_void;
+
+    const WPF_RESTORETOMAXIMIZED: u32 = 0x0002;
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    const MONITOR_DEFAULTTONULL: u32 = 0;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
 
     #[repr(C)]
     #[derive(Default)]
@@ -270,6 +451,7 @@ pub fn capture_window_place(win: &tauri::WebviewWindow) -> Option<WindowPlace> {
         x: i32,
         y: i32,
     }
+
     #[repr(C)]
     #[derive(Default)]
     struct Rect {
@@ -278,6 +460,7 @@ pub fn capture_window_place(win: &tauri::WebviewWindow) -> Option<WindowPlace> {
         right: i32,
         bottom: i32,
     }
+
     #[repr(C)]
     #[derive(Default)]
     struct WindowPlacement {
@@ -288,48 +471,176 @@ pub fn capture_window_place(win: &tauri::WebviewWindow) -> Option<WindowPlace> {
         pt_max_position: Point,
         rc_normal_position: Rect,
     }
+
     #[link(name = "user32")]
     extern "system" {
         fn GetWindowPlacement(h_wnd: *mut c_void, lpwndpl: *mut WindowPlacement) -> i32;
+        fn SetWindowPlacement(h_wnd: *mut c_void, lpwndpl: *const WindowPlacement) -> i32;
+        fn GetForegroundWindow() -> *mut c_void;
+        fn SetForegroundWindow(h_wnd: *mut c_void) -> i32;
+        fn SetWindowPos(
+            h_wnd: *mut c_void,
+            h_wnd_insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+        fn SystemParametersInfoW(
+            ui_action: u32,
+            ui_param: u32,
+            pv_param: *mut c_void,
+            f_win_ini: u32,
+        ) -> i32;
+        fn MonitorFromRect(lprc: *const Rect, dw_flags: u32) -> *mut c_void;
     }
 
-    let visible = win.is_visible().unwrap_or(true);
-    let maximized = win.is_maximized().unwrap_or(false);
-    let minimized = win.is_minimized().unwrap_or(false);
+    fn is_place_on_any_monitor(place: &WindowPlace) -> bool {
+        let mut work = Rect::default();
+        let work_origin = if unsafe {
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                (&mut work as *mut Rect).cast::<c_void>(),
+                0,
+            )
+        } != 0
+        {
+            (work.left, work.top)
+        } else {
+            (0, 0)
+        };
+        let (left, top, right, bottom) = workspace_place_to_screen_probe(place, work_origin);
+        let probe = Rect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        !unsafe { MonitorFromRect(&probe, MONITOR_DEFAULTTONULL) }.is_null()
+    }
 
-    if let Ok(hwnd) = win.hwnd() {
+    pub fn capture_window_place(win: &tauri::WebviewWindow) -> Option<WindowPlace> {
+        let hwnd = win.hwnd().ok()?.0 as *mut c_void;
+        let foreground = unsafe { GetForegroundWindow() == hwnd };
+        let visible = win.is_visible().unwrap_or(true);
+        let maximized = win.is_maximized().unwrap_or(false);
+        let minimized = win.is_minimized().unwrap_or(false);
+
         let mut wp = WindowPlacement {
             length: std::mem::size_of::<WindowPlacement>() as u32,
             ..Default::default()
         };
-        if unsafe { GetWindowPlacement(hwnd.0 as *mut c_void, &mut wp) } != 0 {
-            let w = (wp.rc_normal_position.right - wp.rc_normal_position.left).max(0) as u32;
-            let h = (wp.rc_normal_position.bottom - wp.rc_normal_position.top).max(0) as u32;
-            if w >= 320 && h >= 240 {
-                return Some(WindowPlace {
-                    x: wp.rc_normal_position.left,
-                    y: wp.rc_normal_position.top,
-                    w,
-                    h,
-                    maximized,
-                    minimized,
-                    visible,
-                });
+        if unsafe { GetWindowPlacement(hwnd, &mut wp) } == 0 {
+            return None;
+        }
+        let w = (wp.rc_normal_position.right - wp.rc_normal_position.left).max(0) as u32;
+        let h = (wp.rc_normal_position.bottom - wp.rc_normal_position.top).max(0) as u32;
+        if w < 320 || h < 240 {
+            return None;
+        }
+        Some(WindowPlace {
+            x: wp.rc_normal_position.left,
+            y: wp.rc_normal_position.top,
+            w,
+            h,
+            maximized: maximized || wp.show_cmd == SW_SHOWMAXIMIZED,
+            minimized,
+            visible,
+            foreground,
+        })
+    }
+
+    pub fn reveal_window_with_place(win: &tauri::WebviewWindow, place: Option<&WindowPlace>) {
+        let Some(p) = place else {
+            let _ = win.show();
+            return;
+        };
+        let Ok(hwnd_handle) = win.hwnd() else {
+            let _ = win.show();
+            return;
+        };
+        let hwnd = hwnd_handle.0 as *mut c_void;
+        let prev_fg = unsafe { GetForegroundWindow() };
+
+        let mut wp = WindowPlacement {
+            length: std::mem::size_of::<WindowPlacement>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetWindowPlacement(hwnd, &mut wp) } == 0 {
+            let _ = win.show();
+            return;
+        }
+
+        if p.w >= 320 && p.h >= 240 && is_place_on_any_monitor(p) {
+            wp.rc_normal_position = Rect {
+                left: p.x,
+                top: p.y,
+                right: p.x.saturating_add(p.w.min(i32::MAX as u32) as i32),
+                bottom: p.y.saturating_add(p.h.min(i32::MAX as u32) as i32),
+            };
+        }
+        wp.flags = if p.minimized && p.maximized {
+            WPF_RESTORETOMAXIMIZED
+        } else {
+            0
+        };
+        wp.show_cmd = target_show_cmd(p);
+
+        unsafe {
+            SetWindowPlacement(hwnd, &wp);
+        }
+
+        if p.minimized {
+            return;
+        }
+        if p.maximized {
+            if p.foreground {
+                unsafe {
+                    SetForegroundWindow(hwnd);
+                }
+                let _ = win.set_focus();
+            } else if !prev_fg.is_null() && prev_fg != hwnd {
+                unsafe {
+                    if GetForegroundWindow() == hwnd {
+                        SetForegroundWindow(prev_fg);
+                    }
+                    SetWindowPos(
+                        hwnd,
+                        prev_fg,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        } else if p.foreground {
+            unsafe {
+                SetForegroundWindow(hwnd);
+            }
+            let _ = win.set_focus();
+        } else if !prev_fg.is_null() && prev_fg != hwnd {
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    prev_fg,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
             }
         }
     }
+}
 
-    let pos = win.outer_position().ok()?;
-    let size = win.inner_size().ok()?;
-    Some(WindowPlace {
-        x: pos.x,
-        y: pos.y,
-        w: size.width,
-        h: size.height,
-        maximized,
-        minimized,
-        visible,
-    })
+#[cfg(windows)]
+pub fn capture_window_place(win: &tauri::WebviewWindow) -> Option<WindowPlace> {
+    win_place::capture_window_place(win)
 }
 
 #[cfg(not(windows))]
@@ -344,14 +655,31 @@ pub fn capture_window_place(win: &tauri::WebviewWindow) -> Option<WindowPlace> {
         maximized: win.is_maximized().unwrap_or(false),
         minimized: win.is_minimized().unwrap_or(false),
         visible: win.is_visible().unwrap_or(true),
+        foreground: false,
     })
 }
 
-pub fn apply_window_place(win: &tauri::WebviewWindow, place: &WindowPlace) {
-    if place.w >= 320 && place.h >= 240 {
-        let _ = win.set_size(tauri::PhysicalSize::new(place.w, place.h));
+#[cfg(windows)]
+fn reveal_window_with_place(win: &tauri::WebviewWindow, place: Option<&WindowPlace>) {
+    win_place::reveal_window_with_place(win, place);
+}
+
+#[cfg(not(windows))]
+fn reveal_window_with_place(win: &tauri::WebviewWindow, place: Option<&WindowPlace>) {
+    if let Some(p) = place {
+        if p.w >= 320 && p.h >= 240 {
+            let _ = win.set_size(tauri::PhysicalSize::new(p.w, p.h));
+        }
+        let _ = win.set_position(tauri::PhysicalPosition::new(p.x, p.y));
     }
-    let _ = win.set_position(tauri::PhysicalPosition::new(place.x, place.y));
+    let _ = win.show();
+    if let Some(p) = place {
+        if p.minimized {
+            let _ = win.minimize();
+        } else if p.maximized {
+            let _ = win.maximize();
+        }
+    }
 }
 
 pub fn finish_resume_show(app: &tauri::AppHandle) {
@@ -363,14 +691,7 @@ pub fn finish_resume_show(app: &tauri::AppHandle) {
     let app_for_ui = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(win) = app_for_ui.get_webview_window("main") {
-            let _ = win.show();
-            if let Some(ref p) = place {
-                if p.maximized {
-                    let _ = win.maximize();
-                } else if p.minimized {
-                    let _ = win.minimize();
-                }
-            }
+            reveal_window_with_place(&win, place.as_ref());
             let st = app_for_ui.state::<AppState>();
             window_ipc::register_window_and_start_server(
                 app_for_ui.clone(),
@@ -443,33 +764,38 @@ pub async fn switch_to_new_version(
     }
 
     let exe = startup_exe().ok_or_else(|| "missing_exe".to_string())?;
-    let resume_tabs: Vec<ResumeTab> = tabs
-        .into_iter()
+    let passwords: Vec<Option<String>> = tabs
+        .iter()
         .map(|tab| {
-            let password = tab.password.or_else(|| {
+            tab.password.clone().or_else(|| {
                 tab.doc_id
                     .as_deref()
                     .and_then(|id| state.manager.get_doc_password(id))
-            });
-            ResumeTab {
-                path: tab.path,
-                password,
-                page: tab.page,
-                zoom: tab.zoom,
-            }
+            })
         })
         .collect();
-    let safe_active = if resume_tabs.is_empty() {
+    let safe_active = if tabs.is_empty() {
         0
     } else {
-        active.min(resume_tabs.len() - 1)
+        active.min(tabs.len() - 1)
     };
     let window_place = app
         .get_webview_window("main")
         .and_then(|w| capture_window_place(&w));
 
     let mut child = tauri::async_runtime::spawn_blocking(move || {
+        validate_tab_files_exist(&tabs)?;
         check_new_exe(&exe, env!("CARGO_PKG_VERSION"))?;
+        let resume_tabs: Vec<ResumeTab> = tabs
+            .into_iter()
+            .zip(passwords)
+            .map(|(tab, password)| ResumeTab {
+                path: tab.path,
+                password,
+                page: tab.page,
+                zoom: tab.zoom,
+            })
+            .collect();
         let dir = resume_dir().ok_or_else(|| "missing_localappdata".to_string())?;
         let resume = Resume {
             at: unix_now(),
@@ -556,6 +882,7 @@ mod tests {
                 maximized: false,
                 minimized: false,
                 visible: true,
+                foreground: true,
             }),
             tabs: vec![
                 ResumeTab {
@@ -589,11 +916,11 @@ mod tests {
         assert_eq!(take_resume(&stale, 1000 + 301), None);
         assert!(!stale.exists());
 
-        // Corrupt JSON is ignored and removed
+        // Corrupt JSON is rejected and NOT removed (so old window stays alive when child exits).
         let corrupt = dir.join("corrupt.json");
         std::fs::write(&corrupt, b"{\"at\":").unwrap();
         assert_eq!(take_resume(&corrupt, 1000), None);
-        assert!(!corrupt.exists());
+        assert!(corrupt.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -721,5 +1048,170 @@ mod tests {
             &base,
             &OpenDocsSnapshot { pdf_ids: ids(&["pdf-1", "pdf-9"]), ..base.clone() }
         ));
+    }
+
+    #[test]
+    fn window_place_deserializes_legacy_without_foreground_field() {
+        let legacy = r#"{"x":10,"y":20,"w":1200,"h":800,"maximized":false,"minimized":false,"visible":true}"#;
+        let parsed: WindowPlace = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.x, 10);
+        assert_eq!(parsed.w, 1200);
+        assert!(!parsed.foreground);
+        assert_eq!(target_show_cmd(&parsed), SW_SHOWNOACTIVATE);
+        assert_eq!(
+            target_show_cmd(&WindowPlace { foreground: true, ..parsed.clone() }),
+            SW_SHOW
+        );
+        assert_eq!(
+            target_show_cmd(&WindowPlace { maximized: true, ..parsed.clone() }),
+            SW_SHOWMAXIMIZED
+        );
+        assert_eq!(
+            target_show_cmd(&WindowPlace { minimized: true, maximized: true, ..parsed.clone() }),
+            SW_SHOWMINNOACTIVE
+        );
+        // Top taskbar (work_origin = (0, 40)) shifts workspace rect to screen coords with 16px inset
+        assert_eq!(
+            workspace_place_to_screen_probe(&parsed, (0, 40)),
+            (26, 76, 1194, 844)
+        );
+    }
+
+    #[test]
+    fn take_resume_checked_keeps_file_when_pdfium_or_json_fails_and_deletes_expired() {
+        let dir = temp_dir("checked");
+
+        // 1. PDFium fails to load -> returns Invalid and DOES NOT delete file
+        let f_pdfium = write_resume(&dir, &sample(1000)).unwrap();
+        assert_eq!(
+            take_resume_checked(&f_pdfium, 1010, || false),
+            TakeResumeOutcome::Invalid
+        );
+        assert!(f_pdfium.exists(), "must not delete resume file if PDFium fails");
+
+        // 2. Corrupt JSON -> returns Invalid and DOES NOT delete file
+        let f_corrupt = dir.join("bad.json");
+        std::fs::write(&f_corrupt, b"{\"at\":").unwrap();
+        assert_eq!(
+            take_resume_checked(&f_corrupt, 1010, || true),
+            TakeResumeOutcome::Invalid
+        );
+        assert!(f_corrupt.exists(), "must not delete corrupt resume file");
+
+        // 3. Missing file -> returns Invalid
+        assert_eq!(
+            take_resume_checked(&dir.join("missing.json"), 1010, || true),
+            TakeResumeOutcome::Invalid
+        );
+
+        // 4. Expired (> 5 min) -> deletes file and returns Expired
+        let f_expired = write_resume(&dir, &sample(1000)).unwrap();
+        assert_eq!(
+            take_resume_checked(&f_expired, 1000 + 301, || true),
+            TakeResumeOutcome::Expired
+        );
+        assert!(!f_expired.exists(), "expired resume file must be deleted");
+
+        // 5. Valid & fresh -> deletes file and returns Ready
+        let f_ok = write_resume(&dir, &sample(1000)).unwrap();
+        assert_eq!(
+            take_resume_checked(&f_ok, 1010, || true),
+            TakeResumeOutcome::Ready(sample(1000))
+        );
+        assert!(!f_ok.exists(), "consumed resume file must be deleted");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_stale_resume_files_removes_old_and_keeps_recent() {
+        let dir = temp_dir("stale-cleanup");
+        let old_json = dir.join("old.json");
+        let old_tmp = dir.join("old.json.tmp");
+        let fresh_json = dir.join("fresh.json");
+        let other_txt = dir.join("note.txt");
+        std::fs::write(&old_json, b"{}").unwrap();
+        std::fs::write(&old_tmp, b"{}").unwrap();
+        std::fs::write(&fresh_json, b"{}").unwrap();
+        std::fs::write(&other_txt, b"keep").unwrap();
+
+        let now = unix_now();
+        // Backdate old.json and old.json.tmp by 10 minutes
+        let ten_min_ago = SystemTime::now() - Duration::from_secs(600);
+        for p in [&old_json, &old_tmp] {
+            let f = OpenOptions::new().write(true).open(p).unwrap();
+            f.set_modified(ten_min_ago).unwrap();
+        }
+
+        cleanup_stale_resume_files(&dir, now);
+
+        assert!(!old_json.exists(), "old .json must be removed");
+        assert!(!old_tmp.exists(), "old .json.tmp must be removed");
+        assert!(fresh_json.exists(), "recent .json must be kept");
+        assert!(other_txt.exists(), "non-resume file must be kept");
+
+        // Real junction pointing at another dir with an old .json must NOT be traversed.
+        #[cfg(windows)]
+        {
+            let target = temp_dir("junction-target");
+            let victim = target.join("victim.json");
+            std::fs::write(&victim, b"{}").unwrap();
+            let f = OpenOptions::new().write(true).open(&victim).unwrap();
+            f.set_modified(ten_min_ago).unwrap();
+            let link = dir.join("link-resume");
+            let out = Command::new("cmd")
+                .args(["/c", "mklink", "/J", &link.to_string_lossy(), &target.to_string_lossy()])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            cleanup_stale_resume_files(&link, now);
+            assert!(victim.exists(), "junction target must never be touched");
+            let _ = std::fs::remove_dir(&link);
+            let _ = std::fs::remove_dir_all(&target);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_tab_files_exist_rejects_missing_and_directories() {
+        let dir = temp_dir("validate-tabs");
+        let ok_file = dir.join("doc.pdf");
+        std::fs::write(&ok_file, b"%PDF-1.4\n").unwrap();
+
+        let ok_tabs = vec![SwitchTabInput {
+            doc_id: None,
+            path: ok_file.to_string_lossy().to_string(),
+            password: None,
+            page: 0,
+            zoom: 1.0,
+        }];
+        assert_eq!(validate_tab_files_exist(&ok_tabs), Ok(()));
+
+        let missing_tabs = vec![SwitchTabInput {
+            doc_id: None,
+            path: dir.join("gone.pdf").to_string_lossy().to_string(),
+            password: None,
+            page: 0,
+            zoom: 1.0,
+        }];
+        assert_eq!(
+            validate_tab_files_exist(&missing_tabs),
+            Err("missing_file".to_string())
+        );
+
+        let dir_tabs = vec![SwitchTabInput {
+            doc_id: None,
+            path: dir.to_string_lossy().to_string(),
+            password: None,
+            page: 0,
+            zoom: 1.0,
+        }];
+        assert_eq!(
+            validate_tab_files_exist(&dir_tabs),
+            Err("missing_file".to_string())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

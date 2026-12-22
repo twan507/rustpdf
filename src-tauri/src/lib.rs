@@ -88,9 +88,24 @@ pub fn run() {
     let forward_state = Arc::new(Mutex::new(ForwardState::new(Arc::clone(&startup_files))));
 
     let (instance_guard, resumed) = if let Some(ref resume_path) = cli.resume_file {
-        let taken = handoff::take_over(std::path::Path::new(resume_path));
-        let guard = single_instance::acquire_primary_no_forward(Arc::clone(&forward_state));
-        (guard, taken)
+        let outcome = handoff::take_over_checked(std::path::Path::new(resume_path), || {
+            pdf_core::pdfium_ffi::with_pdfium(|_| Ok(())).is_ok()
+        });
+        match outcome {
+            handoff::TakeResumeOutcome::Ready(r) => {
+                let guard =
+                    single_instance::acquire_primary_no_forward(Arc::clone(&forward_state));
+                (guard, Some(r))
+            }
+            handoff::TakeResumeOutcome::Expired => {
+                let guard =
+                    single_instance::acquire_primary_no_forward(Arc::clone(&forward_state));
+                (guard, None)
+            }
+            handoff::TakeResumeOutcome::Invalid => {
+                std::process::exit(5);
+            }
+        }
     } else {
         match single_instance::acquire_or_forward(&cli, Arc::clone(&forward_state)) {
             SingleInstanceOutcome::Forwarded => return,
@@ -186,9 +201,6 @@ pub fn run() {
                 let prefs = commands::load_user_preferences();
                 commands::apply_win32_titlebar_theme(&win, prefs.theme == "dark");
                 if is_resuming {
-                    if let Some(place) = app.state::<AppState>().resume_place.lock().unwrap().clone() {
-                        handoff::apply_window_place(&win, &place);
-                    }
                     let fallback_handle = app.handle().clone();
                     let _ = std::thread::Builder::new()
                         .name("resume-show-fallback".into())
@@ -216,6 +228,13 @@ pub fn run() {
                 app.state::<AppState>()
                     .deferred_startup_done
                     .store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = std::thread::Builder::new()
+                    .name("resume-cleanup".into())
+                    .spawn(|| {
+                        if let Some(dir) = handoff::resume_dir() {
+                            handoff::cleanup_stale_resume_files(&dir, handoff::unix_now());
+                        }
+                    });
                 updater::start(app.handle().clone());
                 update_prompt::spawn_reminder(app.handle().clone());
             }
