@@ -11490,3 +11490,149 @@ fn build_two_color_stamp_png() -> Vec<u8> {
             "Point 30b: pdf_has_signatures MUST detect hex-escaped /#53ig and /Byte#52ange"
         );
     }
+
+    // =========================================================================
+    // Lượt 4 — Nhóm D: Lock Hygiene for save_doc, undo, redo (points 36, 37)
+    // =========================================================================
+
+    #[test]
+    fn test_l4_d_point37_undo_redo_do_not_hold_sessions_lock_across_pdfium() {
+        let mgr = std::sync::Arc::new(DocumentManager::new());
+        let plain = build_plain_text_and_image_pdf();
+        let info = mgr.open_bytes("lock_undo.pdf", plain).unwrap();
+        let doc_id = info.doc_id.clone();
+
+        // Make one edit so undo_stack is non-empty
+        mgr.rotate_pages(&doc_id, &[0], 90).unwrap();
+
+        // (a) Hold PDFIUM_LOCK while another thread calls `undo` -> `sessions.try_lock()` MUST succeed!
+        {
+            let entered_pdfium = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let ep_bg = std::sync::Arc::clone(&entered_pdfium);
+            let mgr_bg = std::sync::Arc::clone(&mgr);
+            let id_bg = doc_id.clone();
+
+            let undo_thread = std::thread::spawn(move || {
+                ep_bg.wait();
+                mgr_bg.undo(&id_bg)
+            });
+
+            let sessions_was_free = crate::pdfium_ffi::with_pdfium(|_| {
+                entered_pdfium.wait();
+                // Wait briefly so `undo_thread` enters `undo()`, snapshots (or locks), and hits PDFIUM_LOCK
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                let free = mgr.sessions.try_lock().is_ok();
+                Ok(free)
+            })
+            .unwrap();
+
+            let undo_res = undo_thread.join().unwrap().unwrap();
+            assert!(!undo_res.can_undo && undo_res.can_redo);
+            assert!(
+                sessions_was_free,
+                "Point 37: undo() held self.sessions.lock() while waiting on PDFIUM_LOCK!"
+            );
+        }
+
+        // (b) Hold PDFIUM_LOCK while another thread calls `redo` -> `sessions.try_lock()` MUST succeed!
+        {
+            let entered_pdfium = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let ep_bg = std::sync::Arc::clone(&entered_pdfium);
+            let mgr_bg = std::sync::Arc::clone(&mgr);
+            let id_bg = doc_id.clone();
+
+            let redo_thread = std::thread::spawn(move || {
+                ep_bg.wait();
+                mgr_bg.redo(&id_bg)
+            });
+
+            let sessions_was_free = crate::pdfium_ffi::with_pdfium(|_| {
+                entered_pdfium.wait();
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                let free = mgr.sessions.try_lock().is_ok();
+                Ok(free)
+            })
+            .unwrap();
+
+            let redo_res = redo_thread.join().unwrap().unwrap();
+            assert!(redo_res.can_undo && !redo_res.can_redo);
+            assert!(
+                sessions_was_free,
+                "Point 37: redo() held self.sessions.lock() while waiting on PDFIUM_LOCK!"
+            );
+        }
+    }
+
+    #[test]
+    fn test_l4_d_point36_save_doc_outside_sessions_lock_and_preserves_dirty() {
+        let mgr = std::sync::Arc::new(DocumentManager::new());
+        let plain = build_plain_text_and_image_pdf();
+        // Pad with a harmless PDF comment so disk write + sync_all takes a few ms for real-save test too
+        let mut big = plain;
+        big.extend_from_slice(b"\n%");
+        big.extend(std::iter::repeat_n(b'X', 16 * 1024 * 1024));
+        big.push(b'\n');
+
+        let info = mgr.open_bytes("lock_save.pdf", big).unwrap();
+        let doc_id = info.doc_id.clone();
+        mgr.rotate_pages(&doc_id, &[0], 90).unwrap();
+
+        let pid = std::process::id();
+        let out_path = std::env::temp_dir().join(format!("rustpdf_l4_d_p36_{pid}.pdf"));
+        let _ = std::fs::remove_file(&out_path);
+
+        let mgr_bg = std::sync::Arc::clone(&mgr);
+        let id_bg = doc_id.clone();
+        let out_s = out_path.to_string_lossy().to_string();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_bg = std::sync::Arc::clone(&done);
+
+        let save_thread = std::thread::spawn(move || {
+            let r = mgr_bg.save_doc(&id_bg, Some(&out_s));
+            done_bg.store(true, std::sync::atomic::Ordering::Release);
+            r
+        });
+
+        // Poll `sessions.try_lock()` while `save_doc` is writing 16 MB + sync_all to disk
+        let mut blocked_count = 0usize;
+        let mut free_count = 0usize;
+        while !done.load(std::sync::atomic::Ordering::Acquire) {
+            if mgr.sessions.try_lock().is_ok() {
+                free_count += 1;
+            } else {
+                blocked_count += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+
+        let saved_info = save_thread.join().unwrap().unwrap();
+        assert!(!saved_info.dirty);
+        let _ = std::fs::remove_file(&out_path);
+
+        assert!(
+            free_count > blocked_count,
+            "Point 36: save_doc held self.sessions.lock() during disk write (free={free_count}, blocked={blocked_count})"
+        );
+
+        // Deterministic concurrent-edit-during-save check:
+        // If another mutation lands while `save_doc_with` is writing to disk, `sessions.lock()`
+        // MUST be free during the write AND `dirty` MUST remain `true` after save returns!
+        mgr.rotate_pages(&doc_id, &[0], 90).unwrap();
+        assert!(mgr.get_doc_info(&doc_id).unwrap().dirty);
+        let out_path2 = std::env::temp_dir().join(format!("rustpdf_l4_d_p36_conc_{pid}.pdf"));
+        let info_after_conc_edit = mgr
+            .save_doc_with(&doc_id, Some(out_path2.to_str().unwrap()), |path, bytes| {
+                // Would deadlock if sessions.lock() were held during disk write!
+                let live_info = mgr.get_doc_info(&doc_id)?;
+                assert!(live_info.dirty);
+                // Simulate concurrent edit arriving before disk write finishes:
+                mgr.rotate_pages(&doc_id, &[0], 90)?;
+                crate::atomic_write_file(path, bytes).map_err(crate::PdfError::Io)
+            })
+            .unwrap();
+        assert!(
+            info_after_conc_edit.dirty,
+            "Point 36: concurrent edit during save_doc MUST keep dirty == true!"
+        );
+        let _ = std::fs::remove_file(&out_path2);
+    }

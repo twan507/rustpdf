@@ -442,21 +442,49 @@ impl DocumentManager {
     }
 
     pub fn save_doc(&self, doc_id: &str, target_path: Option<&str>) -> PdfResult<DocInfo> {
+        self.save_doc_with(doc_id, target_path, |path, bytes| {
+            atomic_write_file(path, bytes).map_err(PdfError::Io)
+        })
+    }
+
+    pub(crate) fn save_doc_with<F>(
+        &self,
+        doc_id: &str,
+        target_path: Option<&str>,
+        write_fn: F,
+    ) -> PdfResult<DocInfo>
+    where
+        F: FnOnce(&str, &[u8]) -> PdfResult<()>,
+    {
+        // Snapshot bytes, path, and revision under the lock, then release before disk I/O so
+        // slow SMB/NAS/OneDrive writes never block other tabs or concurrent commands.
+        let (bytes, path, snap_rev) = {
+            let guard = self.sessions.lock().unwrap();
+            let s = guard
+                .get(doc_id)
+                .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
+            let path = target_path
+                .map(|p| p.to_string())
+                .or_else(|| s.file_path.clone())
+                .ok_or_else(|| PdfError::Other("No target file path specified".into()))?;
+            (Arc::clone(&s.bytes), path, s.revision)
+        };
+
+        write_fn(&path, bytes.as_slice())?;
+
         let mut guard = self.sessions.lock().unwrap();
         let s = guard
             .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-        let path = target_path
-            .map(|p| p.to_string())
-            .or_else(|| s.file_path.clone())
-            .ok_or_else(|| PdfError::Other("No target file path specified".into()))?;
-        atomic_write_file(&path, s.bytes.as_slice())?;
         s.file_path = Some(path.clone());
         s.file_name = PathBuf::from(&path)
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| s.file_name.clone());
-        s.dirty = false;
+        // Only clear `dirty` if the document was not modified while the disk write was in flight.
+        if s.revision == snap_rev {
+            s.dirty = false;
+        }
         Ok(Self::build_info_cached(s))
     }
 
@@ -660,57 +688,97 @@ impl DocumentManager {
     }
 
     pub fn undo(&self, doc_id: &str) -> PdfResult<DocInfo> {
-        let mut guard = self.sessions.lock().unwrap();
-        let s = guard
-            .get_mut(doc_id)
-            .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-        let Some(prev) = s.undo_stack.back() else {
-            return Ok(Self::build_info_cached(s));
-        };
-        let next_pages = Self::compute_pages(&prev.bytes, prev.password.as_deref())?;
-        let prev = s.undo_stack.pop_back().unwrap();
-        let cur_bytes = std::mem::replace(&mut s.bytes, prev.bytes);
-        let cur_pw = std::mem::replace(&mut s.password, prev.password);
-        let cur_enc = std::mem::replace(&mut s.is_encrypted, prev.is_encrypted);
-        s.redo_stack.push_back(UndoEntry {
-            bytes: cur_bytes,
-            password: cur_pw,
-            is_encrypted: cur_enc,
-        });
-        s.cached_pages = next_pages;
-        s.dirty = true;
-        s.revision += 1;
-        let info = Self::build_info_cached(s);
-        drop(guard);
-        self.invalidate_doc_caches(doc_id);
-        Ok(info)
+        for _ in 0..8 {
+            let (snap_rev, target_bytes, target_pw) = {
+                let guard = self.sessions.lock().unwrap();
+                let s = guard
+                    .get(doc_id)
+                    .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
+                let Some(prev) = s.undo_stack.back() else {
+                    return Ok(Self::build_info_cached(s));
+                };
+                (s.revision, Arc::clone(&prev.bytes), prev.password.clone())
+            };
+
+            // Run PDFium page computation completely outside `self.sessions.lock()`.
+            let next_pages = Self::compute_pages(&target_bytes, target_pw.as_deref())?;
+
+            let mut guard = self.sessions.lock().unwrap();
+            let s = guard
+                .get_mut(doc_id)
+                .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
+            if s.revision != snap_rev {
+                continue;
+            }
+            let Some(prev) = s.undo_stack.pop_back() else {
+                return Ok(Self::build_info_cached(s));
+            };
+            let cur_bytes = std::mem::replace(&mut s.bytes, prev.bytes);
+            let cur_pw = std::mem::replace(&mut s.password, prev.password);
+            let cur_enc = std::mem::replace(&mut s.is_encrypted, prev.is_encrypted);
+            s.redo_stack.push_back(UndoEntry {
+                bytes: cur_bytes,
+                password: cur_pw,
+                is_encrypted: cur_enc,
+            });
+            s.cached_pages = next_pages;
+            s.dirty = true;
+            s.revision += 1;
+            let info = Self::build_info_cached(s);
+            drop(guard);
+            self.invalidate_doc_caches(doc_id);
+            return Ok(info);
+        }
+        Err(PdfError::Other(
+            "Document changed concurrently during undo; please retry".into(),
+        ))
     }
 
     pub fn redo(&self, doc_id: &str) -> PdfResult<DocInfo> {
-        let mut guard = self.sessions.lock().unwrap();
-        let s = guard
-            .get_mut(doc_id)
-            .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-        let Some(next) = s.redo_stack.back() else {
-            return Ok(Self::build_info_cached(s));
-        };
-        let next_pages = Self::compute_pages(&next.bytes, next.password.as_deref())?;
-        let next = s.redo_stack.pop_back().unwrap();
-        let cur_bytes = std::mem::replace(&mut s.bytes, next.bytes);
-        let cur_pw = std::mem::replace(&mut s.password, next.password);
-        let cur_enc = std::mem::replace(&mut s.is_encrypted, next.is_encrypted);
-        s.undo_stack.push_back(UndoEntry {
-            bytes: cur_bytes,
-            password: cur_pw,
-            is_encrypted: cur_enc,
-        });
-        s.cached_pages = next_pages;
-        s.dirty = true;
-        s.revision += 1;
-        let info = Self::build_info_cached(s);
-        drop(guard);
-        self.invalidate_doc_caches(doc_id);
-        Ok(info)
+        for _ in 0..8 {
+            let (snap_rev, target_bytes, target_pw) = {
+                let guard = self.sessions.lock().unwrap();
+                let s = guard
+                    .get(doc_id)
+                    .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
+                let Some(next) = s.redo_stack.back() else {
+                    return Ok(Self::build_info_cached(s));
+                };
+                (s.revision, Arc::clone(&next.bytes), next.password.clone())
+            };
+
+            // Run PDFium page computation completely outside `self.sessions.lock()`.
+            let next_pages = Self::compute_pages(&target_bytes, target_pw.as_deref())?;
+
+            let mut guard = self.sessions.lock().unwrap();
+            let s = guard
+                .get_mut(doc_id)
+                .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
+            if s.revision != snap_rev {
+                continue;
+            }
+            let Some(next) = s.redo_stack.pop_back() else {
+                return Ok(Self::build_info_cached(s));
+            };
+            let cur_bytes = std::mem::replace(&mut s.bytes, next.bytes);
+            let cur_pw = std::mem::replace(&mut s.password, next.password);
+            let cur_enc = std::mem::replace(&mut s.is_encrypted, next.is_encrypted);
+            s.undo_stack.push_back(UndoEntry {
+                bytes: cur_bytes,
+                password: cur_pw,
+                is_encrypted: cur_enc,
+            });
+            s.cached_pages = next_pages;
+            s.dirty = true;
+            s.revision += 1;
+            let info = Self::build_info_cached(s);
+            drop(guard);
+            self.invalidate_doc_caches(doc_id);
+            return Ok(info);
+        }
+        Err(PdfError::Other(
+            "Document changed concurrently during redo; please retry".into(),
+        ))
     }
 
     pub fn list_system_fonts(&self) -> Vec<FontFamilyInfo> {

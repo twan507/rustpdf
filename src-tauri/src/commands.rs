@@ -263,6 +263,94 @@ fn next_detach_id() -> String {
     format!("{pid}-{nanos:x}-{seq}")
 }
 
+fn spawn_detached_window_in_dir(
+    exe: &std::path::Path,
+    tmp_dir: &std::path::Path,
+    snapshot: pdf_core::DetachedSessionSnapshot,
+    screen_x: Option<i32>,
+    screen_y: Option<i32>,
+) -> Result<(), String> {
+    let mut args: Vec<String> = vec!["--new-window".to_string()];
+    if let (Some(x), Some(y)) = (screen_x, screen_y) {
+        args.push("--window-pos".to_string());
+        args.push(format!("{x},{y}"));
+    }
+
+    let mut created_files: Option<(PathBuf, PathBuf)> = None;
+
+    if !snapshot.dirty && snapshot.file_path.is_some() && snapshot.password.is_none() {
+        if let Some(fp) = snapshot.file_path {
+            args.push(fp);
+        }
+    } else {
+        let id = next_detach_id();
+        let temp_pdf = tmp_dir.join(format!("rustpdf-detach-{id}.pdf"));
+        let manifest_path = tmp_dir.join(format!("rustpdf-detach-{id}.json"));
+
+        pdf_core::atomic_write_file(&temp_pdf, &snapshot.bytes)
+            .map_err(|e| format!("Failed to write detached PDF temp file: {e}"))?;
+
+        let manifest = DetachedManifest {
+            temp_pdf: temp_pdf.to_string_lossy().to_string(),
+            file_name: snapshot.file_name,
+            original_path: snapshot.file_path,
+            dirty: snapshot.dirty,
+            password: snapshot.password,
+        };
+        let json = match serde_json::to_string(&manifest) {
+            Ok(j) => j,
+            Err(e) => {
+                let _ = std::fs::remove_file(&temp_pdf);
+                return Err(format!("Failed to serialize detached manifest: {e}"));
+            }
+        };
+        if let Err(e) = std::fs::write(&manifest_path, json) {
+            let _ = std::fs::remove_file(&temp_pdf);
+            return Err(format!("Failed to write detached manifest: {e}"));
+        }
+
+        args.push("--detach-manifest".to_string());
+        args.push(manifest_path.to_string_lossy().to_string());
+        created_files = Some((manifest_path, temp_pdf));
+    }
+
+    if let Err(e) = std::process::Command::new(exe).args(&args).spawn() {
+        if let Some((manifest_path, temp_pdf)) = created_files {
+            let _ = std::fs::remove_file(&manifest_path);
+            let _ = std::fs::remove_file(&temp_pdf);
+        }
+        return Err(format!("Failed to launch new window: {e}"));
+    }
+    Ok(())
+}
+
+fn consume_detached_manifest_file(
+    mgr: &DocumentManager,
+    manifest_path: &str,
+) -> Result<DocInfo, String> {
+    let raw = std::fs::read_to_string(manifest_path)
+        .map_err(|e| format!("Failed to read detached manifest: {e}"));
+    let _ = std::fs::remove_file(manifest_path);
+    let raw = raw?;
+
+    let manifest: DetachedManifest = serde_json::from_str(&raw)
+        .map_err(|e| format!("Failed to parse detached manifest: {e}"))?;
+
+    let bytes_res = std::fs::read(&manifest.temp_pdf)
+        .map_err(|e| format!("Failed to read detached PDF temp file: {e}"));
+    let _ = std::fs::remove_file(&manifest.temp_pdf);
+    let bytes = bytes_res?;
+
+    mgr.open_detached_bytes(
+        bytes,
+        manifest.file_name,
+        manifest.original_path,
+        manifest.dirty,
+        manifest.password,
+    )
+    .map_err(err_str)
+}
+
 #[tauri::command]
 pub async fn detach_tab_to_new_window(
     state: State<'_, AppState>,
@@ -274,49 +362,8 @@ pub async fn detach_tab_to_new_window(
         let snapshot = mgr.export_session_snapshot(&doc_id).map_err(err_str)?;
         let exe = std::env::current_exe()
             .map_err(|e| format!("Failed to locate executable: {e}"))?;
-
-        let mut args: Vec<String> = vec!["--new-window".to_string()];
-        if let (Some(x), Some(y)) = (screen_x, screen_y) {
-            args.push("--window-pos".to_string());
-            args.push(format!("{x},{y}"));
-        }
-
-        if !snapshot.dirty && snapshot.file_path.is_some() && snapshot.password.is_none() {
-            if let Some(fp) = snapshot.file_path {
-                args.push(fp);
-            }
-        } else {
-            let id = next_detach_id();
-            let tmp_dir = std::env::temp_dir();
-            let temp_pdf = tmp_dir.join(format!("rustpdf-detach-{id}.pdf"));
-            let manifest_path = tmp_dir.join(format!("rustpdf-detach-{id}.json"));
-
-            pdf_core::atomic_write_file(&temp_pdf, &snapshot.bytes)
-                .map_err(|e| format!("Failed to write detached PDF temp file: {e}"))?;
-
-            let manifest = DetachedManifest {
-                temp_pdf: temp_pdf.to_string_lossy().to_string(),
-                file_name: snapshot.file_name,
-                original_path: snapshot.file_path,
-                dirty: snapshot.dirty,
-                password: snapshot.password,
-            };
-            let json = serde_json::to_string(&manifest)
-                .map_err(|e| format!("Failed to serialize detached manifest: {e}"))?;
-            if let Err(e) = std::fs::write(&manifest_path, json) {
-                let _ = std::fs::remove_file(&temp_pdf);
-                return Err(format!("Failed to write detached manifest: {e}"));
-            }
-
-            args.push("--detach-manifest".to_string());
-            args.push(manifest_path.to_string_lossy().to_string());
-        }
-
-        std::process::Command::new(&exe)
-            .args(&args)
-            .spawn()
-            .map_err(|e| format!("Failed to launch new window: {e}"))?;
-        Ok(())
+        let tmp_dir = std::env::temp_dir();
+        spawn_detached_window_in_dir(&exe, &tmp_dir, snapshot, screen_x, screen_y)
     })
     .await
 }
@@ -331,28 +378,7 @@ pub async fn get_detached_startup_doc(
     };
 
     run_blocking(&state, move |mgr| {
-        let raw = std::fs::read_to_string(&manifest_path)
-            .map_err(|e| format!("Failed to read detached manifest: {e}"));
-        let _ = std::fs::remove_file(&manifest_path);
-        let raw = raw?;
-
-        let manifest: DetachedManifest = serde_json::from_str(&raw)
-            .map_err(|e| format!("Failed to parse detached manifest: {e}"))?;
-
-        let bytes_res = std::fs::read(&manifest.temp_pdf)
-            .map_err(|e| format!("Failed to read detached PDF temp file: {e}"));
-        let _ = std::fs::remove_file(&manifest.temp_pdf);
-        let bytes = bytes_res?;
-
-        let info = mgr
-            .open_detached_bytes(
-                bytes,
-                manifest.file_name,
-                manifest.original_path,
-                manifest.dirty,
-                manifest.password,
-            )
-            .map_err(err_str)?;
+        let info = consume_detached_manifest_file(&mgr, &manifest_path)?;
         Ok(Some(info))
     })
     .await
@@ -438,9 +464,19 @@ pub async fn transfer_tabs_to_peer_window(
     };
 
     run_blocking(&state, move |mgr| {
-        let mut specs = Vec::with_capacity(tabs.len());
+        let mut specs: Vec<TransferredTabSpec> = Vec::with_capacity(tabs.len());
         for tab in &tabs {
-            specs.push(build_transferred_tab_spec(&mgr, tab)?);
+            match build_transferred_tab_spec(&mgr, tab) {
+                Ok(spec) => specs.push(spec),
+                Err(err) => {
+                    for s in &specs {
+                        if let Some(ref tmp) = s.temp_pdf {
+                            let _ = std::fs::remove_file(tmp);
+                        }
+                    }
+                    return Err(err);
+                }
+            }
         }
         if let Err(err) = window_ipc::send_import_tabs(&pipe_name, &specs) {
             for s in &specs {
@@ -2707,4 +2743,77 @@ pub async fn convert_markdown_to_pdf_tab(
             .map_err(err_str)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_l4_d_point22_detach_spawn_failure_cleans_password_manifest_and_read_deletes() {
+        let pid = std::process::id();
+        let tmp_dir = std::env::temp_dir().join(format!("rustpdf_l4_d_p22_{pid}"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // (a) Spawn failure MUST delete BOTH the password-bearing JSON manifest and the temp PDF!
+        let snapshot = pdf_core::DetachedSessionSnapshot {
+            file_path: Some(r"C:\secret\payroll.pdf".to_string()),
+            file_name: "payroll.pdf".to_string(),
+            dirty: false,
+            bytes: b"%PDF-1.7\n%dummy\n".to_vec(),
+            password: Some("SuperSecretDetachPw!".to_string()),
+        };
+        let bad_exe = tmp_dir.join("definitely-missing-rustpdf-binary.exe");
+        let res = spawn_detached_window_in_dir(&bad_exe, &tmp_dir, snapshot, None, None);
+        assert!(res.is_err(), "spawn with nonexistent exe must fail");
+
+        let leftovers: Vec<String> = std::fs::read_dir(&tmp_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "Point 22: spawn failure leaked temp files (including plaintext password manifest): {leftovers:?}"
+        );
+
+        // (b) Receiver reading the detached manifest deletes BOTH manifest and temp PDF immediately
+        let mgr = DocumentManager::new();
+        let blank_info = mgr.create_blank_pdf(595.0, 842.0).unwrap();
+        mgr.set_doc_password(&blank_info.doc_id, Some("RecvSecretPw".to_string()))
+            .unwrap();
+        let enc_snap = mgr.export_session_snapshot(&blank_info.doc_id).unwrap();
+
+        let temp_pdf = tmp_dir.join("recv.pdf");
+        let manifest_path = tmp_dir.join("recv.json");
+        std::fs::write(&temp_pdf, &enc_snap.bytes).unwrap();
+        let manifest = DetachedManifest {
+            temp_pdf: temp_pdf.to_string_lossy().to_string(),
+            file_name: "recv.pdf".to_string(),
+            original_path: None,
+            dirty: false,
+            password: enc_snap.password.clone(),
+        };
+        std::fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
+
+        let mgr2 = DocumentManager::new();
+        let opened = consume_detached_manifest_file(&mgr2, manifest_path.to_str().unwrap())
+            .expect("consume_detached_manifest_file must open protected PDF");
+        assert_eq!(
+            mgr2.get_doc_password(&opened.doc_id).as_deref(),
+            Some("RecvSecretPw")
+        );
+        let leftovers_after_recv: Vec<String> = std::fs::read_dir(&tmp_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            leftovers_after_recv.is_empty(),
+            "Point 22: receiver did not immediately delete manifest/temp PDF: {leftovers_after_recv:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

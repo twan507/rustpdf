@@ -36,9 +36,9 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(windows)]
 mod win32 {
-    use std::ffi::c_void;
+    use std::ffi::{c_void, OsString};
     use std::io;
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Component, Path, PathBuf};
 
     pub const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
@@ -46,17 +46,22 @@ mod win32 {
     pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
     pub const REPLACEFILE_IGNORE_MERGE_ERRORS: u32 = 0x0000_0002;
 
+    pub const ERROR_FILE_NOT_FOUND: i32 = 2;
     pub const ERROR_ACCESS_DENIED: i32 = 5;
     pub const ERROR_SHARING_VIOLATION: i32 = 32;
     pub const ERROR_LOCK_VIOLATION: i32 = 33;
-    pub const ERROR_HANDLE_DISK_FULL: i32 = 39;
-    pub const ERROR_DISK_FULL: i32 = 112;
     pub const ERROR_UNABLE_TO_REMOVE_REPLACED: i32 = 1175;
     pub const ERROR_UNABLE_TO_MOVE_REPLACEMENT: i32 = 1176;
     pub const ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: i32 = 1177;
 
     unsafe extern "system" {
         pub fn GetFileAttributesW(lpFileName: *const u16) -> u32;
+        pub fn GetFullPathNameW(
+            lpFileName: *const u16,
+            nBufferLength: u32,
+            lpBuffer: *mut u16,
+            lpFilePart: *mut *mut u16,
+        ) -> u32;
         pub fn ReplaceFileW(
             lpReplacedFileName: *const u16,
             lpReplacementFileName: *const u16,
@@ -74,8 +79,8 @@ mod win32 {
             .collect()
     }
 
-    /// Lexically resolves `.` and `..` on an absolute path without requiring the target to exist.
-    fn lexical_normalize(path: &Path) -> PathBuf {
+    /// Lexically resolves `.` and `..` on a normalized path without touching the filesystem.
+    pub fn lexical_normalize(path: &Path) -> PathBuf {
         let mut out = PathBuf::new();
         for comp in path.components() {
             match comp {
@@ -89,26 +94,61 @@ mod win32 {
         out
     }
 
+    /// Resolves any Win32 path form (relative, drive-rooted `\dir\...`, drive-relative
+    /// `C:dir\...`, forward slashes, `.`/`..`, UNC `\\server\share\...`) into an absolute Win32
+    /// path via `GetFullPathNameW` (which handles paths up to 32,767 UTF-16 code units).
+    fn full_win32_path(path: &Path) -> io::Result<PathBuf> {
+        let wide = to_wide_null(path);
+        let needed = unsafe {
+            GetFullPathNameW(wide.as_ptr(), 0, std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        if needed == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = vec![0u16; needed as usize + 1];
+        let written = unsafe {
+            GetFullPathNameW(
+                wide.as_ptr(),
+                buf.len() as u32,
+                buf.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        if written == 0 || written as usize >= buf.len() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(PathBuf::from(OsString::from_wide(&buf[..written as usize])))
+    }
+
     /// Converts `path` into an extended-length Win32 path (`\\?\...` or `\\?\UNC\...`) whenever it
     /// is near or exceeds `MAX_PATH` (260 UTF-16 code units), so both the target and its sibling
     /// temporary/backup files work transparently on deep paths (> 260 chars).
     pub fn prepare_win_path(path: &Path) -> io::Result<PathBuf> {
-        let raw_wide_len = path.as_os_str().encode_wide().count();
         let raw_str = path.to_string_lossy();
-        if raw_str.starts_with(r"\\?\") || raw_str.starts_with(r"\\.\") {
+        if raw_str.starts_with(r"\\.\") {
             return Ok(path.to_path_buf());
         }
-        // Normalize Windows NT object-manager prefix `\??\` sometimes returned by `read_link`.
-        if let Some(rest) = raw_str.strip_prefix(r"\??\") {
-            return Ok(PathBuf::from(format!(r"\\?\{rest}")));
+        // Strip extended/NT prefix so relative segments (if any) can be normalized cleanly before
+        // re-attaching `\\?\` or `\\?\UNC\`.
+        if let Some(rest) = raw_str
+            .strip_prefix(r"\\?\")
+            .or_else(|| raw_str.strip_prefix(r"\??\"))
+        {
+            let plain = if let Some(unc) = rest.strip_prefix(r"UNC\") {
+                format!(r"\\{unc}")
+            } else {
+                rest.to_string()
+            };
+            let norm = lexical_normalize(Path::new(&plain));
+            let norm_s = norm.to_string_lossy().replace('/', "\\");
+            if let Some(unc_rest) = norm_s.strip_prefix(r"\\") {
+                return Ok(PathBuf::from(format!(r"\\?\UNC\{unc_rest}")));
+            }
+            return Ok(PathBuf::from(format!(r"\\?\{norm_s}")));
         }
 
-        let abs = if path.is_absolute() {
-            lexical_normalize(path)
-        } else {
-            lexical_normalize(&std::env::current_dir()?.join(path))
-        };
-
+        let raw_wide_len = path.as_os_str().encode_wide().count();
+        let abs = full_win32_path(path)?;
         let abs_wide_len = abs.as_os_str().encode_wide().count();
         // Reserve ~40 chars of headroom for sibling temporary/backup filenames.
         if raw_wide_len >= 220 || abs_wide_len >= 220 {
@@ -177,6 +217,9 @@ fn direct_write_synced(path: &Path, data: &[u8]) -> io::Result<()> {
 
 /// OS operations abstracted for deterministic fault-injection testing of `ReplaceFileW` recovery.
 trait ReplaceOps {
+    fn create_temp_file(&self, path: &Path) -> io::Result<std::fs::File> {
+        OpenOptions::new().write(true).create_new(true).open(path)
+    }
     fn read_symlink_step(&self, path: &Path) -> io::Result<Option<PathBuf>> {
         let meta = match std::fs::symlink_metadata(path) {
             Ok(m) => m,
@@ -196,11 +239,17 @@ trait ReplaceOps {
     fn retry_delay(&self) -> Duration {
         Duration::from_millis(15)
     }
+    fn replace_retry_attempts(&self) -> usize {
+        1
+    }
 }
 
 struct RealReplaceOps;
 
 impl ReplaceOps for RealReplaceOps {
+    fn replace_retry_attempts(&self) -> usize {
+        10
+    }
     fn path_exists(&self, path: &Path) -> bool {
         #[cfg(windows)]
         {
@@ -288,106 +337,165 @@ fn publish_temp_onto_existing(
     ops: &dyn ReplaceOps,
 ) -> io::Result<()> {
     let backup_path = next_sibling_path(parent_dir, "bak");
+    let max_attempts = ops.replace_retry_attempts().max(1);
+    let mut last_replace_err: Option<io::Error> = None;
 
-    match ops.replace_file(target_path, tmp_path, Some(&backup_path)) {
-        Ok(()) => {
-            if ops.path_exists(&backup_path) {
-                let _ = ops.remove_file(&backup_path);
+    for attempt in 0..max_attempts {
+        if attempt > 0 {
+            let base = ops.retry_delay();
+            if !base.is_zero() {
+                let jitter_ms = (TMP_COUNTER.fetch_add(1, Ordering::Relaxed) % 7) + 1;
+                let mult = (attempt as u64).min(4);
+                std::thread::sleep(Duration::from_millis(
+                    base.as_millis() as u64 * mult / 2 + jitter_ms,
+                ));
             }
-            return Ok(());
         }
-        Err(replace_err) => {
-            let raw_code = replace_err.raw_os_error();
 
-            // CRITICAL: Check whether the target still exists BEFORE touching tmp_path or
-            // backup_path. Under error 1176 (or a concurrent delete), target_path may already be
-            // gone while tmp_path holds the only complete copy of the new file.
-            if !ops.path_exists(target_path) {
-                let mut last_rename_err = None;
-                for attempt in 0..4 {
-                    if attempt > 0 {
-                        let d = ops.retry_delay();
-                        if !d.is_zero() {
-                            std::thread::sleep(d);
-                        }
-                    }
-                    match ops.rename_file(tmp_path, target_path) {
-                        Ok(()) => {
-                            if ops.path_exists(&backup_path) {
-                                let _ = ops.remove_file(&backup_path);
-                            }
-                            return Ok(());
-                        }
-                        Err(e) => {
-                            last_rename_err = Some(e);
-                        }
-                    }
-                }
-
-                // Renaming tmp -> target failed repeatedly: try restoring backup -> target so the
-                // old file comes back if possible, and NEVER delete tmp_path so the new data is
-                // never lost.
-                if ops.path_exists(&backup_path) {
-                    let _ = ops.rename_file(&backup_path, target_path);
-                }
-                return Err(last_rename_err.unwrap_or(replace_err));
-            }
-
-            // Target still exists on disk. Probe whether it is actually writable (without
-            // truncating it!). This cleanly distinguishes:
-            //   - writable target where ReplaceFileW failed due to missing FILE_SHARE_DELETE
-            //     (e.g. another app opened with READ|WRITE share) or unsupported FS (FAT/SMB/
-            //     OneDrive returning 50/87/1175/32/5) -> fall back to synced direct write;
-            //   - genuinely read-only (5) or exclusively/read-only locked (32/33) target ->
-            //     preserve target untouched, remove tmp/backup, and surface the canonical error.
-            match ops.probe_write_open(target_path) {
+        if ops.path_exists(target_path) {
+            match ops.replace_file(target_path, tmp_path, Some(&backup_path)) {
                 Ok(()) => {
-                    match ops.direct_write_synced(target_path, data) {
-                        Ok(()) => {
-                            let _ = ops.remove_file(tmp_path);
-                            if ops.path_exists(&backup_path) {
-                                let _ = ops.remove_file(&backup_path);
-                            }
-                            Ok(())
-                        }
-                        Err(write_err) => {
-                            // Direct write failed mid-way (target may be partially truncated).
-                            // Keep tmp_path (and backup_path if any) intact on disk so the user
-                            // still has a complete copy!
-                            Err(write_err)
-                        }
-                    }
-                }
-                Err(probe_err) => {
-                    // Target was not touched and remains intact; clean up temp/backup files.
-                    let _ = ops.remove_file(tmp_path);
                     if ops.path_exists(&backup_path) {
                         let _ = ops.remove_file(&backup_path);
                     }
+                    return Ok(());
+                }
+                Err(e) => {
                     #[cfg(windows)]
-                    {
-                        let probe_code = probe_err.raw_os_error();
-                        let is_wrapper = matches!(
-                            raw_code,
-                            Some(win32::ERROR_UNABLE_TO_REMOVE_REPLACED)
-                                | Some(win32::ERROR_UNABLE_TO_MOVE_REPLACEMENT)
-                                | Some(win32::ERROR_UNABLE_TO_MOVE_REPLACEMENT_2)
-                        );
-                        let is_canonical_probe = matches!(
-                            probe_code,
-                            Some(win32::ERROR_ACCESS_DENIED)
-                                | Some(win32::ERROR_SHARING_VIOLATION)
-                                | Some(win32::ERROR_LOCK_VIOLATION)
-                        );
-                        if is_wrapper || is_canonical_probe {
-                            return Err(probe_err);
-                        }
-                    }
+                    let transient = matches!(
+                        e.raw_os_error(),
+                        Some(win32::ERROR_FILE_NOT_FOUND)
+                            | Some(win32::ERROR_ACCESS_DENIED)
+                            | Some(win32::ERROR_SHARING_VIOLATION)
+                            | Some(win32::ERROR_LOCK_VIOLATION)
+                            | Some(win32::ERROR_UNABLE_TO_REMOVE_REPLACED)
+                            | Some(win32::ERROR_UNABLE_TO_MOVE_REPLACEMENT)
+                            | Some(win32::ERROR_UNABLE_TO_MOVE_REPLACEMENT_2)
+                    );
                     #[cfg(not(windows))]
-                    let _ = (raw_code, probe_err);
-                    Err(replace_err)
+                    let transient = false;
+
+                    // Clean up backup only if target still exists on disk.
+                    if ops.path_exists(target_path) && ops.path_exists(&backup_path) {
+                        let _ = ops.remove_file(&backup_path);
+                    }
+                    last_replace_err = Some(e);
+                    if transient && attempt + 1 < max_attempts {
+                        continue;
+                    }
+                    break;
                 }
             }
+        } else {
+            // Target momentarily disappeared (e.g. another window mid-ReplaceFileW swap):
+            // attempt atomic rename into place; if another window recreated it, retry ReplaceFileW.
+            match ops.rename_file(tmp_path, target_path) {
+                Ok(()) => {
+                    if ops.path_exists(&backup_path) {
+                        let _ = ops.remove_file(&backup_path);
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    last_replace_err = Some(e);
+                    if attempt + 1 < max_attempts {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    let replace_err = last_replace_err
+        .unwrap_or_else(|| io::Error::other("Atomic file replacement failed"));
+    let raw_code = replace_err.raw_os_error();
+
+    // CRITICAL: Check whether the target still exists BEFORE touching tmp_path or
+    // backup_path. Under error 1176 (or a concurrent delete), target_path may already be
+    // gone while tmp_path holds the only complete copy of the new file.
+    if !ops.path_exists(target_path) {
+        let mut last_rename_err = None;
+        for attempt in 0..4 {
+            if attempt > 0 {
+                let d = ops.retry_delay();
+                if !d.is_zero() {
+                    std::thread::sleep(d);
+                }
+            }
+            match ops.rename_file(tmp_path, target_path) {
+                Ok(()) => {
+                    if ops.path_exists(&backup_path) {
+                        let _ = ops.remove_file(&backup_path);
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    last_rename_err = Some(e);
+                }
+            }
+        }
+
+        // Renaming tmp -> target failed repeatedly: try restoring backup -> target so the
+        // old file comes back if possible, and NEVER delete tmp_path so the new data is
+        // never lost.
+        if ops.path_exists(&backup_path) {
+            let _ = ops.rename_file(&backup_path, target_path);
+        }
+        return Err(last_rename_err.unwrap_or(replace_err));
+    }
+
+    // Target still exists on disk. Probe whether it is actually writable (without
+    // truncating it!). This cleanly distinguishes:
+    //   - writable target where ReplaceFileW failed due to missing FILE_SHARE_DELETE
+    //     (e.g. another app opened with READ|WRITE share) or unsupported FS (FAT/SMB/
+    //     OneDrive returning 50/87/1175/32/5) -> fall back to synced direct write;
+    //   - genuinely read-only (5) or exclusively/read-only locked (32/33) target ->
+    //     preserve target untouched, remove tmp/backup, and surface the canonical error.
+    match ops.probe_write_open(target_path) {
+        Ok(()) => match ops.direct_write_synced(target_path, data) {
+            Ok(()) => {
+                let _ = ops.remove_file(tmp_path);
+                if ops.path_exists(&backup_path) {
+                    let _ = ops.remove_file(&backup_path);
+                }
+                Ok(())
+            }
+            Err(write_err) => {
+                // Direct write failed mid-way (target may be partially truncated).
+                // Keep tmp_path (and backup_path if any) intact on disk so the user
+                // still has a complete copy!
+                Err(write_err)
+            }
+        },
+        Err(probe_err) => {
+            // Target was not touched and remains intact; clean up temp/backup files.
+            let _ = ops.remove_file(tmp_path);
+            if ops.path_exists(&backup_path) {
+                let _ = ops.remove_file(&backup_path);
+            }
+            #[cfg(windows)]
+            {
+                let probe_code = probe_err.raw_os_error();
+                let is_wrapper = matches!(
+                    raw_code,
+                    Some(win32::ERROR_UNABLE_TO_REMOVE_REPLACED)
+                        | Some(win32::ERROR_UNABLE_TO_MOVE_REPLACEMENT)
+                        | Some(win32::ERROR_UNABLE_TO_MOVE_REPLACEMENT_2)
+                );
+                let is_canonical_probe = matches!(
+                    probe_code,
+                    Some(win32::ERROR_ACCESS_DENIED)
+                        | Some(win32::ERROR_SHARING_VIOLATION)
+                        | Some(win32::ERROR_LOCK_VIOLATION)
+                );
+                if is_wrapper || is_canonical_probe {
+                    return Err(probe_err);
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = (raw_code, probe_err);
+            Err(replace_err)
         }
     }
 }
@@ -423,11 +531,7 @@ fn atomic_write_file_with_ops(
 
     for _ in 0..16 {
         let candidate = next_sibling_path(&parent_dir, "tmp");
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        match ops.create_temp_file(&candidate) {
             Ok(file) => {
                 created = Some((file, candidate));
                 break;
@@ -448,17 +552,17 @@ fn atomic_write_file_with_ops(
         None => {
             let err = last_create_err
                 .unwrap_or_else(|| io::Error::other("Failed to create temporary file"));
-            #[cfg(windows)]
-            if matches!(
-                err.raw_os_error(),
-                Some(win32::ERROR_DISK_FULL) | Some(win32::ERROR_HANDLE_DISK_FULL)
-            ) {
-                return Err(err);
+            // ONLY fall back to direct in-place write when creating a sibling temp file was
+            // denied by directory permissions (PermissionDenied / ERROR_ACCESS_DENIED) AND an
+            // existing target file itself is writable. Never truncate an existing target on
+            // disk-full, quota-exceeded (1295), temp-name collisions (AlreadyExists), or I/O errors!
+            let can_fallback_direct = err.kind() == io::ErrorKind::PermissionDenied
+                && ops.path_exists(&target_path)
+                && ops.probe_write_open(&target_path).is_ok();
+            if can_fallback_direct {
+                return ops.direct_write_synced(&target_path, data);
             }
-            // Directory does not allow creating a temporary file: fall back to direct write as
-            // before so an existing writable file in a restricted directory can still be saved,
-            // while any OS error (missing dir, permission denied, locked) surfaces verbatim.
-            return ops.direct_write_synced(&target_path, data);
+            return Err(err);
         }
     };
 
@@ -479,8 +583,17 @@ fn atomic_write_file_with_ops(
             match ops.rename_file(&tmp_path, &target_path) {
                 Ok(()) => Ok(()),
                 Err(rename_err) => {
-                    // Only remove tmp_path if target still does not need it (target didn't exist
-                    // before us, or rename failed cleanly without removing any prior file).
+                    // TOCTOU race: another process/window may have created `target_path` right
+                    // before our rename; transition smoothly into atomic replacement!
+                    if ops.path_exists(&target_path) {
+                        return publish_temp_onto_existing(
+                            &target_path,
+                            &tmp_path,
+                            &parent_dir,
+                            data,
+                            ops,
+                        );
+                    }
                     let _ = ops.remove_file(&tmp_path);
                     Err(rename_err)
                 }
@@ -837,6 +950,276 @@ mod tests {
         let err = atomic_write_file_with_ops(&cyc_a, b"DATA", &cyc_ops)
             .expect_err("symlink cycle must return Err");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_l4_d_point32_create_temp_quota_error_does_not_truncate_target() {
+        struct CreateTempFailOps {
+            err_code: i32,
+            already_exists: bool,
+        }
+        impl ReplaceOps for CreateTempFailOps {
+            fn create_temp_file(&self, _path: &Path) -> io::Result<std::fs::File> {
+                if self.already_exists {
+                    Err(io::Error::new(io::ErrorKind::AlreadyExists, "temp collision"))
+                } else {
+                    Err(io::Error::from_raw_os_error(self.err_code))
+                }
+            }
+            fn path_exists(&self, path: &Path) -> bool {
+                RealReplaceOps.path_exists(path)
+            }
+            fn replace_file(&self, target: &Path, tmp: &Path, backup: Option<&Path>) -> io::Result<()> {
+                RealReplaceOps.replace_file(target, tmp, backup)
+            }
+            fn rename_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealReplaceOps.rename_file(from, to)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                RealReplaceOps.remove_file(path)
+            }
+            fn probe_write_open(&self, path: &Path) -> io::Result<()> {
+                RealReplaceOps.probe_write_open(path)
+            }
+            fn direct_write_synced(&self, path: &Path, _data: &[u8]) -> io::Result<()> {
+                // Simulate mid-write failure after truncate(true) — must NEVER be called for quota/collision!
+                let _ = std::fs::write(path, b"TRUNC");
+                Err(io::Error::from_raw_os_error(self.err_code))
+            }
+        }
+
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("rustpdf_l4_d_p32_{pid}"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let original = b"ORIGINAL_VALUABLE_PDF_CONTENT_MUST_SURVIVE".to_vec();
+
+        // (a) ERROR_DISK_QUOTA_EXCEEDED (1295) must NOT fall back to direct_write_synced / truncate target!
+        let target_a = root.join("quota.pdf");
+        std::fs::write(&target_a, &original).unwrap();
+        let ops_quota = CreateTempFailOps { err_code: 1295, already_exists: false };
+        let res_a = atomic_write_file_with_ops(&target_a, b"NEW_DATA", &ops_quota);
+        assert!(res_a.is_err(), "Point 32: quota error must fail");
+        assert_eq!(
+            std::fs::read(&target_a).unwrap(),
+            original,
+            "Point 32: ERROR_DISK_QUOTA_EXCEEDED (1295) truncated/corrupted existing target file!"
+        );
+
+        // (b) 16x AlreadyExists temp-file collision must NOT fall back to direct_write_synced / truncate target!
+        let target_b = root.join("collision.pdf");
+        std::fs::write(&target_b, &original).unwrap();
+        let ops_col = CreateTempFailOps { err_code: 183, already_exists: true };
+        let res_b = atomic_write_file_with_ops(&target_b, b"NEW_DATA", &ops_col);
+        assert!(res_b.is_err(), "Point 32: 16x AlreadyExists must fail");
+        assert_eq!(
+            std::fs::read(&target_b).unwrap(),
+            original,
+            "Point 32: 16x AlreadyExists truncated/corrupted existing target file!"
+        );
+
+        // (c) Restricted directory (ERROR_ACCESS_DENIED = 5) on an existing writable file DOES allow direct fallback
+        let target_c = root.join("restricted_dir.pdf");
+        std::fs::write(&target_c, &original).unwrap();
+        struct RestrictedDirOps;
+        impl ReplaceOps for RestrictedDirOps {
+            fn create_temp_file(&self, _path: &Path) -> io::Result<std::fs::File> {
+                Err(io::Error::from_raw_os_error(5))
+            }
+            fn path_exists(&self, path: &Path) -> bool { RealReplaceOps.path_exists(path) }
+            fn replace_file(&self, t: &Path, tmp: &Path, b: Option<&Path>) -> io::Result<()> {
+                RealReplaceOps.replace_file(t, tmp, b)
+            }
+            fn rename_file(&self, f: &Path, t: &Path) -> io::Result<()> { RealReplaceOps.rename_file(f, t) }
+            fn remove_file(&self, p: &Path) -> io::Result<()> { RealReplaceOps.remove_file(p) }
+            fn probe_write_open(&self, p: &Path) -> io::Result<()> { RealReplaceOps.probe_write_open(p) }
+            fn direct_write_synced(&self, p: &Path, d: &[u8]) -> io::Result<()> {
+                RealReplaceOps.direct_write_synced(p, d)
+            }
+        }
+        atomic_write_file_with_ops(&target_c, b"UPDATED_IN_RESTRICTED_DIR", &RestrictedDirOps)
+            .expect("restricted dir with writable existing target should still save");
+        assert_eq!(std::fs::read(&target_c).unwrap(), b"UPDATED_IN_RESTRICTED_DIR");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_l4_d_point33_prepare_win_path_drive_rooted_and_drive_relative() {
+        let seg = "a".repeat(60);
+        // (a) Drive-rooted relative path >= 220 UTF-16 chars: `\aaa...\aaa...\aaa...\aaa...\doc.pdf`
+        let drive_rooted = format!(r"\{seg}\{seg}\{seg}\{seg}\doc.pdf");
+        let prep_rooted = win32::prepare_win_path(Path::new(&drive_rooted)).unwrap();
+        let s_rooted = prep_rooted.to_string_lossy();
+        assert!(
+            s_rooted.starts_with(r"\\?\")
+                && s_rooted.len() > 7
+                && s_rooted.as_bytes()[4].is_ascii_alphabetic()
+                && s_rooted.as_bytes()[5] == b':'
+                && s_rooted.as_bytes()[6] == b'\\',
+            "Point 33a: drive-rooted long path produced invalid Win32 extended path: {s_rooted}"
+        );
+
+        // (b) Drive-relative path >= 220 UTF-16 chars: `C:aaa...\aaa...\aaa...\aaa...\doc.pdf`
+        let cwd = std::env::current_dir().unwrap();
+        let cwd_s = cwd.to_string_lossy();
+        let drive_letter = cwd_s.chars().next().unwrap_or('C');
+        let drive_rel = format!("{drive_letter}:{seg}\\{seg}\\{seg}\\{seg}\\doc.pdf");
+        let prep_rel = win32::prepare_win_path(Path::new(&drive_rel)).unwrap();
+        let s_rel = prep_rel.to_string_lossy();
+        assert!(
+            s_rel.starts_with(r"\\?\")
+                && s_rel.len() > 7
+                && s_rel.as_bytes()[4].is_ascii_alphabetic()
+                && s_rel.as_bytes()[5] == b':'
+                && s_rel.as_bytes()[6] == b'\\',
+            "Point 33b: drive-relative long path produced invalid Win32 extended path: {s_rel}"
+        );
+
+        // (c) Symlink with relative `..\` target on a long (>= 220 char) path must NOT leave `..` inside `\\?\`
+        let long_link = PathBuf::from(format!(r"{drive_letter}:\{seg}\{seg}\{seg}\{seg}\sub\link.pdf"));
+        let prep_link = win32::prepare_win_path(&long_link).unwrap();
+        struct RelLongLinkOps {
+            link: PathBuf,
+        }
+        impl ReplaceOps for RelLongLinkOps {
+            fn read_symlink_step(&self, p: &Path) -> io::Result<Option<PathBuf>> {
+                if p == self.link {
+                    Ok(Some(PathBuf::from(r"..\real\target.pdf")))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn path_exists(&self, _: &Path) -> bool { false }
+            fn replace_file(&self, _: &Path, _: &Path, _: Option<&Path>) -> io::Result<()> { Ok(()) }
+            fn rename_file(&self, _: &Path, _: &Path) -> io::Result<()> { Ok(()) }
+            fn remove_file(&self, _: &Path) -> io::Result<()> { Ok(()) }
+            fn probe_write_open(&self, _: &Path) -> io::Result<()> { Ok(()) }
+            fn direct_write_synced(&self, _: &Path, _: &[u8]) -> io::Result<()> { Ok(()) }
+        }
+        let resolved = resolve_symlink_target_with_ops(
+            &long_link,
+            &RelLongLinkOps { link: prep_link },
+        )
+        .unwrap();
+        let res_s = resolved.to_string_lossy();
+        assert!(
+            !res_s.contains(r"\..\") && res_s.ends_with(r"\real\target.pdf"),
+            "Point 33c: long relative symlink left unresolved `..` inside `\\\\?\\` path: {res_s}"
+        );
+    }
+
+    #[test]
+    fn test_l4_d_point35_concurrent_two_windows_atomic_write() {
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("rustpdf_l4_d_p35_{pid}"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let payload_a = vec![b'A'; 64 * 1024];
+        let payload_b = vec![b'B'; 64 * 1024];
+
+        // Test both: (1) overwriting an existing file, and (2) racing from non-existent file
+        for (case_name, pre_create) in [("existing", true), ("fresh", false)] {
+            let dir = root.join(case_name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let target = dir.join("shared_doc.pdf");
+            if pre_create {
+                std::fs::write(&target, &payload_a).unwrap();
+            }
+
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let t1_path = target.clone();
+            let t1_data = payload_a.clone();
+            let t1_bar = std::sync::Arc::clone(&barrier);
+            let h1 = std::thread::spawn(move || {
+                t1_bar.wait();
+                for i in 0..35 {
+                    atomic_write_file(&t1_path, &t1_data).unwrap_or_else(|e| {
+                        panic!("Point 35 ({case_name}) thread A iter {i} failed: {e}")
+                    });
+                }
+            });
+
+            let t2_path = target.clone();
+            let t2_data = payload_b.clone();
+            let t2_bar = std::sync::Arc::clone(&barrier);
+            let h2 = std::thread::spawn(move || {
+                t2_bar.wait();
+                for i in 0..35 {
+                    atomic_write_file(&t2_path, &t2_data).unwrap_or_else(|e| {
+                        panic!("Point 35 ({case_name}) thread B iter {i} failed: {e}")
+                    });
+                }
+            });
+
+            h1.join().unwrap();
+            h2.join().unwrap();
+
+            let final_bytes = std::fs::read(&target)
+                .expect("Point 35: target file must exist after concurrent saves");
+            assert!(
+                final_bytes == payload_a || final_bytes == payload_b,
+                "Point 35 ({case_name}): target file corrupted/mixed (len={})",
+                final_bytes.len()
+            );
+            let leftover: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect();
+            assert_eq!(
+                leftover,
+                vec!["shared_doc.pdf".to_string()],
+                "Point 35 ({case_name}): leaked temp/backup files: {leftover:?}"
+            );
+        }
+
+        // Deterministic TOCTOU test: target did not exist on initial check, another window creates it
+        // right before `rename_file` runs (returning ERROR_SHARING_VIOLATION 32) -> must recover via ReplaceFileW!
+        {
+            let dir = root.join("toctou_create_race");
+            std::fs::create_dir_all(&dir).unwrap();
+            let target = dir.join("raced.pdf");
+            struct CreateRaceOps {
+                raced_once: Cell<bool>,
+                other_payload: Vec<u8>,
+            }
+            impl ReplaceOps for CreateRaceOps {
+                fn path_exists(&self, path: &Path) -> bool {
+                    RealReplaceOps.path_exists(path)
+                }
+                fn replace_file(&self, t: &Path, tmp: &Path, b: Option<&Path>) -> io::Result<()> {
+                    RealReplaceOps.replace_file(t, tmp, b)
+                }
+                fn rename_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+                    if !self.raced_once.get() {
+                        self.raced_once.set(true);
+                        // Simulate second window creating `target` just before our rename
+                        std::fs::write(to, &self.other_payload).unwrap();
+                        return Err(io::Error::from_raw_os_error(32));
+                    }
+                    RealReplaceOps.rename_file(from, to)
+                }
+                fn remove_file(&self, p: &Path) -> io::Result<()> { RealReplaceOps.remove_file(p) }
+                fn probe_write_open(&self, p: &Path) -> io::Result<()> { RealReplaceOps.probe_write_open(p) }
+                fn direct_write_synced(&self, p: &Path, d: &[u8]) -> io::Result<()> {
+                    RealReplaceOps.direct_write_synced(p, d)
+                }
+                fn retry_delay(&self) -> Duration { Duration::ZERO }
+            }
+            let ops = CreateRaceOps {
+                raced_once: Cell::new(false),
+                other_payload: payload_b.clone(),
+            };
+            atomic_write_file_with_ops(&target, &payload_a, &ops)
+                .expect("Point 35 TOCTOU: concurrent creation right before rename must recover cleanly");
+            assert_eq!(std::fs::read(&target).unwrap(), payload_a);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
