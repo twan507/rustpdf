@@ -1370,6 +1370,64 @@ impl Background {
             vals[idx]
         };
 
+        // True noise-free paper luminance (median of non-ink raw pixels inside seeded `is_paper`
+        // blocks), avoiding the +15..20 positive noise bias of 8x8/40x40 max filters `g`/`mx`.
+        let mut paper_samples = Vec::with_capacity((n / 4).min(8192));
+        let p_step = (n / 4096).max(1);
+        let p_ink_cut = ref_l * 0.60;
+        for i in (0..n).step_by(p_step) {
+            if !is_paper[i] {
+                continue;
+            }
+            let (gx, gy) = ((i % gw) as u32, (i / gw) as u32);
+            let x = (gx * block + block / 2).min(w - 1) as usize;
+            let y = (gy * block + block / 2).min(h - 1) as usize;
+            let o = (y * wu + x) * 3;
+            let l = luma_f([raw[o] as f32, raw[o + 1] as f32, raw[o + 2] as f32]);
+            if l >= p_ink_cut {
+                paper_samples.push(l);
+            }
+        }
+        let true_paper_l = if paper_samples.len() >= 16 {
+            percentile(&mut paper_samples, 50, 100)
+        } else {
+            ref_l
+        };
+        let block_non_ink_med = |u: usize| -> Option<[f32; 3]> {
+            let (gx, gy) = ((u % gw) as u32, (u / gw) as u32);
+            let x0 = (gx * block) as usize;
+            let y0 = (gy * block) as usize;
+            let x1 = ((gx + 1) * block).min(w) as usize;
+            let y1 = ((gy + 1) * block).min(h) as usize;
+            let cut = true_paper_l * 0.62;
+            let (mut rb, mut gb, mut bb) = ([0f32; 16], [0f32; 16], [0f32; 16]);
+            let mut cnt = 0usize;
+            for y in (y0..y1).step_by(2) {
+                let row_off = y * wu * 3;
+                for x in (x0..x1).step_by(2) {
+                    let o = row_off + x * 3;
+                    let cf = [raw[o] as f32, raw[o + 1] as f32, raw[o + 2] as f32];
+                    if luma_f(cf) >= cut && cnt < 16 {
+                        rb[cnt] = cf[0];
+                        gb[cnt] = cf[1];
+                        bb[cnt] = cf[2];
+                        cnt += 1;
+                    }
+                }
+            }
+            if cnt >= 4 {
+                Some([
+                    percentile(&mut rb[..cnt], 50, 100),
+                    percentile(&mut gb[..cnt], 50, 100),
+                    percentile(&mut bb[..cnt], 50, 100),
+                ])
+            } else {
+                None
+            }
+        };
+        let mut pale_box_visited = vec![false; n];
+        let mut pale_q = std::collections::VecDeque::new();
+
         for start in 0..n {
             if !shadow_cand[start] || visited[start] {
                 continue;
@@ -1527,21 +1585,98 @@ impl Background {
                 continue;
             }
 
-            // Rule (e): ultra-pale uniform neutral tint (normalized >= 220, e.g. RGB(226) form box
-            // right next to TONE.white=232) would oscillate randomly across white/grey thresholds
-            // under scan noise and JPEG compression; decide uniformly for the whole component and
-            // whiten it evenly while keeping darker grey/tinted fills (< 220) evenly shaded.
-            let mut comp_g_l: Vec<f32> = cells.iter().map(|&u| luma_f(g[u])).collect();
-            let med_g_l = percentile(&mut comp_g_l, 50, 100);
-            let norm_med_l = med_g_l * 255.0 / ref_l.max(60.0);
-            let is_pale_neutral_box =
-                norm_med_l >= 220.0 && p90_cd <= 14.0 && internal_drop <= 18.0;
+            // Rule (e): ultra-pale uniform near-white tint (true pixel-median normalized luma
+            // >= 224, e.g. RGB(226) form box or (225,232,240) invoice header on pink paper) sits
+            // right next to TONE.white=232 and would mottle under noise/JPEG. Decide uniformly for
+            // the whole box (including its 2-block `mx` halo) and whiten it evenly, while keeping
+            // standard Word/Excel light grey fills (#D9D9D9=217, #CCCCCC=204) evenly shaded.
+            let mut is_pale_neutral_box = false;
+            let mut box_med_rgb = paper_ref;
+            let mut box_med_l = true_paper_l;
+            if p90_cd <= 20.0 && internal_drop <= 18.0 {
+                let c_step = (cells.len() / 512).max(1);
+                let non_ink_cut = true_paper_l * 0.62;
+                let mut rs = Vec::new();
+                let mut gs_v = Vec::new();
+                let mut bs = Vec::new();
+                let mut ls = Vec::new();
+                for &u in cells.iter().step_by(c_step) {
+                    let (gx, gy) = ((u % gw) as u32, (u / gw) as u32);
+                    let x0 = (gx * block) as usize;
+                    let y0 = (gy * block) as usize;
+                    let x1 = ((gx + 1) * block).min(w) as usize;
+                    let y1 = ((gy + 1) * block).min(h) as usize;
+                    for y in (y0..y1).step_by(2) {
+                        let row_off = y * wu * 3;
+                        for x in (x0..x1).step_by(2) {
+                            let o = row_off + x * 3;
+                            let cf = [raw[o] as f32, raw[o + 1] as f32, raw[o + 2] as f32];
+                            let l = luma_f(cf);
+                            if l >= non_ink_cut {
+                                rs.push(cf[0]);
+                                gs_v.push(cf[1]);
+                                bs.push(cf[2]);
+                                ls.push(l);
+                            }
+                        }
+                    }
+                }
+                if ls.len() >= 16 {
+                    box_med_l = percentile(&mut ls, 50, 100);
+                    let true_norm_l = box_med_l * 255.0 / true_paper_l.max(60.0);
+                    if true_norm_l >= 224.0 {
+                        is_pale_neutral_box = true;
+                        box_med_rgb = [
+                            percentile(&mut rs, 50, 100),
+                            percentile(&mut gs_v, 50, 100),
+                            percentile(&mut bs, 50, 100),
+                        ];
+                    }
+                }
+            }
             if is_pale_neutral_box {
+                pale_q.clear();
                 for &u in &cells {
                     is_paper[u] = true;
-                    let gl = luma_f(g[u]);
-                    if gl <= luma_f(surf[u]) && gl >= ref_l * 0.78 {
-                        surf[u] = g[u];
+                    pale_box_visited[u] = true;
+                    let target = block_non_ink_med(u).unwrap_or(box_med_rgb);
+                    if luma_f(target) <= luma_f(surf[u]) && luma_f(target) >= true_paper_l * 0.76 {
+                        surf[u] = target;
+                    } else if luma_f(box_med_rgb) <= luma_f(surf[u]) {
+                        surf[u] = box_med_rgb;
+                    }
+                    pale_q.push_back(u);
+                }
+                // Expand into directly connected `is_paper` blocks belonging to the same pale box
+                // (e.g. the 2-block `mx` border halo and noisy JPEG cells) so the entire table
+                // header whitens uniformly from edge to edge without mottling.
+                let paper_drop_thr = true_paper_l - 8.0;
+                while let Some(u) = pale_q.pop_front() {
+                    let (ux, uy) = (u % gw, u / gw);
+                    let nbrs = [
+                        (ux > 0).then(|| u - 1),
+                        (ux + 1 < gw).then(|| u + 1),
+                        (uy > 0).then(|| u - gw),
+                        (uy + 1 < gh).then(|| u + gw),
+                    ];
+                    for v in nbrs.into_iter().flatten() {
+                        if pale_box_visited[v] || !is_paper[v] {
+                            continue;
+                        }
+                        if let Some(bm) = block_non_ink_med(v) {
+                            let bml = luma_f(bm);
+                            if bml <= paper_drop_thr
+                                && bml >= true_paper_l * 0.76
+                                && (bml - box_med_l).abs() <= 14.0
+                                && chroma_diff(bm, paper_ref) <= 22.0
+                            {
+                                pale_box_visited[v] = true;
+                                if bml <= luma_f(surf[v]) {
+                                    surf[v] = bm;
+                                }
+                                pale_q.push_back(v);
+                            }
+                        }
                     }
                 }
                 continue;
@@ -2098,7 +2233,18 @@ impl Background {
                     (g[i][1] * 255.0 / b[1].max(60.0)).min(255.0),
                     (g[i][2] * 255.0 / b[2].max(60.0)).min(255.0),
                 ];
-                solid[i] = luma_f(ng) < 228.0 || sat_of(ng) > 28.0;
+                let ngl = luma_f(ng);
+                if ngl < 228.0 || sat_of(ng) > 28.0 {
+                    solid[i] = true;
+                } else if ngl < 246.0 && !pale_box_visited[i] {
+                    // Recover noisy edge blocks of light grey fills (#D9D9D9 = 217) where 8x8 max
+                    // `g[i]` spiked above 228 due to scan noise while the true pixel median is < 224.
+                    if let Some(bm) = block_non_ink_med(i) {
+                        if luma_f(bm) * 255.0 / true_paper_l.max(60.0) < 224.0 {
+                            solid[i] = true;
+                        }
+                    }
+                }
             }
             let max_gx = ((gw * 8) / 100).max(2);
             let max_gy = ((gh * 8) / 100).max(2);
@@ -4671,6 +4817,8 @@ pub(crate) fn clean_page_with_overlays(
             let mut comp = Vec::new();
             let (mut x0, mut y0, mut x1, mut y1) = (ww, wh, 0u32, 0u32);
             let (mut strong_cnt, mut seed_cnt, mut vdark_cnt, mut udark_cnt) = (0usize, 0usize, 0usize, 0usize);
+            let mut norm_sat_sum = 0.0f32;
+            let norm_raw = norm.as_raw();
             while let Some(i) = stack.pop() {
                 let (u, v) = ((i % ww_us) as u32, (i / ww_us) as u32);
                 x0 = x0.min(u);
@@ -4681,7 +4829,14 @@ pub(crate) fn clean_page_with_overlays(
                 let (gx, gy) = geo.map(u as f32, v as f32);
                 let nx = (gx.round() as i64).clamp(0, ow as i64 - 1) as usize;
                 let ny = (gy.round() as i64).clamp(0, oh as i64 - 1) as usize;
-                let nl = nlum[ny * ow as usize + nx] as f32;
+                let nidx = ny * ow as usize + nx;
+                let nl = nlum[nidx] as f32;
+                let no = nidx * 3;
+                norm_sat_sum += sat_of([
+                    norm_raw[no] as f32,
+                    norm_raw[no + 1] as f32,
+                    norm_raw[no + 2] as f32,
+                ]);
                 if nl < thr_seed {
                     seed_cnt += 1;
                     if nl < thr {
@@ -4728,8 +4883,19 @@ pub(crate) fn clean_page_with_overlays(
             }
             let bw = x1 - x0 + 1;
             let bh = y1 - y0 + 1;
+            let long_side = bw.max(bh);
+            let short_side = bw.min(bh);
+            // Exclude pale coloured strokes (e.g. blue/pink notebook lines whose chroma softened
+            // under 4:2:0 JPEG) and long straight uniform ruled lines from faint-pencil blackening
+            // so ruled paper lines stay pale in the background layer rather than turning solid black.
+            let is_tinted_pale = opts.keep_color && norm_sat_sum >= comp.len() as f32 * 16.0;
+            let is_straight_pale_rule = (long_side >= 120 && short_side <= 14)
+                || (long_side >= 48 && short_side <= 8 && long_side >= short_side * 6)
+                || (bw >= ww / 3 && bh >= wh / 4 && comp.len() * 8 < (bw as usize * bh as usize));
             if seed_cnt >= 4 && strong_cnt * 2 < seed_cnt && vdark_cnt * 5 < seed_cnt {
-                let long_side = bw.max(bh);
+                if is_tinted_pale || is_straight_pale_rule {
+                    continue;
+                }
                 if seed_cnt >= 6 && (long_side >= 12 || comp.len() >= 18) {
                     let gx0 = (x0 / fcell) as usize;
                     let gx1 = (x1 / fcell) as usize;
@@ -4744,7 +4910,9 @@ pub(crate) fn clean_page_with_overlays(
                 } else if comp.len() >= 8 {
                     small_faint_cands.push(((x0 + x1) / 2, (y0 + y1) / 2, comp));
                 }
-            } else if strong_cnt >= 4
+            } else if !is_tinted_pale
+                && !is_straight_pale_rule
+                && strong_cnt >= 4
                 && seed_cnt >= 8
                 && bw <= 42
                 && bh <= 38
@@ -10125,5 +10293,268 @@ mod tests {
             (6.0..28.0).contains(&max_d),
             "genuine curved book page should be dewarped smoothly without hitting clamp (max_d={max_d:.2})"
         );
+    }
+
+    #[test]
+    fn pale_blue_notebook_lines_stay_pale_never_blackened_while_pencil_still_recovers() {
+        // Mirrors cong-van-4/mau4.pdf: cream notebook paper (247,245,238), 16 horizontal pale blue
+        // ruled lines (165,195,230) width 3, vertical red margin line (235,150,150), dark handwriting,
+        // noise ±8, mild blur, JPEG q=70, skew -0.6°.
+        let (w, h) = (1800u32, 2200u32);
+        let mut im = RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
+        for k in 0..18u32 {
+            let y0 = 200 + k * 104;
+            for y in y0..(y0 + 3).min(h) {
+                for x in 0..w {
+                    im.put_pixel(x, y, Rgb([165, 195, 230]));
+                }
+            }
+        }
+        // Vertical red margin line
+        for y in 0..h {
+            for x in 260..264 {
+                im.put_pixel(x, y, Rgb([235, 150, 150]));
+            }
+        }
+        // Dark cursive-like handwriting rows on lines 0..4
+        for row in 0..4u32 {
+            let yb = 170 + row * 104;
+            for x in 310..1200 {
+                if ((x - 310) / 16) % 8 == 7 {
+                    continue;
+                }
+                let dy = ((x as f32 * 0.22).sin() * 12.0).round() as i32;
+                for t in -2..=2i32 {
+                    let yy = (yb as i32 + dy + t).clamp(0, h as i32 - 1) as u32;
+                    im.put_pixel(x, yy, Rgb([30, 40, 130]));
+                }
+            }
+        }
+        // Short curved neutral faint pencil note on empty line 14 (x=420..760, luma ~175, sat=0)
+        for x in 420..760u32 {
+            if ((x - 420) / 28) % 5 == 4 {
+                continue;
+            }
+            let dy = ((x as f32 * 0.16).sin() * 14.0).round() as i32;
+            for t in -1..=1i32 {
+                let yy = (1600 + dy + t).clamp(0, h as i32 - 1) as u32;
+                im.put_pixel(x, yy, Rgb([172, 172, 172]));
+            }
+        }
+        // Multiply by cream paper, rotate -0.6°, add noise ±8, blur, JPEG q=70
+        let paper = [247.0f32, 245.0, 238.0];
+        for p in im.pixels_mut() {
+            p[0] = (p[0] as f32 * paper[0] / 255.0).round() as u8;
+            p[1] = (p[1] as f32 * paper[1] / 255.0).round() as u8;
+            p[2] = (p[2] as f32 * paper[2] / 255.0).round() as u8;
+        }
+        let mut tilted = rotate_about_centre(&im, -0.6);
+        let mut seed = 0x4a7b_1234u64;
+        for y in 0..h {
+            for x in 0..w {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let n = ((seed >> 58) as i32 - 32) / 4; // [-8..+7]
+                let p = tilted.get_pixel(x, y).0;
+                tilted.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        (p[0] as i32 + n).clamp(0, 255) as u8,
+                        (p[1] as i32 + n).clamp(0, 255) as u8,
+                        (p[2] as i32 + n).clamp(0, 255) as u8,
+                    ]),
+                );
+            }
+        }
+        // Round-trip through JPEG q=70 (4:2:0 chroma subsampling!)
+        let mut jpg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 70)
+            .encode_image(&tilted)
+            .unwrap();
+        let decoded = image::load_from_memory(&jpg).unwrap().to_rgb8();
+
+        let page = clean_page(decoded, 300.0, 0, &ScanCleanOptions::default());
+        // Empty ruled lines zone (lines 6..12 -> y = 780..1500, x = 400..1600):
+        // NONE of the pale blue ruled lines may turn into solid black 600-dpi mask pixels!
+        let black_on_rules = mask_ink_in(&page.mask, 400, 780, 1600, 1500);
+        assert!(
+            black_on_rules <= 20,
+            "pale blue notebook lines were turned into black mask ink ({black_on_rules} 600-dpi mask px in empty ruled zone)"
+        );
+        // Meanwhile, short curved neutral pencil note at y=1575..1630, x=420..760 must STILL recover in mask!
+        let pencil_ink = mask_ink_in(&page.mask, 420, 1575, 760, 1630);
+        assert!(
+            pencil_ink >= 1500,
+            "short curved faint neutral pencil stroke lost recovery (only {pencil_ink} 600-dpi mask px)"
+        );
+    }
+
+    #[test]
+    fn pale_header_on_pink_paper_is_uniform_and_word_excel_gray_fills_stay_even() {
+        // Part 1 (Phần A #3): Mirrors cong-van-4/mau1.pdf (q=70) and mau5.pdf (q=30):
+        // Pink paper (250,222,226) + pale header row (225,232,240) split into 6 cells + noise + JPEG.
+        for &jpeg_q in &[70u8, 30u8] {
+            let (w, h) = (2000u32, 1600u32);
+            let mut im = RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
+            // Pale header fill (x=180..1820, y=500..590)
+            for y in 500..590 {
+                for x in 180..1820 {
+                    im.put_pixel(x, y, Rgb([225, 232, 240]));
+                }
+            }
+            // Table grid borders
+            let xs = [180u32, 310, 920, 1100, 1300, 1540, 1820];
+            for r in 0..8u32 {
+                let yy = 500 + r * 90;
+                for dy in 0..2 {
+                    for x in 180..1820 {
+                        im.put_pixel(x, yy + dy, Rgb([70, 70, 110]));
+                    }
+                }
+            }
+            for &xx in &xs {
+                for y in 500..1132 {
+                    for dx in 0..2 {
+                        im.put_pixel(xx + dx, y, Rgb([70, 70, 110]));
+                    }
+                }
+            }
+            // Short dark text strokes inside each header cell (y=530..560) and body rows
+            for c in 0..6 {
+                let tx0 = xs[c] + 18;
+                let tx1 = (tx0 + 60).min(xs[c + 1] - 10);
+                for y in 530..558 {
+                    for x in tx0..tx1 {
+                        if (x - tx0) % 10 < 3 || y < 533 || y > 554 {
+                            im.put_pixel(x, y, Rgb([35, 35, 60]));
+                        }
+                    }
+                }
+            }
+            // Multiply by pink paper (250, 222, 226) + left shadow + noise ±9 + JPEG
+            let mut seed = 0x55aa_1357u64 ^ jpeg_q as u64;
+            for y in 0..h {
+                for x in 0..w {
+                    let sh = 1.0 - 0.50 * (-(x as f32) / 60.0).exp();
+                    let p = im.get_pixel(x, y).0;
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let n = ((seed >> 58) as i32 - 32) / 3; // [-10..+10]
+                    im.put_pixel(
+                        x,
+                        y,
+                        Rgb([
+                            ((p[0] as f32 * 250.0 / 255.0) * sh + n as f32).round().clamp(0.0, 255.0) as u8,
+                            ((p[1] as f32 * 222.0 / 255.0) * sh + n as f32).round().clamp(0.0, 255.0) as u8,
+                            ((p[2] as f32 * 226.0 / 255.0) * sh + n as f32).round().clamp(0.0, 255.0) as u8,
+                        ]),
+                    );
+                }
+            }
+            let mut jpg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, jpeg_q)
+                .encode_image(&im)
+                .unwrap();
+            let decoded = image::load_from_memory(&jpg).unwrap().to_rgb8();
+            let page = clean_page(decoded, 300.0, 0, &ScanCleanOptions::default());
+            let comp = composite_for_display(&page, 0);
+            // Measure full open height of the wide header cell (x=420..880, y=506..584, including
+            // the top/bottom 14 px halo adjacent to the table rules!): must be EITHER uniformly
+            // white (>= 97% px luma >= 245) OR uniformly shaded (stddev <= 8.0), zero mottling!
+            let mut lumas = Vec::new();
+            let mut white_cnt = 0usize;
+            for y in 506..584 {
+                for x in 420..880 {
+                    let l = luma(comp.get_pixel(x, y));
+                    lumas.push(l as f32);
+                    if l >= 245 {
+                        white_cnt += 1;
+                    }
+                }
+            }
+            let mean = lumas.iter().sum::<f32>() / lumas.len() as f32;
+            let var = lumas.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / lumas.len() as f32;
+            let std_dev = var.sqrt();
+            let white_frac = white_cnt as f32 / lumas.len() as f32;
+            assert!(
+                white_frac >= 0.97 || (white_frac <= 0.05 && std_dev <= 8.0),
+                "pink invoice (q={jpeg_q}) pale header is mottled: white_frac={white_frac:.3}, mean={mean:.1}, std={std_dev:.1}"
+            );
+        }
+
+        // Part 2 (Phần B minor): Word/Excel standard light-grey table fills #D9D9D9 (217) and
+        // #CCCCCC (204) on noisy scanned paper MUST stay evenly shaded (never whitened by Rule (e)).
+        let (w, h) = (1800u32, 1600u32);
+        let mut im = RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
+        // Box 1: #D9D9D9 (217,217,217) at x=200..1600, y=300..420
+        for y in 300..420 {
+            for x in 200..1600 {
+                im.put_pixel(x, y, Rgb([217, 217, 217]));
+            }
+        }
+        // Box 2: #CCCCCC (204,204,204) at x=200..1600, y=640..760
+        for y in 640..760 {
+            for x in 200..1600 {
+                im.put_pixel(x, y, Rgb([204, 204, 204]));
+            }
+        }
+        // Normal black body text lines below so paper & text density look realistic
+        for row in 0..6u32 {
+            let y0 = 900 + row * 72;
+            for x in 200..1500 {
+                if (x / 12) % 8 == 7 {
+                    continue;
+                }
+                for dy in 0..16 {
+                    if dy < 3 || dy > 12 || (x % 12) < 3 {
+                        im.put_pixel(x, y0 + dy, Rgb([28, 28, 30]));
+                    }
+                }
+            }
+        }
+        // Multiply by off-white scanned paper (245,244,240) + Gaussian-like noise (σ ≈ 8)
+        let mut seed = 0x9988_7766u64;
+        for y in 0..h {
+            for x in 0..w {
+                let p = im.get_pixel(x, y).0;
+                let mut sum = 0i32;
+                for _ in 0..4 {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    sum += ((seed >> 59) as i32) - 16; // approx zero-mean Gaussian, std ~ 10
+                }
+                let n = sum / 2;
+                im.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        (p[0] as f32 * 245.0 / 255.0 + n as f32).round().clamp(0.0, 255.0) as u8,
+                        (p[1] as f32 * 244.0 / 255.0 + n as f32).round().clamp(0.0, 255.0) as u8,
+                        (p[2] as f32 * 240.0 / 255.0 + n as f32).round().clamp(0.0, 255.0) as u8,
+                    ]),
+                );
+            }
+        }
+        let page = clean_page(im, 300.0, 0, &ScanCleanOptions::default());
+        let comp = composite_for_display(&page, 0);
+        for (label, y0, y1, target) in [("#D9D9D9", 316u32, 404u32, 217.0f32), ("#CCCCCC", 656, 744, 204.0)] {
+            let mut sum = 0.0f64;
+            let mut white_px = 0usize;
+            let mut cnt = 0usize;
+            for y in y0..y1 {
+                for x in 220..1580 {
+                    let l = luma(comp.get_pixel(x, y));
+                    sum += l as f64;
+                    if l >= 248 {
+                        white_px += 1;
+                    }
+                    cnt += 1;
+                }
+            }
+            let mean = (sum / cnt as f64) as f32;
+            let white_frac = white_px as f32 / cnt as f32;
+            assert!(
+                (mean - target).abs() <= 14.0 && white_frac <= 0.05,
+                "Word/Excel {label} gray fill was whitened or mottled: mean={mean:.1} (expected ~{target}), white_frac={white_frac:.3}"
+            );
+        }
     }
 }
