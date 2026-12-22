@@ -414,13 +414,8 @@ export function initUnifiedTooltips(): () => void {
     lastClientY = clientY;
 
     if (buttons !== 0) {
-      hideTooltipVisual();
-      clearShowTimer();
-      const hitDuringDrag = getHitElement(clientX, clientY, eventTarget);
-      const { target } = resolveHover(hitDuringDrag);
-      if (target !== activeTarget) {
-        resetAll();
-      }
+      // Dragging: no hit test here, it would force a layout on every frame of a canvas drag
+      onInterrupt();
       return;
     }
 
@@ -510,24 +505,6 @@ export function initUnifiedTooltips(): () => void {
     }
   };
 
-  const onClick = (e: MouseEvent): void => {
-    // Allow programmatic clicks on unrelated controls (e.g. toggling language while hovering another button)
-    // without hiding the hovered tooltip. Trusted clicks or clicks on the hovered target always hide it.
-    if (
-      !e.isTrusted &&
-      (!activeTarget ||
-        !(e.target instanceof Node) ||
-        (e.target !== activeTarget && !activeTarget.contains(e.target)))
-    ) {
-      return;
-    }
-    hideTooltipVisual();
-    clearShowTimer();
-    if (activeTarget) {
-      suppressedTarget = activeTarget;
-    }
-  };
-
   const onInterrupt = (): void => {
     hideTooltipVisual();
     clearShowTimer();
@@ -562,7 +539,6 @@ export function initUnifiedTooltips(): () => void {
   document.addEventListener("pointerout", onPointerOut, { capture: true, passive: true });
   document.documentElement.addEventListener("pointerleave", onPointerLeaveDoc);
   document.addEventListener("pointerdown", onPointerDown, true);
-  document.addEventListener("click", onClick, true);
   document.addEventListener("wheel", onInterrupt, { capture: true, passive: true });
   document.addEventListener("scroll", onScroll, { capture: true, passive: true });
   document.addEventListener("keydown", onInterrupt, true);
@@ -577,7 +553,6 @@ export function initUnifiedTooltips(): () => void {
     document.removeEventListener("pointerout", onPointerOut, { capture: true });
     document.documentElement.removeEventListener("pointerleave", onPointerLeaveDoc);
     document.removeEventListener("pointerdown", onPointerDown, true);
-    document.removeEventListener("click", onClick, true);
     document.removeEventListener("wheel", onInterrupt, { capture: true });
     document.removeEventListener("scroll", onScroll, { capture: true });
     document.removeEventListener("keydown", onInterrupt, true);
