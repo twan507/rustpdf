@@ -977,29 +977,14 @@ impl Background {
         let ref_l = luma_f(paper_ref);
         let min_shadow_l = (ref_l * 0.38).max(75.0);
 
-        // Build directional background surface `surf`: along a steep 1D spine shadow, one axis
-        // (parallel to the spine) bridges text strokes without shifting the shadow ramp.
+        // Use the 2D max surface `mx` (radius r=2, 40x40 px at 300 dpi) for paper vs non-paper
+        // detection so thick vertical/horizontal bold letter stems (18-36+ pt) always bridge to
+        // surrounding paper and never produce false `!is_paper` islands. Keep `mh`/`mv_g` solely
+        // to refine 1D spine-shadow profiles after a spine shadow component is positively identified.
         let is_plausible_paper = |c: [f32; 3]| -> bool {
             luma_f(c) >= min_shadow_l && chroma_diff(c, paper_ref) <= 26.0
         };
-        let mut surf: Vec<[f32; 3]> = (0..n)
-            .map(|i| {
-                let h_ok = is_plausible_paper(mh[i]);
-                let v_ok = is_plausible_paper(mv_g[i]);
-                match (h_ok, v_ok) {
-                    (true, true) => {
-                        if luma_f(mh[i]) <= luma_f(mv_g[i]) {
-                            mh[i]
-                        } else {
-                            mv_g[i]
-                        }
-                    }
-                    (true, false) => mh[i],
-                    (false, true) => mv_g[i],
-                    (false, false) => mx[i],
-                }
-            })
-            .collect();
+        let mut surf: Vec<[f32; 3]> = mx.clone();
         let surf_l: Vec<f32> = surf.iter().map(|&c| luma_f(c)).collect();
 
         // Stage 1: seed bright paper cells close to `paper_ref` in luma and chroma.
@@ -1217,11 +1202,11 @@ impl Background {
 
             let span_y = max_gy - min_gy + 1;
             let span_x = max_gx - min_gx + 1;
-            let is_steep_spine =
-                check_spine(touches_left, span_y, gh, &v_b_all, &h_b_diffs_right, &in_dy_abs, inc_right, in_dx_abs.len())
-                || check_spine(touches_right, span_y, gh, &v_b_all, &h_b_diffs_left, &in_dy_abs, dec_right, in_dx_abs.len())
-                || check_spine(touches_top, span_x, gw, &h_b_all, &v_b_diffs_down, &in_dx_abs, inc_down, in_dy_abs.len())
-                || check_spine(touches_bottom, span_x, gw, &h_b_all, &v_b_diffs_up, &in_dx_abs, dec_down, in_dy_abs.len());
+            let spine_left = check_spine(touches_left, span_y, gh, &v_b_all, &h_b_diffs_right, &in_dy_abs, inc_right, in_dx_abs.len());
+            let spine_right = check_spine(touches_right, span_y, gh, &v_b_all, &h_b_diffs_left, &in_dy_abs, dec_right, in_dx_abs.len());
+            let spine_top = check_spine(touches_top, span_x, gw, &h_b_all, &v_b_diffs_down, &in_dx_abs, inc_down, in_dy_abs.len());
+            let spine_bottom = check_spine(touches_bottom, span_x, gw, &h_b_all, &v_b_diffs_up, &in_dx_abs, dec_down, in_dy_abs.len());
+            let is_steep_spine = spine_left || spine_right || spine_top || spine_bottom;
 
             // Rule (c): full-span center gutter / fold crease touching two opposite edges.
             let check_gutter = |touches_both: bool,
@@ -1250,12 +1235,55 @@ impl Background {
                     && (med_bjump <= 14.0
                         || (internal_drop >= 20.0 && med_bjump <= total_drop * 0.55))
             };
-            let is_gutter = check_gutter(touches_top && touches_bottom, span_y, gh, &v_b_all, &h_b_all, &in_dy_abs)
-                || check_gutter(touches_left && touches_right, span_x, gw, &h_b_all, &v_b_all, &in_dx_abs);
+            let gutter_v = check_gutter(touches_top && touches_bottom, span_y, gh, &v_b_all, &h_b_all, &in_dy_abs);
+            let gutter_h = check_gutter(touches_left && touches_right, span_x, gw, &h_b_all, &v_b_all, &in_dx_abs);
+            let is_gutter = gutter_v || gutter_h;
 
             if is_gentle_lighting || is_steep_spine || is_gutter {
                 for &u in &cells {
                     is_paper[u] = true;
+                }
+                // For 1D steep spine shadows / gutters, refine `surf` inside the shadow and its
+                // r-block transition zone using the 1D max filter parallel to the shadow axis,
+                // undoing the r-block horizontal/vertical shift of `mx` without affecting bold text
+                // outside spine shadows.
+                let pad = (r as usize) + 1;
+                if spine_left || spine_right || gutter_v {
+                    let gx_lo = if spine_left { 0 } else { min_gx.saturating_sub(pad) };
+                    let gx_hi = if spine_right { gw - 1 } else { (max_gx + pad).min(gw - 1) };
+                    for gy in min_gy..=max_gy {
+                        for gx in gx_lo..=gx_hi {
+                            let idx = gy * gw + gx;
+                            if is_paper[idx] && is_plausible_paper(mv_g[idx]) {
+                                let lv = luma_f(mv_g[idx]);
+                                // Guard against a tall bold vertical stem sitting inside the spine:
+                                // a true 1D vertical spine shadow is smooth along y.
+                                let up = mv_g[gy.saturating_sub(3) * gw + gx];
+                                let dn = mv_g[(gy + 3).min(gh - 1) * gw + gx];
+                                let par_ref = luma_f(up).min(luma_f(dn));
+                                if lv <= luma_f(surf[idx]) && lv + 18.0 >= par_ref {
+                                    surf[idx] = mv_g[idx];
+                                }
+                            }
+                        }
+                    }
+                } else if spine_top || spine_bottom || gutter_h {
+                    let gy_lo = if spine_top { 0 } else { min_gy.saturating_sub(pad) };
+                    let gy_hi = if spine_bottom { gh - 1 } else { (max_gy + pad).min(gh - 1) };
+                    for gy in gy_lo..=gy_hi {
+                        for gx in min_gx..=max_gx {
+                            let idx = gy * gw + gx;
+                            if is_paper[idx] && is_plausible_paper(mh[idx]) {
+                                let lh = luma_f(mh[idx]);
+                                let lt = mh[gy * gw + gx.saturating_sub(3)];
+                                let rt = mh[gy * gw + (gx + 3).min(gw - 1)];
+                                let par_ref = luma_f(lt).min(luma_f(rt));
+                                if lh <= luma_f(surf[idx]) && lh + 18.0 >= par_ref {
+                                    surf[idx] = mh[idx];
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1347,11 +1375,11 @@ impl Background {
                     && (sum_s / cnt as f32) <= 22.0
                     && dark_neutral * 100 >= cnt * 80
             };
-            let mut core = vec![false; n];
+            let mut raw_core = vec![false; n];
             let mut q = std::collections::VecDeque::new();
             for i in 0..n {
                 if !is_paper[i] && !is_edge_dark_border_block(i) {
-                    core[i] = true;
+                    raw_core[i] = true;
                     q.push_back((i, 0u8));
                 }
             }
@@ -1366,19 +1394,104 @@ impl Background {
                     (uy + 1 < gh).then(|| u + gw),
                 ];
                 for v in nbrs.into_iter().flatten() {
-                    if core[v] {
+                    if raw_core[v] {
                         continue;
                     }
                     if !is_paper[v] {
-                        core[v] = true;
+                        raw_core[v] = true;
                         q.push_back((v, 0));
                     } else if dist < 4 && solid[v] {
-                        core[v] = true;
+                        raw_core[v] = true;
                         q.push_back((v, dist + 1));
                     }
                 }
             }
-            // Dilate by 1 block to include edge blocks straddling the boundary of the fill.
+
+            // Classify each connected component of `raw_core` as a WHOLE:
+            // only genuinely large continuous-tone / coloured regions (photos, covers, grey/colour
+            // fills, greyscale gradients) become `content`. Bold text, small stamp parts (such as
+            // a seal's central star), linework, and pure binary black-and-white banners stay out
+            // of `content` so they render cleanly via the 600-dpi text/colour path while still
+            // benefiting from paper-interpolated `surf` illumination.
+            let mut core = vec![false; n];
+            let mut c_vis = vec![false; n];
+            let mut c_stack = Vec::new();
+            for start in 0..n {
+                if !raw_core[start] || c_vis[start] {
+                    continue;
+                }
+                let mut comp = Vec::new();
+                c_vis[start] = true;
+                c_stack.push(start);
+                let (mut min_gx, mut max_gx, mut min_gy, mut max_gy) = (gw, 0usize, gh, 0usize);
+                while let Some(u) = c_stack.pop() {
+                    let (ux, uy) = (u % gw, u / gw);
+                    min_gx = min_gx.min(ux);
+                    max_gx = max_gx.max(ux);
+                    min_gy = min_gy.min(uy);
+                    max_gy = max_gy.max(uy);
+                    comp.push(u);
+                    let nbrs = [
+                        (ux > 0).then(|| u - 1),
+                        (ux + 1 < gw).then(|| u + 1),
+                        (uy > 0).then(|| u - gw),
+                        (uy + 1 < gh).then(|| u + gw),
+                    ];
+                    for v in nbrs.into_iter().flatten() {
+                        if raw_core[v] && !c_vis[v] {
+                            c_vis[v] = true;
+                            c_stack.push(v);
+                        }
+                    }
+                }
+                let bw = max_gx - min_gx + 1;
+                let bh = max_gy - min_gy + 1;
+                if comp.len() < 120 || bw.min(bh) < 6 {
+                    continue;
+                }
+                // Check pixel-level tonal content inside this component: pure binary black+white
+                // graphics (e.g. white text on a solid black banner) belong on the 600-dpi Fg path.
+                let mut total = 0usize;
+                let mut colored = 0usize;
+                let mut midtone = 0usize;
+                for &u in &comp {
+                    let (gx, gy) = (u % gw, u / gw);
+                    let b = surf[u];
+                    let inv = [255.0 / b[0].max(60.0), 255.0 / b[1].max(60.0), 255.0 / b[2].max(60.0)];
+                    let x0 = (gx as u32 * block) as usize;
+                    let y0 = (gy as u32 * block) as usize;
+                    let x1 = ((gx as u32 + 1) * block).min(w) as usize;
+                    let y1 = ((gy as u32 + 1) * block).min(h) as usize;
+                    for y in (y0..y1).step_by(2) {
+                        let row = y * wu * 3;
+                        for x in (x0..x1).step_by(2) {
+                            let o = row + x * 3;
+                            let np = [
+                                (raw[o] as f32 * inv[0]).min(255.0),
+                                (raw[o + 1] as f32 * inv[1]).min(255.0),
+                                (raw[o + 2] as f32 * inv[2]).min(255.0),
+                            ];
+                            let s = sat_of(np);
+                            total += 1;
+                            if s > 28.0 {
+                                colored += 1;
+                            } else {
+                                let l = luma_f(np);
+                                if (58.0..=228.0).contains(&l) {
+                                    midtone += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if total > 0 && (colored + midtone) * 100 >= total * 25 {
+                    for &u in &comp {
+                        core[u] = true;
+                    }
+                }
+            }
+
+            // Dilate accepted content components by 1 block to cover edge blocks straddling the boundary.
             for gy in 0..gh {
                 for gx in 0..gw {
                     if !core[gy * gw + gx] {
@@ -4892,5 +5005,324 @@ mod tests {
         let mask = GrayImage::from_pixel(65_535, 2, Luma([255]));
         let encoded = encode_mask_g4(&mask).expect("CCITT G4 encode should succeed");
         assert!(!encoded.is_empty());
+    }
+
+    /// Render real Times New Roman Bold Vietnamese lines at given `(pt_size, y_pt, rgb, text)` via PDFium at 300 dpi.
+    fn render_times_bold_vietnamese_pdfium(
+        lines: &[(f32, f32, [u8; 3], &str)],
+        black_banner: Option<(f32, f32, f32, f32, &str)>,
+    ) -> RgbImage {
+        use crate::pdfium_ffi::{with_pdfium, OwnedDoc, FPDF_FONT_TRUETYPE};
+        use std::os::raw::c_uint;
+
+        let font_bytes = crate::fonts::load_font_bytes("Times New Roman", true, false)
+            .expect("Times New Roman Bold font required on Windows");
+        let to_utf16_null = |s: &str| -> Vec<u16> {
+            let mut v: Vec<u16> = s.encode_utf16().collect();
+            v.push(0);
+            v
+        };
+
+        let pdf_bytes = with_pdfium(|api| {
+            let odoc = OwnedDoc::new_empty(api)?;
+            let doc_ptr = odoc.doc;
+            let page = unsafe { (api.fpdf_page_new)(doc_ptr, 0, 595.28, 841.89) };
+            assert!(!page.is_null());
+            let fnt = unsafe {
+                (api.fpdf_text_load_font)(
+                    doc_ptr,
+                    font_bytes.as_ptr(),
+                    font_bytes.len() as c_uint,
+                    FPDF_FONT_TRUETYPE,
+                    1,
+                )
+            };
+            assert!(!fnt.is_null());
+            if let Some((bx, by, bw, bh, btxt)) = black_banner {
+                unsafe {
+                    let rect = (api.fpdf_page_obj_create_new_rect)(bx, by, bw, bh);
+                    (api.fpdf_page_obj_set_fill_color)(rect, 25, 25, 28, 255);
+                    (api.fpdf_path_set_draw_mode)(rect, 1, 0);
+                    (api.fpdf_page_insert_object)(page, rect);
+
+                    let tobj = (api.fpdf_page_obj_create_text_obj)(doc_ptr, fnt, 18.0);
+                    let u16s = to_utf16_null(btxt);
+                    (api.fpdf_text_set_text)(tobj, u16s.as_ptr());
+                    (api.fpdf_page_obj_set_fill_color)(tobj, 250, 250, 250, 255);
+                    (api.fpdf_page_obj_transform)(tobj, 1.0, 0.0, 0.0, 1.0, (bx + 20.0) as f64, (by + 12.0) as f64);
+                    (api.fpdf_page_insert_object)(page, tobj);
+                }
+            }
+            for &(pt, y_pt, rgb, txt) in lines {
+                unsafe {
+                    let tobj = (api.fpdf_page_obj_create_text_obj)(doc_ptr, fnt, pt);
+                    assert!(!tobj.is_null());
+                    let u16s = to_utf16_null(txt);
+                    (api.fpdf_text_set_text)(tobj, u16s.as_ptr());
+                    (api.fpdf_page_obj_set_fill_color)(
+                        tobj,
+                        rgb[0] as c_uint,
+                        rgb[1] as c_uint,
+                        rgb[2] as c_uint,
+                        255,
+                    );
+                    (api.fpdf_page_obj_transform)(tobj, 1.0, 0.0, 0.0, 1.0, 48.0, y_pt as f64);
+                    (api.fpdf_page_insert_object)(page, tobj);
+                }
+            }
+            unsafe {
+                (api.fpdf_page_generate_content)(page);
+                (api.fpdf_close_page)(page);
+                (api.fpdf_font_close)(fnt);
+            }
+            odoc.save_to_bytes()
+        })
+        .unwrap();
+
+        with_pdfium(|api| {
+            let odoc = OwnedDoc::from_bytes(api, pdf_bytes, None)?;
+            let (rw, rh, bgra) = crate::render::render_page_bgra(api, &odoc, 0, 300.0 / 72.0, 4096)?;
+            let mut rgb = Vec::with_capacity((rw * rh * 3) as usize);
+            for px in bgra.chunks_exact(4) {
+                rgb.push(px[2]);
+                rgb.push(px[1]);
+                rgb.push(px[0]);
+            }
+            Ok(RgbImage::from_raw(rw, rh, rgb).unwrap())
+        })
+        .unwrap()
+    }
+
+    /// Composite a rendered white-background page onto cream paper, add deterministic scan noise,
+    /// slight blur, and round-trip through JPEG quality 80.
+    fn simulate_scan_degradation(clean_rgb: &RgbImage, paper: [u8; 3], noise_amp: i32) -> RgbImage {
+        let (w, h) = clean_rgb.dimensions();
+        let mut img = RgbImage::new(w, h);
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_noise = || -> i32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let r = ((seed >> 33) as i32 % (2 * noise_amp + 1)) - noise_amp;
+            r
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let p = clean_rgb.get_pixel(x, y).0;
+                let n = next_noise();
+                let mut o = [0u8; 3];
+                for k in 0..3 {
+                    let mul = (p[k] as i32 * paper[k] as i32) / 255;
+                    o[k] = (mul + n).clamp(0, 255) as u8;
+                }
+                img.put_pixel(x, y, Rgb(o));
+            }
+        }
+        // Subtle 3x3 Gaussian-like blur ([1,2,1]/4 separable) matching optical scan softness
+        let mut tmp = img.clone();
+        for y in 0..h {
+            for x in 1..w - 1 {
+                let a = img.get_pixel(x - 1, y).0;
+                let b = img.get_pixel(x, y).0;
+                let c = img.get_pixel(x + 1, y).0;
+                tmp.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        ((a[0] as u16 + 2 * b[0] as u16 + c[0] as u16) / 4) as u8,
+                        ((a[1] as u16 + 2 * b[1] as u16 + c[1] as u16) / 4) as u8,
+                        ((a[2] as u16 + 2 * b[2] as u16 + c[2] as u16) / 4) as u8,
+                    ]),
+                );
+            }
+        }
+        for y in 1..h - 1 {
+            for x in 0..w {
+                let a = tmp.get_pixel(x, y - 1).0;
+                let b = tmp.get_pixel(x, y).0;
+                let c = tmp.get_pixel(x, y + 1).0;
+                img.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        ((a[0] as u16 + 2 * b[0] as u16 + c[0] as u16) / 4) as u8,
+                        ((a[1] as u16 + 2 * b[1] as u16 + c[1] as u16) / 4) as u8,
+                        ((a[2] as u16 + 2 * b[2] as u16 + c[2] as u16) / 4) as u8,
+                    ]),
+                );
+            }
+        }
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+            .encode_image(&img)
+            .unwrap();
+        image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+            .unwrap()
+            .to_rgb8()
+    }
+
+    #[test]
+    fn bold_times_vietnamese_18_24_36pt_stamp_star_and_black_banner_keep_all_ink_in_mask() {
+        // 1. Real PDFium Times New Roman Bold 18 pt, 24 pt, 36 pt with Vietnamese diacritics
+        //    tested for both dark ink (28,26,30) and faded photocopier ink (95,95,100).
+        for &(label, ink, paper) in &[
+            ("dark-ink", [28u8, 26, 30], [238u8, 234, 224]),
+            ("faded-ink", [95u8, 95, 100], [243u8, 241, 236]),
+        ] {
+            let rendered = render_times_bold_vietnamese_pdfium(
+                &[
+                    (18.0, 740.0, ink, "CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM - Độc lập Tự do"),
+                    (24.0, 650.0, ink, "THÔNG BÁO QUYẾT ĐỊNH PHÊ DUYỆT ĐẦU TƯ"),
+                    (36.0, 520.0, ink, "THÔNG BÁO ĐỀ NGHỊ CHỦ TỊCH"),
+                ],
+                None,
+            );
+            let scanned = simulate_scan_degradation(&rendered, paper, 6);
+            let opts = ScanCleanOptions {
+                straighten: false,
+                remove_borders: false,
+                ..Default::default()
+            };
+            let page = clean_page(scanned, 300.0, 0, &opts);
+            let (w, h) = rendered.dimensions();
+
+            // Count core ink pixels in the clean rendered reference vs 600-dpi mask (any of 2x2 subpixels == 0)
+            let mut ref_ink = 0usize;
+            let mut matched_ink = 0usize;
+            for y in 0..h {
+                for x in 0..w {
+                    if luma(rendered.get_pixel(x, y)) < 130 {
+                        ref_ink += 1;
+                        let covered = (0..2).any(|dy| {
+                            (0..2).any(|dx| {
+                                let mx = (x * 2 + dx).min(page.mask.width() - 1);
+                                let my = (y * 2 + dy).min(page.mask.height() - 1);
+                                page.mask.get_pixel(mx, my)[0] == 0
+                            })
+                        });
+                        if covered {
+                            matched_ink += 1;
+                        }
+                    }
+                }
+            }
+            assert!(ref_ink > 20_000, "{label}: rendered text had too few ink pixels ({ref_ink})");
+            let kept_pct = (matched_ink as f64 * 100.0) / ref_ink as f64;
+            assert!(
+                kept_pct >= 99.0,
+                "{label}: bold 18/24/36pt text lost strokes from mask: kept {kept_pct:.2}% ({matched_ink}/{ref_ink})"
+            );
+
+            // Zero text pixels may leak into a grey background layer
+            if let Some((ref bg_img, _)) = page.background {
+                let mut bg_text_px = 0usize;
+                for y in 0..h {
+                    for x in 0..w {
+                        if luma(rendered.get_pixel(x, y)) < 130 && luma(bg_img.get_pixel(x, y)) < 235 {
+                            bg_text_px += 1;
+                        }
+                    }
+                }
+                assert_eq!(
+                    bg_text_px, 0,
+                    "{label}: {bg_text_px} bold text pixels leaked into grey background layer instead of mask"
+                );
+            }
+        }
+
+        // 2. Reverse-video black banner with white bold Vietnamese text ("CHỮ TRẮNG TRÊN NỀN ĐEN")
+        let banner_rendered = render_times_bold_vietnamese_pdfium(
+            &[(24.0, 680.0, [28, 26, 30], "THÔNG BÁO")],
+            Some((72.0, 320.0, 450.0, 42.0, "CHỮ TRẮNG TRÊN NỀN ĐEN - LƯU Ý")),
+        );
+        let banner_scanned = simulate_scan_degradation(&banner_rendered, [240, 238, 234], 6);
+        let opts = ScanCleanOptions {
+            straighten: false,
+            remove_borders: false,
+            ..Default::default()
+        };
+        let banner_page = clean_page(banner_scanned, 300.0, 0, &opts);
+        // The black banner is pure binary black+white: must render via crisp 600-dpi mask, NOT grey Bg
+        let (bw, bh) = banner_rendered.dimensions();
+        let mut banner_ref_black = 0usize;
+        let mut banner_mask_black = 0usize;
+        let mut banner_bg_gray = 0usize;
+        for y in 0..bh {
+            for x in 0..bw {
+                if luma(banner_rendered.get_pixel(x, y)) < 60 {
+                    banner_ref_black += 1;
+                    let covered = (0..2).any(|dy| {
+                        (0..2).any(|dx| {
+                            banner_page.mask.get_pixel((x * 2 + dx).min(banner_page.mask.width() - 1), (y * 2 + dy).min(banner_page.mask.height() - 1))[0] == 0
+                        })
+                    });
+                    if covered {
+                        banner_mask_black += 1;
+                    }
+                    if let Some((ref bg_img, _)) = banner_page.background {
+                        if luma(bg_img.get_pixel(x, y)) < 235 {
+                            banner_bg_gray += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(banner_ref_black > 50_000);
+        let banner_pct = (banner_mask_black as f64 * 100.0) / banner_ref_black as f64;
+        assert!(
+            banner_pct >= 99.0 && banner_bg_gray == 0,
+            "black banner with white text leaked to Bg: mask={banner_pct:.2}%, bg_gray={banner_bg_gray}"
+        );
+
+        // 3. Red official stamp with 5-point star (inner radius 32, outer 80) must have uniform red
+        //    between star center and star points (no two-tone split).
+        let (sw, sh) = (1200u32, 1200u32);
+        let mut stamp_img = RgbImage::from_pixel(sw, sh, Rgb([236, 229, 208]));
+        let (cx, cy) = (600.0f32, 600.0f32);
+        // Outer ring (r=230, thickness 12) and inner ring (r=196, thickness 5)
+        for y in 0..sh {
+            for x in 0..sw {
+                let d = (x as f32 - cx).hypot(y as f32 - cy);
+                if (d - 230.0).abs() <= 6.0 || (d - 196.0).abs() <= 2.5 {
+                    stamp_img.put_pixel(x, y, Rgb([185, 36, 41]));
+                }
+            }
+        }
+        // Solid 5-point star (outer r=80, inner r=32) using point-in-polygon
+        let star_pts: Vec<(f32, f32)> = (0..10)
+            .map(|k| {
+                let a = -std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::PI / 5.0;
+                let q = if k % 2 == 0 { 80.0 } else { 32.0 };
+                (cx + q * a.cos(), cy + q * a.sin())
+            })
+            .collect();
+        for y in 515..685 {
+            for x in 515..685 {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let mut inside = false;
+                let mut j = star_pts.len() - 1;
+                for i in 0..star_pts.len() {
+                    let (xi, yi) = star_pts[i];
+                    let (xj, yj) = star_pts[j];
+                    if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi) {
+                        inside = !inside;
+                    }
+                    j = i;
+                }
+                if inside {
+                    stamp_img.put_pixel(x, y, Rgb([185, 36, 41]));
+                }
+            }
+        }
+        let stamp_page = clean_page(stamp_img, 300.0, 0, &opts);
+        let stamp_comp = composite_for_display(&stamp_page, 0);
+        // Compare star center (cx-14..cx+14) vs top star arm (cx-6..cx+6, cy-64..cy-40)
+        let center_rgb = mean_rgb_in(&stamp_comp, 586, 586, 614, 614);
+        let arm_rgb = mean_rgb_in(&stamp_comp, 594, 536, 606, 560);
+        let max_diff = (0..3)
+            .map(|k| (center_rgb[k] - arm_rgb[k]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff <= 15.0,
+            "red stamp star rendered two-tone: center={center_rgb:?}, arm={arm_rgb:?} (diff={max_diff:.1})"
+        );
     }
 }
