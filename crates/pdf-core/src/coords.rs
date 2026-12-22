@@ -80,6 +80,39 @@ impl PageGeometry {
         }
     }
 
+    /// Convert PDF bounds `[left, bottom, right, top]` to UI normalized `NormRect` without
+    /// clamping degenerate zero-width/zero-height boxes. Returns `None` for empty or non-finite boxes.
+    pub fn pdf_rect_to_norm_ui_unclamped(&self, bounds: [f32; 4]) -> Option<NormRect> {
+        let [l, b, r, t] = bounds;
+        if !l.is_finite() || !b.is_finite() || !r.is_finite() || !t.is_finite() {
+            return None;
+        }
+        let min_px = l.min(r);
+        let max_px = l.max(r);
+        let min_py = b.min(t);
+        let max_py = b.max(t);
+        if (max_px - min_px) <= 1e-4 || (max_py - min_py) <= 1e-4 {
+            return None;
+        }
+        let (x1, y1) = self.pdf_point_to_norm_ui(min_px, min_py);
+        let (x2, y2) = self.pdf_point_to_norm_ui(max_px, max_py);
+        let min_x = x1.min(x2);
+        let max_x = x1.max(x2);
+        let min_y = y1.min(y2);
+        let max_y = y1.max(y2);
+        let w = max_x - min_x;
+        let h = max_y - min_y;
+        if !w.is_finite() || !h.is_finite() || w <= 1e-5 || h <= 1e-5 {
+            return None;
+        }
+        Some(NormRect {
+            x: min_x,
+            y: min_y,
+            w,
+            h,
+        })
+    }
+
     /// Convert UI normalized NormRect to PDF bounds [left, bottom, right, top].
     pub fn norm_ui_rect_to_pdf(&self, rect: NormRect) -> [f32; 4] {
         let (x1, y1) = self.norm_ui_to_pdf_point(rect.x, rect.y);
@@ -179,5 +212,27 @@ pub fn xobject_placement_matrix(
             [0.0, sy, -sx, 0.0, e, f]
         }
         _ => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdf_rect_to_norm_ui_unclamped_rejects_degenerate_boxes() {
+        let geom = PageGeometry {
+            media_box: [0.0, 0.0, 595.28, 841.89],
+            crop_box: [0.0, 0.0, 595.28, 841.89],
+            rotation: 0,
+        };
+        assert!(geom.pdf_rect_to_norm_ui_unclamped([0.0, 0.0, 0.0, 0.0]).is_none());
+        assert!(geom.pdf_rect_to_norm_ui_unclamped([100.0, 200.0, 100.0, 212.0]).is_none());
+        assert!(geom.pdf_rect_to_norm_ui_unclamped([100.0, 200.0, 108.0, 200.0]).is_none());
+        let valid = geom
+            .pdf_rect_to_norm_ui_unclamped([100.0, 700.0, 110.0, 712.0])
+            .expect("valid glyph box");
+        assert!(valid.w > 0.01 && valid.h > 0.01);
+        assert!(valid.y < 0.2);
     }
 }

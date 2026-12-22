@@ -387,6 +387,9 @@ pub fn detect_smart_auto_rotate(api: &PdfiumApi, doc: &OwnedDoc) -> PdfResult<Ve
                 continue;
             }
             let rad = unsafe { (api.fpdf_text_get_char_angle)(text_page, ci) };
+            if !rad.is_finite() || rad < 0.0 {
+                continue;
+            }
             let deg = (rad.to_degrees() + (page_rot as f32) * 90.0).rem_euclid(360.0);
             let bucket = (((deg + 45.0) / 90.0).floor() as usize) % 4;
             buckets[bucket] += 1;

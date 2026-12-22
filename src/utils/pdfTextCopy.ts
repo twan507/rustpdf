@@ -1,5 +1,10 @@
 import type { NormRect, PageTextMap } from "../types";
 
+export type PageTextMapWithAngles = PageTextMap & {
+  /** Optional visual clockwise angle in degrees `[0, 360)` per character, or `-1` if unknown. */
+  angles?: number[];
+};
+
 interface LineGlyphItem {
   idx: number;
   expanded: string;
@@ -14,6 +19,14 @@ interface LineGlyphItem {
 }
 
 type LineDir = "horizontal" | "vertical_up" | "vertical_down";
+
+function dirFromVisualAngle(deg: number | undefined): LineDir | null {
+  if (typeof deg !== "number" || !Number.isFinite(deg) || deg < 0) return null;
+  const d = ((deg % 360) + 360) % 360;
+  if (d >= 45 && d < 135) return "vertical_down";
+  if (d >= 225 && d < 315) return "vertical_up";
+  return "horizontal";
+}
 
 interface ParsedVisualLine {
   dir: LineDir;
@@ -270,8 +283,13 @@ function sameVisualLine(
   y: number,
   w: number,
   h: number,
-  aspect: number
+  aspect: number,
+  angleDeg?: number
 ): boolean {
+  const gDir = dirFromVisualAngle(angleDeg);
+  if (gDir !== null && gDir !== lb.dir) {
+    return false;
+  }
   const [advStart, _advEnd, bandLo, bandHi, bandSize] = projectGlyph(lb.dir, x, y, w, h);
   const bandC = (bandLo + bandHi) * 0.5;
   const maxB = Math.max(bandSize, lb.refBand);
@@ -478,8 +496,14 @@ function detectLineDir(
   rects: [number, number, number, number][],
   len: number,
   nextStart: number,
-  aspect: number
+  aspect: number,
+  angleDeg?: number
 ): LineDir {
+  // Prefer exact visual angle from PDFium (FPDFText_GetCharAngle + /Rotate) when available.
+  const angleDir = dirFromVisualAngle(angleDeg);
+  if (angleDir !== null) return angleDir;
+
+  // Geometric fallback only when character angle is unavailable.
   const g1 = peekNextBoxGlyph(codePoints, rects, len, nextStart);
   if (!g1) return "horizontal";
   const dxIso = g1.x + g1.w * 0.5 - (x0 + w0 * 0.5);
@@ -492,35 +516,25 @@ function detectLineDir(
   if (xOverlap < minW * 0.25 || Math.abs(dxIso) > maxW * 0.65) return "horizontal";
 
   const emAdv = maxW / aspect;
+  const rotatedShape = w0 >= h0 * aspect * 1.05 || g1.w >= g1.h * aspect * 1.05;
+  const g2 = peekNextBoxGlyph(codePoints, rects, len, g1.idx + 1);
+  let next2GoesHorizontal = false;
+  if (g2) {
+    const dx2 = g2.x + g2.w * 0.5 - (g1.x + g1.w * 0.5);
+    const dy2 = (g2.y + g2.h * 0.5 - (g1.y + g1.h * 0.5)) * aspect;
+    next2GoesHorizontal = Math.abs(dx2) > Math.abs(dy2) * 1.5;
+  }
   if (dyIso < 0) {
     const gapUp = y0 - (g1.y + g1.h);
     const maxGap = g1.sawSpace ? emAdv * 1.5 : emAdv * 0.85;
-    if (gapUp >= -emAdv * 0.4 && gapUp <= maxGap) return "vertical_up";
+    if (rotatedShape && !next2GoesHorizontal && gapUp >= -emAdv * 0.4 && gapUp <= maxGap) {
+      return "vertical_up";
+    }
   } else {
     const gapDown = g1.y - (y0 + h0);
-    const rotatedShape = w0 >= h0 * aspect * 1.05 || g1.w >= g1.h * aspect * 1.05;
     const tightDown = !g1.sawSpace && gapDown >= -emAdv * 0.4 && gapDown <= emAdv * 0.22;
     const spacedDown = g1.sawSpace && gapDown >= -emAdv * 0.25 && gapDown <= emAdv * 1.0;
-    const g2 = peekNextBoxGlyph(codePoints, rects, len, g1.idx + 1);
-    let next2ContinuesDown = false;
-    let next2GoesHorizontal = false;
-    if (g2) {
-      const dx2 = g2.x + g2.w * 0.5 - (g1.x + g1.w * 0.5);
-      const dy2 = (g2.y + g2.h * 0.5 - (g1.y + g1.h * 0.5)) * aspect;
-      const xo2 = Math.min(g1.x + g1.w, g2.x + g2.w) - Math.max(g1.x, g2.x);
-      const gap2 = g2.y - (g1.y + g1.h);
-      const maxGap2 = g2.sawSpace ? emAdv * 1.2 : emAdv * 0.45;
-      next2ContinuesDown =
-        dy2 > Math.abs(dx2) * 1.5 &&
-        xo2 >= Math.min(g1.w, g2.w) * 0.25 &&
-        gap2 >= -emAdv * 0.4 &&
-        gap2 <= maxGap2;
-      next2GoesHorizontal = dx2 > Math.abs(dy2) * 1.5;
-    }
-    if (
-      (tightDown && (rotatedShape || next2ContinuesDown) && !next2GoesHorizontal) ||
-      (spacedDown && rotatedShape && !next2GoesHorizontal)
-    ) {
+    if ((tightDown || spacedDown) && rotatedShape && !next2GoesHorizontal) {
       return "vertical_down";
     }
   }
@@ -650,6 +664,17 @@ function shouldJoinLines(
     b.fullText.includes("....") ||
     a.fullText.includes(". . .") ||
     b.fullText.includes(". . .")
+  ) {
+    return false;
+  }
+
+  // 5b. Narrow single-token table/label columns (e.g. "1"\n"2"\n"3" or "A"\n"B"\n"C")
+  if (
+    group.colWidth < emW * 4.5 &&
+    !a.endsWithSoftHyphen &&
+    !a.fullText.endsWith("-") &&
+    !a.fullText.includes(" ") &&
+    !b.fullText.includes(" ")
   ) {
     return false;
   }
@@ -802,7 +827,7 @@ function joinTwoLineTexts(acc: string, nextRaw: string, prevEndsSoftHyphen: bool
   return `${prev} ${next}`;
 }
 
-function getParsedLayout(tm: PageTextMap, aspectInput?: number): ParsedPageLayout {
+function getParsedLayout(tm: PageTextMapWithAngles, aspectInput?: number): ParsedPageLayout {
   const aspect = safeAspect(aspectInput);
   const aspectKey = Math.round(aspect * 100);
   const cached = layoutCache.get(tm);
@@ -812,6 +837,7 @@ function getParsedLayout(tm: PageTextMap, aspectInput?: number): ParsedPageLayou
 
   const codePoints = Array.from(tm.text);
   const len = Math.min(codePoints.length, tm.rects.length);
+  const angles = tm.angles;
   const charToLine = new Int32Array(len).fill(-1);
   const lines: ParsedVisualLine[] = [];
   let current: LineBuilder | null = null;
@@ -877,11 +903,12 @@ function getParsedLayout(tm: PageTextMap, aspectInput?: number): ParsedPageLayou
       continue;
     }
 
-    if (current && sameVisualLine(current, rx, ry, rw, rh, aspect)) {
+    const ang = angles && i < angles.length ? angles[i] : undefined;
+    if (current && sameVisualLine(current, rx, ry, rw, rh, aspect, ang)) {
       pushGlyphToLine(current, i, raw, rx, ry, rw, rh, aspect);
     } else {
       commitCurrent();
-      const dir = detectLineDir(rx, ry, rw, rh, codePoints, tm.rects, len, i + 1, aspect);
+      const dir = detectLineDir(rx, ry, rw, rh, codePoints, tm.rects, len, i + 1, aspect, ang);
       current = createLineBuilder(dir, i, raw, rx, ry, rw, rh);
     }
   }
@@ -958,12 +985,19 @@ function getParsedLayout(tm: PageTextMap, aspectInput?: number): ParsedPageLayou
 /**
  * Find the nearest selectable character index in `tm` to normalized page point `(nx, ny)`.
  * Skips zero-area synthetic control characters (`\r`, `\n`, synthetic spaces) and weights
- * vertical band proximity strongly so drag selection stays locked to the cursor's line.
+ * cross-line proximity strongly (vertical offset for horizontal lines, horizontal offset for
+ * vertical rotated lines) so drag selection stays locked to the cursor's line.
  */
-export function findNearestCharIndex(tm: PageTextMap, nx: number, ny: number): number {
+export function findNearestCharIndex(
+  tm: PageTextMapWithAngles,
+  nx: number,
+  ny: number,
+  aspect?: number
+): number {
   const len = tm.rects.length;
   if (len === 0) return -1;
 
+  const layout = getParsedLayout(tm, aspect);
   let bestIdx = -1;
   let bestScore = Infinity;
   let bestCenterDist = Infinity;
@@ -972,9 +1006,18 @@ export function findNearestCharIndex(tm: PageTextMap, nx: number, ny: number): n
     const [rx, ry, rw, rh] = tm.rects[i];
     if (rw <= 0.0001 || rh <= 0.0001) continue;
 
+    const lineIdx = i < layout.charToLine.length ? layout.charToLine[i] : -1;
+    let isVertical = lineIdx >= 0 && layout.lines[lineIdx].dir !== "horizontal";
+    if (lineIdx < 0 && tm.angles && i < tm.angles.length) {
+      const aDir = dirFromVisualAngle(tm.angles[i]);
+      isVertical = aDir !== null && aDir !== "horizontal";
+    }
+
     const vx = nx < rx ? rx - nx : nx > rx + rw ? nx - (rx + rw) : 0;
     const vy = ny < ry ? ry - ny : ny > ry + rh ? ny - (ry + rh) : 0;
-    const score = vx * vx + vy * 4.5 * (vy * 4.5);
+    const score = isVertical
+      ? vx * 4.5 * (vx * 4.5) + vy * vy
+      : vx * vx + vy * 4.5 * (vy * 4.5);
 
     const cx = rx + rw * 0.5;
     const cy = ry + rh * 0.5;
@@ -995,7 +1038,7 @@ export function findNearestCharIndex(tm: PageTextMap, nx: number, ny: number): n
  * Respects both explicit whitespace and geometric inter-word spaces.
  */
 export function findWordBoundsAt(
-  tm: PageTextMap,
+  tm: PageTextMapWithAngles,
   idx: number,
   aspect?: number
 ): [number, number] | null {
@@ -1024,7 +1067,7 @@ export function findWordBoundsAt(
  * Find continuous paragraph boundaries `[lo, hi]` around character index `idx` for triple-click selection.
  */
 export function findParagraphBoundsAt(
-  tm: PageTextMap,
+  tm: PageTextMapWithAngles,
   idx: number,
   aspect?: number
 ): [number, number] | null {
@@ -1055,7 +1098,7 @@ export function findParagraphBoundsAt(
  *   while preserving intentional paragraph, heading, list, and table breaks.
  */
 export function buildTextSelection(
-  tm: PageTextMap,
+  tm: PageTextMapWithAngles,
   a: number,
   b: number,
   aspect?: number

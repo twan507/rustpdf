@@ -29,6 +29,7 @@ import {
   findNearestCharIndex,
   findParagraphBoundsAt,
   findWordBoundsAt,
+  type PageTextMapWithAngles,
 } from "../utils/pdfTextCopy";
 import {
   computePageRenderScale,
@@ -52,7 +53,6 @@ import type {
   PageDimensionInfo,
   PageGuide,
   PageObjectInfo,
-  PageTextMap,
   ParagraphInfo,
   ParagraphRunInput,
   PdfSignatureStatus,
@@ -2872,7 +2872,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
   }
   const tileDebounceRef = useRef<number | null>(null);
   const [tileSeq, setTileSeq] = useState(0);
-  const textMapCacheRef = useRef<Map<string, PageTextMap>>(new Map());
+  const textMapCacheRef = useRef<Map<string, PageTextMapWithAngles>>(new Map());
 
   // The ref is the source of truth: a mouseup can arrive before React has rendered the last
   // mousemove, so handlers must read the drag from here and never wait for a render.
@@ -3216,7 +3216,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
   }, [isPanning]);
 
   const ensureTextMap = useCallback(
-    async (pIdx: number): Promise<PageTextMap | null> => {
+    async (pIdx: number): Promise<PageTextMapWithAngles | null> => {
       const pRev = globalRenderRev * 100000 + (pageRevisions[pIdx] ?? 0);
       const key = `${doc.doc_id}:${pRev}:${pIdx}`;
       const cached = textMapCacheRef.current.get(key);
@@ -3417,9 +3417,9 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
           selDragRef.current = null;
           void ensureTextMap(pIdx).then((tm) => {
             if (!tm || tm.rects.length === 0) return;
-            const idx = findNearestCharIndex(tm, nx, ny);
-            if (idx < 0) return;
             const aspect = getPageAspect(pIdx);
+            const idx = findNearestCharIndex(tm, nx, ny, aspect);
+            if (idx < 0) return;
             const bounds = findParagraphBoundsAt(tm, idx, aspect);
             if (!bounds) return;
             const [lo, hi] = bounds;
@@ -3609,10 +3609,11 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
         const pRev = globalRenderRev * 100000 + (pageRevisions[pIdx] ?? 0);
         const tm = textMapCacheRef.current.get(`${doc.doc_id}:${pRev}:${pIdx}`);
         if (!tm || tm.rects.length === 0) return;
-        const i1 = findNearestCharIndex(tm, drag.startNx, drag.startNy);
-        const i2 = findNearestCharIndex(tm, nx, ny);
+        const aspect = getPageAspect(pIdx);
+        const i1 = findNearestCharIndex(tm, drag.startNx, drag.startNy, aspect);
+        const i2 = findNearestCharIndex(tm, nx, ny, aspect);
         if (i1 >= 0 && i2 >= 0) {
-          const { rects, text } = buildTextSelection(tm, i1, i2, getPageAspect(pIdx));
+          const { rects, text } = buildTextSelection(tm, i1, i2, aspect);
           setTextSelection({ pageIdx: pIdx, startIdx: i1, endIdx: i2, rects, text });
         }
         return;
@@ -3661,10 +3662,11 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
         if (drag.pageIdx === pIdx && Math.hypot(nx - drag.startNx, ny - drag.startNy) >= 0.005) {
           const tm = await ensureTextMap(pIdx);
           if (tm && tm.rects.length > 0) {
-            const i1 = findNearestCharIndex(tm, drag.startNx, drag.startNy);
-            const i2 = findNearestCharIndex(tm, nx, ny);
+            const aspect = getPageAspect(pIdx);
+            const i1 = findNearestCharIndex(tm, drag.startNx, drag.startNy, aspect);
+            const i2 = findNearestCharIndex(tm, nx, ny, aspect);
             if (i1 >= 0 && i2 >= 0) {
-              const { rects, text } = buildTextSelection(tm, i1, i2, getPageAspect(pIdx));
+              const { rects, text } = buildTextSelection(tm, i1, i2, aspect);
               setTextSelection({ pageIdx: pIdx, startIdx: i1, endIdx: i2, rects, text });
             }
           }
@@ -3683,10 +3685,11 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
           let rects: NormRect[] = [];
           const tm = await ensureTextMap(pIdx);
           if (tm && tm.rects.length > 0) {
-            const i1 = findNearestCharIndex(tm, draft.startX, draft.startY);
-            const i2 = findNearestCharIndex(tm, nx, ny);
+            const aspect = getPageAspect(pIdx);
+            const i1 = findNearestCharIndex(tm, draft.startX, draft.startY, aspect);
+            const i2 = findNearestCharIndex(tm, nx, ny, aspect);
             if (i1 >= 0 && i2 >= 0) {
-              rects = buildTextSelection(tm, i1, i2, getPageAspect(pIdx)).rects;
+              rects = buildTextSelection(tm, i1, i2, aspect).rects;
             }
           }
           if (rects.length === 0) {
@@ -3744,9 +3747,9 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
       if (mode === "view") {
         const tm = await ensureTextMap(pIdx);
         if (!tm || tm.rects.length === 0) return;
-        const idx = findNearestCharIndex(tm, nx, ny);
-        if (idx < 0) return;
         const aspect = getPageAspect(pIdx);
+        const idx = findNearestCharIndex(tm, nx, ny, aspect);
+        if (idx < 0) return;
         const bounds = findWordBoundsAt(tm, idx, aspect);
         if (!bounds) return;
         const [lo, hi] = bounds;

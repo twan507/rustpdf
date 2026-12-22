@@ -631,34 +631,47 @@ fn char_norm_rect(
     let mut r = FsRectF::default();
     let ok = unsafe { (api.fpdf_text_get_loose_char_box)(text_page, idx, &mut r) };
     let mut norm = if ok != 0 {
-        let min_x = r.left.min(r.right);
-        let max_x = r.left.max(r.right);
-        let min_y = r.bottom.min(r.top);
-        let max_y = r.bottom.max(r.top);
-        let nr = geom.pdf_rect_to_norm_ui([min_x, min_y, max_x, max_y]);
-        [nr.x, nr.y, nr.w, nr.h]
+        geom.pdf_rect_to_norm_ui_unclamped([r.left, r.bottom, r.right, r.top])
+            .map(|nr| [nr.x, nr.y, nr.w, nr.h])
+            .unwrap_or([0.0, 0.0, 0.0, 0.0])
     } else {
         [0.0, 0.0, 0.0, 0.0]
     };
 
-    // Fall back to tight FPDFText_GetCharBox when loose box fails for visible glyphs
+    // Fall back to tight FPDFText_GetCharBox when loose box is missing or degenerate for visible glyphs
     if (norm[2] <= 0.0001 || norm[3] <= 0.0001) && !is_ws {
         if let Some(get_char_box) = api.fpdf_text_get_char_box {
             let (mut l, mut ri, mut b, mut t) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
             let ok2 = unsafe { get_char_box(text_page, idx, &mut l, &mut ri, &mut b, &mut t) };
             if ok2 != 0 {
-                let min_x = (l as f32).min(ri as f32);
-                let max_x = (l as f32).max(ri as f32);
-                let min_y = (b as f32).min(t as f32);
-                let max_y = (b as f32).max(t as f32);
-                let nr = geom.pdf_rect_to_norm_ui([min_x, min_y, max_x, max_y]);
-                if nr.w > 0.0001 && nr.h > 0.0001 {
-                    norm = [nr.x, nr.y, nr.w, nr.h];
+                if let Some(nr) =
+                    geom.pdf_rect_to_norm_ui_unclamped([l as f32, b as f32, ri as f32, t as f32])
+                {
+                    if nr.w > 0.0001 && nr.h > 0.0001 {
+                        norm = [nr.x, nr.y, nr.w, nr.h];
+                    }
                 }
             }
         }
     }
     norm
+}
+
+/// Visual clockwise orientation of a character in degrees `[0, 360)` combining PDFium's
+/// `FPDFText_GetCharAngle` (clockwise radians in unrotated PDF user space) with `/Rotate`.
+/// Returns `-1.0` when PDFium cannot report a valid angle (e.g. generated whitespace).
+fn char_visual_angle_deg(
+    api: &PdfiumApi,
+    text_page: *mut c_void,
+    geom: &crate::coords::PageGeometry,
+    idx: c_int,
+) -> f32 {
+    let rad = unsafe { (api.fpdf_text_get_char_angle)(text_page, idx) };
+    if !rad.is_finite() || rad < 0.0 {
+        return -1.0;
+    }
+    let rot_deg = (geom.rotation.rem_euclid(4) as f32) * 90.0;
+    (rad.to_degrees() + rot_deg).rem_euclid(360.0)
 }
 
 fn union_norm_rects(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
@@ -685,11 +698,13 @@ fn build_page_text_map(api: &PdfiumApi, page: &OwnedPage) -> PageTextMap {
         return PageTextMap {
             text: String::new(),
             rects: Vec::new(),
+            angles: Vec::new(),
         };
     }
     let count = unsafe { (api.fpdf_text_count_chars)(text_page) }.max(0);
     let mut text = String::with_capacity(count as usize);
     let mut rects = Vec::with_capacity(count as usize);
+    let mut angles = Vec::with_capacity(count as usize);
 
     let mut i = 0;
     while i < count {
@@ -704,8 +719,15 @@ fn build_page_text_map(api: &PdfiumApi, page: &OwnedPage) -> PageTextMap {
                     let ch = char::from_u32(cp).unwrap_or(' ');
                     let r1 = char_norm_rect(api, text_page, &geom, i, false);
                     let r2 = char_norm_rect(api, text_page, &geom, i + 1, false);
+                    let a1 = char_visual_angle_deg(api, text_page, &geom, i);
+                    let ang = if a1 >= 0.0 {
+                        a1
+                    } else {
+                        char_visual_angle_deg(api, text_page, &geom, i + 1)
+                    };
                     text.push(ch);
                     rects.push(union_norm_rects(r1, r2));
+                    angles.push(ang);
                     i += 2;
                     continue;
                 }
@@ -738,13 +760,23 @@ fn build_page_text_map(api: &PdfiumApi, page: &OwnedPage) -> PageTextMap {
 
         let is_ws = matches!(ch, '\r' | '\n' | '\t' | ' ');
         let norm = char_norm_rect(api, text_page, &geom, i, is_ws);
+        let ang = if is_ws {
+            -1.0
+        } else {
+            char_visual_angle_deg(api, text_page, &geom, i)
+        };
         text.push(ch);
         rects.push(norm);
+        angles.push(ang);
         i += 1;
     }
 
     unsafe { (api.fpdf_text_close_page)(text_page) };
-    PageTextMap { text, rects }
+    PageTextMap {
+        text,
+        rects,
+        angles,
+    }
 }
 
 pub fn get_page_text_map(
@@ -754,4 +786,193 @@ pub fn get_page_text_map(
 ) -> PdfResult<PageTextMap> {
     let page = OwnedPage::load(api, doc.doc, page_index)?;
     Ok(build_page_text_map(api, &page))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lopdf::{dictionary, Dictionary, Document, Object, Stream};
+
+    fn make_text_pdf(w: f32, h: f32, rotate: i64, ops: &str) -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let content = doc.add_object(Stream::new(Dictionary::new(), ops.as_bytes().to_vec()));
+        let tree = doc.new_object_id();
+        let mut page_dict = dictionary! {
+            "Type" => "Page",
+            "Parent" => tree,
+            "MediaBox" => vec![0.into(), 0.into(), w.into(), h.into()],
+            "Contents" => content,
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => font },
+            },
+        };
+        if rotate != 0 {
+            page_dict.set("Rotate", rotate);
+        }
+        let page_id = doc.add_object(page_dict);
+        doc.objects.insert(
+            tree,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+        doc.trailer.set("Root", root);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn extracts_vertical_single_char_columns_and_rotated_lines_including_rotate_90() {
+        // 1. Unrotated page: columns 1..9 and A B C at 1.15x and 1.20x leading, top-down & bottom-up
+        let font_size = 12.0f32;
+        for &(leading_mul, bottom_up) in &[
+            (1.15f32, false),
+            (1.20f32, false),
+            (1.15f32, true),
+            (1.20f32, true),
+        ] {
+            let step = font_size * leading_mul;
+            let mut ops = String::new();
+            let digits = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+            let letters = ["A", "B", "C"];
+            if bottom_up {
+                for (i, d) in digits.iter().enumerate().rev() {
+                    let y = 760.0 - i as f32 * step;
+                    ops.push_str(&format!("BT /F1 {font_size} Tf 1 0 0 1 72 {y:.2} Tm ({d}) Tj ET\n"));
+                }
+                for (i, c) in letters.iter().enumerate().rev() {
+                    let y = 500.0 - i as f32 * step;
+                    ops.push_str(&format!("BT /F1 {font_size} Tf 1 0 0 1 72 {y:.2} Tm ({c}) Tj ET\n"));
+                }
+            } else {
+                for (i, d) in digits.iter().enumerate() {
+                    let y = 760.0 - i as f32 * step;
+                    ops.push_str(&format!("BT /F1 {font_size} Tf 1 0 0 1 72 {y:.2} Tm ({d}) Tj ET\n"));
+                }
+                for (i, c) in letters.iter().enumerate() {
+                    let y = 500.0 - i as f32 * step;
+                    ops.push_str(&format!("BT /F1 {font_size} Tf 1 0 0 1 72 {y:.2} Tm ({c}) Tj ET\n"));
+                }
+            }
+            let pdf = make_text_pdf(595.28, 841.89, 0, &ops);
+            let (tm, extracted) = crate::pdfium_ffi::with_pdfium(|api| {
+                let doc = OwnedDoc::from_bytes(api, pdf, None)?;
+                let tm = get_page_text_map(api, &doc, 0)?;
+                let extracted = extract_page_text(api, &doc, 0)?;
+                Ok((tm, extracted))
+            })
+            .unwrap();
+            assert_eq!(tm.angles.len(), tm.rects.len());
+            let lines: Vec<&str> = extracted.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+            let expected: Vec<&str> = if bottom_up {
+                vec!["9", "8", "7", "6", "5", "4", "3", "2", "1", "C", "B", "A"]
+            } else {
+                vec!["1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C"]
+            };
+            assert_eq!(
+                lines, expected,
+                "unrotated column failed (leading={leading_mul}, bottom_up={bottom_up}): got {extracted:?}"
+            );
+        }
+
+        // 2. Unrotated page: 90° CCW and 270° CCW rotated lines stay continuous
+        let ops_rot = concat!(
+            "BT /F1 12 Tf 0 1 -1 0 120 200 Tm (Rotated ninety continuous line) Tj ET\n",
+            "BT /F1 12 Tf 0 -1 1 0 480 650 Tm (Rotated two-seventy continuous line) Tj ET\n",
+        );
+        let pdf_rot = make_text_pdf(595.28, 841.89, 0, ops_rot);
+        let (tm_rot, extracted_rot) = crate::pdfium_ffi::with_pdfium(|api| {
+            let doc = OwnedDoc::from_bytes(api, pdf_rot, None)?;
+            let tm = get_page_text_map(api, &doc, 0)?;
+            let extracted = extract_page_text(api, &doc, 0)?;
+            Ok((tm, extracted))
+        })
+        .unwrap();
+        let lines_rot: Vec<&str> = extracted_rot.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+        assert!(lines_rot.contains(&"Rotated ninety continuous line"), "90° line broken: {extracted_rot:?}");
+        assert!(lines_rot.contains(&"Rotated two-seventy continuous line"), "270° line broken: {extracted_rot:?}");
+        assert!(tm_rot.angles.iter().any(|&a| (a - 270.0).abs() < 1.0));
+        assert!(tm_rot.angles.iter().any(|&a| (a - 90.0).abs() < 1.0));
+
+        // 3. Page with /Rotate 90: upright columns (1..9 and A B C at 1.15x/1.20x, both orders)
+        //    stay separate lines, while visually vertical lines stay continuous.
+        for &(leading_mul, bottom_up) in &[(1.15f32, false), (1.20f32, true)] {
+            let step = 12.0 * leading_mul;
+            let mut ops_r90 = String::new();
+            let digits = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+            let letters = ["A", "B", "C"];
+            if bottom_up {
+                for (i, d) in digits.iter().enumerate().rev() {
+                    let x = 72.0 + i as f32 * step;
+                    ops_r90.push_str(&format!("BT /F1 12 Tf 0 1 -1 0 {x:.2} 100 Tm ({d}) Tj ET\n"));
+                }
+                for (i, c) in letters.iter().enumerate().rev() {
+                    let x = 240.0 + i as f32 * step;
+                    ops_r90.push_str(&format!("BT /F1 12 Tf 0 1 -1 0 {x:.2} 100 Tm ({c}) Tj ET\n"));
+                }
+            } else {
+                for (i, d) in digits.iter().enumerate() {
+                    let x = 72.0 + i as f32 * step;
+                    ops_r90.push_str(&format!("BT /F1 12 Tf 0 1 -1 0 {x:.2} 100 Tm ({d}) Tj ET\n"));
+                }
+                for (i, c) in letters.iter().enumerate() {
+                    let x = 240.0 + i as f32 * step;
+                    ops_r90.push_str(&format!("BT /F1 12 Tf 0 1 -1 0 {x:.2} 100 Tm ({c}) Tj ET\n"));
+                }
+            }
+            ops_r90.push_str("BT /F1 12 Tf 1 0 0 1 120 500 Tm (Vertical down on rotate90) Tj ET\n");
+            ops_r90.push_str("BT /F1 12 Tf -1 0 0 -1 400 700 Tm (Vertical up on rotate90) Tj ET\n");
+            let pdf_r90 = make_text_pdf(595.28, 841.89, 90, &ops_r90);
+            let extracted_r90 = crate::pdfium_ffi::with_pdfium(|api| {
+                let doc = OwnedDoc::from_bytes(api, pdf_r90, None)?;
+                extract_page_text(api, &doc, 0)
+            })
+            .unwrap();
+            let lines_r90: Vec<&str> = extracted_r90.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+            for tok in digits.iter().chain(letters.iter()) {
+                assert!(
+                    lines_r90.contains(tok),
+                    "/Rotate 90 token {tok} merged (leading={leading_mul}, bottom_up={bottom_up}): {extracted_r90:?}"
+                );
+            }
+            assert!(
+                lines_r90.contains(&"Vertical down on rotate90"),
+                "/Rotate 90 vertical-down line shattered: {extracted_r90:?}"
+            );
+            assert!(
+                lines_r90.contains(&"Vertical up on rotate90"),
+                "/Rotate 90 vertical-up line shattered: {extracted_r90:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn union_norm_rects_ignores_degenerate_unclamped_box() {
+        let geom = crate::coords::PageGeometry {
+            media_box: [0.0, 0.0, 595.28, 841.89],
+            crop_box: [0.0, 0.0, 595.28, 841.89],
+            rotation: 0,
+        };
+        let high = geom
+            .pdf_rect_to_norm_ui_unclamped([100.0, 700.0, 110.0, 712.0])
+            .map(|nr| [nr.x, nr.y, nr.w, nr.h])
+            .unwrap();
+        let low_degenerate = geom
+            .pdf_rect_to_norm_ui_unclamped([0.0, 0.0, 0.0, 0.0])
+            .map(|nr| [nr.x, nr.y, nr.w, nr.h])
+            .unwrap_or([0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(low_degenerate, [0.0, 0.0, 0.0, 0.0]);
+        let merged = union_norm_rects(high, low_degenerate);
+        assert_eq!(merged, high, "degenerate low surrogate must not stretch merged box to bottom of page");
+        assert!(merged[1] + merged[3] < 0.25, "merged rect stretched downward: {merged:?}");
+    }
 }

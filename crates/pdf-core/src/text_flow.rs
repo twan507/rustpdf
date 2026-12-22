@@ -11,15 +11,32 @@ struct GlyphChar {
     y: f32,
     w: f32,
     h: f32,
+    /// Visual clockwise orientation in degrees `[0, 360)`, or `-1.0` if unavailable.
+    angle_deg: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LineDir {
     Horizontal,
-    /// 90° CCW text reading bottom-to-top (-Y)
+    /// 90° CCW (270° CW) text reading bottom-to-top (-Y)
     VerticalUp,
     /// 270° CCW (90° CW) text reading top-to-bottom (+Y)
     VerticalDown,
+}
+
+#[inline]
+fn dir_from_visual_angle(deg: f32) -> Option<LineDir> {
+    if !deg.is_finite() || deg < 0.0 {
+        return None;
+    }
+    let d = deg.rem_euclid(360.0);
+    if (45.0..135.0).contains(&d) {
+        Some(LineDir::VerticalDown)
+    } else if (225.0..315.0).contains(&d) {
+        Some(LineDir::VerticalUp)
+    } else {
+        Some(LineDir::Horizontal)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -219,6 +236,11 @@ impl LineBuilder {
     }
 
     fn same_visual_line(&self, g: &GlyphChar, aspect: f32) -> bool {
+        if let Some(g_dir) = dir_from_visual_angle(g.angle_deg) {
+            if g_dir != self.dir {
+                return false;
+            }
+        }
         let (adv_start, _adv_end, band_lo, band_hi, band_size) = Self::project(self.dir, g);
         let band_c = (band_lo + band_hi) * 0.5;
         let max_b = band_size.max(self.ref_band);
@@ -380,6 +402,7 @@ impl LineBuilder {
 fn peek_next_box_glyph(
     chars: &[char],
     rects: &[[f32; 4]],
+    angles: &[f32],
     start: usize,
 ) -> Option<(GlyphChar, usize, bool)> {
     let len = chars.len().min(rects.len());
@@ -395,8 +418,9 @@ fn peek_next_box_glyph(
         }
         let r = rects[j];
         if r[2] > 0.0001 && r[3] > 0.0001 {
+            let angle_deg = angles.get(j).copied().unwrap_or(-1.0);
             return Some((
-                GlyphChar { ch, x: r[0], y: r[1], w: r[2], h: r[3] },
+                GlyphChar { ch, x: r[0], y: r[1], w: r[2], h: r[3], angle_deg },
                 j,
                 saw_space,
             ));
@@ -409,10 +433,17 @@ fn detect_line_dir(
     g0: &GlyphChar,
     chars: &[char],
     rects: &[[f32; 4]],
+    angles: &[f32],
     next_start: usize,
     aspect: f32,
 ) -> LineDir {
-    let Some((g1, j1, saw_space)) = peek_next_box_glyph(chars, rects, next_start) else {
+    // Prefer exact character orientation from PDFium (FPDFText_GetCharAngle + /Rotate) when present.
+    if let Some(dir) = dir_from_visual_angle(g0.angle_deg) {
+        return dir;
+    }
+
+    // Geometric fallback only when character angle is unavailable.
+    let Some((g1, j1, saw_space)) = peek_next_box_glyph(chars, rects, angles, next_start) else {
         return LineDir::Horizontal;
     };
     let dx_iso = (g1.x + g1.w * 0.5) - (g0.x + g0.w * 0.5);
@@ -427,38 +458,24 @@ fn detect_line_dir(
         return LineDir::Horizontal;
     }
     let em_adv = max_w / aspect;
+    let rotated_shape = g0.w >= g0.h * aspect * 1.05 || g1.w >= g1.h * aspect * 1.05;
+    let next2_goes_horizontal =
+        peek_next_box_glyph(chars, rects, angles, j1 + 1).is_some_and(|(g2, _, _)| {
+            let dx2 = (g2.x + g2.w * 0.5) - (g1.x + g1.w * 0.5);
+            let dy2 = ((g2.y + g2.h * 0.5) - (g1.y + g1.h * 0.5)) * aspect;
+            dx2.abs() > dy2.abs() * 1.5
+        });
     if dy_iso < 0.0 {
         let gap_up = g0.y - (g1.y + g1.h);
         let max_gap = if saw_space { em_adv * 1.5 } else { em_adv * 0.85 };
-        if gap_up >= -em_adv * 0.40 && gap_up <= max_gap {
+        if rotated_shape && !next2_goes_horizontal && gap_up >= -em_adv * 0.40 && gap_up <= max_gap {
             return LineDir::VerticalUp;
         }
     } else {
         let gap_down = g1.y - (g0.y + g0.h);
-        let rotated_shape = g0.w >= g0.h * aspect * 1.05 || g1.w >= g1.h * aspect * 1.05;
         let tight_down = !saw_space && gap_down >= -em_adv * 0.40 && gap_down <= em_adv * 0.22;
         let spaced_down = saw_space && gap_down >= -em_adv * 0.25 && gap_down <= em_adv * 1.0;
-        let next2_continues_down =
-            peek_next_box_glyph(chars, rects, j1 + 1).is_some_and(|(g2, _, sp2)| {
-                let dx2 = (g2.x + g2.w * 0.5) - (g1.x + g1.w * 0.5);
-                let dy2 = ((g2.y + g2.h * 0.5) - (g1.y + g1.h * 0.5)) * aspect;
-                let xo2 = (g1.x + g1.w).min(g2.x + g2.w) - g1.x.max(g2.x);
-                let gap2 = g2.y - (g1.y + g1.h);
-                let max_gap2 = if sp2 { em_adv * 1.2 } else { em_adv * 0.45 };
-                dy2 > dx2.abs() * 1.5
-                    && xo2 >= g1.w.min(g2.w) * 0.25
-                    && gap2 >= -em_adv * 0.40
-                    && gap2 <= max_gap2
-            });
-        let next2_goes_horizontal =
-            peek_next_box_glyph(chars, rects, j1 + 1).is_some_and(|(g2, _, _)| {
-                let dx2 = (g2.x + g2.w * 0.5) - (g1.x + g1.w * 0.5);
-                let dy2 = ((g2.y + g2.h * 0.5) - (g1.y + g1.h * 0.5)) * aspect;
-                dx2 > dy2.abs() * 1.5
-            });
-        if (tight_down && (rotated_shape || next2_continues_down) && !next2_goes_horizontal)
-            || (spaced_down && rotated_shape && !next2_goes_horizontal)
-        {
+        if (tight_down || spaced_down) && rotated_shape && !next2_goes_horizontal {
             return LineDir::VerticalDown;
         }
     }
@@ -503,12 +520,14 @@ fn build_visual_lines(map: &PageTextMap, aspect: f32) -> Vec<VisualLine> {
             continue;
         }
 
+        let angle_deg = map.angles.get(i).copied().unwrap_or(-1.0);
         let g = GlyphChar {
             ch: raw,
             x: r[0],
             y: r[1],
             w: r[2],
             h: r[3],
+            angle_deg,
         };
 
         match current {
@@ -520,11 +539,11 @@ fn build_visual_lines(map: &PageTextMap, aspect: f32) -> Vec<VisualLine> {
                 if !finished.text.is_empty() {
                     lines.push(finished);
                 }
-                let dir = detect_line_dir(&g, &chars, &map.rects, i + 1, aspect);
+                let dir = detect_line_dir(&g, &chars, &map.rects, &map.angles, i + 1, aspect);
                 current = Some(LineBuilder::new(&g, dir));
             }
             None => {
-                let dir = detect_line_dir(&g, &chars, &map.rects, i + 1, aspect);
+                let dir = detect_line_dir(&g, &chars, &map.rects, &map.angles, i + 1, aspect);
                 current = Some(LineBuilder::new(&g, dir));
             }
         }
@@ -881,6 +900,16 @@ fn should_join_lines(a: &VisualLine, b: &VisualLine, group: &ColumnGroup, aspect
         || b.text.contains("....")
         || a.text.contains(". . .")
         || b.text.contains(". . .")
+    {
+        return false;
+    }
+
+    // 5b. Narrow single-token table/label columns (e.g. "1"\n"2"\n"3" or "A"\n"B"\n"C")
+    if group.col_width < em_w * 4.5
+        && !a.ends_with_soft_hyphen
+        && !a.text.ends_with('-')
+        && !a.text.contains(' ')
+        && !b.text.contains(' ')
     {
         return false;
     }
@@ -1333,6 +1362,7 @@ mod tests {
         let mut map = PageTextMap {
             text: String::new(),
             rects: Vec::new(),
+            angles: Vec::new(),
         };
         let cw = 0.011;
         let ch = 0.015;
@@ -1396,6 +1426,7 @@ mod tests {
         let mut map = PageTextMap {
             text: String::new(),
             rects: Vec::new(),
+            angles: Vec::new(),
         };
         let words = [
             ("Cộng", 0.12, 0.200, 0.018),
@@ -1418,6 +1449,7 @@ mod tests {
         let mut map = PageTextMap {
             text: String::new(),
             rects: Vec::new(),
+            angles: Vec::new(),
         };
         let cw = 0.011;
         let ch = 0.015;
@@ -1463,6 +1495,7 @@ mod tests {
         let mut map = PageTextMap {
             text: String::new(),
             rects: Vec::new(),
+            angles: Vec::new(),
         };
         let cw = 0.012;
         let ch = 0.015;
@@ -1499,6 +1532,7 @@ mod tests {
         let mut map = PageTextMap {
             text: String::new(),
             rects: Vec::new(),
+            angles: Vec::new(),
         };
         let cw = 0.012;
         let ch = 0.014;
@@ -1533,6 +1567,7 @@ mod tests {
         let mut map = PageTextMap {
             text: String::new(),
             rects: Vec::new(),
+            angles: Vec::new(),
         };
         // Simulate font fallback splitting "chính" into "ch" + CRLF + "í" + CRLF + "nh" at adjacent x
         push_synthetic_line(&mut map, "ch", 0.120, 0.200, 0.012, 0.015, true);
@@ -1549,6 +1584,7 @@ mod tests {
         let mut map = PageTextMap {
             text: String::new(),
             rects: Vec::new(),
+            angles: Vec::new(),
         };
         // Normal upright single-digit column "1", "2", "3" stacked vertically must NOT be
         // misclassified as a single 270°-rotated vertical word "123".
@@ -1563,5 +1599,29 @@ mod tests {
             lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(),
             vec!["1", "2", "3"]
         );
+        assert_eq!(reconstruct_flowing_text(&map, 1.414), "1\n2\n3");
+    }
+
+    #[test]
+    fn uses_explicit_char_angles_before_shape_fallback() {
+        let mut map = PageTextMap {
+            text: String::new(),
+            rects: Vec::new(),
+            angles: Vec::new(),
+        };
+        // Tightly stacked upright digits (1.15x leading, bottom-to-top) with explicit 0° angles
+        for (i, ch) in ['3', '2', '1'].iter().enumerate() {
+            map.text.push(*ch);
+            map.rects.push([0.10, 0.24 - i as f32 * 0.016, 0.013, 0.0155]);
+            map.angles.push(0.0);
+        }
+        assert_eq!(reconstruct_flowing_text(&map, 1.414), "3\n2\n1");
+
+        // Same geometry but with explicit 270° CW (90° CCW) visual angles -> single vertical-up line
+        map.angles.fill(270.0);
+        let lines = build_visual_lines(&map, 1.414);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].dir, LineDir::VerticalUp);
+        assert_eq!(lines[0].text, "321");
     }
 }

@@ -232,6 +232,10 @@ pub struct WatermarkConfig {
 pub struct PageTextMap {
     pub text: String,
     pub rects: Vec<[f32; 4]>,
+    /// Visual clockwise orientation in degrees `[0, 360)` for each character (combining PDFium's
+    /// `FPDFText_GetCharAngle` with the page `/Rotate`), or `-1.0` when unavailable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub angles: Vec<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
