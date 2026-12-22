@@ -14486,3 +14486,171 @@ fn build_two_color_stamp_png() -> Vec<u8> {
 
         let _ = std::fs::remove_dir_all(&work_dir);
     }
+
+    #[test]
+    fn test_l6_1_cfm_none_roundtrip_and_reapply_pdfium_verify() {
+        use crate::types::{PdfMetadataUpdate, SignCertSource, SignPdfReq};
+        use lopdf::encryption::crypt_filters::{CryptFilter, IdentityCryptFilter};
+        use lopdf::{Document, EncryptionState, EncryptionVersion, Object, Permissions};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        // Build a valid V4 PDF using `/CF << /NoneCF << /Type /CryptFilter /CFM /None >> >>`
+        let plain = build_plain_text_and_image_pdf();
+        let mut doc = Document::load_mem(&plain).unwrap();
+        doc.version = "1.6".to_string();
+        let mut cf: BTreeMap<Vec<u8>, Arc<dyn CryptFilter>> = BTreeMap::new();
+        cf.insert(b"NoneCF".to_vec(), Arc::new(IdentityCryptFilter));
+        let state = EncryptionState::try_from(EncryptionVersion::V4 {
+            document: &doc,
+            encrypt_metadata: true,
+            crypt_filters: cf,
+            stream_filter: b"NoneCF".to_vec(),
+            string_filter: b"NoneCF".to_vec(),
+            owner_password: "cfmNoneO",
+            user_password: "cfmNoneU",
+            permissions: Permissions::PRINTABLE | Permissions::COPYABLE,
+        })
+        .unwrap();
+        doc.encrypt(&state).unwrap();
+        let enc_ref = doc.trailer.get(b"Encrypt").unwrap().as_reference().unwrap();
+        if let Ok(Object::Dictionary(ref mut cf_d)) =
+            doc.get_dictionary_mut(enc_ref).unwrap().get_mut(b"CF")
+        {
+            if let Ok(Object::Dictionary(ref mut entry)) = cf_d.get_mut(b"NoneCF") {
+                entry.set(b"CFM", Object::Name(b"None".to_vec()));
+            }
+        }
+        let mut cfm_none_pdf = Vec::new();
+        doc.save_to(&mut cfm_none_pdf).unwrap();
+
+        // Confirm PDFium opens the valid ISO 32000-1 `/CFM /None` fixture cleanly
+        crate::pdfium_ffi::with_pdfium(|api| {
+            let d = crate::pdfium_ffi::OwnedDoc::from_bytes(
+                api,
+                cfm_none_pdf.clone(),
+                Some("cfmNoneU"),
+            )?;
+            assert!(d.is_encrypted());
+            Ok(())
+        })
+        .expect("PDFium must open valid /CFM /None fixture");
+
+        // 1. set_doc_metadata (uses reapply_protection) -> output MUST emit /CFM /None and reopen in PDFium!
+        let mgr = DocumentManager::new();
+        let info = mgr
+            .open_detached_bytes(
+                cfm_none_pdf.clone(),
+                "cfm_none.pdf".into(),
+                None,
+                false,
+                Some("cfmNoneU".into()),
+            )
+            .unwrap();
+        mgr.set_doc_metadata(
+            &info.doc_id,
+            &PdfMetadataUpdate {
+                title: "Updated CFM None".into(),
+                author: String::new(),
+                subject: String::new(),
+                keywords: String::new(),
+            },
+        )
+        .expect("L6.1: set_doc_metadata on /CFM /None PDF must succeed");
+        let after_meta = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        let assert_cfm_none = |bytes: &[u8], stage: &str| {
+            let probe = Document::load_mem(bytes).unwrap();
+            let enc = probe.get_encrypted().unwrap();
+            let cf = enc.get(b"CF").unwrap().as_dict().unwrap();
+            let entry = cf.get(b"NoneCF").unwrap().as_dict().unwrap();
+            let cfm = entry.get(b"CFM").unwrap().as_name().unwrap();
+            assert_eq!(
+                cfm,
+                b"None",
+                "L6.1 ({stage}): /Encrypt /CF /NoneCF /CFM MUST be /None (got /{})",
+                String::from_utf8_lossy(cfm)
+            );
+        };
+        assert_cfm_none(&after_meta, "set_doc_metadata");
+        crate::pdfium_ffi::with_pdfium(|api| {
+            assert!(
+                crate::pdfium_ffi::OwnedDoc::from_bytes(api, after_meta.clone(), None).is_err(),
+                "L6.1: reapplied PDF must still reject empty password"
+            );
+            let d = crate::pdfium_ffi::OwnedDoc::from_bytes(
+                api,
+                after_meta.clone(),
+                Some("cfmNoneU"),
+            )
+            .expect("L6.1: PDFium must reopen reapplied /CFM /None PDF");
+            assert!(d.is_encrypted());
+            Ok(())
+        })
+        .unwrap();
+
+        // 2. extract_pages_to_file (uses reapply_protection) -> file on disk must reopen cleanly
+        let ext_path = std::env::temp_dir().join(format!(
+            "rustpdf_l6_1_cfm_none_ext_{}.pdf",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&ext_path);
+        mgr.extract_pages_to_file(&info.doc_id, &[0], ext_path.to_str().unwrap())
+            .expect("L6.1: extract_pages_to_file on /CFM /None PDF must succeed");
+        let ext_bytes = std::fs::read(&ext_path).unwrap();
+        let _ = std::fs::remove_file(&ext_path);
+        assert_cfm_none(&ext_bytes, "extract_pages_to_file");
+        crate::pdfium_ffi::with_pdfium(|api| {
+            let d = crate::pdfium_ffi::OwnedDoc::from_bytes(api, ext_bytes, Some("cfmNoneU"))
+                .expect("L6.1: extracted /CFM /None PDF must open in PDFium");
+            assert!(d.is_encrypted());
+            Ok(())
+        })
+        .unwrap();
+
+        // 3. sign_pdf (uses sign_pdf_bytes_with_protection) -> must emit /CFM /None and verify cleanly
+        #[cfg(windows)]
+        {
+            let mgr2 = DocumentManager::new();
+            let info2 = mgr2
+                .open_detached_bytes(
+                    cfm_none_pdf.clone(),
+                    "cfm_none_sign.pdf".into(),
+                    None,
+                    false,
+                    Some("cfmNoneU".into()),
+                )
+                .unwrap();
+            mgr2.sign_pdf(
+                &info2.doc_id,
+                &SignPdfReq {
+                    source: SignCertSource::SelfSigned {
+                        common_name: "CFM None Signer".into(),
+                    },
+                    page_index: 0,
+                    rect: NormRect { x: 0.1, y: 0.8, w: 0.3, h: 0.08 },
+                    signer_label: "CFM None Signer".into(),
+                    reason: String::new(),
+                    location: String::new(),
+                    stamp_png_bytes: None,
+                },
+            )
+            .expect("L6.1: sign_pdf on /CFM /None PDF must succeed");
+            let signed_bytes = mgr2.get_raw_bytes(&info2.doc_id).unwrap();
+            assert_cfm_none(&signed_bytes, "sign_pdf");
+            let sigs = mgr2.verify_pdf_signatures(&info2.doc_id).unwrap();
+            assert_eq!(sigs.len(), 1);
+            assert!(sigs[0].byte_range_valid && sigs[0].crypto_valid);
+        }
+
+        // 4. reapply_protection MUST fail if PDFium cannot reopen output with expected password
+        {
+            let mut bad_prot = crate::security::extract_protection(&cfm_none_pdf, Some("cfmNoneU"))
+                .unwrap()
+                .unwrap();
+            bad_prot.verify_password = Some("WRONG_PASSWORD".into());
+            assert!(
+                crate::security::reapply_protection(&plain, &bad_prot).is_err(),
+                "L6.1: reapply_protection must error when PDFium cannot reopen with expected password"
+            );
+        }
+    }

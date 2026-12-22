@@ -19,6 +19,7 @@ pub struct PdfProtection {
     pub state: EncryptionState,
     pub file_id: Option<Object>,
     pub pdf_version: String,
+    pub verify_password: Option<String>,
 }
 
 pub(crate) fn parse_pdf_version(v: &str) -> (u32, u32) {
@@ -1075,6 +1076,7 @@ fn extract_protection_with_flag(
         state,
         file_id: raw_file_id,
         pdf_version: probe.version,
+        verify_password: password.map(|s| s.to_string()),
     }))
 }
 
@@ -1126,8 +1128,38 @@ pub fn decrypt_for_read(bytes: &[u8], password: Option<&str>) -> PdfResult<(Vec<
     })
 }
 
+/// Fixes up the `/Encrypt` dictionary written by `lopdf::Document::encrypt` so it conforms
+/// strictly to ISO 32000-1/2 Table 20 & Table 25:
+/// - Never emits an empty `/StmF` or `/StrF` name (`/`) — defaults to `/Identity`.
+/// - Rewrites `lopdf`'s non-standard `/CFM /Identity` inside `/CF` entries back to `/CFM /None`
+///   (which `validate_and_normalize_encrypt_dict` temporarily mapped to `/Identity` for lopdf).
+pub(crate) fn fixup_encrypted_dict_after_lopdf(doc: &mut Document) {
+    if let Ok(Object::Reference(enc_ref)) = doc.trailer.get(b"Encrypt").cloned() {
+        if let Ok(enc_dict) = doc.get_dictionary_mut(enc_ref) {
+            for key in [b"StmF".as_slice(), b"StrF".as_slice()] {
+                if matches!(enc_dict.get(key), Ok(Object::Name(n)) if n.is_empty()) {
+                    enc_dict.set(key, Object::Name(b"Identity".to_vec()));
+                }
+            }
+            if let Ok(Object::Dictionary(ref mut cf)) = enc_dict.get_mut(b"CF") {
+                for (_, val) in cf.iter_mut() {
+                    if let Ok(entry) = val.as_dict_mut() {
+                        if matches!(
+                            entry.get(b"CFM").and_then(|o| o.as_name()),
+                            Ok(b"Identity")
+                        ) {
+                            entry.set(b"CFM", Object::Name(b"None".to_vec()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Re-applies the captured `PdfProtection` (exact `/Encrypt` state, original `/ID`, and version)
-/// onto decrypted PDF bytes.
+/// onto decrypted PDF bytes, then verifies that PDFium can reopen the encrypted output with the
+/// captured password before returning it to any caller.
 pub fn reapply_protection(plain_pdf_bytes: &[u8], prot: &PdfProtection) -> PdfResult<Vec<u8>> {
     let mut doc = Document::load_mem(plain_pdf_bytes)
         .map_err(|e| PdfError::Other(format!("lopdf load_mem failed while re-encrypting: {e}")))?;
@@ -1144,20 +1176,29 @@ pub fn reapply_protection(plain_pdf_bytes: &[u8], prot: &PdfProtection) -> PdfRe
     doc.encrypt(&prot.state)
         .map_err(|e| PdfError::Other(format!("Failed to re-apply original PDF protection: {e}")))?;
 
-    // Guarantee V4/V5 `/StmF` and `/StrF` are never emitted as empty names `/`.
-    if let Ok(Object::Reference(enc_ref)) = doc.trailer.get(b"Encrypt").cloned() {
-        if let Ok(enc_dict) = doc.get_dictionary_mut(enc_ref) {
-            for key in [b"StmF".as_slice(), b"StrF".as_slice()] {
-                if matches!(enc_dict.get(key), Ok(Object::Name(n)) if n.is_empty()) {
-                    enc_dict.set(key, Object::Name(b"Identity".to_vec()));
-                }
-            }
-        }
-    }
+    fixup_encrypted_dict_after_lopdf(&mut doc);
 
     let mut out = Vec::with_capacity(plain_pdf_bytes.len() + 1024);
     doc.save_to(&mut out)
         .map_err(|e| PdfError::Other(format!("lopdf save_to failed while re-encrypting: {e}")))?;
+
+    // Verify PDFium can reopen the re-encrypted PDF with the expected password BEFORE any caller
+    // commits it into DocSession or writes it to disk.
+    with_pdfium(|api| {
+        let reopened = OwnedDoc::from_bytes(api, out.clone(), prot.verify_password.as_deref())
+            .map_err(|e| {
+                PdfError::Other(format!(
+                    "Re-encrypted PDF failed PDFium verification reopen: {e}"
+                ))
+            })?;
+        if !reopened.is_encrypted() {
+            return Err(PdfError::Other(
+                "Re-encrypted PDF did not retain encryption on verification reopen".into(),
+            ));
+        }
+        Ok(())
+    })?;
+
     Ok(out)
 }
 

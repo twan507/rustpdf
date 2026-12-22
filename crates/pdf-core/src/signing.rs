@@ -2973,9 +2973,16 @@ pub fn sign_pdf_bytes_with_protection(
         {
             lo_doc.version = prot.pdf_version.clone();
         }
+        let enc_ver = prot.state.version();
+        if enc_ver == 4 && crate::security::parse_pdf_version(&lo_doc.version) < (1, 6) {
+            lo_doc.version = "1.6".to_string();
+        } else if enc_ver >= 5 && crate::security::parse_pdf_version(&lo_doc.version) < (2, 0) {
+            lo_doc.version = "2.0".to_string();
+        }
         lo_doc
             .encrypt(&prot.state)
             .map_err(|e| PdfError::Other(format!("Failed to preserve encryption while signing: {e}")))?;
+        crate::security::fixup_encrypted_dict_after_lopdf(&mut lo_doc);
     }
 
     let mut pdf_bytes = Vec::with_capacity(stamped_bytes.len() + SIG_CONTENTS_BYTES * 2 + 4096);
