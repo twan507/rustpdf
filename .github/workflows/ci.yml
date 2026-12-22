@@ -83,6 +83,10 @@ jobs:
         shell: pwsh
         run: pnpm run test:e2e
 
+      - name: Test update setup script
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-setup-update.ps1
+
       - name: Build Tauri NSIS installer
         shell: pwsh
         env:
