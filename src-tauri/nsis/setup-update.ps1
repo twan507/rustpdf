@@ -27,6 +27,15 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+$script:AdminSid = 'S-1-5-32-544'
+$script:TrustedSids = @('S-1-5-18', $script:AdminSid)
+$script:UsersSid = 'S-1-5-32-545'
+$script:ReadExecuteMask = [int64]0x1200A9
+$script:RequestMarkerMask = [int64]0x1200EB  # RX | WD (CreateFiles) | DC (DeleteChild), no AD
+$script:BaseDirSddl = "O:$($script:AdminSid)G:$($script:AdminSid)D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;$($script:AdminSid))(A;OICI;0x1200a9;;;BU)"
+$script:RequestsDirSddl = "$($script:BaseDirSddl)(A;;0x1200eb;;;BU)"
+$script:FileSddl = "O:$($script:AdminSid)G:$($script:AdminSid)D:PAI(A;;FA;;;SY)(A;;FA;;;$($script:AdminSid))(A;;0x1200a9;;;BU)"
+
 function Trim-TrailingSep {
     param([string]$Path)
     if ([string]::IsNullOrEmpty($Path)) { return '' }
@@ -139,12 +148,47 @@ function Invoke-Native {
     }
 }
 
-function Invoke-Icacls {
-    param([string[]]$Arguments)
+function New-DirSecurity {
+    param([string]$Sddl)
+    $sec = New-Object Security.AccessControl.DirectorySecurity
+    $sec.SetSecurityDescriptorSddlForm(
+        $Sddl,
+        [Security.AccessControl.AccessControlSections]'Owner, Group, Access'
+    )
+    return $sec
+}
+
+function New-FileSecurity {
+    param([string]$Sddl)
+    $sec = New-Object Security.AccessControl.FileSecurity
+    $sec.SetSecurityDescriptorSddlForm(
+        $Sddl,
+        [Security.AccessControl.AccessControlSections]'Owner, Group, Access'
+    )
+    return $sec
+}
+
+# Take ownership of a single object (icacls enables SeTakeOwnershipPrivilege even if Administrators is denied).
+function Set-ObjectOwner {
+    param([string]$Path)
     $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
-    $res = Invoke-Native -Exe $icacls -Arguments $Arguments
+    $res = Invoke-Native -Exe $icacls -Arguments @($Path, '/setowner', "*$($script:AdminSid)", '/L', '/Q')
     if ($res.ExitCode -ne 0) {
-        throw "icacls failed (exit $($res.ExitCode)): $($res.Output)"
+        throw "icacls /setowner failed on '$Path' (exit $($res.ExitCode)): $($res.Output)"
+    }
+}
+
+# Create with SDDL from birth, or atomically take ownership + apply protected D:PAI SDDL in one SetAccessControl call.
+function Set-StateFolder {
+    param(
+        [string]$Path,
+        [string]$Sddl
+    )
+    if (-not [IO.Directory]::Exists($Path)) {
+        [void][IO.Directory]::CreateDirectory($Path, (New-DirSecurity -Sddl $Sddl))
+    } else {
+        Set-ObjectOwner -Path $Path
+        [IO.Directory]::SetAccessControl($Path, (New-DirSecurity -Sddl $Sddl))
     }
 }
 
@@ -157,37 +201,41 @@ function Test-PathAclTrusted {
     if ($null -eq $attrs) { return $false }
     if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
     try {
-        $acl = Get-Acl -LiteralPath $Path
+        if (($attrs -band [IO.FileAttributes]::Directory) -ne 0) {
+            $acl = [IO.Directory]::GetAccessControl($Path)
+        } else {
+            $acl = [IO.File]::GetAccessControl($Path)
+        }
+        $sddlForm = $acl.GetSecurityDescriptorSddlForm(
+            [Security.AccessControl.AccessControlSections]'Owner, Group, Access'
+        )
+        $raw = New-Object Security.AccessControl.RawSecurityDescriptor $sddlForm
     } catch {
         return $false
     }
-    $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
-    if ($ownerSid -ne 'S-1-5-18' -and $ownerSid -ne 'S-1-5-32-544') {
+    if ($null -eq $raw.Owner -or ($script:TrustedSids -notcontains $raw.Owner.Value)) {
         return $false
     }
-    # Write/delete/ACL/ownership bits:
-    # WD(0x2) | AD(0x4) | WEA(0x10) | DC(0x40) | WA(0x100) | DE(0x10000) |
-    # WDAC(0x40000) | WO(0x80000) | GenericAll(0x10000000) | GenericWrite(0x40000000)
-    $writeMask = [int64]0x500D0156
-    $reqUsersAllowedWrite = [int64]0x00000042  # WD (CreateFiles) | DC (DeleteChild)
-    foreach ($rule in $acl.Access) {
-        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) {
+    if ($null -eq $raw.DiscretionaryAcl) {
+        return $false
+    }
+    foreach ($ace in $raw.DiscretionaryAcl) {
+        if ($ace.AceQualifier -ne [Security.AccessControl.AceQualifier]::AccessAllowed) {
             continue
         }
-        $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
-        if ($sid -eq 'S-1-5-18' -or $sid -eq 'S-1-5-32-544') {
+        $sid = $ace.SecurityIdentifier.Value
+        if ($script:TrustedSids -contains $sid) {
             continue
         }
-        $rights = ([int64]([int]$rule.FileSystemRights)) -band [int64]0xFFFFFFFF
-        if ($AllowUsersRequestMarkers -and $sid -eq 'S-1-5-32-545') {
-            if ($rule.InheritanceFlags -eq [Security.AccessControl.InheritanceFlags]::None) {
-                $forbidden = $writeMask -band (-bnot $reqUsersAllowedWrite)
-                if (($rights -band $forbidden) -ne 0) { return $false }
-            } else {
-                if (($rights -band $writeMask) -ne 0) { return $false }
-            }
+        if ($sid -ne $script:UsersSid) {
+            return $false
+        }
+        $mask = ([int64]([int]$ace.AccessMask)) -band [int64]0xFFFFFFFF
+        $inherits = (([int]$ace.AceFlags -band 3) -ne 0)
+        if ($AllowUsersRequestMarkers -and (-not $inherits)) {
+            if (($mask -band (-bnot $script:RequestMarkerMask)) -ne 0) { return $false }
         } else {
-            if (($rights -band $writeMask) -ne 0) { return $false }
+            if (($mask -band (-bnot $script:ReadExecuteMask)) -ne 0) { return $false }
         }
     }
     return $true
@@ -269,11 +317,13 @@ function Remove-OrRelockEntry {
     try {
         Remove-PathWithRd -Path $Path
     } catch {
-        # Locked files (e.g. the currently executing installer) stay on disk; ensure their owner
-        # and ACL are reset to Administrators / inherited from the locked parent directory.
-        $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
-        [void](Invoke-Native -Exe $icacls -Arguments @($Path, '/setowner', '*S-1-5-32-544', '/L', '/Q'))
-        [void](Invoke-Native -Exe $icacls -Arguments @($Path, '/reset', '/L', '/Q'))
+        # Locked files (e.g. the currently executing installer) stay on disk; lock their owner
+        # and ACL atomically with D:PAI so no unprivileged account can retain write access.
+        $ea = Get-RawAttributes -Path $Path
+        if ($null -ne $ea -and (($ea -band [IO.FileAttributes]::ReparsePoint) -eq 0) -and (($ea -band [IO.FileAttributes]::Directory) -eq 0)) {
+            Set-ObjectOwner -Path $Path
+            [IO.File]::SetAccessControl($Path, (New-FileSecurity -Sddl $script:FileSddl))
+        }
     }
 }
 
@@ -492,59 +542,51 @@ try {
         $updates = Join-Path $Root 'updates'
         $requests = Join-Path $Root 'requests'
 
-        # Check before altering ACLs whether an existing tree was already trusted.
         $wasTrustedBefore = Test-PreExistingTreeTrusted -RootPath $Root -UpdatesPath $updates -RequestsPath $requests
 
-        # 1. Remove any junction/symlink (or stray file) at Root without touching targets,
-        #    then immediately lock Root before touching subdirectories.
-        Remove-IfLinkOrFile -Path $Root
-        [IO.Directory]::CreateDirectory($Root) | Out-Null
-        Invoke-Icacls @($Root, '/setowner', '*S-1-5-32-544', '/L', '/Q')
-        Invoke-Icacls @($Root, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX', '/L', '/Q')
-
-        Remove-IfLinkOrFile -Path $updates
-        Remove-IfLinkOrFile -Path $requests
-        foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($Root)) {
-            $ea = Get-RawAttributes -Path $entry
-            if ($null -ne $ea -and (($ea -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
-                Remove-IfLinkOrFile -Path $entry
+        if ($wasTrustedBefore) {
+            # Already trusted: never rewrite existing ACLs or ownership; only create missing subdirs
+            # with protected SDDL from creation and clean contents unless -KeepExisting is set.
+            if (-not [IO.Directory]::Exists($updates)) {
+                Set-StateFolder -Path $updates -Sddl $script:BaseDirSddl
             }
-        }
+            if (-not [IO.Directory]::Exists($requests)) {
+                Set-StateFolder -Path $requests -Sddl $script:RequestsDirSddl
+            }
+            if (-not $KeepExisting) {
+                foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($updates)) {
+                    Remove-OrRelockEntry -Path $entry
+                }
+                foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($requests)) {
+                    $name = [IO.Path]::GetFileName($entry)
+                    $ea = Get-RawAttributes -Path $entry
+                    $isPlainAutoOff = ($name -ieq 'auto-off') -and ($null -ne $ea) `
+                        -and (($ea -band [IO.FileAttributes]::Directory) -eq 0) `
+                        -and (($ea -band [IO.FileAttributes]::ReparsePoint) -eq 0)
+                    if (-not $isPlainAutoOff) {
+                        Remove-OrRelockEntry -Path $entry
+                    }
+                }
+            }
+        } else {
+            # Missing or untrusted: unlink any junction/file at Root, then atomically lock Root
+            # with D:PAI before touching subdirectories, lock subdirs with D:PAI, and purge all
+            # untrusted contents (including update.json), even when -KeepExisting is set.
+            Remove-IfLinkOrFile -Path $Root
+            Set-StateFolder -Path $Root -Sddl $script:BaseDirSddl
 
-        # 2. Create updates and requests, strip any direct reparse points inside them,
-        #    and enforce Administrators ownership and clean ACLs across the entire tree.
-        [IO.Directory]::CreateDirectory($updates) | Out-Null
-        [IO.Directory]::CreateDirectory($requests) | Out-Null
-        foreach ($sub in @($updates, $requests)) {
-            foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($sub)) {
+            Remove-IfLinkOrFile -Path $updates
+            Remove-IfLinkOrFile -Path $requests
+            foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($Root)) {
                 $ea = Get-RawAttributes -Path $entry
                 if ($null -ne $ea -and (($ea -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
                     Remove-IfLinkOrFile -Path $entry
                 }
             }
-        }
 
-        Invoke-Icacls @($Root, '/setowner', '*S-1-5-32-544', '/T', '/C', '/L', '/Q')
-        Invoke-Icacls @($Root, '/reset', '/T', '/C', '/L', '/Q')
-        Invoke-Icacls @($Root, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX', '/L', '/Q')
+            Set-StateFolder -Path $updates -Sddl $script:BaseDirSddl
+            Set-StateFolder -Path $requests -Sddl $script:RequestsDirSddl
 
-        # 4a. Now that Root is locked, re-apply owner and /reset to both subdirectories so
-        #     nothing created during the pre-lock window retains foreign owner/ACEs.
-        Invoke-Icacls @($updates, '/setowner', '*S-1-5-32-544', '/T', '/C', '/L', '/Q')
-        Invoke-Icacls @($updates, '/reset', '/T', '/C', '/L', '/Q')
-        Invoke-Icacls @($requests, '/setowner', '*S-1-5-32-544', '/T', '/C', '/L', '/Q')
-        Invoke-Icacls @($requests, '/reset', '/T', '/C', '/L', '/Q')
-
-        # 3. Allow Users on requests itself to create/delete marker files, not subdirectories.
-        Invoke-Icacls @($requests, '/grant', '*S-1-5-32-545:(RX,WD,DC)', '/L', '/Q')
-
-        # 4b. Pre-existing content may be kept ONLY when the directory tree was already trusted.
-        #     Untrusted trees are purged (including update.json) even when -KeepExisting is set,
-        #     preserving only a plain requests\auto-off marker file.
-        $purgeRootFiles = (-not $wasTrustedBefore)
-        $purgeSubdirs = ((-not $wasTrustedBefore) -or (-not $KeepExisting))
-
-        if ($purgeRootFiles) {
             foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($Root)) {
                 $name = [IO.Path]::GetFileName($entry)
                 if ($name -ieq 'updates' -or $name -ieq 'requests') {
@@ -552,9 +594,6 @@ try {
                 }
                 Remove-OrRelockEntry -Path $entry
             }
-        }
-
-        if ($purgeSubdirs) {
             foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($updates)) {
                 Remove-OrRelockEntry -Path $entry
             }
@@ -570,24 +609,21 @@ try {
             }
         }
 
-        # 4c. Read back owner and ACL of all three directories before registering any task.
-        if (-not (Test-PathAclTrusted -Path $Root -AllowUsersRequestMarkers:$false)) {
-            throw "Final owner/ACL check failed for '$Root'"
+        # Verify owner and ACL of Root, updates, requests, and any remaining files before registering tasks.
+        if (-not (Test-PreExistingTreeTrusted -RootPath $Root -UpdatesPath $updates -RequestsPath $requests)) {
+            throw "Final owner/ACL verification failed for '$Root'"
         }
-        if (-not (Test-PathAclTrusted -Path $updates -AllowUsersRequestMarkers:$false)) {
-            throw "Final owner/ACL check failed for '$updates'"
-        }
-        if (-not (Test-PathAclTrusted -Path $requests -AllowUsersRequestMarkers:$true)) {
-            throw "Final owner/ACL check failed for '$requests'"
+        if (-not ([IO.Directory]::Exists($updates) -and [IO.Directory]::Exists($requests))) {
+            throw "Required subdirectories missing under '$Root'"
         }
 
-        # 5. Register both scheduled tasks (leave existing intact when -KeepExisting).
+        # Register both scheduled tasks (leave existing intact when -KeepExisting).
         $svcXml = Build-ServiceTaskXml -ExeDir $InstallDir
         $remXml = Build-ReminderTaskXml -ExeDir $InstallDir
         Register-TaskFromXml -TaskName $serviceTask -XmlContent $svcXml -KeepIfPresent:$KeepExisting.IsPresent
         Register-TaskFromXml -TaskName $reminderTask -XmlContent $remXml -KeepIfPresent:$KeepExisting.IsPresent
 
-        # 6. Ensure Authenticated Users have Read + Execute (0x1200a9) on the Update task.
+        # Ensure Authenticated Users have Read + Execute (0x1200a9) on the Update task.
         Grant-AuthenticatedUsersRun -TaskName $serviceTask
         exit 0
     }

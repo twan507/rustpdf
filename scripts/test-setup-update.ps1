@@ -148,6 +148,10 @@ try {
         -Action EmitXml -OutDir (Join-Path $tempBase 'xml-bad') 2>&1
     Assert-True ($LASTEXITCODE -eq 1) ("EmitXml without -InstallDir exits 1 (" + ($badOut -join '; ') + ")")
 
+    # Source must never use icacls /reset (which briefly re-enables inherited ProgramData write ACLs).
+    $scriptText = [IO.File]::ReadAllText($setupScript)
+    Assert-True (-not ($scriptText -imatch '/reset')) "setup-update.ps1 source does not contain /reset"
+
     if (-not $isAdmin) {
         Write-Host "SKIP: admin tests require Administrator privileges (pre-created root ACL reset, junction replacement, task SDDL ACE)."
         if ($script:failures -gt 0) {
@@ -206,14 +210,31 @@ try {
     $flagDC = [int][Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles
     Assert-True ((($usersMask -band $flagWD) -ne 0) -and (($usersMask -band $flagDC) -ne 0) -and (($usersMask -band $flagAD) -eq 0)) "Users on requests has WD+DC without AD"
 
-    # KeepExisting preserves files in updates and requests.
-    [IO.File]::WriteAllText((Join-Path $updates1 'keep.exe'), 'ok')
+    # KeepExisting preserves files AND leaves explicit trusted ACLs untouched on an already-trusted tree.
+    $keepExe = Join-Path $updates1 'keep.exe'
+    [IO.File]::WriteAllText($keepExe, 'ok')
     [IO.File]::WriteAllText((Join-Path $requests1 'check'), '')
+    $explicitAdminRule = New-Object Security.AccessControl.FileSystemAccessRule(
+        (New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'),
+        [Security.AccessControl.FileSystemRights]::ReadAndExecute,
+        [Security.AccessControl.AccessControlType]::Allow
+    )
+    $keepAclBefore = [IO.File]::GetAccessControl($keepExe)
+    $keepAclBefore.AddAccessRule($explicitAdminRule)
+    [IO.File]::SetAccessControl($keepExe, $keepAclBefore)
+
     & $shells[0].Exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $setupScript `
         -Action Install -InstallDir $installDir -Root $root1 -TaskPrefix $taskPrefix -KeepExisting *> $null
     Assert-True ($LASTEXITCODE -eq 0) "Install -KeepExisting exits 0"
-    Assert-True (Test-Path -LiteralPath (Join-Path $updates1 'keep.exe')) "KeepExisting preserves updates file"
+    Assert-True (Test-Path -LiteralPath $keepExe) "KeepExisting preserves updates file"
     Assert-True (Test-Path -LiteralPath (Join-Path $requests1 'check')) "KeepExisting preserves requests file"
+    $hasExplicitAdminAce = $false
+    foreach ($rule in ([IO.File]::GetAccessControl($keepExe)).GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier])) {
+        if ($rule.IdentityReference.Value -eq 'S-1-5-32-544' -and (-not $rule.IsInherited)) {
+            $hasExplicitAdminAce = $true
+        }
+    }
+    Assert-True $hasExplicitAdminAce "Trusted tree Install -KeepExisting leaves explicit Administrators ACE on updates\\keep.exe intact"
 
     # --- Admin test 2: Root is a junction to a target folder with files ---
     $victim = Join-Path $tempBase 'victim-target'
