@@ -1983,12 +1983,74 @@ fn scrub_image_object(
 pub(crate) struct RedactionPostInfo {
     pub touched_mcids: HashSet<i32>,
     pub touched_inline_texts: HashSet<String>,
-    pub removed_text_or_path: bool,
+    /// True if a removed object may have been painted with a `/Pattern` (per PDFium draw mode and
+    /// fill/stroke color queries: when PDFium cannot distinguish Pattern from solid colors, paths
+    /// that fill or stroke are treated conservatively as pattern-capable, while text is not).
+    pub removed_pattern_suspect: bool,
     pub removed_shading: bool,
     pub scrubbed_or_removed_image: bool,
     pub has_overlapping_annots: bool,
     pub pdf_boxes: Vec<[f32; 4]>,
     pub redacted_only_image_raw_streams: Vec<Vec<u8>>,
+}
+
+/// Queries PDFium for an object's draw/render mode and fill/stroke colors to decide whether a
+/// removed text or path object could be painted with a `/Pattern`.
+///
+/// Note on PDFium's C API: `FPDFPageObj_GetFillColor` and `FPDFPageObj_GetStrokeColor` do not
+/// expose the underlying color space — PDFium returns `1` with substitute RGBA values for Pattern
+/// paints (e.g. `(191,191,191,255)` for colored tiling patterns, base color for uncolored tiling
+/// patterns, `(255,255,255,255)` for shading patterns). Therefore:
+/// - Objects that neither fill nor stroke (e.g. invisible/clip-only text modes 3/7, or paths with
+///   `fill_mode == NONE && stroke == 0`) definitely do NOT use a Pattern (`false`).
+/// - Otherwise, PDFium cannot definitively tell whether the fill/stroke color is a Pattern:
+///   for text we treat unknown as NOT using Pattern (`false`), and for paths we treat unknown as
+///   potentially using Pattern (`true`).
+fn object_may_use_pattern_paint(api: &PdfiumApi, obj: FpdfPageObject, otype: c_int) -> bool {
+    let query_fill = || -> bool {
+        let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+        unsafe { (api.fpdf_page_obj_get_fill_color)(obj, &mut r, &mut g, &mut b, &mut a) != 0 }
+    };
+    let query_stroke = || -> bool {
+        let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+        unsafe { (api.fpdf_page_obj_get_stroke_color)(obj, &mut r, &mut g, &mut b, &mut a) != 0 }
+    };
+
+    if otype == FPDF_PAGEOBJ_TEXT {
+        let rm = unsafe { (api.fpdf_text_obj_get_text_render_mode)(obj) };
+        let fills = matches!(rm, 0 | 2 | 4 | 6);
+        let strokes = matches!(rm, 1 | 2 | 5 | 6);
+        if !fills && !strokes {
+            return false;
+        }
+        if fills {
+            let _ = query_fill();
+        }
+        if strokes {
+            let _ = query_stroke();
+        }
+        // PDFium C API cannot distinguish Pattern color space from solid RGB/Gray on text;
+        // when unknown, treat text as NOT painted with a Pattern.
+        false
+    } else if otype == FPDF_PAGEOBJ_PATH {
+        let mut fill_mode: c_int = 0;
+        let mut stroke: c_int = 0;
+        let dm_ok = unsafe { (api.fpdf_path_get_draw_mode)(obj, &mut fill_mode, &mut stroke) } != 0;
+        if dm_ok && fill_mode == FPDF_FILLMODE_NONE && stroke == 0 {
+            return false;
+        }
+        if !dm_ok || fill_mode != FPDF_FILLMODE_NONE {
+            let _ = query_fill();
+        }
+        if !dm_ok || stroke != 0 {
+            let _ = query_stroke();
+        }
+        // PDFium C API cannot distinguish Pattern color space from solid RGB/Gray on painted paths;
+        // when unknown, treat painted paths conservatively as potentially using a Pattern.
+        true
+    } else {
+        false
+    }
 }
 
 pub fn apply_redactions(
@@ -2363,7 +2425,7 @@ pub(crate) fn apply_redactions_with_scrubbed_forms(
     let mut images_to_scrub: Vec<FpdfPageObject> = Vec::new();
     let mut intact_images: Vec<FpdfPageObject> = Vec::new();
     let mut scrubbed_forms: Vec<FpdfPageObject> = Vec::new();
-    let mut removed_text_or_path = false;
+    let mut removed_pattern_suspect = false;
     let mut removed_shading = false;
     let mut scrubbed_or_removed_image = false;
     let mut text_page_opt: Option<crate::pdfium_ffi::FpdfTextPage> = None;
@@ -2472,8 +2534,10 @@ pub(crate) fn apply_redactions_with_scrubbed_forms(
             }
 
             if otype == FPDF_PAGEOBJ_TEXT || otype == FPDF_PAGEOBJ_PATH {
+                if !removed_pattern_suspect && object_may_use_pattern_paint(api, obj, otype) {
+                    removed_pattern_suspect = true;
+                }
                 to_remove.push(obj);
-                removed_text_or_path = true;
             } else if otype == FPDF_PAGEOBJ_SHADING {
                 to_remove.push(obj);
                 removed_shading = true;
@@ -2680,7 +2744,7 @@ pub(crate) fn apply_redactions_with_scrubbed_forms(
     Ok(RedactionPostInfo {
         touched_mcids,
         touched_inline_texts,
-        removed_text_or_path,
+        removed_pattern_suspect,
         removed_shading,
         scrubbed_or_removed_image,
         has_overlapping_annots,
@@ -4065,7 +4129,8 @@ pub(crate) fn strip_post_redaction_artifacts_with_pre(
     let check_unreadable_leak = |raw: &[u8]| -> bool {
         let has_thumb_or_struct = raw.windows(6).any(|w| w == b"/Thumb")
             || raw.windows(15).any(|w| w == b"/StructTreeRoot");
-        let has_pat_risk = post.removed_text_or_path && raw.windows(8).any(|w| w == b"/Pattern");
+        let has_pat_risk =
+            post.removed_pattern_suspect && raw.windows(8).any(|w| w == b"/Pattern");
         let has_props_risk = (!post.touched_mcids.is_empty()
             || !post.touched_inline_texts.is_empty())
             && raw.windows(11).any(|w| w == b"/Properties");
@@ -4154,7 +4219,7 @@ pub(crate) fn strip_post_redaction_artifacts_with_pre(
 
     let needs_resource_audit = has_props
         || (has_xobj && post.scrubbed_or_removed_image)
-        || (has_pat && post.removed_text_or_path)
+        || (has_pat && post.removed_pattern_suspect)
         || (has_sh && post.removed_shading);
 
     let used_info = if needs_resource_audit || has_xobj || has_pat || has_sh || struct_root_id.is_some() {
@@ -4202,13 +4267,15 @@ pub(crate) fn strip_post_redaction_artifacts_with_pre(
 
     // When full resource scan failed (`used_info.is_none()`), load direct page `/Contents`
     // pre- vs post-redaction if needed to identify exact removed `/Pattern`, `/Shading`, or
-    // `/Properties` resources (failing closed for `/Pattern`/`/Shading` when undeterminable).
-    let needs_direct_pat_check = used_info.is_none() && has_pat && post.removed_text_or_path;
+    // `/Properties` resources (failing closed for `/Pattern` ONLY when a removed object could be
+    // pattern-painted, and for `/Shading` when a shading was removed).
+    let needs_direct_pat_check = used_info.is_none() && has_pat && post.removed_pattern_suspect;
+    let best_effort_pat_check = used_info.is_none() && has_pat && !post.removed_pattern_suspect;
     let needs_direct_sh_check = used_info.is_none() && has_sh && post.removed_shading;
     let needs_direct_props_hint = used_info.is_none() && has_props;
 
     let mut dropped_props_fallback: HashSet<Vec<u8>> = HashSet::new();
-    if needs_direct_pat_check || needs_direct_sh_check || needs_direct_props_hint {
+    if needs_direct_pat_check || best_effort_pat_check || needs_direct_sh_check || needs_direct_props_hint {
         let post_direct = collect_direct_page_resource_usage(&doc, page_id);
         let pre_direct = pre_source.and_then(|(pb, ppw)| {
             let pre_doc = load_pre_redaction_doc(pb, ppw)?;
@@ -4224,89 +4291,104 @@ pub(crate) fn strip_post_redaction_artifacts_with_pre(
             }
         }
 
-        if needs_direct_pat_check || needs_direct_sh_check {
-            let (Some(pre_u), Some(post_u)) = (pre_direct, post_direct) else {
-                return Err(PdfError::Other(
-                    "Cannot determine which /Pattern or /Shading resources were used by redacted objects"
-                        .into(),
-                ));
+        if needs_direct_pat_check || needs_direct_sh_check || best_effort_pat_check {
+            let pair_opt = match (pre_direct, post_direct) {
+                (Some(pre_u), Some(post_u)) => Some((pre_u, post_u)),
+                _ => {
+                    if needs_direct_pat_check || needs_direct_sh_check {
+                        return Err(PdfError::Other(
+                            "Cannot determine which /Pattern or /Shading resources were used by redacted objects"
+                                .into(),
+                        ));
+                    }
+                    None
+                }
             };
-            let (readable_inh_pats, readable_inh_shs) =
-                collect_readable_inherited_pat_sh(&doc, page_id, &post_u.ops);
+            if let Some((pre_u, post_u)) = pair_opt {
+                let (readable_inh_pats, readable_inh_shs) =
+                    collect_readable_inherited_pat_sh(&doc, page_id, &post_u.ops);
 
-            if let Some(eff_res) = effective_page_resources(&doc, page_id) {
-                if needs_direct_pat_check {
-                    if let Some(pd) = eff_res
-                        .get(b"Pattern")
-                        .ok()
-                        .and_then(|o| resolve_dict(&doc, o))
-                    {
-                        let mut live_pat_ids: HashSet<ObjectId> = HashSet::new();
-                        for name in post_u.pats.keys().chain(readable_inh_pats.iter()) {
-                            if let Ok(Object::Reference(id)) = pd.get(name) {
-                                live_pat_ids.insert(*id);
-                            }
-                        }
-                        let mut dropped_pats: Vec<Vec<u8>> = Vec::new();
-                        for name in pre_u.pats.keys() {
-                            if post_u.pats.contains_key(name) || readable_inh_pats.contains(name) {
-                                continue;
-                            }
-                            if let Ok(val) = pd.get(name) {
-                                if let Ok(id) = val.as_reference() {
-                                    if live_pat_ids.contains(&id) {
-                                        continue;
-                                    }
+                if let Some(eff_res) = effective_page_resources(&doc, page_id) {
+                    if needs_direct_pat_check || best_effort_pat_check {
+                        if let Some(pd) = eff_res
+                            .get(b"Pattern")
+                            .ok()
+                            .and_then(|o| resolve_dict(&doc, o))
+                        {
+                            let mut live_pat_ids: HashSet<ObjectId> = HashSet::new();
+                            for name in post_u.pats.keys().chain(readable_inh_pats.iter()) {
+                                if let Ok(Object::Reference(id)) = pd.get(name) {
+                                    live_pat_ids.insert(*id);
                                 }
-                                dropped_pats.push(name.clone());
                             }
-                        }
-                        // Also check if any dropped Tiling Pattern lacked its own `/Resources` and
-                        // referenced sub-patterns/sub-shadings on this page.
-                        let mut extra_pats: Vec<Vec<u8>> = Vec::new();
-                        for name in &dropped_pats {
-                            if let Ok(Object::Reference(pid)) = pd.get(name) {
-                                if let Ok(Object::Stream(ps)) = doc.get_object(*pid) {
-                                    if !ps.dict.has(b"Resources") {
-                                        let data = if ps.dict.has(b"Filter") {
-                                            ps.decompressed_content_with_limit(MAX_DECOMPRESS_BYTES)
-                                                .map_err(|_| {
-                                                    PdfError::Other(
-                                                        "Cannot inspect redacted inheriting /Pattern stream"
+                            let mut dropped_pats: Vec<Vec<u8>> = Vec::new();
+                            for name in pre_u.pats.keys() {
+                                if post_u.pats.contains_key(name) || readable_inh_pats.contains(name) {
+                                    continue;
+                                }
+                                if let Ok(val) = pd.get(name) {
+                                    if let Ok(id) = val.as_reference() {
+                                        if live_pat_ids.contains(&id) {
+                                            continue;
+                                        }
+                                    }
+                                    dropped_pats.push(name.clone());
+                                }
+                            }
+                            // Also check if any dropped Tiling Pattern lacked its own `/Resources` and
+                            // referenced sub-patterns/sub-shadings on this page.
+                            let mut extra_pats: Vec<Vec<u8>> = Vec::new();
+                            for name in &dropped_pats {
+                                if let Ok(Object::Reference(pid)) = pd.get(name) {
+                                    if let Ok(Object::Stream(ps)) = doc.get_object(*pid) {
+                                        if !ps.dict.has(b"Resources") {
+                                            let data = if ps.dict.has(b"Filter") {
+                                                match ps.decompressed_content_with_limit(MAX_DECOMPRESS_BYTES) {
+                                                    Ok(d) => d,
+                                                    Err(_) if needs_direct_pat_check => {
+                                                        return Err(PdfError::Other(
+                                                            "Cannot inspect redacted inheriting /Pattern stream"
+                                                                .into(),
+                                                        ));
+                                                    }
+                                                    Err(_) => continue,
+                                                }
+                                            } else {
+                                                ps.content.clone()
+                                            };
+                                            let sub_ops = match Content::decode(&data) {
+                                                Ok(s) => s,
+                                                Err(_) if needs_direct_pat_check => {
+                                                    return Err(PdfError::Other(
+                                                        "Cannot decode redacted inheriting /Pattern stream"
                                                             .into(),
-                                                    )
-                                                })?
-                                        } else {
-                                            ps.content.clone()
-                                        };
-                                        let sub_ops = Content::decode(&data).map_err(|_| {
-                                            PdfError::Other(
-                                                "Cannot decode redacted inheriting /Pattern stream"
-                                                    .into(),
-                                            )
-                                        })?;
-                                        for op in &sub_ops.operations {
-                                            if matches!(
-                                                op.operator.as_str(),
-                                                "scn" | "SCN" | "cs" | "CS"
-                                            ) {
-                                                for arg in &op.operands {
-                                                    if let Ok(sub_name) = arg.as_name() {
-                                                        if pd.has(sub_name)
-                                                            && !post_u.pats.contains_key(sub_name)
-                                                            && !readable_inh_pats.contains(sub_name)
-                                                            && !dropped_pats.iter().any(|x| x == sub_name)
-                                                            && !extra_pats.iter().any(|x| x == sub_name)
-                                                        {
-                                                            let is_live_id = pd
-                                                                .get(sub_name)
-                                                                .ok()
-                                                                .and_then(|o| o.as_reference().ok())
-                                                                .is_some_and(|id| {
-                                                                    live_pat_ids.contains(&id)
-                                                                });
-                                                            if !is_live_id {
-                                                                extra_pats.push(sub_name.to_vec());
+                                                    ));
+                                                }
+                                                Err(_) => continue,
+                                            };
+                                            for op in &sub_ops.operations {
+                                                if matches!(
+                                                    op.operator.as_str(),
+                                                    "scn" | "SCN" | "cs" | "CS"
+                                                ) {
+                                                    for arg in &op.operands {
+                                                        if let Ok(sub_name) = arg.as_name() {
+                                                            if pd.has(sub_name)
+                                                                && !post_u.pats.contains_key(sub_name)
+                                                                && !readable_inh_pats.contains(sub_name)
+                                                                && !dropped_pats.iter().any(|x| x == sub_name)
+                                                                && !extra_pats.iter().any(|x| x == sub_name)
+                                                            {
+                                                                let is_live_id = pd
+                                                                    .get(sub_name)
+                                                                    .ok()
+                                                                    .and_then(|o| o.as_reference().ok())
+                                                                    .is_some_and(|id| {
+                                                                        live_pat_ids.contains(&id)
+                                                                    });
+                                                                if !is_live_id {
+                                                                    extra_pats.push(sub_name.to_vec());
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -4316,42 +4398,42 @@ pub(crate) fn strip_post_redaction_artifacts_with_pre(
                                     }
                                 }
                             }
+                            prune_pat_keys.extend(dropped_pats);
+                            prune_pat_keys.extend(extra_pats);
                         }
-                        prune_pat_keys.extend(dropped_pats);
-                        prune_pat_keys.extend(extra_pats);
                     }
-                }
 
-                if needs_direct_sh_check {
-                    let pre_sh_total: usize = pre_u.shs.values().sum();
-                    let post_sh_total: usize = post_u.shs.values().sum();
-                    if pre_sh_total == 0 || post_sh_total >= pre_sh_total {
-                        return Err(PdfError::Other(
-                            "Cannot identify removed /Shading resource in page contents".into(),
-                        ));
-                    }
-                    if let Some(sd) = eff_res
-                        .get(b"Shading")
-                        .ok()
-                        .and_then(|o| resolve_dict(&doc, o))
-                    {
-                        let mut live_sh_ids: HashSet<ObjectId> = HashSet::new();
-                        for name in post_u.shs.keys().chain(readable_inh_shs.iter()) {
-                            if let Ok(Object::Reference(id)) = sd.get(name) {
-                                live_sh_ids.insert(*id);
-                            }
+                    if needs_direct_sh_check {
+                        let pre_sh_total: usize = pre_u.shs.values().sum();
+                        let post_sh_total: usize = post_u.shs.values().sum();
+                        if pre_sh_total == 0 || post_sh_total >= pre_sh_total {
+                            return Err(PdfError::Other(
+                                "Cannot identify removed /Shading resource in page contents".into(),
+                            ));
                         }
-                        for name in pre_u.shs.keys() {
-                            if post_u.shs.contains_key(name) || readable_inh_shs.contains(name) {
-                                continue;
-                            }
-                            if let Ok(val) = sd.get(name) {
-                                if let Ok(id) = val.as_reference() {
-                                    if live_sh_ids.contains(&id) {
-                                        continue;
-                                    }
+                        if let Some(sd) = eff_res
+                            .get(b"Shading")
+                            .ok()
+                            .and_then(|o| resolve_dict(&doc, o))
+                        {
+                            let mut live_sh_ids: HashSet<ObjectId> = HashSet::new();
+                            for name in post_u.shs.keys().chain(readable_inh_shs.iter()) {
+                                if let Ok(Object::Reference(id)) = sd.get(name) {
+                                    live_sh_ids.insert(*id);
                                 }
-                                prune_sh_keys.push(name.clone());
+                            }
+                            for name in pre_u.shs.keys() {
+                                if post_u.shs.contains_key(name) || readable_inh_shs.contains(name) {
+                                    continue;
+                                }
+                                if let Ok(val) = sd.get(name) {
+                                    if let Ok(id) = val.as_reference() {
+                                        if live_sh_ids.contains(&id) {
+                                            continue;
+                                        }
+                                    }
+                                    prune_sh_keys.push(name.clone());
+                                }
                             }
                         }
                     }

@@ -12145,7 +12145,7 @@ fn build_two_color_stamp_png() -> Vec<u8> {
             let post_dummy = crate::redact::RedactionPostInfo {
                 touched_mcids: std::collections::HashSet::new(),
                 touched_inline_texts: std::collections::HashSet::new(),
-                removed_text_or_path: true,
+                removed_pattern_suspect: true,
                 removed_shading: true,
                 scrubbed_or_removed_image: true,
                 has_overlapping_annots: false,
@@ -13671,7 +13671,7 @@ fn build_two_color_stamp_png() -> Vec<u8> {
             let post3 = crate::redact::RedactionPostInfo {
                 touched_mcids: std::collections::HashSet::new(),
                 touched_inline_texts: std::collections::HashSet::new(),
-                removed_text_or_path: false,
+                removed_pattern_suspect: false,
                 removed_shading: false,
                 scrubbed_or_removed_image: false,
                 has_overlapping_annots: true,
@@ -13801,7 +13801,7 @@ fn build_two_color_stamp_png() -> Vec<u8> {
             let empty_post = crate::redact::RedactionPostInfo {
                 touched_mcids: std::collections::HashSet::new(),
                 touched_inline_texts: std::collections::HashSet::new(),
-                removed_text_or_path: false,
+                removed_pattern_suspect: false,
                 removed_shading: false,
                 scrubbed_or_removed_image: false,
                 has_overlapping_annots: false,
@@ -16325,5 +16325,167 @@ fn build_two_color_stamp_png() -> Vec<u8> {
                 im_b_copies, 1,
                 "L7.2b: untouched multi-draw Image B must NOT be duplicated (found {im_b_copies} copies)!"
             );
+        }
+    }
+
+    #[test]
+    fn test_l7_3_pattern_check_only_for_pattern_painted_objects() {
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        // Helper: build a 1-page PDF with an unreadable inheriting Form (`/FmBad`, forcing
+        // `used_info == None`), a `/Pattern /PatSecret`, a secondary unreadable content stream
+        // (`c2_bad`, forcing `pre_direct == None`), and custom primary content stream `c1_bytes`.
+        let build_unreadable_pat_pdf = |c1_bytes: &[u8]| -> Vec<u8> {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let font_id = doc.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            });
+            let fm_bad = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Form", "FormType" => 1i64,
+                    "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+                    "Filter" => "BogusUnsupportedFilter",
+                },
+                b"BAD".to_vec(),
+            )));
+            let pat_secret = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "Pattern", "PatternType" => 1i64, "PaintType" => 1i64, "TilingType" => 1i64,
+                    "BBox" => vec![0.into(), 0.into(), 80.into(), 20.into()],
+                    "XStep" => 80i64, "YStep" => 20i64,
+                    "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+                },
+                b"BT /F1 10 Tf 2 4 Td (L7_3_SECRET_PAT) Tj ET\n".to_vec(),
+            )));
+            let c1 = doc.add_object(Stream::new(lopdf::Dictionary::new(), c1_bytes.to_vec()));
+            let c2_bad = doc.add_object(Stream::new(
+                dictionary! { "Filter" => "BogusUnsupportedFilter" },
+                b"GARBAGE".to_vec(),
+            ));
+            let p1 = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "F1" => font_id },
+                    "XObject" => dictionary! { "FmBad" => fm_bad },
+                    "Pattern" => dictionary! { "PatSecret" => pat_secret },
+                },
+                "Contents" => vec![c1.into(), c2_bad.into()],
+            });
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![p1.into()], "Count" => 1,
+            }));
+            let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set(b"Root", root);
+            let mut out = Vec::new();
+            doc.save_to(&mut out).unwrap();
+            out
+        };
+
+        // --- (3a) Plain text (default black & explicit RGB) on page with /Pattern + unreadable stream -> MUST succeed! ---
+        {
+            let pdf = build_unreadable_pat_pdf(concat!(
+                "q 1 0 0 1 520 40 cm /FmBad Do Q\n",
+                "BT /F1 14 Tf 72 740 Td (PLAIN_DEFAULT_SECRET) Tj ET\n",
+                "q 0 0 0 rg BT /F1 14 Tf 72 700 Td (PLAIN_RGB_SECRET) Tj ET Q\n",
+                "q /Pattern cs /PatSecret scn 72 100 100 40 re f Q\n",
+            ).as_bytes());
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("l7_3a.pdf", pdf).unwrap();
+            let r_text = NormRect {
+                x: 60.0 / 595.0,
+                y: (842.0 - 765.0) / 842.0,
+                w: 260.0 / 595.0,
+                h: 85.0 / 842.0,
+            };
+            mgr.apply_redactions(&info.doc_id, 0, &[r_text], [0, 0, 0, 255])
+                .expect("L7.3a: redacting plain text on page with /Pattern + unreadable stream must NOT be falsely rejected");
+            let txt = mgr.extract_page_text(&info.doc_id, 0).unwrap();
+            assert!(!txt.contains("PLAIN_DEFAULT_SECRET"));
+            assert!(!txt.contains("PLAIN_RGB_SECRET"));
+        }
+
+        // --- (3b) Plain text on page with /Pattern + compressed inline image `/F /Fl` (untouched stream) -> MUST succeed! ---
+        {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let font_id = doc.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            });
+            let pat_id = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "Pattern", "PatternType" => 1i64, "PaintType" => 1i64, "TilingType" => 1i64,
+                    "BBox" => vec![0.into(), 0.into(), 40.into(), 20.into()],
+                    "XStep" => 40i64, "YStep" => 20i64,
+                },
+                b"0.2 0.5 0.8 rg 0 0 40 20 re f\n".to_vec(),
+            )));
+            let c_bi = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                b"q 20 0 0 20 400 100 cm BI /W 2 /H 1 /CS /G /BPC 8 /F /Fl ID \x78\x9c\x63\x60\x00\x00\x00\x03\x00\x01 EI Q\n"
+                    .to_vec(),
+            ));
+            let c_txt = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                concat!(
+                    "BT /F1 14 Tf 72 720 Td (BI_PAGE_TEXT_SECRET) Tj ET\n",
+                    "q /Pattern cs /Pat1 scn 72 100 100 40 re f Q\n",
+                )
+                .as_bytes()
+                .to_vec(),
+            ));
+            let p1 = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "F1" => font_id },
+                    "Pattern" => dictionary! { "Pat1" => pat_id },
+                },
+                "Contents" => vec![c_bi.into(), c_txt.into()],
+            });
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![p1.into()], "Count" => 1,
+            }));
+            let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set(b"Root", root);
+            let mut pdf = Vec::new();
+            doc.save_to(&mut pdf).unwrap();
+
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("l7_3b_bi.pdf", pdf).unwrap();
+            let r_text = NormRect {
+                x: 60.0 / 595.0,
+                y: (842.0 - 745.0) / 842.0,
+                w: 240.0 / 595.0,
+                h: 40.0 / 842.0,
+            };
+            mgr.apply_redactions(&info.doc_id, 0, &[r_text], [0, 0, 0, 255])
+                .expect("L7.3b: redacting plain text on page with /Pattern + compressed BI must succeed");
+            assert!(!mgr.extract_page_text(&info.doc_id, 0).unwrap().contains("BI_PAGE_TEXT_SECRET"));
+        }
+
+        // --- (3c) Painted paths (Pattern-filled, Pattern-stroked, or solid-RGB when PDFium cannot
+        //     distinguish Pattern from RGB) on page with /Pattern + unreadable stream -> MUST fail closed! ---
+        for (label, c1_path) in [
+            ("fill_pat", "q 1 0 0 1 520 40 cm /FmBad Do Q\nq /Pattern cs /PatSecret scn 72 650 120 60 re f Q\n"),
+            ("stroke_pat", "q 1 0 0 1 520 40 cm /FmBad Do Q\nq /Pattern CS /PatSecret SCN 4 w 72 650 120 60 re S Q\n"),
+            ("solid_path_conservative", "q 1 0 0 1 520 40 cm /FmBad Do Q\nq 1 0 0 rg 72 650 120 60 re f Q\n"),
+        ] {
+            let pdf = build_unreadable_pat_pdf(c1_path.as_bytes());
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes(&format!("l7_3c_{label}.pdf"), pdf.clone()).unwrap();
+            let r_pat = NormRect {
+                x: 60.0 / 595.0,
+                y: (842.0 - 720.0) / 842.0,
+                w: 150.0 / 595.0,
+                h: 80.0 / 842.0,
+            };
+            let res = mgr.apply_redactions(&info.doc_id, 0, &[r_pat], [0, 0, 0, 255]);
+            assert!(
+                res.is_err(),
+                "L7.3c ({label}): redacting painted path with /Pattern + unreadable stream MUST fail closed!"
+            );
+            assert_eq!(mgr.get_raw_bytes(&info.doc_id).unwrap(), pdf);
         }
     }
