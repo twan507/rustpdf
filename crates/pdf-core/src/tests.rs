@@ -7913,3 +7913,83 @@ fn test_d_atomic_save_preserves_original_and_handles_edge_cases() {
     let ext_base = format!(r"\\?\{}", base_dir.to_string_lossy());
     let _ = std::fs::remove_dir_all(&ext_base);
 }
+
+#[cfg(windows)]
+#[test]
+fn test_l3_1_atomic_save_share_rw_without_delete_and_symlink() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let pid = std::process::id();
+    let base_dir = std::env::temp_dir().join(format!("rustpdf_l3_1_{pid}"));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&base_dir).unwrap();
+
+    let v1 = b"%PDF-1.4\n% old version payload 1111111111111111\n%%EOF\n".to_vec();
+    let v2 = b"%PDF-1.4\n% new version payload 22222222222222222222222\n%%EOF\n".to_vec();
+
+    // 1. Target held open with FILE_SHARE_READ | FILE_SHARE_WRITE (3), WITHOUT FILE_SHARE_DELETE:
+    //    ReplaceFileW cannot replace it, so atomic_write_file must fall back to synced direct write
+    //    and succeed (matching 1.0.1 behaviour) with no leaked temp files.
+    {
+        let sub = base_dir.join("share_rw");
+        std::fs::create_dir_all(&sub).unwrap();
+        let target = sub.join("shared_rw.pdf");
+        std::fs::write(&target, &v1).unwrap();
+
+        let _holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE (no FILE_SHARE_DELETE)
+            .open(&target)
+            .unwrap();
+
+        crate::atomic_write_file(&target, &v2)
+            .expect("atomic_write_file must succeed when target is opened with READ|WRITE share (no DELETE)");
+        drop(_holder);
+
+        assert_eq!(std::fs::read(&target).unwrap(), v2);
+        let entries: Vec<_> = std::fs::read_dir(&sub).unwrap().filter_map(|e| e.ok()).collect();
+        assert_eq!(entries.len(), 1, "temp/bak file leaked after direct-write fallback: {:?}", entries);
+    }
+
+    // 2. Symlink target: must write into the real target file, keeping the symlink intact as a symlink.
+    {
+        let real_dir = base_dir.join("real_dir");
+        let link_dir = base_dir.join("link_dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let real_file = real_dir.join("actual.pdf");
+        let link_file = link_dir.join("pointer.pdf");
+        std::fs::write(&real_file, &v1).unwrap();
+
+        match std::os::windows::fs::symlink_file(&real_file, &link_file) {
+            Ok(()) => {
+                crate::atomic_write_file(&link_file, &v2)
+                    .expect("atomic_write_file through symlink must succeed");
+                let link_meta = std::fs::symlink_metadata(&link_file).unwrap();
+                assert!(
+                    link_meta.file_type().is_symlink(),
+                    "atomic_write_file replaced symlink with a regular file!"
+                );
+                assert_eq!(
+                    std::fs::read(&real_file).unwrap(),
+                    v2,
+                    "real target behind symlink did not receive updated content"
+                );
+                assert_eq!(std::fs::read(&link_file).unwrap(), v2);
+                let real_entries = std::fs::read_dir(&real_dir).unwrap().count();
+                let link_entries = std::fs::read_dir(&link_dir).unwrap().count();
+                assert_eq!(real_entries, 1, "temp/bak leaked in real_dir");
+                assert_eq!(link_entries, 1, "temp/bak leaked in link_dir");
+            }
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                // ERROR_PRIVILEGE_NOT_HELD: non-elevated Windows without Developer Mode;
+                // symlink resolution logic is still exercised by unit tests in atomic_io.rs.
+                eprintln!("note: symlink_file skipped (ERROR_PRIVILEGE_NOT_HELD 1314)");
+            }
+            Err(e) => panic!("unexpected symlink_file error: {e}"),
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
