@@ -2088,10 +2088,19 @@ fn morph_open_rect(src: &[u8], sw: usize, sh: usize, kw: usize, kh: usize) -> Ve
 /// each side) while leaving `bg.is_content` regions, colour/grey fills, photos, stamps, thin
 /// lines, drawing frames, table rules and attached text untouched.
 fn strip_solid_edge_borders(img: &mut RgbImage, norm: &RgbImage, bg: &Background, geo: &Geo) -> usize {
+    strip_solid_edge_borders_mask(img, norm, bg, geo).0
+}
+
+fn strip_solid_edge_borders_mask(
+    img: &mut RgbImage,
+    norm: &RgbImage,
+    bg: &Background,
+    geo: &Geo,
+) -> (usize, Vec<bool>) {
     let (w, h) = img.dimensions();
     let (wu, hu) = (w as usize, h as usize);
     if wu < 16 || hu < 16 {
-        return 0;
+        return (0, Vec::new());
     }
     let (nw, nh) = norm.dimensions();
     let max_x = ((wu * 8) / 100).max(16).min(wu);
@@ -2124,7 +2133,7 @@ fn strip_solid_edge_borders(img: &mut RgbImage, norm: &RgbImage, bg: &Background
     let touch_top = (0..3.min(hu)).any(|y| (0..wu).any(|x| is_dark_neutral_border_px(x, y)));
     let touch_bottom = (hu.saturating_sub(3)..hu).any(|y| (0..wu).any(|x| is_dark_neutral_border_px(x, y)));
     if !(touch_left || touch_right || touch_top || touch_bottom) {
-        return 0;
+        return (0, Vec::new());
     }
 
     let mut clear = vec![false; wu * hu];
@@ -2388,7 +2397,7 @@ fn strip_solid_edge_borders(img: &mut RgbImage, norm: &RgbImage, bg: &Background
             }
         });
     }
-    edges_cleaned
+    (edges_cleaned, clear)
 }
 
 /// Remove specks, faint dirt, isolated dots and small scanner-edge residue while preserving
@@ -2699,7 +2708,7 @@ pub(crate) fn clean_page_with_overlays(
     let bg = Background::estimate(&norm, src_dpi);
 
     // Keep raw 300-dpi copy only when border detection needs raw pixels after normalization.
-    let raw_small = if opts.remove_borders && (do_straighten || sw != ow || sh != oh) {
+    let mut raw_small = if opts.remove_borders && (do_straighten || sw != ow || sh != oh) {
         Some(if sw == ow && sh == oh {
             norm.clone()
         } else {
@@ -2727,6 +2736,8 @@ pub(crate) fn clean_page_with_overlays(
     };
 
     apply_normalize(&mut norm, &bg);
+    let bg_has_content = bg.has_content;
+    let mut specks_removed = 0usize;
 
     let (vertical, angle, ww, wh, field) = if do_straighten {
         let mut toned_s = if sw == ow && sh == oh {
@@ -2734,10 +2745,85 @@ pub(crate) fn clean_page_with_overlays(
         } else {
             image::imageops::resize(&norm, sw, sh, image::imageops::FilterType::Triangle)
         };
-        toned_s.par_chunks_mut(3).for_each(|p| {
-            let o = tone_px([p[0] as f32, p[1] as f32, p[2] as f32], &TONE, opts.keep_color);
-            p.copy_from_slice(&o);
+        let scale_x = ow as f32 / sw as f32;
+        let scale_y = oh as f32 / sh as f32;
+        // Mask out large continuous-tone content regions (photos, fills, covers) before skew/dewarp
+        // estimation so axis-aligned photos or banners never pull skew_angle toward 0°.
+        toned_s.par_chunks_mut(3 * sw as usize).enumerate().for_each(|(sy, row)| {
+            let y = (sy as f32 + 0.5) * scale_y - 0.5;
+            for sx in 0..sw as usize {
+                let x = (sx as f32 + 0.5) * scale_x - 0.5;
+                let o = if bg_has_content && bg.is_content(x, y) {
+                    [255, 255, 255]
+                } else {
+                    let p = &row[sx * 3..sx * 3 + 3];
+                    tone_px([p[0] as f32, p[1] as f32, p[2] as f32], &TONE, opts.keep_color)
+                };
+                row[sx * 3..sx * 3 + 3].copy_from_slice(&o);
+            }
         });
+        // Strip straight 0° dark neutral scanner borders from the geometry analysis image BEFORE
+        // running `skew_angle` and `dewarp_field` so scanner borders never dominate the projection
+        // profile or saturate the warp field.
+        let id_geo = Geo {
+            vertical: false,
+            small_h: sh as f32,
+            ww: sw as f32,
+            wh: sh as f32,
+            sn: 0.0,
+            cs: 1.0,
+            scale: scale_x,
+            field: Field::flat(sw as f32 / 2.0),
+        };
+        let (raw_edges_cleaned, raw_border_clear) =
+            strip_solid_edge_borders_mask(&mut toned_s, &norm, &bg, &id_geo);
+        // When `remove_borders` is enabled, also clear those exact axis-aligned raw scanner borders
+        // from `norm` (and `raw_small`) before resampling so rotating by ±1.5° never leaves a
+        // detached dark bar inside a white corner wedge or bicubic edge ringing.
+        if opts.remove_borders && raw_edges_cleaned > 0 && !raw_border_clear.is_empty() {
+            specks_removed += raw_edges_cleaned;
+            let sw_us = sw as usize;
+            let sh_us = sh as usize;
+            if sw == ow && sh == oh {
+                norm.par_chunks_mut(3 * sw_us).enumerate().for_each(|(y, row)| {
+                    let base = y * sw_us;
+                    for x in 0..sw_us {
+                        if raw_border_clear[base + x] {
+                            row[x * 3..x * 3 + 3].copy_from_slice(&[255, 255, 255]);
+                        }
+                    }
+                });
+            } else {
+                let ow_us = ow as usize;
+                let inv_sx = sw as f32 / ow as f32;
+                let inv_sy = sh as f32 / oh as f32;
+                norm.par_chunks_mut(3 * ow_us).enumerate().for_each(|(y, row)| {
+                    let sy = ((y as f32 + 0.5) * inv_sy) as usize;
+                    let sy = sy.min(sh_us - 1);
+                    let base = sy * sw_us;
+                    for x in 0..ow_us {
+                        let sx = (((x as f32 + 0.5) * inv_sx) as usize).min(sw_us - 1);
+                        if raw_border_clear[base + sx] {
+                            let p = &row[x * 3..x * 3 + 3];
+                            let sat = sat_of([p[0] as f32, p[1] as f32, p[2] as f32]);
+                            if sat <= 28.0 && !(bg_has_content && bg.is_content(x as f32, y as f32)) {
+                                row[x * 3..x * 3 + 3].copy_from_slice(&[255, 255, 255]);
+                            }
+                        }
+                    }
+                });
+            }
+            if let Some(ref mut rs) = raw_small {
+                rs.par_chunks_mut(3 * sw_us).enumerate().for_each(|(y, row)| {
+                    let base = y * sw_us;
+                    for x in 0..sw_us {
+                        if raw_border_clear[base + x] {
+                            row[x * 3..x * 3 + 3].copy_from_slice(&[255, 255, 255]);
+                        }
+                    }
+                });
+            }
+        }
         let (a0, vertical) = skew_angle(&toned_s);
         let work = if vertical { orient(&toned_s) } else { toned_s };
         let angle = if vertical { skew_angle(&work).0 } else { a0 };
@@ -2769,7 +2855,6 @@ pub(crate) fn clean_page_with_overlays(
 
     // 300-dpi cleaned page in the corrected frame
     let mut clean = RgbImage::new(ww, wh);
-    let bg_has_content = bg.has_content;
     clean.par_chunks_mut(3 * ww as usize).enumerate().for_each(|(v, row)| {
         let vf = v as f32;
         let (a0, a1) = geo.field.row_coeffs(vf);
@@ -2784,7 +2869,6 @@ pub(crate) fn clean_page_with_overlays(
             row[u * 3..u * 3 + 3].copy_from_slice(&out);
         }
     });
-    let mut specks_removed = 0usize;
     if opts.remove_borders {
         specks_removed += strip_solid_edge_borders(&mut clean, &norm, &bg, &geo);
     }
@@ -5649,5 +5733,106 @@ mod tests {
             h - 36
         );
         assert!(mask_ink_in(&page.mask, 190, 170, w - 150, 1100) > 20_000, "body text lost");
+    }
+
+    #[test]
+    fn skewed_pages_with_1_2_4_edge_dark_borders_and_content_straighten_accurately() {
+        let (w, h) = (1600u32, 2000u32);
+        let paper = Rgb([236, 229, 208]);
+
+        // Test 1-edge (left), 2-edge (left+bottom), and 4-edge dark scanner borders across
+        // -1.5°, -0.5°, 0.0°, 0.5°, 1.5° (plus 0.7° matching cong-van Page 1).
+        for &(border_edges, label) in &[(1u8, "1-edge"), (2, "2-edge"), (4, "4-edge")] {
+            for &tilt_deg in &[-1.5f32, -0.5, 0.0, 0.5, 1.5] {
+                let mut img = RgbImage::from_pixel(w, h, paper);
+                let t = tilt_deg.to_radians().tan();
+                // 16 realistic thin-stroke glyph lines tilted by `tilt_deg` (so straight 46-px dark
+                // borders completely dominate `skew_angle` unless stripped beforehand).
+                for line in 0..16u32 {
+                    let y0 = 190.0 + line as f32 * 70.0;
+                    for x in 170..(w - 170) {
+                        if (x / 48) % 4 == 3 {
+                            continue;
+                        }
+                        let gx = x % 14;
+                        if gx >= 11 {
+                            continue;
+                        }
+                        let yc = y0 + (x as f32 - w as f32 / 2.0) * t;
+                        for dy in 0..18 {
+                            let on_stroke = gx < 2 || gx == 9 || dy < 2 || dy == 16 || (dy == 8 && gx < 8);
+                            if on_stroke {
+                                let y = (yc as i32 + dy) as u32;
+                                if y < h {
+                                    img.put_pixel(x, y, Rgb([28, 26, 30]));
+                                }
+                            }
+                        }
+                    }
+                }
+                // Large axis-aligned colourful photo block in lower quarter (must NOT bias skew_angle to 0°)
+                for y in 1440..1760 {
+                    for x in 400..1200 {
+                        let r = (50 + ((x - 400) * 160 / 800)) as u8;
+                        let g = (190 - ((y - 1440) * 110 / 320)) as u8;
+                        let b = (200 - ((x - 400) * 130 / 800)) as u8;
+                        img.put_pixel(x, y, Rgb([r, g, b]));
+                    }
+                }
+                // Straight 0° dark scanner borders along 1, 2, or 4 edges (like a real flatbed/ADF scan)
+                for y in 0..h {
+                    for x in 0..46 {
+                        img.put_pixel(x, y, Rgb([22, 20, 20]));
+                    }
+                }
+                if border_edges >= 2 {
+                    for y in (h - 26)..h {
+                        for x in 0..w {
+                            img.put_pixel(x, y, Rgb([28, 26, 26]));
+                        }
+                    }
+                }
+                if border_edges >= 4 {
+                    for y in 0..h {
+                        for x in (w - 38)..w {
+                            img.put_pixel(x, y, Rgb([24, 22, 22]));
+                        }
+                    }
+                    for y in 0..30 {
+                        for x in 0..w {
+                            img.put_pixel(x, y, Rgb([24, 22, 22]));
+                        }
+                    }
+                }
+
+                let page = clean_page(img, 300.0, 0, &ScanCleanOptions::default());
+                let detected_abs = page.report.skew_deg.abs();
+                let expected_abs = tilt_deg.abs();
+                assert!(
+                    (detected_abs - expected_abs).abs() <= 0.18,
+                    "{label} tilt={tilt_deg}°: wrong skew_deg={:.2}° (expected ±{expected_abs:.2}°), warp_px={:.1}",
+                    page.report.skew_deg,
+                    page.report.warp_px
+                );
+                assert!(
+                    page.report.warp_px <= 6.0,
+                    "{label} tilt={tilt_deg}°: dewarp_field polluted by borders/content (warp_px={:.1})",
+                    page.report.warp_px
+                );
+                // All dark borders must be cleanly gone even at ±1.5° skew (no detached corner bar)
+                let left_border_ink = mask_ink_in(&page.mask, 0, 120, 80, h - 120);
+                assert_eq!(
+                    left_border_ink, 0,
+                    "{label} tilt={tilt_deg}°: dark left border leaked {left_border_ink} ink px after deskew"
+                );
+                if border_edges >= 2 {
+                    let bot_border_ink = mask_ink_in(&page.mask, 120, h - 70, w - 120, h);
+                    assert_eq!(
+                        bot_border_ink, 0,
+                        "{label} tilt={tilt_deg}°: dark bottom border leaked {bot_border_ink} ink px after deskew"
+                    );
+                }
+            }
+        }
     }
 }
