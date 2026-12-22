@@ -454,6 +454,15 @@ async function main() {
               return toDocInfo(st);
             }
             if (cmd === "open_pdf") {
+              let holdPath = null;
+              try { holdPath = localStorage.getItem("__e2e_hold_open_path__"); } catch {}
+              if (holdPath && String(args.path) === holdPath) {
+                try { localStorage.removeItem("__e2e_hold_open_path__"); } catch {}
+                await new Promise((resolve) => {
+                  window.__E2E_RELEASE_OPEN__ = resolve;
+                });
+                window.__E2E_RELEASE_OPEN__ = null;
+              }
               if (String(args.path).includes("missing-after-update")) {
                 throw new Error("File not found");
               }
@@ -4299,7 +4308,56 @@ async function main() {
       `Suite 32: resume startup check failed: ${JSON.stringify(resumeCheck)}`
     );
     assert(!(await evalJs(`new RegExp("${viRe}").test(document.body.innerText)`)), "Suite 32: VI leak in EN resumed app");
-    console.log("SUITE 32 PASS: Seamless Version Handoff (unsaved/modal/busy guards, failed handoff keeps tabs, active-first resume order)");
+
+    // 7. Resume with 3 tabs while holding the 2nd open_pdf call: user edits active tab (dirty)
+    // and opens an extra file before background tabs finish -> dirty '*' and extra file survive, order preserved.
+    const resumeMergeSpec = {
+      active: 1,
+      tabs: [
+        { path: "C:\\Docs\\ResA.pdf", password: null, page: 0, zoom: 1.0 },
+        { path: "C:\\Docs\\ResB.pdf", password: null, page: 1, zoom: 1.0 },
+        { path: "C:\\Docs\\ResC.pdf", password: null, page: 0, zoom: 1.0 },
+      ],
+    };
+    await evalJs(`
+      localStorage.setItem("__e2e_resume_tabs__", ${JSON.stringify(JSON.stringify(resumeMergeSpec))});
+      localStorage.setItem("__e2e_hold_open_path__", "C:\\\\Docs\\\\ResA.pdf");
+    `);
+    await send("Page.reload", { ignoreCache: true });
+    assert(
+      await waitForCond(`typeof window.__E2E_RELEASE_OPEN__ === 'function' && document.querySelectorAll('.doc-tab').length === 1`, 6000),
+      "Suite 32: held 2nd resume open_pdf did not pause after active tab mounted"
+    );
+    // While ResA is still loading in the background, make active tab ResB dirty and open UserAdded.pdf
+    await evalJs(`document.querySelector('[data-tool="rotate-right"]')?.click()`);
+    assert(
+      await waitForCond(`document.querySelector('.doc-tab.active')?.innerText.includes('*')`, 2000),
+      "Suite 32: ResB should become dirty while background resume tab is loading"
+    );
+    await evalJs(`window.dispatchEvent(new CustomEvent("rustpdf:open-external-files", { detail: ["C:\\\\Docs\\\\UserAdded.pdf"] }))`);
+    assert(
+      await waitForCond(`document.querySelectorAll('.doc-tab').length === 2`, 3000),
+      "Suite 32: UserAdded.pdf did not open during background resume"
+    );
+    // Release held ResA -> ResA and ResC finish loading without wiping ResB's dirty flag or UserAdded.pdf
+    await evalJs(`window.__E2E_RELEASE_OPEN__?.()`);
+    assert(
+      await waitForCond(`document.querySelectorAll('.doc-tab').length === 4`, 5000),
+      `Suite 32: expected 4 tabs after background resume finished, got: ${await evalJs(`Array.from(document.querySelectorAll('.doc-tab .doc-tab-title')).map(e => e.innerText.trim()).join(',')`)}`
+    );
+    const mergeCheck = await evalJs(`(() => {
+      const tabs = Array.from(document.querySelectorAll('.doc-tab')).map(el => ({
+        title: (el.querySelector('.doc-tab-title')?.innerText || '').replace(/\\s*\\*$/, '').trim(),
+        dirty: el.innerText.includes('*')
+      }));
+      return tabs;
+    })()`);
+    assert(
+      mergeCheck.map(x => x.title).join(",") === "ResA.pdf,ResB.pdf,ResC.pdf,UserAdded.pdf" &&
+        mergeCheck[1].dirty === true,
+      `Suite 32: background resume overwrote live tab state: ${JSON.stringify(mergeCheck)}`
+    );
+    console.log("SUITE 32 PASS: Seamless Version Handoff (unsaved/modal/busy guards, switching lock, non-destructive resume merge)");
 
     // =========================================================================
     // SUITE 33: Update Reminder Window (update.html: versions, Remind later, progress -> done, error link, EN/VI)

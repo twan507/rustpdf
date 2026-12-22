@@ -1555,16 +1555,42 @@ export const App: React.FC = () => {
         }
 
         const activeIdx = Math.max(0, Math.min(total - 1, resume.active || 0));
-        const slots: (TabState | null)[] = new Array(total).fill(null);
+        const resumeDocIds: (string | null)[] = new Array(total).fill(null);
+        const normPath = (p: string) => p.replace(/\\/g, "/").toLowerCase();
+
+        const insertResumedTab = (
+          prev: TabState[],
+          opened: TabState,
+          slotIdx: number
+        ): TabState[] => {
+          if (prev.some((tb) => tb.doc.doc_id === opened.doc.doc_id)) return prev;
+          for (let j = slotIdx + 1; j < resumeDocIds.length; j++) {
+            const id = resumeDocIds[j];
+            if (!id) continue;
+            const pos = prev.findIndex((tb) => tb.doc.doc_id === id);
+            if (pos >= 0) {
+              return [...prev.slice(0, pos), opened, ...prev.slice(pos)];
+            }
+          }
+          for (let j = slotIdx - 1; j >= 0; j--) {
+            const id = resumeDocIds[j];
+            if (!id) continue;
+            const pos = prev.findIndex((tb) => tb.doc.doc_id === id);
+            if (pos >= 0) {
+              return [...prev.slice(0, pos + 1), opened, ...prev.slice(pos + 1)];
+            }
+          }
+          return [opened, ...prev];
+        };
 
         // Open the active tab first so the window can reveal immediately without waiting for other tabs.
         const activeSpec = resume.tabs[activeIdx];
         const activeOpened = await openResumeTab(activeSpec);
         if (activeOpened) {
-          slots[activeIdx] = activeOpened;
+          resumeDocIds[activeIdx] = activeOpened.doc.doc_id;
           if (activeOpened.kind === "pdf") openedPdfIds.push(activeOpened.doc.doc_id);
-          setTabs([activeOpened]);
-          setActiveDocId(activeOpened.doc.doc_id);
+          setTabs((prev) => insertResumedTab(prev, activeOpened, activeIdx));
+          setActiveDocId((cur) => cur ?? activeOpened.doc.doc_id);
           if (activeOpened.currentPage > 0) {
             setScrollRequest({ page: activeOpened.currentPage, seq: ++scrollSeqRef.current });
           }
@@ -1575,16 +1601,23 @@ export const App: React.FC = () => {
         await new Promise<void>((r) => requestAnimationFrame(() => r()));
         await pdfApi.resumeWindowReady().catch(() => {});
 
-        // Load remaining tabs sequentially while preserving the exact original tab order.
+        // Load remaining tabs sequentially, inserting each into its original slot without touching
+        // live tab state (dirty edits, zoom/scroll, closed tabs, or newly opened files).
         for (let i = 0; i < total; i++) {
           if (i === activeIdx) continue;
           const spec = resume.tabs[i];
+          const alreadyOpen = tabsRef.current.find(
+            (tb) => tb.doc.file_path && normPath(tb.doc.file_path) === normPath(spec.path)
+          );
+          if (alreadyOpen) {
+            resumeDocIds[i] = alreadyOpen.doc.doc_id;
+            continue;
+          }
           const opened = await openResumeTab(spec);
           if (opened) {
-            slots[i] = opened;
+            resumeDocIds[i] = opened.doc.doc_id;
             if (opened.kind === "pdf") openedPdfIds.push(opened.doc.doc_id);
-            const ordered = slots.filter((s): s is TabState => s !== null);
-            setTabs(ordered);
+            setTabs((prev) => insertResumedTab(prev, opened, i));
             if (!activeOpened) {
               setActiveDocId((cur) => cur ?? opened.doc.doc_id);
             }
