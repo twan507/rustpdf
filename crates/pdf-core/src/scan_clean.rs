@@ -1127,18 +1127,37 @@ fn interpolate_unknown_cells(vals: &mut [[f32; 3]], known: &[bool], w: usize, h:
     }
 }
 
+/// Detected per-pixel 1D edge shadow profiles and outer paper noise statistics.
+struct EdgeShadows {
+    edge_x: Vec<f32>,
+    edge_y: Vec<f32>,
+    /// Per-side `[left, right, top, bottom]` border depth inside which near-black raw pixels
+    /// belong to a solid scanner border and must not be brightened by `1/k`.
+    border_guard: [usize; 4],
+    outer_rgb: [f32; 3],
+    noise_sigma: f32,
+    any: bool,
+}
+
 /// Detect smooth 1D illumination shadows (book spine / binding edge darkening) along each of
-/// the 4 page edges `[left, right, top, bottom]` at per-pixel resolution. Returns `(edge_x, edge_y)`
-/// multiplicative illumination profiles `k ∈ [0.18..=1.0]` (`1.0` outside shadows) and whether any
-/// edge shadow was detected. Skips leading solid black scanner borders and rejects partial-edge
-/// gradients, photos, grey sidebars, and tapered black borders via per-quarter smoothness checks.
-fn detect_edge_shadows(img: &RgbImage) -> (Vec<f32>, Vec<f32>, bool) {
+/// the 4 page edges `[left, right, top, bottom]` at per-pixel resolution. Handles straight and
+/// tapered leading solid black scanner borders via per-quarter cliff skipping, and rejects
+/// border-only tapers, partial-edge gradients, photos, and flat grey sidebars.
+fn detect_edge_shadows(img: &RgbImage) -> EdgeShadows {
     let (w, h) = img.dimensions();
     let (wu, hu) = (w as usize, h as usize);
     let mut edge_x = vec![1.0f32; wu];
     let mut edge_y = vec![1.0f32; hu];
+    let mut border_guard = [0usize; 4];
     if wu < 64 || hu < 64 {
-        return (edge_x, edge_y, false);
+        return EdgeShadows {
+            edge_x,
+            edge_y,
+            border_guard,
+            outer_rgb: [255.0; 3],
+            noise_sigma: 0.0,
+            any: false,
+        };
     }
     let raw = img.as_raw();
 
@@ -1152,8 +1171,8 @@ fn detect_edge_shadows(img: &RgbImage) -> (Vec<f32>, Vec<f32>, bool) {
 
     // Detect 1D edge shadow along one side:
     // side 0 = left (x=0..), 1 = right (x=w-1..), 2 = top (y=0..), 3 = bottom (y=h-1..).
-    // Returns `Some((x_start, curve))` where `curve[d]` is the illumination factor at `d` px from edge.
-    let detect_one = |side: usize| -> Option<(usize, Vec<f32>)> {
+    // Returns `Some((d_min, curve, border_guard_d, outer_rgb, noise_sigma))`.
+    let detect_one = |side: usize| -> Option<(usize, Vec<f32>, usize, [f32; 3], f32)> {
         let (perp_len, par_len) = if side < 2 { (wu, hu) } else { (hu, wu) };
         let max_d = ((perp_len * 35 / 100).min(750)).min(perp_len / 2);
         if max_d < 32 || par_len < 64 {
@@ -1178,6 +1197,8 @@ fn detect_edge_shadows(img: &RgbImage) -> (Vec<f32>, Vec<f32>, bool) {
             q_coords[q] = v;
         }
 
+        let ref_lo = (max_d * 3) / 4;
+        let noise_stride = ((max_d - ref_lo) / 10).max(1);
         let mut ql = vec![vec![0.0f32; max_d]; 4];
         let mut qrgb = vec![vec![[0.0f32; 3]; max_d]; 4];
         let mut buf_l = Vec::with_capacity(samples_per_q);
@@ -1186,6 +1207,7 @@ fn detect_edge_shadows(img: &RgbImage) -> (Vec<f32>, Vec<f32>, bool) {
         let mut filt_g = Vec::with_capacity(samples_per_q);
         let mut filt_b = Vec::with_capacity(samples_per_q);
         let mut filt_l = Vec::with_capacity(samples_per_q);
+        let mut outer_devs: Vec<f32> = Vec::with_capacity(512);
 
         for d in 0..max_d {
             let perp_coord = match side {
@@ -1193,6 +1215,7 @@ fn detect_edge_shadows(img: &RgbImage) -> (Vec<f32>, Vec<f32>, bool) {
                 1 => wu - 1 - d,
                 _ => hu - 1 - d,
             };
+            let collect_noise = d >= ref_lo && (d - ref_lo) % noise_stride == 0;
             for q in 0..4usize {
                 buf_l.clear();
                 buf_px.clear();
@@ -1223,69 +1246,109 @@ fn detect_edge_shadows(img: &RgbImage) -> (Vec<f32>, Vec<f32>, bool) {
                     ql[q][d] = p85;
                     qrgb[q][d] = [p85, p85, p85];
                 } else {
-                    ql[q][d] = median_f(&mut filt_l);
+                    let med_l = median_f(&mut filt_l);
+                    ql[q][d] = med_l;
                     qrgb[q][d] = [
                         median_f(&mut filt_r),
                         median_f(&mut filt_g),
                         median_f(&mut filt_b),
                     ];
+                    if collect_noise && filt_l.len() >= 12 {
+                        for &lv in &filt_l {
+                            outer_devs.push((lv - med_l).abs());
+                        }
+                    }
                 }
             }
         }
 
-        // Combine quarters using the 2nd-brightest of 4 quarters so a photo/logo in 1-2 quarters
-        // cannot darken the consensus paper profile.
-        let mut prof_l = vec![0.0f32; max_d];
-        let mut prof_rgb = vec![[0.0f32; 3]; max_d];
-        for d in 0..max_d {
-            let mut order = [0usize, 1, 2, 3];
-            order.sort_by(|&a, &b| ql[a][d].total_cmp(&ql[b][d]));
-            let pick = order[2];
-            prof_l[d] = ql[pick][d];
-            prof_rgb[d] = qrgb[pick][d];
+        // Per-quarter outer reference tone and leading solid black scanner border skip.
+        let mut q_outer = [0.0f32; 4];
+        let mut q_out_rgb = [[0.0f32; 3]; 4];
+        for q in 0..4usize {
+            let mut q_out_v: Vec<f32> = ql[q][ref_lo..max_d].to_vec();
+            q_outer[q] = median_f(&mut q_out_v);
+            let mut rs: Vec<f32> = qrgb[q][ref_lo..max_d].iter().map(|c| c[0]).collect();
+            let mut gs: Vec<f32> = qrgb[q][ref_lo..max_d].iter().map(|c| c[1]).collect();
+            let mut bs: Vec<f32> = qrgb[q][ref_lo..max_d].iter().map(|c| c[2]).collect();
+            q_out_rgb[q] = [median_f(&mut rs), median_f(&mut gs), median_f(&mut bs)];
         }
-
-        // Outer reference paper tone from the far quarter of the scan band.
-        let ref_lo = (max_d * 3) / 4;
-        let mut outer_ls: Vec<f32> = prof_l[ref_lo..max_d].to_vec();
-        let outer_l = median_f(&mut outer_ls);
-        let mut outer_rs: Vec<f32> = prof_rgb[ref_lo..max_d].iter().map(|c| c[0]).collect();
-        let mut outer_gs: Vec<f32> = prof_rgb[ref_lo..max_d].iter().map(|c| c[1]).collect();
-        let mut outer_bs: Vec<f32> = prof_rgb[ref_lo..max_d].iter().map(|c| c[2]).collect();
-        let outer_rgb = [
-            median_f(&mut outer_rs),
-            median_f(&mut outer_gs),
-            median_f(&mut outer_bs),
-        ];
+        let mut out_ord = [0usize, 1, 2, 3];
+        out_ord.sort_by(|&a, &b| q_outer[a].total_cmp(&q_outer[b]));
+        let outer_l = q_outer[out_ord[2]];
+        let outer_rgb = q_out_rgb[out_ord[2]];
         if outer_l < 85.0 || (!looks_like_paper_rgb(outer_rgb, 85.0) && sat_of(outer_rgb) > 35.0) {
             return None;
         }
 
-        // Skip any leading solid black scanner border (`prof_l < 0.35*outer_l` ending in a cliff).
+        // Skip any leading solid near-black scanner border independently per quarter so tapered
+        // black borders sharing an edge with a real shadow do not defeat shadow detection, while
+        // border-only tapers (flat paper immediately past the border cliff) still get rejected.
         let border_max = (max_d / 3).min(140);
-        let mut x_start = 0usize;
-        for d in 0..border_max {
-            if prof_l[d] < (outer_l * 0.35).min(80.0) && d + 4 < max_d {
-                if prof_l[d + 4] - prof_l[d] >= 40.0 {
-                    x_start = d + 4;
+        let mut q_start = [0usize; 4];
+        let mut valid_starts: Vec<usize> = Vec::with_capacity(4);
+        for q in 0..4usize {
+            if q_outer[q] < 80.0 {
+                q_start[q] = max_d;
+                continue;
+            }
+            let dk_thr = (q_outer[q] * 0.28).min(55.0);
+            let mut qs = 0usize;
+            for d in 0..border_max {
+                if ql[q][d] < dk_thr && d + 5 < max_d {
+                    if ql[q][d + 4] - ql[q][d] >= 35.0 {
+                        qs = d + 4;
+                    } else if ql[q][d + 5] - ql[q][d] >= 38.0 {
+                        qs = d + 5;
+                    }
+                } else if d > qs + 6 {
+                    break;
                 }
-            } else if d > x_start + 6 {
-                break;
+            }
+            q_start[q] = qs;
+            if qs + 24 < max_d {
+                valid_starts.push(qs);
             }
         }
-        if x_start + 24 >= max_d {
+        if valid_starts.len() < 3 {
+            return None;
+        }
+        valid_starts.sort_unstable();
+        let d_ref = valid_starts[2]; // past leading borders in at least 3 of 4 quarters
+        if d_ref + 24 >= max_d {
             return None;
         }
 
-        // Light 3-tap smooth on `prof_l[x_start..]` keeping exact endpoint at `d = 0`.
-        let sub = &prof_l[x_start..];
-        let m = sub.len();
-        let mut sm = vec![0.0f32; m];
-        sm[0] = sub[0].min(sub[1]);
-        for i in 1..(m - 1) {
-            sm[i] = 0.25 * sub[i - 1] + 0.50 * sub[i] + 0.25 * sub[i + 1];
+        // Combine quarters past their border using the 2nd-brightest value so a photo/logo in
+        // 1-2 quarters cannot darken the consensus paper profile.
+        let m = max_d - d_ref;
+        let mut prof_l = vec![0.0f32; m];
+        let mut vals = Vec::with_capacity(4);
+        for i in 0..m {
+            let d = d_ref + i;
+            vals.clear();
+            for q in 0..4usize {
+                if q_start[q] <= d && q_outer[q] >= 80.0 {
+                    vals.push(ql[q][d]);
+                }
+            }
+            vals.sort_by(|a, b| a.total_cmp(b));
+            prof_l[i] = match vals.len() {
+                0 => outer_l,
+                1 => vals[0],
+                2 => vals[1],
+                3 => vals[1],
+                _ => vals[2],
+            };
         }
-        sm[m - 1] = sub[m - 1];
+
+        // Light 3-tap smooth on `prof_l` keeping exact endpoint at `i = 0`.
+        let mut sm = vec![0.0f32; m];
+        sm[0] = prof_l[0].min(prof_l[1]);
+        for i in 1..(m - 1) {
+            sm[i] = 0.25 * prof_l[i - 1] + 0.50 * prof_l[i] + 0.25 * prof_l[i + 1];
+        }
+        sm[m - 1] = prof_l[m - 1];
 
         let edge_l = sm[0];
         let drop = outer_l - edge_l;
@@ -1336,81 +1399,111 @@ fn detect_edge_shadows(img: &RgbImage) -> (Vec<f32>, Vec<f32>, bool) {
         }
 
         // Criterion 4: at least 3 of 4 independent quarters must show a consistent, smooth,
-        // neutral darkening toward this edge (rejects partial-edge gradients, photos, and
-        // tapered black borders whose cliff sits at a different x in each quarter).
-        let mut consistent_qs: Vec<(usize, f32)> = Vec::with_capacity(4);
+        // neutral darkening past their own border start (rejects partial-edge gradients, photos,
+        // and border-only tapered black borders).
+        let d_end = d_ref + shadow_end;
+        let mut consistent_qs: Vec<(usize, f32, usize)> = Vec::with_capacity(4);
         for q in 0..4usize {
-            let mut q_out_v: Vec<f32> = ql[q][ref_lo..max_d].to_vec();
-            let q_outer = median_f(&mut q_out_v);
-            let q_edge = ql[q][x_start].min(ql[q][x_start + 1]);
-            let q_drop = q_outer - q_edge;
-            if q_outer < 80.0
-                || q_edge < q_outer * 0.16
-                || q_drop < drop * 0.50
-                || q_drop > drop * 1.75
+            let qo = q_outer[q];
+            let qs = q_start[q];
+            if qo < 80.0 || qs + 12 >= d_end {
+                continue;
+            }
+            let q_edge = ql[q][qs].min(ql[q][(qs + 1).min(max_d - 1)]);
+            let q_drop = qo - q_edge;
+            if q_edge < qo * 0.16 {
+                continue;
+            }
+            // Compare quarter's drop at `qs` against the consensus shadow curve at `qs`.
+            let exp_drop_frac = if qs >= d_ref {
+                (outer_l - sm[(qs - d_ref).min(shadow_end)]) / outer_l
+            } else {
+                drop / outer_l
+            };
+            let q_drop_frac = q_drop / qo;
+            if q_drop < 10.0
+                || q_drop_frac < exp_drop_frac * 0.48
+                || q_drop_frac > (exp_drop_frac * 1.85).max(exp_drop_frac + 0.18)
             {
                 continue;
             }
-            let q_mid = ql[q][x_start + mid];
-            if q_mid - q_edge < q_drop * 0.18 {
+            let q_span = d_end - qs;
+            let q_mid = ql[q][qs + q_span / 2];
+            if q_mid - q_edge < q_drop * 0.16 {
                 continue;
             }
             let mut q_max_step4 = 0.0f32;
-            for i in 0..shadow_end.saturating_sub(4) {
-                let d0 = x_start + i;
+            for d0 in qs..d_end.saturating_sub(4) {
                 q_max_step4 = q_max_step4.max((ql[q][d0 + 4] - ql[q][d0]).abs());
             }
             if q_max_step4 > q_drop * 0.48 + 10.0 {
                 continue;
             }
-            let cd = chroma_diff(qrgb[q][(x_start + 2).min(max_d - 1)], outer_rgb);
+            let cd = chroma_diff(qrgb[q][(qs + 2).min(max_d - 1)], outer_rgb);
             if cd > 26.0 {
                 continue;
             }
-            consistent_qs.push((q, q_outer));
+            consistent_qs.push((q, qo, qs));
         }
         if consistent_qs.len() < 3 {
             return None;
         }
 
         // Build smooth, monotonically non-decreasing illumination ratio curve `k[d] ∈ [0.18..1.0]`
-        // from the median ratio across the consistent quarters (immune to a rotated white corner
-        // wedge or logo in an excluded quarter).
-        let mut raw_k = vec![1.0f32; shadow_end + 1];
+        // from `d_min` (narrowest border start) to `d_end` using all consistent quarters past
+        // their own border at each `d`.
+        let d_min = consistent_qs.iter().map(|&(_, _, qs)| qs).min().unwrap_or(d_ref);
+        let max_qs = consistent_qs.iter().map(|&(_, _, qs)| qs).max().unwrap_or(0);
+        let clen = d_end - d_min + 1;
+        let mut raw_k = vec![1.0f32; clen];
         let mut qk = Vec::with_capacity(4);
-        for i in 0..=shadow_end {
+        for i in 0..clen {
+            let d = d_min + i;
             qk.clear();
-            for &(q, q_outer) in &consistent_qs {
-                qk.push((ql[q][x_start + i] / q_outer).clamp(0.18, 1.0));
+            for &(q, qo, qs) in &consistent_qs {
+                if qs <= d {
+                    qk.push((ql[q][d] / qo).clamp(0.18, 1.0));
+                }
             }
-            raw_k[i] = median_f(&mut qk);
+            raw_k[i] = if qk.is_empty() { 1.0 } else { median_f(&mut qk) };
         }
-        let mut curve = vec![1.0f32; shadow_end + 1];
-        curve[0] = raw_k[0].min(raw_k[1]);
-        for i in 1..shadow_end {
+        let mut curve = vec![1.0f32; clen];
+        curve[0] = if clen > 1 { raw_k[0].min(raw_k[1]) } else { raw_k[0] };
+        for i in 1..clen.saturating_sub(1) {
             curve[i] = (0.25 * raw_k[i - 1] + 0.50 * raw_k[i] + 0.25 * raw_k[i + 1]).clamp(0.18, 1.0);
         }
-        curve[shadow_end] = raw_k[shadow_end];
+        curve[clen - 1] = raw_k[clen - 1];
         // Enforce monotonicity from outer boundary inward so local grain bumps never under-correct.
-        for i in (0..shadow_end).rev() {
+        for i in (0..clen.saturating_sub(1)).rev() {
             if curve[i] > curve[i + 1] {
                 curve[i] = curve[i + 1];
             }
         }
-        Some((x_start, curve))
+        let guard_d = if max_qs > 0 { max_qs + 2 } else { 0 };
+        let mad = if outer_devs.is_empty() { 0.0 } else { median_f(&mut outer_devs) };
+        let noise_sigma = mad * 1.4826;
+        Some((d_min, curve, guard_d, outer_rgb, noise_sigma))
     };
 
     let mut any = false;
-    if let Some((xs, curve)) = detect_one(0) {
+    let mut best_outer = [255.0f32; 3];
+    let mut best_sigma = 0.0f32;
+    if let Some((xs, curve, guard, outer, sig)) = detect_one(0) {
         any = true;
+        border_guard[0] = guard;
+        best_outer = outer;
+        best_sigma = best_sigma.max(sig);
         for (i, &k) in curve.iter().enumerate() {
             if xs + i < wu {
                 edge_x[xs + i] = edge_x[xs + i].min(k);
             }
         }
     }
-    if let Some((xs, curve)) = detect_one(1) {
+    if let Some((xs, curve, guard, outer, sig)) = detect_one(1) {
         any = true;
+        border_guard[1] = guard;
+        best_outer = outer;
+        best_sigma = best_sigma.max(sig);
         for (i, &k) in curve.iter().enumerate() {
             if xs + i < wu {
                 let idx = wu - 1 - (xs + i);
@@ -1418,16 +1511,22 @@ fn detect_edge_shadows(img: &RgbImage) -> (Vec<f32>, Vec<f32>, bool) {
             }
         }
     }
-    if let Some((ys, curve)) = detect_one(2) {
+    if let Some((ys, curve, guard, outer, sig)) = detect_one(2) {
         any = true;
+        border_guard[2] = guard;
+        best_outer = outer;
+        best_sigma = best_sigma.max(sig);
         for (i, &k) in curve.iter().enumerate() {
             if ys + i < hu {
                 edge_y[ys + i] = edge_y[ys + i].min(k);
             }
         }
     }
-    if let Some((ys, curve)) = detect_one(3) {
+    if let Some((ys, curve, guard, outer, sig)) = detect_one(3) {
         any = true;
+        border_guard[3] = guard;
+        best_outer = outer;
+        best_sigma = best_sigma.max(sig);
         for (i, &k) in curve.iter().enumerate() {
             if ys + i < hu {
                 let idx = hu - 1 - (ys + i);
@@ -1435,24 +1534,174 @@ fn detect_edge_shadows(img: &RgbImage) -> (Vec<f32>, Vec<f32>, bool) {
             }
         }
     }
-    (edge_x, edge_y, any)
+    EdgeShadows {
+        edge_x,
+        edge_y,
+        border_guard,
+        outer_rgb: best_outer,
+        noise_sigma: best_sigma,
+        any,
+    }
 }
 
 /// Divide out detected per-pixel 1D edge shadows in place so paper turns uniformly bright up to
 /// the exact page edge while text and faint ruled lines inside the shadow preserve their true tone.
-fn apply_edge_shadows(img: &mut RgbImage, edge_x: &[f32], edge_y: &[f32]) {
-    let w = img.width() as usize;
-    img.par_chunks_mut(3 * w).enumerate().for_each(|(y, row)| {
-        let ky = edge_y[y];
-        for x in 0..w {
-            let k = edge_x[x] * ky;
-            if k < 0.999 {
-                let inv = 1.0 / k.max(0.15);
-                let o = x * 3;
-                row[o] = (row[o] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-                row[o + 1] = (row[o + 1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-                row[o + 2] = (row[o + 2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+/// Inside deep shadows on noisy scans (`noise_sigma / k > 11.5`), applies stroke-preserving
+/// paper-guided denoising before division so additive sensor/JPEG noise is not amplified by `1/k`
+/// into speckled grey edge bands, while text, ruled lines, coloured boxes, and borders stay sharp.
+fn apply_edge_shadows(img: &mut RgbImage, sh: &EdgeShadows) {
+    let (w_u32, h_u32) = img.dimensions();
+    let (w, h) = (w_u32 as usize, h_u32 as usize);
+    let min_kx = sh.edge_x.iter().copied().fold(1.0f32, f32::min);
+    let min_ky = sh.edge_y.iter().copied().fold(1.0f32, f32::min);
+    let min_k = (min_kx * min_ky).max(0.18);
+    let need_denoise = min_k < 0.80 && sh.noise_sigma / min_k > 11.5;
+    let [bg_l, bg_r, bg_t, bg_b] = sh.border_guard;
+
+    if !need_denoise {
+        img.par_chunks_mut(3 * w).enumerate().for_each(|(y, row)| {
+            let ky = sh.edge_y[y];
+            let in_tb_guard = y < bg_t || y + bg_b >= h;
+            for x in 0..w {
+                let k = sh.edge_x[x] * ky;
+                if k < 0.999 {
+                    let o = x * 3;
+                    let cf = [row[o] as f32, row[o + 1] as f32, row[o + 2] as f32];
+                    if (in_tb_guard || x < bg_l || x + bg_r >= w) && luma_f(cf) < 55.0 {
+                        continue;
+                    }
+                    let inv = 1.0 / k.max(0.15);
+                    row[o] = (cf[0] * inv).round().clamp(0.0, 255.0) as u8;
+                    row[o + 1] = (cf[1] * inv).round().clamp(0.0, 255.0) as u8;
+                    row[o + 2] = (cf[2] * inv).round().clamp(0.0, 255.0) as u8;
+                }
             }
+        });
+        return;
+    }
+
+    let src = img.clone();
+    let sraw = src.as_raw();
+    let outer = sh.outer_rgb;
+    let sigma = sh.noise_sigma.max(4.0);
+    let inv_sig5 = 2.236_068 / sigma;
+    let inv_sig9 = 3.0 / sigma;
+    let inv_sig_col = 2.0 / sigma;
+    let paper_floor_delta = 2.3 * sigma;
+
+    let sample = |xx: i32, yy: i32| -> [f32; 3] {
+        let cx = xx.clamp(0, w as i32 - 1) as usize;
+        let cy = yy.clamp(0, h as i32 - 1) as usize;
+        let o = (cy * w + cx) * 3;
+        [sraw[o] as f32, sraw[o + 1] as f32, sraw[o + 2] as f32]
+    };
+
+    img.par_chunks_mut(3 * w).enumerate().for_each(|(y, row)| {
+        let ky = sh.edge_y[y];
+        let in_tb_guard = y < bg_t || y + bg_b >= h;
+        let yi = y as i32;
+        let y_off = y * w * 3;
+        for x in 0..w {
+            let k = sh.edge_x[x] * ky;
+            if k >= 0.999 {
+                continue;
+            }
+            let o = x * 3;
+            let so = y_off + o;
+            let cf = [sraw[so] as f32, sraw[so + 1] as f32, sraw[so + 2] as f32];
+            if (in_tb_guard || x < bg_l || x + bg_r >= w) && luma_f(cf) < 55.0 {
+                continue;
+            }
+            let inv = 1.0 / k.max(0.15);
+            if k >= 0.80 || sigma / k <= 11.5 {
+                row[o] = (cf[0] * inv).round().clamp(0.0, 255.0) as u8;
+                row[o + 1] = (cf[1] * inv).round().clamp(0.0, 255.0) as u8;
+                row[o + 2] = (cf[2] * inv).round().clamp(0.0, 255.0) as u8;
+                continue;
+            }
+            let xi = x as i32;
+            let exp_rgb = [outer[0] * k, outer[1] * k, outer[2] * k];
+            let exp_l = luma_f(exp_rgb);
+
+            // Check stroke/content evidence along 4 straight 5-px segments (H, V, D1, D2)
+            // plus a 3x3 mean so thin ruled lines, text strokes, dots, and coloured boxes
+            // keep `w_ink = 1.0` (100% sharp) while isotropic paper grain yields `w_ink = 0.0`.
+            let mut max_dir_drop = 0.0f32;
+            const DIRS: [(i32, i32); 4] = [(1, 0), (0, 1), (1, 1), (1, -1)];
+            for &(dx, dy) in &DIRS {
+                let mut sum = [0.0f32; 3];
+                for t in -2..=2 {
+                    let p = sample(xi + dx * t, yi + dy * t);
+                    sum[0] += p[0];
+                    sum[1] += p[1];
+                    sum[2] += p[2];
+                }
+                let drop = (exp_rgb[0] - sum[0] * 0.2)
+                    .max(exp_rgb[1] - sum[1] * 0.2)
+                    .max(exp_rgb[2] - sum[2] * 0.2);
+                max_dir_drop = max_dir_drop.max(drop);
+            }
+            let mut m3 = [0.0f32; 3];
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let p = sample(xi + dx, yi + dy);
+                    m3[0] += p[0];
+                    m3[1] += p[1];
+                    m3[2] += p[2];
+                }
+            }
+            m3[0] /= 9.0;
+            m3[1] /= 9.0;
+            m3[2] /= 9.0;
+            let m3_drop = (exp_rgb[0] - m3[0])
+                .max(exp_rgb[1] - m3[1])
+                .max(exp_rgb[2] - m3[2]);
+            let exp_rg = exp_rgb[0] - exp_rgb[1];
+            let exp_rb = exp_rgb[0] - exp_rgb[2];
+            let exp_gb = exp_rgb[1] - exp_rgb[2];
+            let col_dev = ((m3[0] - m3[1]) - exp_rg)
+                .abs()
+                .max(((m3[0] - m3[2]) - exp_rb).abs())
+                .max(((m3[1] - m3[2]) - exp_gb).abs());
+
+            let z = (max_dir_drop * inv_sig5)
+                .max(m3_drop * inv_sig9)
+                .max(col_dev * inv_sig_col);
+            let w_ink = smoothstep(2.8, 4.2, z);
+
+            let eff = if w_ink >= 0.999 {
+                cf
+            } else {
+                // 5x5 stride-2 (9x9 footprint crossing JPEG 8x8 blocks) averaging ONLY paper-like
+                // neighbors so paper next to text strokes never picks up a dark halo.
+                let min_pl = exp_l - paper_floor_delta;
+                let mut bsum = [0.0f32; 3];
+                let mut bcnt = 0.0f32;
+                for &dy in &[-4i32, -2, 0, 2, 4] {
+                    for &dx in &[-4i32, -2, 0, 2, 4] {
+                        let p = sample(xi + dx, yi + dy);
+                        if luma_f(p) >= min_pl {
+                            bsum[0] += p[0];
+                            bsum[1] += p[1];
+                            bsum[2] += p[2];
+                            bcnt += 1.0;
+                        }
+                    }
+                }
+                if bcnt >= 4.0 {
+                    let bavg = [bsum[0] / bcnt, bsum[1] / bcnt, bsum[2] / bcnt];
+                    [
+                        w_ink * cf[0] + (1.0 - w_ink) * bavg[0],
+                        w_ink * cf[1] + (1.0 - w_ink) * bavg[1],
+                        w_ink * cf[2] + (1.0 - w_ink) * bavg[2],
+                    ]
+                } else {
+                    cf
+                }
+            };
+            row[o] = (eff[0] * inv).round().clamp(0.0, 255.0) as u8;
+            row[o + 1] = (eff[1] * inv).round().clamp(0.0, 255.0) as u8;
+            row[o + 2] = (eff[2] * inv).round().clamp(0.0, 255.0) as u8;
         }
     });
 }
@@ -1651,23 +1900,25 @@ impl Background {
             ch.sort_by(|a, b| a.total_cmp(b));
             paper_ref[k] = ch[ch.len() / 2];
         }
-        let ref_l = luma_f(paper_ref);
+        let mut ref_l = luma_f(paper_ref);
         let min_paper_l = if using_dark_paper {
             (ref_l - 20.0).max(70.0)
         } else {
             (PAPER_MIN_LUMA - 20.0).max(115.0)
         };
-        let min_shadow_l = (ref_l * 0.38).max(if using_dark_paper { 45.0 } else { 75.0 });
+        let mut min_shadow_l = (ref_l * 0.38).max(if using_dark_paper { 45.0 } else { 75.0 });
 
-        // Use the 2D max surface `mx` (radius r=2, 40x40 px at 300 dpi) for paper vs non-paper
-        // detection so thick vertical/horizontal bold letter stems (18-36+ pt) always bridge to
-        // surrounding paper and never produce false `!is_paper` islands. Keep `mh`/`mv_g` solely
-        // to refine 1D spine-shadow profiles after a spine shadow component is positively identified.
-        let is_plausible_paper = |c: [f32; 3]| -> bool {
-            luma_f(c) >= min_shadow_l && chroma_diff(c, paper_ref) <= 26.0
-        };
         let mut surf: Vec<[f32; 3]> = mx.clone();
         let surf_l: Vec<f32> = surf.iter().map(|&c| luma_f(c)).collect();
+
+        let percentile = |vals: &mut [f32], num: usize, den: usize| -> f32 {
+            if vals.is_empty() {
+                return 0.0;
+            }
+            vals.sort_by(|a, b| a.total_cmp(b));
+            let idx = (vals.len() * num / den).min(vals.len() - 1);
+            vals[idx]
+        };
 
         // Stage 1: seed bright paper cells close to `paper_ref` in luma and chroma.
         let mut is_paper = vec![false; n];
@@ -1694,6 +1945,100 @@ impl Background {
             };
         }
 
+        // True noise-free paper RGB & luminance (median of non-ink raw pixels inside seeded
+        // `is_paper` blocks), avoiding the +15..20 positive noise/JPEG-ringing bias of `g`/`mx`.
+        let sample_true_paper = |paper_mask: &[bool], cur_ref: [f32; 3], cur_ref_l: f32| -> ([f32; 3], f32) {
+            let mut paper_rs = Vec::with_capacity((n / 4).min(8192));
+            let mut paper_gs = Vec::with_capacity((n / 4).min(8192));
+            let mut paper_bs = Vec::with_capacity((n / 4).min(8192));
+            let mut paper_samples = Vec::with_capacity((n / 4).min(8192));
+            let p_step = (n / 4096).max(1);
+            let p_ink_cut = cur_ref_l * 0.60;
+            for i in (0..n).step_by(p_step) {
+                if !paper_mask[i] {
+                    continue;
+                }
+                let (gx, gy) = ((i % gw) as u32, (i / gw) as u32);
+                let x = (gx * block + block / 2).min(w - 1) as usize;
+                let y = (gy * block + block / 2).min(h - 1) as usize;
+                let o = (y * wu + x) * 3;
+                let cf = [raw[o] as f32, raw[o + 1] as f32, raw[o + 2] as f32];
+                let l = luma_f(cf);
+                if l >= p_ink_cut {
+                    paper_rs.push(cf[0]);
+                    paper_gs.push(cf[1]);
+                    paper_bs.push(cf[2]);
+                    paper_samples.push(l);
+                }
+            }
+            if paper_samples.len() >= 16 {
+                (
+                    [
+                        percentile(&mut paper_rs, 50, 100),
+                        percentile(&mut paper_gs, 50, 100),
+                        percentile(&mut paper_bs, 50, 100),
+                    ],
+                    percentile(&mut paper_samples, 50, 100),
+                )
+            } else {
+                (cur_ref, cur_ref_l)
+            }
+        };
+        let (mut true_paper_rgb, mut true_paper_l) = sample_true_paper(&is_paper, paper_ref, ref_l);
+
+        // Guard against low-quality JPEG ringing overshoot (or edge-shadow noise peaks) on grey/
+        // tinted paper hijacking the 75-95th percentile `mx` `paper_ref` (`ref_l >> true_paper_l`)
+        // and rejecting the clean flat paper body: when the initial seed covers < 55% of paper
+        // candidates and `ref_l` exceeds the true raw pixel median by > 9 luma, re-seed down to
+        // `true_paper_l - 4` and refresh `paper_ref` from the seeded paper sheet.
+        if ref_l - true_paper_l > 9.0 && seed_cnt * 100 < paper_cands.len() * 55 {
+            let adj_seed_min = (ref_l - 14.0).min(true_paper_l - 4.0).max(min_paper_l);
+            let mut new_cnt = 0usize;
+            for i in 0..n {
+                if !is_paper[i]
+                    && surf_l[i] >= adj_seed_min
+                    && chroma_diff(surf[i], true_paper_rgb) <= 22.0
+                    && looks_like_paper_rgb(surf[i], min_paper_l)
+                {
+                    is_paper[i] = true;
+                    new_cnt += 1;
+                }
+            }
+            if new_cnt > 0 {
+                let mut rs = Vec::with_capacity((n / 4).min(8192));
+                let mut gs = Vec::with_capacity((n / 4).min(8192));
+                let mut bs = Vec::with_capacity((n / 4).min(8192));
+                let step = (n / 4096).max(1);
+                for i in (0..n).step_by(step) {
+                    if is_paper[i] {
+                        rs.push(surf[i][0]);
+                        gs.push(surf[i][1]);
+                        bs.push(surf[i][2]);
+                    }
+                }
+                if rs.len() >= 16 {
+                    paper_ref = [
+                        percentile(&mut rs, 50, 100),
+                        percentile(&mut gs, 50, 100),
+                        percentile(&mut bs, 50, 100),
+                    ];
+                    ref_l = luma_f(paper_ref);
+                    min_shadow_l = (ref_l * 0.38).max(if using_dark_paper { 45.0 } else { 75.0 });
+                    let refreshed = sample_true_paper(&is_paper, paper_ref, ref_l);
+                    true_paper_rgb = refreshed.0;
+                    true_paper_l = refreshed.1;
+                }
+            }
+        }
+
+        // Use the 2D max surface `mx` (radius r=2, 40x40 px at 300 dpi) for paper vs non-paper
+        // detection so thick vertical/horizontal bold letter stems (18-36+ pt) always bridge to
+        // surrounding paper and never produce false `!is_paper` islands. Keep `mh`/`mv_g` solely
+        // to refine 1D spine-shadow profiles after a spine shadow component is positively identified.
+        let is_plausible_paper = |c: [f32; 3]| -> bool {
+            luma_f(c) >= min_shadow_l && chroma_diff(c, paper_ref) <= 26.0
+        };
+
         // Stage 2: classify darkened / tinted regions (`shadow_cand`) into real illumination
         // shadows (gentle page-wide lighting or steep 1D book-spine shadows) and soft, low-contrast
         // paper stains vs bounded grey fills, greyscale gradients, and B&W photographs.
@@ -1716,52 +2061,6 @@ impl Background {
         let mut comp_stack = Vec::new();
         let edge_tol_x = ((gw * 5) / 100).max(1);
         let edge_tol_y = ((gh * 5) / 100).max(1);
-        let percentile = |vals: &mut [f32], num: usize, den: usize| -> f32 {
-            if vals.is_empty() {
-                return 0.0;
-            }
-            vals.sort_by(|a, b| a.total_cmp(b));
-            let idx = (vals.len() * num / den).min(vals.len() - 1);
-            vals[idx]
-        };
-
-        // True noise-free paper RGB & luminance (median of non-ink raw pixels inside seeded
-        // `is_paper` blocks), avoiding the +15..20 positive noise bias and 255-clipping of `g`/`mx`.
-        let mut paper_rs = Vec::with_capacity((n / 4).min(8192));
-        let mut paper_gs = Vec::with_capacity((n / 4).min(8192));
-        let mut paper_bs = Vec::with_capacity((n / 4).min(8192));
-        let mut paper_samples = Vec::with_capacity((n / 4).min(8192));
-        let p_step = (n / 4096).max(1);
-        let p_ink_cut = ref_l * 0.60;
-        for i in (0..n).step_by(p_step) {
-            if !is_paper[i] {
-                continue;
-            }
-            let (gx, gy) = ((i % gw) as u32, (i / gw) as u32);
-            let x = (gx * block + block / 2).min(w - 1) as usize;
-            let y = (gy * block + block / 2).min(h - 1) as usize;
-            let o = (y * wu + x) * 3;
-            let cf = [raw[o] as f32, raw[o + 1] as f32, raw[o + 2] as f32];
-            let l = luma_f(cf);
-            if l >= p_ink_cut {
-                paper_rs.push(cf[0]);
-                paper_gs.push(cf[1]);
-                paper_bs.push(cf[2]);
-                paper_samples.push(l);
-            }
-        }
-        let (true_paper_rgb, true_paper_l) = if paper_samples.len() >= 16 {
-            (
-                [
-                    percentile(&mut paper_rs, 50, 100),
-                    percentile(&mut paper_gs, 50, 100),
-                    percentile(&mut paper_bs, 50, 100),
-                ],
-                percentile(&mut paper_samples, 50, 100),
-            )
-        } else {
-            (paper_ref, ref_l)
-        };
         let block_non_ink_med = |u: usize| -> Option<[f32; 3]> {
             let (gx, gy) = ((u % gw) as u32, (u / gw) as u32);
             let x0 = (gx * block) as usize;
@@ -4986,9 +5285,9 @@ fn clean_page_with_overlays_cancel(
     // Remove smooth 1D book-spine / edge shadows at per-pixel resolution BEFORE block-based
     // background estimation so steep narrow shadows (20-300 px, 20-70% deep) whiten cleanly up to
     // the exact page edge while text and ruled lines inside the shadow retain their exact tone.
-    let (edge_x, edge_y, has_edge_shadow) = detect_edge_shadows(&norm);
-    if has_edge_shadow {
-        apply_edge_shadows(&mut norm, &edge_x, &edge_y);
+    let edge_sh = detect_edge_shadows(&norm);
+    if edge_sh.any {
+        apply_edge_shadows(&mut norm, &edge_sh);
     }
 
     // Estimate background illumination ONCE on edge-shadow-compensated pixels using `safe_dpi`.
@@ -11460,5 +11759,187 @@ mod tests {
             left_g_dirty <= 20 && top_g_dirty <= 20,
             "narrow 60px left / 28px top shadows on green paper left edge smudges (left={left_g_dirty}, top={top_g_dirty})"
         );
+    }
+
+    #[test]
+    fn grey_paper_with_tapered_borders_and_dual_shadows_whitens_cleanly() {
+        // Models low-DPI (~110 dpi) grey paper (RGB 216) with JPEG-like ringing around text/boxes,
+        // dual left + top shadows (57-62% deep), and tapered black borders on left, top, bottom.
+        let (w, h) = (900u32, 1260u32);
+        let mut img = RgbImage::from_pixel(w, h, Rgb([216, 216, 215]));
+        // Coloured diagram box (must stay preserved in content)
+        for y in 220..340 {
+            for x in 260..640 {
+                img.put_pixel(x, y, Rgb([30, 80, 155]));
+            }
+        }
+        // Text lines with slight bright JPEG-like ringing overshoot (+18) next to strokes
+        for row in 0..10u32 {
+            let y0 = 480 + row * 48;
+            for x in 140..760 {
+                if (x / 10) % 6 == 5 {
+                    continue;
+                }
+                for dy in 0..8 {
+                    if dy < 2 || dy > 5 || (x % 10) < 2 {
+                        img.put_pixel(x, y0 + dy, Rgb([30, 30, 32]));
+                    }
+                }
+                if y0 >= 2 {
+                    img.put_pixel(x, y0 - 2, Rgb([235, 235, 234]));
+                }
+                if y0 + 10 < h {
+                    img.put_pixel(x, y0 + 10, Rgb([235, 235, 234]));
+                }
+            }
+        }
+        // Dual edge shadows: left (32 px at 110 dpi, 62%) and top (85 px at 110 dpi, 57%)
+        for y in 0..h {
+            let st = 1.0 - 0.57 * (-(y as f32) / 85.0).exp();
+            for x in 0..w {
+                let sl = 1.0 - 0.62 * (-(x as f32) / 32.0).exp();
+                let s = st * sl;
+                let p = img.get_pixel(x, y).0;
+                img.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        (p[0] as f32 * s).round().clamp(0.0, 255.0) as u8,
+                        (p[1] as f32 * s).round().clamp(0.0, 255.0) as u8,
+                        (p[2] as f32 * s).round().clamp(0.0, 255.0) as u8,
+                    ]),
+                );
+            }
+        }
+        // Tapered black scanner borders on top (12..24 px), left (12..20 px), bottom (16 px)
+        for x in 0..w {
+            let bt = (24.0 - 12.0 * (x as f32 / w as f32)).round() as u32;
+            for y in 0..bt {
+                img.put_pixel(x, y, Rgb([18, 18, 18]));
+            }
+            for y in (h - 16)..h {
+                img.put_pixel(x, y, Rgb([22, 22, 22]));
+            }
+        }
+        for y in 0..h {
+            let bl = (20.0 - 8.0 * (y as f32 / h as f32)).round() as u32;
+            for x in 0..bl {
+                img.put_pixel(x, y, Rgb([20, 20, 20]));
+            }
+        }
+        // Deterministic noise
+        let mut seed = 0x75u64;
+        for px in img.pixels_mut() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let n = ((seed >> 40) as i32 % 13) - 6;
+            for c in 0..3 {
+                px[c] = (px[c] as i32 + n).clamp(0, 255) as u8;
+            }
+        }
+
+        let page = clean_page(img, 110.0, 0, &ScanCleanOptions::default());
+        let comp = composite_for_display(&page, 0);
+        let (cw, ch) = comp.dimensions();
+        // Paper in bottom empty margin (below row 9 text at y=920/1260=73%) & top shadow margin
+        // must whiten cleanly (not stay grey 232!).
+        let mid_paper_dirty = ((ch * 78 / 100)..(ch * 92 / 100))
+            .flat_map(|y| ((cw * 15 / 100)..(cw * 85 / 100)).map(move |x| (x, y)))
+            .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 245)
+            .count();
+        let top_shadow_dirty = ((ch * 3 / 100)..(ch * 14 / 100))
+            .flat_map(|y| ((cw * 15 / 100)..(cw * 85 / 100)).map(move |x| (x, y)))
+            .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 240)
+            .count();
+        assert!(
+            mid_paper_dirty < 500,
+            "grey paper body must whiten cleanly (mid_paper_dirty={mid_paper_dirty})"
+        );
+        assert!(
+            top_shadow_dirty < 500,
+            "top shadow behind tapered border must whiten cleanly (top_shadow_dirty={top_shadow_dirty})"
+        );
+        // Coloured diagram box must still be blue
+        let bx = comp.get_pixel(cw / 2, ch * 280 / h).0;
+        assert!(bx[2] > bx[0] + 40, "diagram box must remain blue, got {bx:?}");
+    }
+
+    #[test]
+    fn deep_edge_shadow_with_heavy_noise_leaves_no_speckled_band() {
+        // Models noisy dark-grey paper (RGB 177, noise +/-22) with a deep 69% left shadow (width 220 px),
+        // text lines extending into the shadow, and a coloured box.
+        let (w, h) = (1800u32, 2200u32);
+        let mut img = RgbImage::from_pixel(w, h, Rgb([177, 177, 173]));
+        // Coloured box in middle
+        for y in 400..650 {
+            for x in 600..1200 {
+                img.put_pixel(x, y, Rgb([145, 175, 145]));
+            }
+        }
+        // Horizontal text lines crossing from inside the shadow (x=80) across the page
+        for row in 0..10u32 {
+            let y0 = 900 + row * 90;
+            for x in 80..1650 {
+                if (x / 18) % 6 == 5 {
+                    continue;
+                }
+                for dy in 0..18 {
+                    if dy < 3 || dy > 14 || (x % 18) < 3 {
+                        img.put_pixel(x, y0 + dy, Rgb([25, 25, 28]));
+                    }
+                }
+            }
+        }
+        // Apply 69% deep left edge shadow (decay 220 px)
+        for y in 0..h {
+            for x in 0..w {
+                let s = 1.0 - 0.69 * (-(x as f32) / 220.0).exp();
+                let p = img.get_pixel(x, y).0;
+                img.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        (p[0] as f32 * s).round().clamp(0.0, 255.0) as u8,
+                        (p[1] as f32 * s).round().clamp(0.0, 255.0) as u8,
+                        (p[2] as f32 * s).round().clamp(0.0, 255.0) as u8,
+                    ]),
+                );
+            }
+        }
+        // Add heavy isotropic grain (sigma ~ 15, range +/-30 via sum of 3 uniforms)
+        let mut seed = 0x78u64;
+        for px in img.pixels_mut() {
+            let mut sum = 0i32;
+            for _ in 0..3 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                sum += ((seed >> 40) as i32 % 21) - 10;
+            }
+            for c in 0..3 {
+                px[c] = (px[c] as i32 + sum).clamp(0, 255) as u8;
+            }
+        }
+
+        let page = clean_page(img, 300.0, 0, &ScanCleanOptions::default());
+        let comp = composite_for_display(&page, 0);
+        // Empty margin inside the deep left shadow (y=100..800, x=0..200) must have < 0.5% dirty pixels
+        let mut dirty = 0usize;
+        let mut total = 0usize;
+        for y in 100..800u32 {
+            for x in 0..200u32 {
+                total += 1;
+                if luma(comp.get_pixel(x, y)) < 235 {
+                    dirty += 1;
+                }
+            }
+        }
+        assert!(
+            dirty * 200 <= total,
+            "deep noisy left shadow left speckled band: {dirty}/{total} dirty pixels"
+        );
+        // Text inside the left shadow (x=80..200, y=900..1800) must still be crisp black ink
+        let shadow_ink = (900..1800u32)
+            .flat_map(|y| (80..200u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 80)
+            .count();
+        assert!(shadow_ink >= 4000, "text inside noisy deep shadow was lost (ink={shadow_ink})");
     }
 }
