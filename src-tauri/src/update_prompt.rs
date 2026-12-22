@@ -30,6 +30,8 @@ const SCREEN_POLL: Duration = Duration::from_secs(60);
 const WAIT_FOR_SCREEN: Duration = Duration::from_secs(6 * 60 * 60);
 /// The window stays hidden until its page is drawn. A page that never gets there is closed again.
 const PAGE_LOAD_LIMIT: Duration = Duration::from_secs(30);
+/// WebView2 paints its first frame only once the window counts as visible.
+const FIRST_PAINT: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Remind {
@@ -288,9 +290,14 @@ pub fn prompt_ready(app: tauri::AppHandle) {
             return;
         }
         // Showing a window also activates it. The reminder must not take the keyboard.
+        handoff::cloak_window(&win, true);
         let _ = win.set_focusable(false);
         let _ = win.show();
         let _ = win.set_focusable(true);
+        std::thread::spawn(move || {
+            std::thread::sleep(FIRST_PAINT);
+            handoff::cloak_window(&win, false);
+        });
     });
 }
 

@@ -568,7 +568,7 @@ mod win_place {
     }
 
     /// Keeps the window off the screen while it is shown and placed, without hiding it.
-    fn set_cloaked(hwnd: *mut c_void, cloaked: bool) {
+    pub fn set_cloaked(hwnd: *mut c_void, cloaked: bool) {
         let value = i32::from(cloaked);
         unsafe {
             DwmSetWindowAttribute(
@@ -660,6 +660,17 @@ mod win_place {
         set_cloaked(hwnd, false);
     }
 }
+
+/// Hides a window from the screen while it counts as visible, so its page can draw.
+#[cfg(windows)]
+pub fn cloak_window(win: &tauri::WebviewWindow, cloaked: bool) {
+    if let Ok(handle) = win.hwnd() {
+        win_place::set_cloaked(handle.0 as _, cloaked);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn cloak_window(_win: &tauri::WebviewWindow, _cloaked: bool) {}
 
 #[cfg(windows)]
 pub fn capture_window_place(win: &tauri::WebviewWindow) -> Option<WindowPlace> {
