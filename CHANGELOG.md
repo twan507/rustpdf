@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Scan Clean edge preservation (`crates/pdf-core/src/scan_clean.rs`):** Despeckle now strips only solid dark scanner borders near page edges instead of deleting entire connected drawing frames, table rules, and attached text that touch the page margin.
+
 ---
 
 ## [1.0.1] - 2026-12-22

@@ -745,11 +745,221 @@ struct Comp {
     y1: u32,
 }
 
+/// 2D morphological opening by a `kw x kh` rectangle: a pixel stays `1` iff it belongs
+/// to at least one solid `kw x kh` block of `1`s inside the `sw x sh` strip.
+fn morph_open_rect(src: &[u8], sw: usize, sh: usize, kw: usize, kh: usize) -> Vec<u8> {
+    let n = sw * sh;
+    if kw == 0 || kh == 0 || kw > sw || kh > sh {
+        return vec![0; n];
+    }
+    // 1. Horizontal erosion (top-left anchored)
+    let mut eh = vec![0u8; n];
+    for y in 0..sh {
+        let row = y * sw;
+        let mut run = 0usize;
+        for x in (0..sw).rev() {
+            if src[row + x] != 0 {
+                run += 1;
+                if run >= kw {
+                    eh[row + x] = 1;
+                }
+            } else {
+                run = 0;
+            }
+        }
+    }
+    // 2. Vertical erosion
+    let mut e = vec![0u8; n];
+    for x in 0..sw {
+        let mut run = 0usize;
+        for y in (0..sh).rev() {
+            let idx = y * sw + x;
+            if eh[idx] != 0 {
+                run += 1;
+                if run >= kh {
+                    e[idx] = 1;
+                }
+            } else {
+                run = 0;
+            }
+        }
+    }
+    // 3. Horizontal dilation (matches top-left anchor)
+    let mut dh = vec![0u8; n];
+    for y in 0..sh {
+        let row = y * sw;
+        let mut rem = 0usize;
+        for x in 0..sw {
+            if e[row + x] != 0 {
+                rem = kw;
+            }
+            if rem > 0 {
+                dh[row + x] = 1;
+                rem -= 1;
+            }
+        }
+    }
+    // 4. Vertical dilation
+    let mut out = vec![0u8; n];
+    for x in 0..sw {
+        let mut rem = 0usize;
+        for y in 0..sh {
+            let idx = y * sw + x;
+            if dh[idx] != 0 {
+                rem = kh;
+            }
+            if rem > 0 {
+                out[idx] = 1;
+                rem -= 1;
+            }
+        }
+    }
+    out
+}
+
+/// Remove solid dark scanner borders hugging the four page edges (up to ~8% of each side)
+/// while leaving thin lines, drawing frames, table rules and attached text untouched.
+fn strip_solid_edge_borders(lum: &mut [u8], w: u32, h: u32, img: &mut RgbImage) -> usize {
+    let (wu, hu) = (w as usize, h as usize);
+    if wu < 16 || hu < 16 {
+        return 0;
+    }
+    let max_x = ((wu * 8) / 100).max(16).min(wu);
+    let max_y = ((hu * 8) / 100).max(16).min(hu);
+    let min_thick_x = 8usize.min(max_x);
+    let min_thick_y = 8usize.min(max_y);
+    let min_len_y = 40usize.min(hu / 4).max(8).min(hu);
+    let min_len_x = 40usize.min(wu / 4).max(8).min(wu);
+
+    // Quick per-edge check: skip sides that have no dark pixel touching the outer 3 px.
+    let touch_left = (0..hu).any(|y| (0..3.min(wu)).any(|x| lum[y * wu + x] < 235));
+    let touch_right = (0..hu).any(|y| (wu.saturating_sub(3)..wu).any(|x| lum[y * wu + x] < 235));
+    let touch_top = (0..3.min(hu)).any(|y| (0..wu).any(|x| lum[y * wu + x] < 235));
+    let touch_bottom = (hu.saturating_sub(3)..hu).any(|y| (0..wu).any(|x| lum[y * wu + x] < 235));
+    if !(touch_left || touch_right || touch_top || touch_bottom) {
+        return 0;
+    }
+
+    let mut clear = vec![false; wu * hu];
+    let mut edges_cleaned = 0usize;
+
+    // Extract a strip, fill isolated 1-px white specks inside solid ink, open by kw x kh,
+    // and flood-fill only opened pixels connected to the page edge.
+    let mut process_strip = |x0: usize,
+                             y0: usize,
+                             sw: usize,
+                             sh: usize,
+                             kw: usize,
+                             kh: usize,
+                             is_edge: &dyn Fn(usize, usize) -> bool| {
+        let mut mask = vec![0u8; sw * sh];
+        for sy in 0..sh {
+            let src_row = (y0 + sy) * wu + x0;
+            let dst_row = sy * sw;
+            for sx in 0..sw {
+                if lum[src_row + sx] < 235 {
+                    mask[dst_row + sx] = 1;
+                }
+            }
+        }
+        // Close 1-px white pinholes inside solid dark regions without thickening thin rules.
+        let mut closed = mask.clone();
+        for sy in 0..sh {
+            let r = sy * sw;
+            for sx in 1..sw.saturating_sub(1) {
+                if mask[r + sx] == 0 && mask[r + sx - 1] != 0 && mask[r + sx + 1] != 0 {
+                    closed[r + sx] = 1;
+                }
+            }
+        }
+        for sy in 1..sh.saturating_sub(1) {
+            let r = sy * sw;
+            for sx in 0..sw {
+                if closed[r + sx] == 0 && closed[r - sw + sx] != 0 && closed[r + sw + sx] != 0 {
+                    closed[r + sx] = 1;
+                }
+            }
+        }
+        let opened = morph_open_rect(&closed, sw, sh, kw, kh);
+        let mut visited = vec![false; sw * sh];
+        let mut stack = Vec::new();
+        for sy in 0..sh {
+            for sx in 0..sw {
+                let idx = sy * sw + sx;
+                if opened[idx] != 0 && is_edge(sx, sy) {
+                    visited[idx] = true;
+                    stack.push(idx);
+                }
+            }
+        }
+        if stack.is_empty() {
+            return;
+        }
+        let mut cleared_any = false;
+        while let Some(idx) = stack.pop() {
+            let (sx, sy) = (idx % sw, idx / sw);
+            if mask[idx] != 0 {
+                clear[(y0 + sy) * wu + (x0 + sx)] = true;
+                cleared_any = true;
+            }
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    let (nx, ny) = (sx as i32 + dx, sy as i32 + dy);
+                    if nx < 0 || ny < 0 || nx >= sw as i32 || ny >= sh as i32 {
+                        continue;
+                    }
+                    let j = ny as usize * sw + nx as usize;
+                    if opened[j] != 0 && !visited[j] {
+                        visited[j] = true;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        if cleared_any {
+            edges_cleaned += 1;
+        }
+    };
+
+    if touch_left {
+        process_strip(0, 0, max_x, hu, min_thick_x, min_len_y, &|sx, _| sx <= 2);
+    }
+    if touch_right {
+        let x0 = wu - max_x;
+        process_strip(x0, 0, max_x, hu, min_thick_x, min_len_y, &|sx, _| sx + 3 >= max_x);
+    }
+    if touch_top {
+        process_strip(0, 0, wu, max_y, min_len_x, min_thick_y, &|_, sy| sy <= 2);
+    }
+    if touch_bottom {
+        let y0 = hu - max_y;
+        process_strip(0, y0, wu, max_y, min_len_x, min_thick_y, &|_, sy| sy + 3 >= max_y);
+    }
+
+    if edges_cleaned > 0 {
+        for (i, &c) in clear.iter().enumerate() {
+            if c {
+                lum[i] = 255;
+            }
+        }
+        img.par_chunks_mut(3 * wu).enumerate().for_each(|(y, row)| {
+            let base = y * wu;
+            for x in 0..wu {
+                if clear[base + x] {
+                    row[x * 3..x * 3 + 3].copy_from_slice(&[255, 255, 255]);
+                }
+            }
+        });
+    }
+    edges_cleaned
+}
+
 /// Remove specks, faint dirt, isolated dots and scanner-edge residue. Returns #removed.
 fn despeckle(img: &mut RgbImage) -> usize {
     let (w, h) = img.dimensions();
     let n = (w * h) as usize;
-    let lum: Vec<u8> = img.pixels().map(luma).collect();
+    let mut lum: Vec<u8> = img.pixels().map(luma).collect();
+    let border_strips = strip_solid_edge_borders(&mut lum, w, h, img);
     let mut lab = vec![0u32; n];
     let mut comps = vec![Comp { area: 0, dark: 0, x0: 0, y0: 0, x1: 0, y1: 0 }];
     let mut stack = Vec::new();
@@ -803,7 +1013,6 @@ fn despeckle(img: &mut RgbImage) -> usize {
             if id == 0 {
                 return false;
             }
-            let touches = c.x0 <= 2 || c.y0 <= 2 || c.x1 + 3 >= w || c.y1 + 3 >= h;
             let in_band = c.x1 < band_x || c.y1 < band_y || c.x0 + band_x > w || c.y0 + band_y > h;
             let in_wide = c.x1 < 3 * band_x || c.y1 < 3 * band_y || c.x0 + 3 * band_x > w || c.y0 + 3 * band_y > h;
             let (bw, bh) = (c.x1 - c.x0 + 1, c.y1 - c.y0 + 1);
@@ -824,10 +1033,10 @@ fn despeckle(img: &mut RgbImage) -> usize {
                 }
                 isolated = sum <= c.area + 60;
             }
-            touches || in_band || edge_junk || tiny || faint || isolated
+            in_band || edge_junk || tiny || faint || isolated
         })
         .collect();
-    let removed = kill.iter().filter(|k| **k).count();
+    let removed = kill.iter().filter(|k| **k).count() + border_strips;
     let w_us = w as usize;
     img.par_chunks_mut(3 * w_us).enumerate().for_each(|(y, row)| {
         for x in 0..w_us {
@@ -858,12 +1067,18 @@ fn paper_border(img: &RgbImage) -> [u32; 4] {
     let walk = |n: u32, f: &dyn Fn(u32) -> u8| -> u32 {
         let lim = n * 8 / 100;
         let mut last_dark: Option<u32> = None;
+        let mut dark_count = 0u32;
         for k in 0..lim {
             if (f(k) as i32) < paper - 14 {
                 last_dark = Some(k);
-            } else if last_dark.map(|d| k - d > (1.5 * mm) as u32).unwrap_or(k > (2.0 * mm) as u32) {
+                dark_count += 1;
+            } else if last_dark.map(|d| k - d > (1.5 * mm) as u32).unwrap_or(k > 4) {
                 break;
             }
+        }
+        // Thin lines (< 8 px, ~0.7 mm at 300 dpi) near the edge are table/frame rules, not scanner borders.
+        if dark_count < 8 {
+            return 0;
         }
         last_dark.map(|d| d + 1 + mm as u32).unwrap_or(0)
     };
@@ -927,9 +1142,7 @@ pub(crate) fn clean_page(src: RgbImage, src_dpi: f32, page_index: usize, opts: &
                 }
             }
         });
-        // always clear a thin frame: rotation and scanner edges leave slivers there
-        let frame = (WORK_DPI / 25.4) as u32;
-        paper_border(&rawr).map(|b| b.max(frame))
+        paper_border(&rawr)
     } else {
         [0; 4]
     };
@@ -1441,5 +1654,217 @@ mod tests {
         }
         println!("{} -> {} KB in {:.1}s", bytes.len() / 1024, out.len() / 1024, t.elapsed().as_secs_f32());
         std::fs::write(outp, out).unwrap();
+    }
+
+    /// Helper: count ink pixels (mask == 0) in a 300-dpi coordinate rectangle `[x0..x1, y0..y1]`.
+    fn mask_ink_in(mask: &GrayImage, x0: u32, y0: u32, x1: u32, y1: u32) -> usize {
+        let mut n = 0usize;
+        for y in (y0 * 2)..(y1 * 2).min(mask.height()) {
+            for x in (x0 * 2)..(x1 * 2).min(mask.width()) {
+                if mask.get_pixel(x, y)[0] == 0 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn frame_touching_dark_border_preserves_frame_and_text() {
+        let (w, h) = (1200u32, 1200u32);
+        let mut src = RgbImage::from_pixel(w, h, Rgb([218, 214, 206]));
+        // Solid dark scanner border on the left edge (28 px wide)
+        for y in 0..h {
+            for x in 0..28 {
+                src.put_pixel(x, y, Rgb([25, 25, 25]));
+            }
+        }
+        // Drawing frame extending from inside the page right into the dark border (thickness 4 px)
+        for x in 0..1080 {
+            for dy in 0..4 {
+                src.put_pixel(x, 120 + dy, Rgb([35, 35, 35]));
+                src.put_pixel(x, 1080 + dy, Rgb([35, 35, 35]));
+            }
+        }
+        for y in 120..=1083 {
+            for dx in 0..4 {
+                src.put_pixel(1076 + dx, y, Rgb([35, 35, 35]));
+                src.put_pixel(120 + dx, y, Rgb([35, 35, 35]));
+            }
+        }
+        // Text strokes inside the frame, including a stroke directly touching the top frame line
+        for x in 300..700 {
+            if (x / 18) % 3 == 2 {
+                continue;
+            }
+            for y in 123..155 {
+                src.put_pixel(x, y, Rgb([35, 35, 40]));
+            }
+        }
+        for line in 0..6 {
+            let y0 = 300 + line * 80;
+            for x in 200..900 {
+                if (x / 24) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..12 {
+                    src.put_pixel(x, y0 + dy, Rgb([35, 35, 40]));
+                }
+            }
+        }
+
+        for remove_borders in [true, false] {
+            let opts = ScanCleanOptions {
+                straighten: false,
+                remove_borders,
+                ..Default::default()
+            };
+            let page = clean_page(src.clone(), 300.0, 0, &opts);
+            // Dark scanner border must be gone (away from the horizontal frame lines)
+            let border_left = mask_ink_in(&page.mask, 0, 200, 26, 900);
+            assert_eq!(border_left, 0, "dark border remained when remove_borders={remove_borders}: {border_left}");
+            // Frame lines (top, bottom, right, inner left) must stay intact
+            assert!(
+                mask_ink_in(&page.mask, 200, 118, 900, 126) > 2000,
+                "top frame line lost when remove_borders={remove_borders}"
+            );
+            assert!(
+                mask_ink_in(&page.mask, 200, 1078, 900, 1086) > 2000,
+                "bottom frame line lost when remove_borders={remove_borders}"
+            );
+            assert!(
+                mask_ink_in(&page.mask, 1074, 200, 1082, 900) > 2000,
+                "right frame line lost when remove_borders={remove_borders}"
+            );
+            // Text touching the top frame line must survive
+            assert!(
+                mask_ink_in(&page.mask, 300, 126, 700, 156) > 5000,
+                "text touching frame lost when remove_borders={remove_borders}"
+            );
+        }
+    }
+
+    #[test]
+    fn table_line_touching_page_edge_without_border_is_preserved() {
+        let (w, h) = (1200u32, 1200u32);
+        let mut src = RgbImage::from_pixel(w, h, Rgb([218, 214, 206]));
+        // Horizontal table rules reaching right to the left page edge (x = 0) with no dark border
+        for &y0 in &[200u32, 400, 600, 800] {
+            for x in 0..1000 {
+                for dy in 0..4 {
+                    src.put_pixel(x, y0 + dy, Rgb([35, 35, 35]));
+                }
+            }
+        }
+        // Vertical table rules, one right near x = 2..6 and one touching top edge y = 0
+        for y in 200..=803 {
+            for dx in 0..4 {
+                src.put_pixel(2 + dx, y, Rgb([35, 35, 35]));
+                src.put_pixel(996 + dx, y, Rgb([35, 35, 35]));
+            }
+        }
+        for y in 0..=803 {
+            for dx in 0..4 {
+                src.put_pixel(500 + dx, y, Rgb([35, 35, 35]));
+            }
+        }
+
+        for remove_borders in [true, false] {
+            let opts = ScanCleanOptions {
+                straighten: false,
+                remove_borders,
+                ..Default::default()
+            };
+            let page = clean_page(src.clone(), 300.0, 0, &opts);
+            assert!(
+                mask_ink_in(&page.mask, 20, 198, 950, 206) > 2000,
+                "horizontal table rule lost when remove_borders={remove_borders}"
+            );
+            assert!(
+                mask_ink_in(&page.mask, 0, 250, 8, 750) > 1000,
+                "edge-hugging vertical table rule lost when remove_borders={remove_borders}"
+            );
+            assert!(
+                mask_ink_in(&page.mask, 498, 20, 506, 750) > 2000,
+                "top-touching vertical table rule lost when remove_borders={remove_borders}"
+            );
+        }
+    }
+
+    #[test]
+    fn solid_dark_border_only_is_removed() {
+        let (w, h) = (1200u32, 1200u32);
+        let mut src = RgbImage::from_pixel(w, h, Rgb([218, 214, 206]));
+        // Wide dark border on left (36 px > band_x) and top (32 px > band_y)
+        for y in 0..h {
+            for x in 0..36 {
+                src.put_pixel(x, y, Rgb([25, 25, 25]));
+            }
+        }
+        for y in 0..32 {
+            for x in 0..w {
+                src.put_pixel(x, y, Rgb([25, 25, 25]));
+            }
+        }
+        // Body text in center
+        for line in 0..8 {
+            let y0 = 250 + line * 70;
+            for x in 200..900 {
+                if (x / 24) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..12 {
+                    src.put_pixel(x, y0 + dy, Rgb([35, 35, 40]));
+                }
+            }
+        }
+
+        for remove_borders in [true, false] {
+            let opts = ScanCleanOptions {
+                straighten: false,
+                remove_borders,
+                ..Default::default()
+            };
+            let page = clean_page(src.clone(), 300.0, 0, &opts);
+            assert_eq!(
+                mask_ink_in(&page.mask, 0, 0, 38, h),
+                0,
+                "left dark border remained when remove_borders={remove_borders}"
+            );
+            assert_eq!(
+                mask_ink_in(&page.mask, 0, 0, w, 34),
+                0,
+                "top dark border remained when remove_borders={remove_borders}"
+            );
+            assert!(
+                mask_ink_in(&page.mask, 200, 240, 900, 820) > 10_000,
+                "body text lost when remove_borders={remove_borders}"
+            );
+        }
+    }
+
+    #[test]
+    fn small_edge_specks_are_removed() {
+        let (w, h) = (1200u32, 1200u32);
+        let mut src = RgbImage::from_pixel(w, h, Rgb([218, 214, 206]));
+        // Small speck clusters near left and right edges (inside band)
+        for y in 400..412 {
+            for x in 1..9 {
+                src.put_pixel(x, y, Rgb([30, 30, 30]));
+            }
+        }
+        for y in 700..710 {
+            for x in (w - 8)..(w - 1) {
+                src.put_pixel(x, y, Rgb([30, 30, 30]));
+            }
+        }
+        let opts = ScanCleanOptions {
+            straighten: false,
+            remove_borders: false,
+            ..Default::default()
+        };
+        let page = clean_page(src, 300.0, 0, &opts);
+        assert_eq!(mask_ink_in(&page.mask, 0, 390, 16, 420), 0, "left edge speck remained");
+        assert_eq!(mask_ink_in(&page.mask, w - 16, 690, w, 720), 0, "right edge speck remained");
     }
 }
