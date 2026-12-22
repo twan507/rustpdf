@@ -832,7 +832,7 @@ impl Background {
         }
 
         // Build precise content mask extending from `!is_paper` cores out to the exact boundary
-        // of solid fills/photos without swallowing nearby text lines.
+        // of solid fills/photos without swallowing nearby text lines or narrow dark edge borders.
         let mut content = vec![false; n];
         if has_non_paper {
             let mut solid = vec![false; n];
@@ -845,19 +845,54 @@ impl Background {
                 ];
                 solid[i] = luma_f(ng) < 228.0 || sat_of(ng) > 28.0;
             }
+            let max_gx = ((gw * 8) / 100).max(2);
+            let max_gy = ((gh * 8) / 100).max(2);
+            let is_edge_dark_border_block = |i: usize| -> bool {
+                let (gx, gy) = (i % gw, i / gw);
+                if !(gx < max_gx || gx + max_gx >= gw || gy < max_gy || gy + max_gy >= gh) {
+                    return false;
+                }
+                let x0 = gx as u32 * block;
+                let y0 = gy as u32 * block;
+                let x1 = (x0 + block).min(w);
+                let y1 = (y0 + block).min(h);
+                let mut sum_l = 0.0f32;
+                let mut sum_s = 0.0f32;
+                let mut dark_neutral = 0usize;
+                let mut cnt = 0usize;
+                for y in (y0..y1).step_by(2) {
+                    for x in (x0..x1).step_by(2) {
+                        let p = img.get_pixel(x, y).0;
+                        let cf = [p[0] as f32, p[1] as f32, p[2] as f32];
+                        let l = luma_f(cf);
+                        if l >= ref_l - 25.0 {
+                            continue;
+                        }
+                        let s = sat_of(cf);
+                        sum_l += l;
+                        sum_s += s;
+                        if l < 110.0 && s <= 28.0 {
+                            dark_neutral += 1;
+                        }
+                        cnt += 1;
+                    }
+                }
+                cnt > 0
+                    && (sum_l / cnt as f32) < 90.0
+                    && (sum_s / cnt as f32) <= 22.0
+                    && dark_neutral * 100 >= cnt * 80
+            };
             let mut core = vec![false; n];
             let mut q = std::collections::VecDeque::new();
             for i in 0..n {
-                if !is_paper[i] {
+                if !is_paper[i] && !is_edge_dark_border_block(i) {
                     core[i] = true;
                     q.push_back((i, 0u8));
                 }
             }
-            // Walk outward up to r + 2 blocks across solid (non-paper-containing) blocks.
+            // Walk across contiguous `!is_paper` blocks (so dark edges of interior photos/covers stay
+            // content all the way to the page edge), and up to r + 2 blocks across `solid` edge blocks.
             while let Some((u, dist)) = q.pop_front() {
-                if dist >= 4 {
-                    continue;
-                }
                 let (ux, uy) = (u % gw, u / gw);
                 let nbrs = [
                     (ux > 0).then(|| u - 1),
@@ -866,7 +901,13 @@ impl Background {
                     (uy + 1 < gh).then(|| u + gw),
                 ];
                 for v in nbrs.into_iter().flatten() {
-                    if !core[v] && solid[v] {
+                    if core[v] {
+                        continue;
+                    }
+                    if !is_paper[v] {
+                        core[v] = true;
+                        q.push_back((v, 0));
+                    } else if dist < 4 && solid[v] {
                         core[v] = true;
                         q.push_back((v, dist + 1));
                     }
@@ -912,11 +953,15 @@ impl Background {
 
     #[inline]
     fn is_content(&self, x: f32, y: f32) -> bool {
-        if x < 0.0 || y < 0.0 {
+        if x < -0.5
+            || y < -0.5
+            || x >= self.gw as f32 * self.block + 0.5
+            || y >= self.gh as f32 * self.block + 0.5
+        {
             return false;
         }
-        let gx = ((x / self.block) as usize).min(self.gw - 1);
-        let gy = ((y / self.block) as usize).min(self.gh - 1);
+        let gx = ((x.max(0.0) / self.block) as usize).min(self.gw - 1);
+        let gy = ((y.max(0.0) / self.block) as usize).min(self.gh - 1);
         self.content[gy * self.gw + gx]
     }
 }
@@ -1300,6 +1345,7 @@ fn unorient<P: image::Pixel>(img: &ImageBuffer<P, Vec<P::Subpixel>>) -> ImageBuf
 struct Comp {
     area: u32,
     dark: u32,
+    colored: u32,
     x0: u32,
     y0: u32,
     x1: u32,
@@ -1378,13 +1424,16 @@ fn morph_open_rect(src: &[u8], sw: usize, sh: usize, kw: usize, kh: usize) -> Ve
     out
 }
 
-/// Remove solid dark scanner borders hugging the four page edges (up to ~8% of each side)
-/// while leaving thin lines, drawing frames, table rules and attached text untouched.
-fn strip_solid_edge_borders(lum: &mut [u8], w: u32, h: u32, img: &mut RgbImage) -> usize {
+/// Remove solid, near-black, neutral scanner borders hugging the four page edges (up to ~8% of
+/// each side) while leaving `bg.is_content` regions, colour/grey fills, photos, stamps, thin
+/// lines, drawing frames, table rules and attached text untouched.
+fn strip_solid_edge_borders(img: &mut RgbImage, norm: &RgbImage, bg: &Background, geo: &Geo) -> usize {
+    let (w, h) = img.dimensions();
     let (wu, hu) = (w as usize, h as usize);
     if wu < 16 || hu < 16 {
         return 0;
     }
+    let (nw, nh) = norm.dimensions();
     let max_x = ((wu * 8) / 100).max(16).min(wu);
     let max_y = ((hu * 8) / 100).max(16).min(hu);
     let min_thick_x = 8usize.min(max_x);
@@ -1392,11 +1441,28 @@ fn strip_solid_edge_borders(lum: &mut [u8], w: u32, h: u32, img: &mut RgbImage) 
     let min_len_y = 40usize.min(hu / 4).max(8).min(hu);
     let min_len_x = 40usize.min(wu / 4).max(8).min(wu);
 
-    // Quick per-edge check: skip sides that have no dark pixel touching the outer 3 px.
-    let touch_left = (0..hu).any(|y| (0..3.min(wu)).any(|x| lum[y * wu + x] < 235));
-    let touch_right = (0..hu).any(|y| (wu.saturating_sub(3)..wu).any(|x| lum[y * wu + x] < 235));
-    let touch_top = (0..3.min(hu)).any(|y| (0..wu).any(|x| lum[y * wu + x] < 235));
-    let touch_bottom = (hu.saturating_sub(3)..hu).any(|y| (0..wu).any(|x| lum[y * wu + x] < 235));
+    let is_dark_neutral_border_px = |u: usize, v: usize| -> bool {
+        let p = img.get_pixel(u as u32, v as u32).0;
+        let cf = [p[0] as f32, p[1] as f32, p[2] as f32];
+        if luma_f(cf) >= 120.0 || sat_of(cf) > 28.0 {
+            return false;
+        }
+        let (x, y) = geo.map(u as f32, v as f32);
+        if bg.is_content(x, y) {
+            return false;
+        }
+        let nx = (x.round() as i64).clamp(0, nw as i64 - 1) as u32;
+        let ny = (y.round() as i64).clamp(0, nh as i64 - 1) as u32;
+        let np = norm.get_pixel(nx, ny).0;
+        let ncf = [np[0] as f32, np[1] as f32, np[2] as f32];
+        luma_f(ncf) < 125.0 && sat_of(ncf) <= 28.0
+    };
+
+    // Quick per-edge check: skip sides that have no dark neutral border pixel touching outer 3 px.
+    let touch_left = (0..hu).any(|y| (0..3.min(wu)).any(|x| is_dark_neutral_border_px(x, y)));
+    let touch_right = (0..hu).any(|y| (wu.saturating_sub(3)..wu).any(|x| is_dark_neutral_border_px(x, y)));
+    let touch_top = (0..3.min(hu)).any(|y| (0..wu).any(|x| is_dark_neutral_border_px(x, y)));
+    let touch_bottom = (hu.saturating_sub(3)..hu).any(|y| (0..wu).any(|x| is_dark_neutral_border_px(x, y)));
     if !(touch_left || touch_right || touch_top || touch_bottom) {
         return 0;
     }
@@ -1404,26 +1470,28 @@ fn strip_solid_edge_borders(lum: &mut [u8], w: u32, h: u32, img: &mut RgbImage) 
     let mut clear = vec![false; wu * hu];
     let mut edges_cleaned = 0usize;
 
-    // Extract a strip, fill isolated 1-px white specks inside solid ink, open by kw x kh,
-    // and flood-fill only opened pixels connected to the page edge.
+    // Extract a strip, fill isolated 1-px noise specks inside solid dark border, open by kw x kh,
+    // and flood-fill only opened pixels connected to the page edge (plus any directly attached
+    // narrow edge taper created when deskewing rotates a solid border slightly past the edge).
     let mut process_strip = |x0: usize,
                              y0: usize,
                              sw: usize,
                              sh: usize,
                              kw: usize,
                              kh: usize,
+                             side: u8, // 0=left, 1=right, 2=top, 3=bottom
                              is_edge: &dyn Fn(usize, usize) -> bool| {
         let mut mask = vec![0u8; sw * sh];
         for sy in 0..sh {
-            let src_row = (y0 + sy) * wu + x0;
             let dst_row = sy * sw;
+            let v = y0 + sy;
             for sx in 0..sw {
-                if lum[src_row + sx] < 235 {
+                if is_dark_neutral_border_px(x0 + sx, v) {
                     mask[dst_row + sx] = 1;
                 }
             }
         }
-        // Close 1-px white pinholes inside solid dark regions without thickening thin rules.
+        // Close 1-px pinholes inside solid dark regions without thickening thin rules or bridging gaps.
         let mut closed = mask.clone();
         for sy in 0..sh {
             let r = sy * sw;
@@ -1456,11 +1524,89 @@ fn strip_solid_edge_borders(lum: &mut [u8], w: u32, h: u32, img: &mut RgbImage) 
         if stack.is_empty() {
             return;
         }
+        // Precompute which rows/cols are pure narrow edge-taper slices (touching the edge and
+        // ending before `kw`/`kh` with clear paper beyond, i.e., not a rule going into the page).
+        let mut allow_taper = vec![false; sw * sh];
+        match side {
+            0 => {
+                // Left edge: row starts dark at sx <= 1 and is clear at sx == kw (and kw+1)
+                let stop_x = kw.min(sw.saturating_sub(1));
+                for sy in 0..sh {
+                    let r = sy * sw;
+                    if (closed[r] != 0 || (sw > 1 && closed[r + 1] != 0))
+                        && closed[r + stop_x] == 0
+                        && (stop_x + 1 >= sw || closed[r + stop_x + 1] == 0)
+                    {
+                        for sx in 0..stop_x {
+                            if closed[r + sx] != 0 {
+                                allow_taper[r + sx] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            1 => {
+                // Right edge
+                let stop_x = sw.saturating_sub(kw + 1);
+                for sy in 0..sh {
+                    let r = sy * sw;
+                    if (closed[r + sw - 1] != 0 || (sw > 1 && closed[r + sw - 2] != 0))
+                        && closed[r + stop_x] == 0
+                        && (stop_x == 0 || closed[r + stop_x - 1] == 0)
+                    {
+                        for sx in (stop_x + 1)..sw {
+                            if closed[r + sx] != 0 {
+                                allow_taper[r + sx] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            2 => {
+                // Top edge
+                let stop_y = kh.min(sh.saturating_sub(1));
+                for sx in 0..sw {
+                    if (closed[sx] != 0 || (sh > 1 && closed[sw + sx] != 0))
+                        && closed[stop_y * sw + sx] == 0
+                        && (stop_y + 1 >= sh || closed[(stop_y + 1) * sw + sx] == 0)
+                    {
+                        for sy in 0..stop_y {
+                            if closed[sy * sw + sx] != 0 {
+                                allow_taper[sy * sw + sx] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                // Bottom edge
+                let stop_y = sh.saturating_sub(kh + 1);
+                for sx in 0..sw {
+                    if (closed[(sh - 1) * sw + sx] != 0 || (sh > 1 && closed[(sh - 2) * sw + sx] != 0))
+                        && closed[stop_y * sw + sx] == 0
+                        && (stop_y == 0 || closed[(stop_y - 1) * sw + sx] == 0)
+                    {
+                        for sy in (stop_y + 1)..sh {
+                            if closed[sy * sw + sx] != 0 {
+                                allow_taper[sy * sw + sx] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut cleared_any = false;
         while let Some(idx) = stack.pop() {
             let (sx, sy) = (idx % sw, idx / sw);
-            if mask[idx] != 0 {
-                clear[(y0 + sy) * wu + (x0 + sx)] = true;
+            let (u, v) = (x0 + sx, y0 + sy);
+            let p = img.get_pixel(u as u32, v as u32).0;
+            let cf = [p[0] as f32, p[1] as f32, p[2] as f32];
+            if mask[idx] != 0 || (luma_f(cf) < 235.0 && sat_of(cf) <= 28.0 && {
+                let (x, y) = geo.map(u as f32, v as f32);
+                !bg.is_content(x, y)
+            }) {
+                clear[v * wu + u] = true;
                 cleared_any = true;
             }
             for dy in -1i32..=1 {
@@ -1470,7 +1616,7 @@ fn strip_solid_edge_borders(lum: &mut [u8], w: u32, h: u32, img: &mut RgbImage) 
                         continue;
                     }
                     let j = ny as usize * sw + nx as usize;
-                    if opened[j] != 0 && !visited[j] {
+                    if (opened[j] != 0 || allow_taper[j]) && !visited[j] {
                         visited[j] = true;
                         stack.push(j);
                     }
@@ -1483,26 +1629,21 @@ fn strip_solid_edge_borders(lum: &mut [u8], w: u32, h: u32, img: &mut RgbImage) 
     };
 
     if touch_left {
-        process_strip(0, 0, max_x, hu, min_thick_x, min_len_y, &|sx, _| sx <= 2);
+        process_strip(0, 0, max_x, hu, min_thick_x, min_len_y, 0, &|sx, _| sx <= 2);
     }
     if touch_right {
         let x0 = wu - max_x;
-        process_strip(x0, 0, max_x, hu, min_thick_x, min_len_y, &|sx, _| sx + 3 >= max_x);
+        process_strip(x0, 0, max_x, hu, min_thick_x, min_len_y, 1, &|sx, _| sx + 3 >= max_x);
     }
     if touch_top {
-        process_strip(0, 0, wu, max_y, min_len_x, min_thick_y, &|_, sy| sy <= 2);
+        process_strip(0, 0, wu, max_y, min_len_x, min_thick_y, 2, &|_, sy| sy <= 2);
     }
     if touch_bottom {
         let y0 = hu - max_y;
-        process_strip(0, y0, wu, max_y, min_len_x, min_thick_y, &|_, sy| sy + 3 >= max_y);
+        process_strip(0, y0, wu, max_y, min_len_x, min_thick_y, 3, &|_, sy| sy + 3 >= max_y);
     }
 
     if edges_cleaned > 0 {
-        for (i, &c) in clear.iter().enumerate() {
-            if c {
-                lum[i] = 255;
-            }
-        }
         img.par_chunks_mut(3 * wu).enumerate().for_each(|(y, row)| {
             let base = y * wu;
             for x in 0..wu {
@@ -1515,27 +1656,36 @@ fn strip_solid_edge_borders(lum: &mut [u8], w: u32, h: u32, img: &mut RgbImage) 
     edges_cleaned
 }
 
-/// Remove specks, faint dirt, isolated dots and scanner-edge residue. Returns #removed.
-fn despeckle(img: &mut RgbImage) -> usize {
+/// Remove specks, faint dirt, isolated dots and small scanner-edge residue while preserving
+/// content regions, coloured ink, and standalone long straight rules near edges. Returns #removed.
+fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool) -> usize {
     let (w, h) = img.dimensions();
+    let w_us = w as usize;
     let n = (w * h) as usize;
-    let mut lum: Vec<u8> = img.pixels().map(luma).collect();
-    let border_strips = strip_solid_edge_borders(&mut lum, w, h, img);
+    let lum: Vec<u8> = img.pixels().map(luma).collect();
     let mut lab = vec![0u32; n];
-    let mut comps = vec![Comp { area: 0, dark: 0, x0: 0, y0: 0, x1: 0, y1: 0 }];
+    let mut comps = vec![Comp { area: 0, dark: 0, colored: 0, x0: 0, y0: 0, x1: 0, y1: 0 }];
     let mut stack = Vec::new();
+    let is_content_px = |i: usize| -> bool {
+        let (x, y) = geo.map((i % w_us) as f32, (i / w_us) as f32);
+        bg.is_content(x, y)
+    };
+    let raw = img.as_raw();
     for start in 0..n {
-        if lum[start] >= 235 || lab[start] != 0 {
+        if lum[start] >= 235 || lab[start] != 0 || is_content_px(start) {
             continue;
         }
         let id = comps.len() as u32;
-        let mut c = Comp { area: 0, dark: 0, x0: u32::MAX, y0: u32::MAX, x1: 0, y1: 0 };
+        let mut c = Comp { area: 0, dark: 0, colored: 0, x0: u32::MAX, y0: u32::MAX, x1: 0, y1: 0 };
         lab[start] = id;
         stack.push(start);
         while let Some(i) = stack.pop() {
-            let (x, y) = ((i % w as usize) as u32, (i / w as usize) as u32);
+            let (x, y) = ((i % w_us) as u32, (i / w_us) as u32);
             c.area += 1;
             c.dark += (lum[i] < 160) as u32;
+            let p3 = i * 3;
+            let sat = sat_of([raw[p3] as f32, raw[p3 + 1] as f32, raw[p3 + 2] as f32]);
+            c.colored += (sat > 40.0) as u32;
             c.x0 = c.x0.min(x);
             c.y0 = c.y0.min(y);
             c.x1 = c.x1.max(x);
@@ -1546,8 +1696,8 @@ fn despeckle(img: &mut RgbImage) -> usize {
                     if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
                         continue;
                     }
-                    let j = ny as usize * w as usize + nx as usize;
-                    if lum[j] < 235 && lab[j] == 0 {
+                    let j = ny as usize * w_us + nx as usize;
+                    if lum[j] < 235 && lab[j] == 0 && !is_content_px(j) {
                         lab[j] = id;
                         stack.push(j);
                     }
@@ -1562,7 +1712,7 @@ fn despeckle(img: &mut RgbImage) -> usize {
     let mut grid = vec![0u32; gw * gh];
     for (i, &l) in lab.iter().enumerate() {
         if l != 0 {
-            grid[(i / w as usize / cell as usize) * gw + (i % w as usize) / cell as usize] += 1;
+            grid[(i / w_us / cell as usize) * gw + (i % w_us) / cell as usize] += 1;
         }
     }
     let (band_x, band_y) = ((w as f32 * 0.012) as u32, (h as f32 * 0.012) as u32);
@@ -1574,11 +1724,17 @@ fn despeckle(img: &mut RgbImage) -> usize {
             if id == 0 {
                 return false;
             }
-            let in_band = c.x1 < band_x || c.y1 < band_y || c.x0 + band_x > w || c.y0 + band_y > h;
-            let in_wide = c.x1 < 3 * band_x || c.y1 < 3 * band_y || c.x0 + 3 * band_x > w || c.y0 + 3 * band_y > h;
+            if keep_color && c.colored >= 6 && c.colored * 3 >= c.area {
+                return false;
+            }
             let (bw, bh) = (c.x1 - c.x0 + 1, c.y1 - c.y0 + 1);
-            let thin = bw.min(bh) < 8 && bw.max(bh) > 6 * bw.min(bh);
-            let edge_junk = in_wide && (c.dark < 150 || thin);
+            let short_side = bw.min(bh);
+            let long_side = bw.max(bh);
+            let is_straight_rule = short_side <= 16 && long_side >= 80 && long_side >= short_side * 6 && c.dark >= 150;
+            let in_band = !is_straight_rule
+                && (c.x1 < band_x || c.y1 < band_y || c.x0 + band_x > w || c.y0 + band_y > h);
+            let in_wide = c.x1 < 3 * band_x || c.y1 < 3 * band_y || c.x0 + 3 * band_x > w || c.y0 + 3 * band_y > h;
+            let edge_junk = in_wide && !is_straight_rule && c.dark < 150;
             let tiny = c.dark < 6;
             let faint = c.dark == 0 && c.area < 400;
             let mut isolated = false;
@@ -1597,8 +1753,7 @@ fn despeckle(img: &mut RgbImage) -> usize {
             in_band || edge_junk || tiny || faint || isolated
         })
         .collect();
-    let removed = kill.iter().filter(|k| **k).count() + border_strips;
-    let w_us = w as usize;
+    let removed = kill.iter().filter(|k| **k).count();
     img.par_chunks_mut(3 * w_us).enumerate().for_each(|(y, row)| {
         for x in 0..w_us {
             let l = lab[y * w_us + x];
@@ -1610,10 +1765,18 @@ fn despeckle(img: &mut RgbImage) -> usize {
     removed
 }
 
-/// Width of non-paper border on each side [top, bottom, left, right] (lid texture, paper-edge shadow).
-fn paper_border(img: &RgbImage) -> [u32; 4] {
+/// Width of dark neutral scanner border on each side [top, bottom, left, right].
+/// Ignores content regions, colour/grey fills, and stops before adjacent text or drawing frames.
+fn paper_border(img: &RgbImage, bg: &Background, geo: &Geo) -> [u32; 4] {
     let (w, h) = img.dimensions();
+    if w < 16 || h < 16 {
+        return [0; 4];
+    }
     let lum: Vec<u8> = img.pixels().map(luma).collect();
+    let sat: Vec<u8> = img
+        .pixels()
+        .map(|p| p.0[0].max(p.0[1]).max(p.0[2]) - p.0[0].min(p.0[1]).min(p.0[2]))
+        .collect();
     let median = |mut v: Vec<u8>| -> u8 {
         if v.is_empty() {
             return 255;
@@ -1621,19 +1784,99 @@ fn paper_border(img: &RgbImage) -> [u32; 4] {
         v.sort_unstable();
         v[v.len() / 2]
     };
-    let row_med = |y: u32| median((0..w).step_by(3).map(|x| lum[(y * w + x) as usize]).collect());
-    let col_med = |x: u32| median((0..h).step_by(3).map(|y| lum[(y * w + x) as usize]).collect());
-    let paper = median((h / 4..3 * h / 4).step_by(7).map(row_med).collect()) as i32;
+    let mut paper_samples = Vec::new();
+    for y in (h / 4..3 * h / 4).step_by(7) {
+        for x in (0..w).step_by(9) {
+            let (gx, gy) = geo.map(x as f32, y as f32);
+            if !bg.is_content(gx, gy) {
+                paper_samples.push(lum[(y * w + x) as usize]);
+            }
+        }
+    }
+    if paper_samples.is_empty() {
+        return [0; 4];
+    }
+    let paper = median(paper_samples) as i32;
+    let dark_thr = (paper - 30).min(125);
+    let ink_thr = (paper - 45).max(0);
     let mm = WORK_DPI / 25.4;
-    let walk = |n: u32, f: &dyn Fn(u32) -> u8| -> u32 {
+
+    let row_stats = |y: u32| -> (u8, u8, bool) {
+        let mut ls = Vec::new();
+        let mut ss = Vec::new();
+        let mut content_cnt = 0usize;
+        let mut total = 0usize;
+        for x in (0..w).step_by(3) {
+            total += 1;
+            let (gx, gy) = geo.map(x as f32, y as f32);
+            if bg.is_content(gx, gy) {
+                content_cnt += 1;
+            }
+            let idx = (y * w + x) as usize;
+            ls.push(lum[idx]);
+            ss.push(sat[idx]);
+        }
+        (median(ls), median(ss), content_cnt * 2 >= total.max(1))
+    };
+    let col_stats = |x: u32| -> (u8, u8, bool) {
+        let mut ls = Vec::new();
+        let mut ss = Vec::new();
+        let mut content_cnt = 0usize;
+        let mut total = 0usize;
+        for y in (0..h).step_by(3) {
+            total += 1;
+            let (gx, gy) = geo.map(x as f32, y as f32);
+            if bg.is_content(gx, gy) {
+                content_cnt += 1;
+            }
+            let idx = (y * w + x) as usize;
+            ls.push(lum[idx]);
+            ss.push(sat[idx]);
+        }
+        (median(ls), median(ss), content_cnt * 2 >= total.max(1))
+    };
+    let row_has_ink = |y: u32| -> bool {
+        let mut ink = 0usize;
+        for x in (0..w).step_by(2) {
+            let (gx, gy) = geo.map(x as f32, y as f32);
+            let idx = (y * w + x) as usize;
+            if bg.is_content(gx, gy) || (lum[idx] as i32) < ink_thr || sat[idx] > 28 {
+                ink += 1;
+                if ink >= 4 {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    let col_has_ink = |x: u32| -> bool {
+        let mut ink = 0usize;
+        for y in (0..h).step_by(2) {
+            let (gx, gy) = geo.map(x as f32, y as f32);
+            let idx = (y * w + x) as usize;
+            if bg.is_content(gx, gy) || (lum[idx] as i32) < ink_thr || sat[idx] > 28 {
+                ink += 1;
+                if ink >= 4 {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    let walk = |n: u32,
+                stats: &dyn Fn(u32) -> (u8, u8, bool),
+                has_ink: &dyn Fn(u32) -> bool|
+     -> u32 {
         let lim = n * 8 / 100;
         let mut last_dark: Option<u32> = None;
         let mut dark_count = 0u32;
         for k in 0..lim {
-            if (f(k) as i32) < paper - 14 {
+            let (ml, ms, mostly_content) = stats(k);
+            if !mostly_content && (ml as i32) < dark_thr && ms <= 28 {
                 last_dark = Some(k);
                 dark_count += 1;
-            } else if last_dark.map(|d| k - d > (1.5 * mm) as u32).unwrap_or(k > 4) {
+            } else if last_dark.map(|d| k - d > 1).unwrap_or(k > 3) {
                 break;
             }
         }
@@ -1641,13 +1884,30 @@ fn paper_border(img: &RgbImage) -> [u32; 4] {
         if dark_count < 8 {
             return 0;
         }
-        last_dark.map(|d| d + 1 + mm as u32).unwrap_or(0)
+        let end = match last_dark {
+            Some(d) => d + 1,
+            None => return 0,
+        };
+        // Only extend past the solid dark edge across faint shadow with zero ink/frame/content.
+        let mut pad_end = end;
+        let max_pad = (end + mm as u32).min(lim);
+        for k in end..max_pad {
+            if has_ink(k) {
+                break;
+            }
+            let (ml, ms, mostly_content) = stats(k);
+            if mostly_content || ms > 28 || (ml as i32) >= paper - 5 {
+                break;
+            }
+            pad_end = k + 1;
+        }
+        pad_end
     };
     [
-        walk(h, &|k| row_med(k)),
-        walk(h, &|k| row_med(h - 1 - k)),
-        walk(w, &|k| col_med(k)),
-        walk(w, &|k| col_med(w - 1 - k)),
+        walk(h, &|k| row_stats(k), &|k| row_has_ink(k)),
+        walk(h, &|k| row_stats(h - 1 - k), &|k| row_has_ink(h - 1 - k)),
+        walk(w, &|k| col_stats(k), &|k| col_has_ink(k)),
+        walk(w, &|k| col_stats(w - 1 - k), &|k| col_has_ink(w - 1 - k)),
     ]
 }
 
@@ -1708,27 +1968,31 @@ pub(crate) fn clean_page_with_overlays(
     let (sn, cs) = angle.to_radians().sin_cos();
     let geo = Geo { vertical, small_h: sh as f32, ww: ww as f32, wh: wh as f32, sn, cs, scale: ow as f32 / sw as f32, field };
 
+    let bg = normalize(&mut norm, src_dpi);
+    let nlum: Vec<u8> = norm.pixels().map(luma).collect();
+
     // scanner border on raw pixels (before normalization hides it)
     let border = if opts.remove_borders {
         let small_ref = small.as_ref().unwrap();
-        let mut rawr = RgbImage::new(ww, wh);
-        rawr.par_chunks_mut(3 * ww as usize).enumerate().for_each(|(v, row)| {
-            for u in 0..ww as usize {
-                let (x, y) = geo.map(u as f32, v as f32);
-                let c = bilinear_rgb(small_ref, x / geo.scale, y / geo.scale);
-                for kk in 0..3 {
-                    row[u * 3 + kk] = c[kk] as u8;
+        if !geo.vertical && angle == 0.0 && geo.field.centers.is_empty() && small_ref.dimensions() == (ww, wh) {
+            paper_border(small_ref, &bg, &geo)
+        } else {
+            let mut rawr = RgbImage::new(ww, wh);
+            rawr.par_chunks_mut(3 * ww as usize).enumerate().for_each(|(v, row)| {
+                for u in 0..ww as usize {
+                    let (x, y) = geo.map(u as f32, v as f32);
+                    let c = bilinear_rgb(small_ref, x / geo.scale, y / geo.scale);
+                    for kk in 0..3 {
+                        row[u * 3 + kk] = c[kk] as u8;
+                    }
                 }
-            }
-        });
-        paper_border(&rawr)
+            });
+            paper_border(&rawr, &bg, &geo)
+        }
     } else {
         [0; 4]
     };
     drop(small);
-
-    let bg = normalize(&mut norm, src_dpi);
-    let nlum: Vec<u8> = norm.pixels().map(luma).collect();
 
     // 300-dpi cleaned page in the corrected frame
     let mut clean = RgbImage::new(ww, wh);
@@ -1744,16 +2008,26 @@ pub(crate) fn clean_page_with_overlays(
             row[u * 3..u * 3 + 3].copy_from_slice(&out);
         }
     });
-    let specks_removed = if opts.despeckle { despeckle(&mut clean) } else { 0 };
+    let mut specks_removed = 0usize;
+    if opts.remove_borders {
+        specks_removed += strip_solid_edge_borders(&mut clean, &norm, &bg, &geo);
+    }
+    if opts.despeckle {
+        specks_removed += despeckle(&mut clean, &bg, &geo, opts.keep_color);
+    }
     let [bt, bb, bl, br] = border;
     if border != [0; 4] {
         let w_us = ww as usize;
         clean.par_chunks_mut(3 * w_us).enumerate().for_each(|(v, row)| {
-            let v = v as u32;
+            let v32 = v as u32;
             for u in 0..w_us {
                 let u32_ = u as u32;
-                if v < bt || v + bb >= wh || u32_ < bl || u32_ + br >= ww {
-                    row[u * 3..u * 3 + 3].copy_from_slice(&[255, 255, 255]);
+                if v32 < bt || v32 + bb >= wh || u32_ < bl || u32_ + br >= ww {
+                    let (x, y) = geo.map(u as f32, v as f32);
+                    let cf = [row[u * 3] as f32, row[u * 3 + 1] as f32, row[u * 3 + 2] as f32];
+                    if !bg.is_content(x, y) && !(opts.keep_color && sat_of(cf) > 28.0) {
+                        row[u * 3..u * 3 + 3].copy_from_slice(&[255, 255, 255]);
+                    }
                 }
             }
         });
@@ -2327,9 +2601,13 @@ mod tests {
                 ..Default::default()
             };
             let page = clean_page(src.clone(), 300.0, 0, &opts);
-            // Dark scanner border must be gone (away from the horizontal frame lines)
+            // Dark scanner border must be gone when remove_borders is enabled, and kept when disabled
             let border_left = mask_ink_in(&page.mask, 0, 200, 26, 900);
-            assert_eq!(border_left, 0, "dark border remained when remove_borders={remove_borders}: {border_left}");
+            if remove_borders {
+                assert_eq!(border_left, 0, "dark border remained when remove_borders=true: {border_left}");
+            } else {
+                assert!(border_left > 10_000, "dark border should stay when remove_borders=false: {border_left}");
+            }
             // Frame lines (top, bottom, right, inner left) must stay intact
             assert!(
                 mask_ink_in(&page.mask, 200, 118, 900, 126) > 2000,
@@ -2433,16 +2711,27 @@ mod tests {
                 ..Default::default()
             };
             let page = clean_page(src.clone(), 300.0, 0, &opts);
-            assert_eq!(
-                mask_ink_in(&page.mask, 0, 0, 38, h),
-                0,
-                "left dark border remained when remove_borders={remove_borders}"
-            );
-            assert_eq!(
-                mask_ink_in(&page.mask, 0, 0, w, 34),
-                0,
-                "top dark border remained when remove_borders={remove_borders}"
-            );
+            if remove_borders {
+                assert_eq!(
+                    mask_ink_in(&page.mask, 0, 0, 38, h),
+                    0,
+                    "left dark border remained when remove_borders=true"
+                );
+                assert_eq!(
+                    mask_ink_in(&page.mask, 0, 0, w, 34),
+                    0,
+                    "top dark border remained when remove_borders=true"
+                );
+            } else {
+                assert!(
+                    mask_ink_in(&page.mask, 0, 0, 36, h) > 50_000,
+                    "left dark border should stay when remove_borders=false"
+                );
+                assert!(
+                    mask_ink_in(&page.mask, 0, 0, w, 32) > 50_000,
+                    "top dark border should stay when remove_borders=false"
+                );
+            }
             assert!(
                 mask_ink_in(&page.mask, 200, 240, 900, 820) > 10_000,
                 "body text lost when remove_borders={remove_borders}"
@@ -2884,5 +3173,365 @@ mod tests {
 
         let cleaned_tall = clean_page(tall, 300.0, 0, &ScanCleanOptions::default());
         assert_eq!(cleaned_tall.report.warp_px, 0.0);
+    }
+
+    fn pixel_match_frac<F>(img: &RgbImage, x0: u32, y0: u32, x1: u32, y1: u32, pred: F) -> f32
+    where
+        F: Fn([u8; 3]) -> bool,
+    {
+        let mut ok = 0usize;
+        let mut tot = 0usize;
+        for y in y0..y1.min(img.height()) {
+            for x in x0..x1.min(img.width()) {
+                tot += 1;
+                if pred(img.get_pixel(x, y).0) {
+                    ok += 1;
+                }
+            }
+        }
+        if tot == 0 { 1.0 } else { ok as f32 / tot as f32 }
+    }
+
+    #[test]
+    fn edge_borders_preserve_blue_cover_gray_banner_right_photo_and_red_stamp() {
+        let (w, h) = (1200u32, 1200u32);
+
+        // 1. Full-bleed blue cover (30, 60, 160): >= 99% pixels preserved on all 4 edges
+        let mut cover = RgbImage::from_pixel(w, h, Rgb([30, 60, 160]));
+        for y in 480..520 {
+            for x in 320..880 {
+                cover.put_pixel(x, y, Rgb([245, 245, 245]));
+            }
+        }
+        for remove_borders in [true, false] {
+            let opts = ScanCleanOptions {
+                straighten: false,
+                remove_borders,
+                ..Default::default()
+            };
+            let page = clean_page(cover.clone(), 300.0, 0, &opts);
+            let comp = composite_for_display(&page, 0);
+            let is_blue = |p: [u8; 3]| {
+                (p[0] as i32 - 30).abs() <= 25
+                    && (p[1] as i32 - 60).abs() <= 25
+                    && (p[2] as i32 - 160).abs() <= 25
+            };
+            for (name, r) in [
+                ("left", (0, 0, 100, h)),
+                ("right", (w - 100, 0, w, h)),
+                ("top", (0, 0, w, 100)),
+                ("bottom", (0, h - 100, w, h)),
+            ] {
+                let frac = pixel_match_frac(&comp, r.0, r.1, r.2, r.3, is_blue);
+                assert!(
+                    frac >= 0.99,
+                    "blue cover {name} edge eroded (remove_borders={remove_borders}): kept {:.2}%",
+                    frac * 100.0
+                );
+            }
+        }
+
+        // 2. Gray-150 top header banner touching top/left/right edges (y = 0..80)
+        let mut banner_img = RgbImage::from_pixel(w, h, Rgb([242, 240, 236]));
+        for y in 0..80 {
+            for x in 0..w {
+                banner_img.put_pixel(x, y, Rgb([150, 150, 150]));
+            }
+        }
+        for line in 0..6 {
+            let y0 = 240 + line * 90;
+            for x in 120..1080 {
+                if (x / 24) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..12 {
+                    banner_img.put_pixel(x, y0 + dy, Rgb([35, 35, 40]));
+                }
+            }
+        }
+        for remove_borders in [true, false] {
+            let opts = ScanCleanOptions {
+                straighten: false,
+                remove_borders,
+                ..Default::default()
+            };
+            let page = clean_page(banner_img.clone(), 300.0, 0, &opts);
+            let comp = composite_for_display(&page, 0);
+            let is_gray150 = |p: [u8; 3]| {
+                (p[0] as i32 - 155).abs() <= 25
+                    && (p[1] as i32 - 155).abs() <= 25
+                    && (p[2] as i32 - 155).abs() <= 25
+            };
+            let frac = pixel_match_frac(&comp, 0, 0, w, 76, is_gray150);
+            assert!(
+                frac >= 0.99,
+                "gray-150 top banner eroded (remove_borders={remove_borders}): kept {:.2}%",
+                frac * 100.0
+            );
+        }
+
+        // 3. Photograph touching right edge (x = 700..1200, y = 120..1080), including dark shadows near right edge
+        let mut photo_edge = RgbImage::from_pixel(w, h, Rgb([242, 240, 236]));
+        for line in 0..10 {
+            let y0 = 140 + line * 85;
+            for x in 80..620 {
+                if (x / 24) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..12 {
+                    photo_edge.put_pixel(x, y0 + dy, Rgb([35, 35, 40]));
+                }
+            }
+        }
+        for y in 120..1080 {
+            for x in 700..w {
+                let r = (25 + ((1199 - x) * 160) / 500).min(220) as u8;
+                let g = (40 + ((y - 120) * 140) / 960).min(210) as u8;
+                let b = (30 + (((x - 700) * 150) / 500)).min(210) as u8;
+                photo_edge.put_pixel(x, y, Rgb([r, g, b]));
+            }
+        }
+        for remove_borders in [true, false] {
+            let opts = ScanCleanOptions {
+                straighten: false,
+                remove_borders,
+                ..Default::default()
+            };
+            let page = clean_page(photo_edge.clone(), 300.0, 0, &opts);
+            let comp = composite_for_display(&page, 0);
+            let mut ok = 0usize;
+            let mut tot = 0usize;
+            for y in 124..1076 {
+                for x in 704..w {
+                    tot += 1;
+                    let orig = photo_edge.get_pixel(x, y).0;
+                    let got = comp.get_pixel(x, y).0;
+                    // Must not be bleached to white or shifted drastically
+                    let not_white = !(got[0] >= 245 && got[1] >= 245 && got[2] >= 245);
+                    let close = (0..3).all(|k| (got[k] as i32 - orig[k] as i32).abs() <= 40);
+                    if not_white && close {
+                        ok += 1;
+                    }
+                }
+            }
+            let frac = ok as f32 / tot as f32;
+            assert!(
+                frac >= 0.99,
+                "photo touching right edge eroded (remove_borders={remove_borders}): kept {:.2}%",
+                frac * 100.0
+            );
+        }
+
+        // 4. Red stamp touching all 4 edges (one red patch/seal at each edge)
+        let mut stamp_img = RgbImage::from_pixel(w, h, Rgb([242, 240, 236]));
+        for line in 0..6 {
+            let y0 = 260 + line * 90;
+            for x in 240..960 {
+                if (x / 24) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..12 {
+                    stamp_img.put_pixel(x, y0 + dy, Rgb([35, 35, 40]));
+                }
+            }
+        }
+        let stamps = [
+            (0u32, 460u32, 110u32, 580u32),       // left edge
+            (w - 110, 460, w, 580),               // right edge
+            (540, 0, 660, 110),                   // top edge
+            (540, h - 110, 660, h),               // bottom edge
+        ];
+        for &(x0, y0, x1, y1) in &stamps {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    stamp_img.put_pixel(x, y, Rgb([210, 30, 40]));
+                }
+            }
+        }
+        // Also add a thin red stamp ring touching the left edge (where bg.is_content is false)
+        let (rcx, rcy) = (60.0f32, 840.0f32);
+        let mut ring_pts = Vec::new();
+        for y in 780..901u32 {
+            for x in 0..121u32 {
+                let r = ((x as f32 - rcx).hypot(y as f32 - rcy) - 58.0).abs();
+                if r <= 2.5 {
+                    stamp_img.put_pixel(x, y, Rgb([210, 30, 40]));
+                    ring_pts.push((x, y));
+                }
+            }
+        }
+        for remove_borders in [true, false] {
+            let opts = ScanCleanOptions {
+                straighten: false,
+                remove_borders,
+                ..Default::default()
+            };
+            let page = clean_page(stamp_img.clone(), 300.0, 0, &opts);
+            let comp = composite_for_display(&page, 0);
+            let is_red = |p: [u8; 3]| p[0] >= 160 && p[1] <= 90 && p[2] <= 95;
+            for &(x0, y0, x1, y1) in &stamps {
+                let frac = pixel_match_frac(&comp, x0, y0, x1, y1, is_red);
+                assert!(
+                    frac >= 0.99,
+                    "red stamp at ({x0},{y0})-({x1},{y1}) eroded (remove_borders={remove_borders}): kept {:.2}%",
+                    frac * 100.0
+                );
+            }
+            let ring_kept = ring_pts.iter().filter(|&&(x, y)| is_red(comp.get_pixel(x, y).0)).count();
+            let ring_frac = ring_kept as f32 / ring_pts.len() as f32;
+            assert!(
+                ring_frac >= 0.99,
+                "thin red stamp ring touching left edge eroded (remove_borders={remove_borders}): kept {:.2}%",
+                ring_frac * 100.0
+            );
+        }
+    }
+
+    #[test]
+    fn noisy_dark_border_is_cleaned_while_frame_4px_away_survives() {
+        let (w, h) = (1200u32, 1200u32);
+        let mut src = RgbImage::from_pixel(w, h, Rgb([222, 218, 210]));
+
+        // 28 px noisy black scanner border on the left edge (x = 0..28)
+        for y in 0..h {
+            for x in 0..28u32 {
+                let hash = (x.wrapping_mul(37) ^ y.wrapping_mul(91)).wrapping_mul(2654435761) >> 24;
+                let v = if hash % 19 == 0 {
+                    // Occasional lighter noise speck inside the border
+                    (70 + (hash % 35)) as u8
+                } else {
+                    (12 + (hash % 42)) as u8
+                };
+                src.put_pixel(x, y, Rgb([v, v.saturating_add(2), v.saturating_sub(2)]));
+            }
+        }
+
+        // Drawing frame only 4 px away from the dark border: left vertical rule at x = 32..36
+        for y in 120..1080 {
+            for dx in 0..4 {
+                src.put_pixel(32 + dx, y, Rgb([30, 30, 35]));
+                src.put_pixel(1100 + dx, y, Rgb([30, 30, 35]));
+            }
+        }
+        for x in 32..1104 {
+            for dy in 0..4 {
+                src.put_pixel(x, 120 + dy, Rgb([30, 30, 35]));
+                src.put_pixel(x, 1076 + dy, Rgb([30, 30, 35]));
+            }
+        }
+        // Text inside frame
+        for line in 0..8 {
+            let y0 = 220 + line * 90;
+            for x in 80..1020 {
+                if (x / 24) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..12 {
+                    src.put_pixel(x, y0 + dy, Rgb([32, 32, 36]));
+                }
+            }
+        }
+
+        // With remove_borders = true: 28 px noisy border must be clean, frame at x = 32..36 must remain intact
+        let opts_on = ScanCleanOptions {
+            straighten: false,
+            remove_borders: true,
+            ..Default::default()
+        };
+        let page_on = clean_page(src.clone(), 300.0, 0, &opts_on);
+        let comp_on = composite_for_display(&page_on, 0);
+        let border_white = pixel_match_frac(&comp_on, 0, 0, 28, h, |p| luma(&Rgb(p)) >= 245);
+        assert!(
+            border_white >= 0.99,
+            "noisy 28 px dark border was not cleaned: only {:.2}% white",
+            border_white * 100.0
+        );
+        let frame_ink = mask_ink_in(&page_on.mask, 31, 150, 37, 1050);
+        assert!(
+            frame_ink > 5000,
+            "drawing frame 4 px from dark border was erased (ink={frame_ink})"
+        );
+
+        // With remove_borders = false: 28 px dark border must NOT be stripped
+        let opts_off = ScanCleanOptions {
+            straighten: false,
+            remove_borders: false,
+            ..Default::default()
+        };
+        let page_off = clean_page(src, 300.0, 0, &opts_off);
+        let comp_off = composite_for_display(&page_off, 0);
+        let border_dark = pixel_match_frac(&comp_off, 0, 0, 26, h, |p| luma(&Rgb(p)) < 120);
+        assert!(
+            border_dark >= 0.90,
+            "dark border should stay when remove_borders=false, dark frac={:.2}%",
+            border_dark * 100.0
+        );
+    }
+
+    #[test]
+    fn despeckle_preserves_standalone_edge_table_and_header_footer_rules() {
+        // A4-ish dimensions at 300 dpi so 3*band_y (~126 px) covers 8-10 mm (~100 px) header/footer rules
+        let (w, h) = (2480u32, 3508u32);
+        let mut src = RgbImage::from_pixel(w, h, Rgb([236, 234, 230]));
+
+        // Standalone vertical outer table rule at x = 2..6, y = 600..1200 (1+ px gap from horizontal rules!)
+        for y in 600..1200 {
+            for x in 2..6 {
+                src.put_pixel(x, y, Rgb([30, 30, 32]));
+            }
+        }
+        // Horizontal table rules starting at x = 8 (2 px gap so the vertical rule is a separate component)
+        for &y0 in &[600u32, 1196] {
+            for x in 8..1600 {
+                for dy in 0..4 {
+                    src.put_pixel(x, y0 + dy, Rgb([30, 30, 32]));
+                }
+            }
+        }
+
+        // Standalone header rule 8.5 mm (~100 px) from top edge: y = 100..104, len 2000 px
+        for x in 240..2240 {
+            for dy in 0..4 {
+                src.put_pixel(x, 100 + dy, Rgb([30, 30, 32]));
+            }
+        }
+        // Standalone footer rule 8.5 mm (~100 px) from bottom edge: y = h-104..h-100, len 2000 px
+        for x in 240..2240 {
+            for dy in 0..4 {
+                src.put_pixel(x, h - 104 + dy, Rgb([30, 30, 32]));
+            }
+        }
+        // Body text
+        for line in 0..6 {
+            let y0 = 1500 + line * 90;
+            for x in 300..2100 {
+                if (x / 30) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..14 {
+                    src.put_pixel(x, y0 + dy, Rgb([30, 30, 34]));
+                }
+            }
+        }
+
+        let opts = ScanCleanOptions {
+            straighten: false,
+            despeckle: true,
+            remove_borders: true,
+            ..Default::default()
+        };
+        let page = clean_page(src, 300.0, 0, &opts);
+        assert!(
+            mask_ink_in(&page.mask, 1, 610, 7, 1190) > 3000,
+            "standalone vertical outer table rule near left edge was deleted by despeckle"
+        );
+        assert!(
+            mask_ink_in(&page.mask, 250, 99, 2230, 106) > 10_000,
+            "standalone header rule ~8.5 mm from top edge was deleted by despeckle"
+        );
+        assert!(
+            mask_ink_in(&page.mask, 250, h - 106, 2230, h - 99) > 10_000,
+            "standalone footer rule ~8.5 mm from bottom edge was deleted by despeckle"
+        );
     }
 }
