@@ -430,7 +430,16 @@ async function main() {
               return "C:\\\\Temp\\\\SavedOutput.pdf";
             }
 
-            if (cmd === "get_startup_files") return [];
+            if (cmd === "get_startup_files") {
+              try {
+                const raw = localStorage.getItem("__e2e_startup_files__");
+                if (raw) {
+                  localStorage.removeItem("__e2e_startup_files__");
+                  return JSON.parse(raw);
+                }
+              } catch {}
+              return [];
+            }
             if (cmd === "get_detached_startup_doc") return null;
             if (cmd === "detach_tab_to_new_window") return null;
             if (cmd === "probe_tab_drop_target") {
@@ -4357,7 +4366,32 @@ async function main() {
         mergeCheck[1].dirty === true,
       `Suite 32: background resume overwrote live tab state: ${JSON.stringify(mergeCheck)}`
     );
-    console.log("SUITE 32 PASS: Seamless Version Handoff (unsaved/modal/busy guards, switching lock, non-destructive resume merge)");
+
+    // 8. Resume drains pending Explorer double-click files (both with tabs and empty resume)
+    // and registers open-external-files listener before calling get_startup_files.
+    await evalJs(`
+      localStorage.setItem("__e2e_resume_tabs__", ${JSON.stringify(JSON.stringify({ active: 0, tabs: [] }))});
+      localStorage.setItem("__e2e_startup_files__", ${JSON.stringify(JSON.stringify(["C:\\Docs\\FromExplorer.pdf"]))});
+    `);
+    await send("Page.reload", { ignoreCache: true });
+    assert(
+      await waitForCond(`document.querySelectorAll('.doc-tab').length === 1 && window.__E2E_CALLS__.some(c => c.cmd === 'get_startup_files')`, 5000),
+      "Suite 32: empty resume did not drain queued Explorer startup files"
+    );
+    const startupDrainCheck = await evalJs(`(() => {
+      const calls = window.__E2E_CALLS__;
+      const listenIdx = calls.findIndex(c => c.cmd === 'plugin:event|listen' && c.args.event === 'open-external-files');
+      const startupIdx = calls.findIndex(c => c.cmd === 'get_startup_files');
+      const title = document.querySelector('.doc-tab .doc-tab-title')?.innerText.trim() || '';
+      return { listenIdx, startupIdx, title };
+    })()`);
+    assert(
+      startupDrainCheck.listenIdx >= 0 &&
+        startupDrainCheck.startupIdx > startupDrainCheck.listenIdx &&
+        startupDrainCheck.title === "FromExplorer.pdf",
+      `Suite 32: startup drain order mismatch: ${JSON.stringify(startupDrainCheck)}`
+    );
+    console.log("SUITE 32 PASS: Seamless Version Handoff (unsaved/modal/busy guards, switching lock, non-destructive resume merge, Explorer drain)");
 
     // =========================================================================
     // SUITE 33: Update Reminder Window (update.html: versions, Remind later, progress -> done, error link, EN/VI)

@@ -48,6 +48,36 @@ pub struct PromptCheck<'a> {
     pub now: i64,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct InAppReminderCheck<'a> {
+    pub reminders_enabled: bool,
+    pub prompt_busy: bool,
+    pub service_installing: bool,
+    pub window_open: bool,
+    pub standalone_held: bool,
+    pub ready_version: Option<&'a str>,
+    pub remind: Option<&'a Remind>,
+    pub screen_free: bool,
+    pub now: i64,
+}
+
+/// Pure decision function for whether the primary window should open the in-app reminder window.
+pub fn should_show_in_app_reminder(c: &InAppReminderCheck<'_>) -> bool {
+    if !c.reminders_enabled
+        || c.prompt_busy
+        || c.service_installing
+        || c.window_open
+        || c.standalone_held
+        || !c.screen_free
+    {
+        return false;
+    }
+    let Some(ver) = c.ready_version else {
+        return false;
+    };
+    is_due(c.remind, ver, c.now)
+}
+
 /// Returns true when the user should be reminded about `version` at `now`.
 /// A different version reminds immediately; an `until` farther than 24h ahead indicates
 /// past clock skew and is also treated as due.
@@ -275,16 +305,18 @@ pub fn spawn_reminder(app: tauri::AppHandle) {
                 } else {
                     None
                 };
-                let due = prefs.update_reminders
-                    && !ctx.is_busy()
-                    && !app.state::<UpdateService>().is_installing()
-                    && app.get_webview_window(WINDOW_LABEL).is_none()
-                    && !single_instance::is_mutex_held(PROMPT_MUTEX)
-                    && ready_ver.as_deref().is_some_and(|v| {
-                        let remind = ctx.app_data.as_deref().and_then(read_remind);
-                        is_due(remind.as_ref(), v, handoff::unix_now())
-                    })
-                    && screen_free();
+                let remind = ctx.app_data.as_deref().and_then(read_remind);
+                let due = should_show_in_app_reminder(&InAppReminderCheck {
+                    reminders_enabled: prefs.update_reminders,
+                    prompt_busy: ctx.is_busy(),
+                    service_installing: app.state::<UpdateService>().is_installing(),
+                    window_open: app.get_webview_window(WINDOW_LABEL).is_some(),
+                    standalone_held: single_instance::is_mutex_held(PROMPT_MUTEX),
+                    ready_version: ready_ver.as_deref(),
+                    remind: remind.as_ref(),
+                    screen_free: screen_free(),
+                    now: handoff::unix_now(),
+                });
                 if due {
                     let handle = app.clone();
                     let _ = app.run_on_main_thread(move || open_window(&handle));
@@ -344,10 +376,15 @@ pub async fn prompt_update(app: tauri::AppHandle) -> Result<Option<String>, Stri
         let (_, mode, _, _) = current_offer_for(&app, true);
         if mode == "service" {
             ctx.set_busy(true);
-        } else if let Some(main_win) = app.get_webview_window("main") {
-            let _ = main_win.unminimize();
-            let _ = main_win.show();
-            let _ = main_win.set_focus();
+        } else {
+            // In self mode, clicking "Update now" closes the reminder and opens the confirmation
+            // modal in the main window; snooze immediately so the 3s loop does not re-open it.
+            snooze_current(&app);
+            if let Some(main_win) = app.get_webview_window("main") {
+                let _ = main_win.unminimize();
+                let _ = main_win.show();
+                let _ = main_win.set_focus();
+            }
         }
         app.emit_to("main", "update-now", ())
             .map_err(|e| e.to_string())?;
@@ -585,6 +622,52 @@ mod tests {
 
         std::fs::write(dir.join("update_remind.json"), b"{").unwrap();
         assert_eq!(read_remind(&dir), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_app_reminder_does_not_reopen_after_self_mode_snooze() {
+        let dir = std::env::temp_dir()
+            .join(format!("rustpdf-inapp-rem-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let base = InAppReminderCheck {
+            reminders_enabled: true,
+            prompt_busy: false,
+            service_installing: false,
+            window_open: false,
+            standalone_held: false,
+            ready_version: Some("1.0.1"),
+            remind: None,
+            screen_free: true,
+            now: NOW,
+        };
+        assert!(should_show_in_app_reminder(&base));
+        assert!(!should_show_in_app_reminder(&InAppReminderCheck { reminders_enabled: false, ..base }));
+        assert!(!should_show_in_app_reminder(&InAppReminderCheck { prompt_busy: true, ..base }));
+        assert!(!should_show_in_app_reminder(&InAppReminderCheck { service_installing: true, ..base }));
+        assert!(!should_show_in_app_reminder(&InAppReminderCheck { window_open: true, ..base }));
+        assert!(!should_show_in_app_reminder(&InAppReminderCheck { standalone_held: true, ..base }));
+        assert!(!should_show_in_app_reminder(&InAppReminderCheck { ready_version: None, ..base }));
+        assert!(!should_show_in_app_reminder(&InAppReminderCheck { screen_free: false, ..base }));
+
+        // Self-mode "Update now" saves snooze before closing prompt window so the 3s loop
+        // does not pop the reminder right back up over the confirmation modal.
+        save_remind(&dir, "1.0.1", NOW).unwrap();
+        let saved = read_remind(&dir);
+        assert!(!should_show_in_app_reminder(&InAppReminderCheck {
+            remind: saved.as_ref(),
+            now: NOW + 3,
+            ..base
+        }));
+        // A newer release still prompts immediately.
+        assert!(should_show_in_app_reminder(&InAppReminderCheck {
+            ready_version: Some("1.0.2"),
+            remind: saved.as_ref(),
+            now: NOW + 3,
+            ..base
+        }));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

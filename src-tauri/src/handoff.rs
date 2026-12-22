@@ -522,12 +522,7 @@ pub async fn switch_to_new_version(
 
 #[tauri::command]
 pub fn get_resume_tabs(state: tauri::State<'_, AppState>) -> Option<ResumeTabsPayload> {
-    let payload = state.resume_tabs.lock().unwrap().take();
-    if payload.is_some() {
-        let mut fs = state.forward_state.lock().unwrap();
-        fs.frontend_ready = true;
-    }
-    payload
+    state.resume_tabs.lock().unwrap().take()
 }
 
 #[tauri::command]

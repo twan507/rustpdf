@@ -235,6 +235,11 @@ pub fn run() {
                     update_prompt::snooze_current(window.app_handle());
                 }
             }
+            tauri::WindowEvent::Destroyed => {
+                if window.label() == "main" {
+                    window.app_handle().exit(0);
+                }
+            }
             tauri::WindowEvent::Moved(_) => {
                 window_ipc::on_window_moved(window.app_handle(), window);
             }

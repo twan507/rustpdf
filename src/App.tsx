@@ -874,6 +874,17 @@ export const App: React.FC = () => {
   }, [handoff.status]);
 
   const startupRanRef = useRef(false);
+  const externalListenerReadyRef = useRef<{
+    promise: Promise<void>;
+    resolve: () => void;
+  } | null>(null);
+  if (!externalListenerReadyRef.current) {
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => {
+      resolve = r;
+    });
+    externalListenerReadyRef.current = { promise, resolve };
+  }
 
   const handleToggleLang = useCallback(() => {
     userTouchedPrefsRef.current.lang = true;
@@ -1541,6 +1552,14 @@ export const App: React.FC = () => {
     };
 
     void (async () => {
+      const drainStartupFiles = async () => {
+        await externalListenerReadyRef.current?.promise;
+        const files = await pdfApi.getStartupFiles().catch(() => []);
+        for (const f of files) {
+          await openPath(f);
+        }
+      };
+
       const resume = await pdfApi.getResumeTabs().catch(() => null);
       if (resume && Array.isArray(resume.tabs)) {
         const failedNames: string[] = [];
@@ -1551,6 +1570,7 @@ export const App: React.FC = () => {
         if (total === 0) {
           await pdfApi.resumeWindowReady().catch(() => {});
           runDeferredStartup();
+          await drainStartupFiles();
           return;
         }
 
@@ -1598,7 +1618,11 @@ export const App: React.FC = () => {
           failedNames.push(baseName(activeSpec.path));
         }
 
-        await new Promise<void>((r) => requestAnimationFrame(() => r()));
+        // Race rAF against 50ms: hidden WebView2 windows may not tick rAF until shown.
+        await Promise.race([
+          new Promise<void>((r) => requestAnimationFrame(() => r())),
+          new Promise<void>((r) => window.setTimeout(r, 50)),
+        ]);
         await pdfApi.resumeWindowReady().catch(() => {});
 
         // Load remaining tabs sequentially, inserting each into its original slot without touching
@@ -1642,20 +1666,12 @@ export const App: React.FC = () => {
             .catch(() => {});
           refreshTabSignatures(docId);
         }
+        await drainStartupFiles();
         return;
       }
 
       runDeferredStartup();
-      pdfApi
-        .getStartupFiles()
-        .then((files) => {
-          void (async () => {
-            for (const f of files) {
-              await openPath(f);
-            }
-          })();
-        })
-        .catch(() => {});
+      void drainStartupFiles();
       pdfApi
         .getDetachedStartupDoc()
         .then(async (info) => {
@@ -1711,8 +1727,13 @@ export const App: React.FC = () => {
       })
         .then((fn) => {
           unlisten = fn;
+          externalListenerReadyRef.current?.resolve();
         })
-        .catch(() => {});
+        .catch(() => {
+          externalListenerReadyRef.current?.resolve();
+        });
+    } else {
+      externalListenerReadyRef.current?.resolve();
     }
     return () => {
       window.removeEventListener("rustpdf:open-external-files", onBrowserExternal);
