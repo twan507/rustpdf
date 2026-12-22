@@ -175,6 +175,8 @@ test("B.5: 6000x4000 pt CAD drawing 2 pt period is preserved in selection and hi
     text: glyphs.map(([c]) => c).join(""),
     rects: glyphs.map(([, x, w]) => [x / pageW, 100.0 / pageH, w / pageW, 2.0 / pageH]),
     angles: glyphs.map(() => 0),
+    page_width_pt: pageW,
+    page_height_pt: pageH,
   };
 
   const sel = buildTextSelection(tm, 0, tm.text.length - 1, aspect);
@@ -185,3 +187,95 @@ test("B.5: 6000x4000 pt CAD drawing 2 pt period is preserved in selection and hi
   const dotHit = findNearestCharIndex(tm, 101.3 / pageW, 101.0 / pageH, aspect);
   assert.equal(dotHit, 1, "tiny 2 pt period on 6000 pt CAD sheet must be selectable");
 });
+
+test("Diem 2: tight-box punctuation prefixes on A4 do not split characters or insert bogus spaces", () => {
+  const pageW = 595.28;
+  const pageH = 841.89;
+  const aspect = pageH / pageW;
+  const cases = ["-10", '"Hi"', "--note", "__init", "...Hello"];
+  for (const word of cases) {
+    const chars = Array.from(word);
+    const rects = [];
+    const angles = [];
+    let x = 72.0;
+    for (const c of chars) {
+      const isLowPunct = c === "-" || c === '"' || c === "_" || c === ".";
+      const gw = isLowPunct ? 3.0 : 5.2;
+      const gh = isLowPunct ? 1.0 : 7.5; // tight box 1.0 pt for punctuation, 7.5 pt for letters
+      const gy = isLowPunct ? 125.0 : 120.0;
+      rects.push([x / pageW, gy / pageH, gw / pageW, gh / pageH]);
+      angles.push(0);
+      x += gw + 0.55; // normal 0.55 pt sidebearing
+    }
+    const tm = { text: word, rects, angles };
+    const sel = buildTextSelection(tm, 0, chars.length - 1, aspect);
+    assert.equal(
+      sel.text,
+      word,
+      `tight-box A4 line ${JSON.stringify(word)} got mangled into ${JSON.stringify(sel.text)}`
+    );
+  }
+});
+
+test("Diem 3: 50,000 consecutive spaces resolve orientation in O(N) under 50 ms", () => {
+  const N = 50_000;
+  const text = "A" + " ".repeat(N) + "B";
+  const rects = new Array(N + 2);
+  const angles = new Array(N + 2);
+  rects[0] = [0.10, 0.20, 0.012, 0.015];
+  angles[0] = 0;
+  for (let i = 1; i <= N; i++) {
+    rects[i] = [0, 0, 0, 0];
+    angles[i] = -1;
+  }
+  rects[N + 1] = [0.20, 0.20, 0.012, 0.015];
+  angles[N + 1] = 0;
+  const tm = { text, rects, angles };
+
+  const t0 = performance.now();
+  const idx = findNearestCharIndex(tm, 0.105, 0.207, 1.414);
+  const dt = performance.now() - t0;
+  assert.equal(idx, 0);
+  assert.ok(dt < 50, `O(N^2) regression: 50,000 spaces took ${dt.toFixed(1)} ms (limit 50 ms)`);
+});
+
+test("Diem 4: mixed horizontal and vertical lines pick winning line by true aspect-scaled distance", () => {
+  const aspect = 1.414;
+  // Horizontal "Horizontal" (indices 0..9) at x=0.20..0.40, y=0.50..0.515
+  const hWord = "Horizontal";
+  const vWord = "Vert1";
+  let text = "";
+  const rects = [];
+  const angles = [];
+  for (let i = 0; i < hWord.length; i++) {
+    text += hWord[i];
+    rects.push([0.20 + i * 0.02, 0.50, 0.018, 0.015]);
+    angles.push(0);
+  }
+  text += "\r\n";
+  rects.push([0, 0, 0, 0], [0, 0, 0, 0]);
+  angles.push(-1, -1);
+  // Vertical 270° "Vert1" (indices 12..16) at x=0.29..0.31, y=0.40..0.45 (bottom-to-top)
+  for (let i = 0; i < vWord.length; i++) {
+    text += vWord[i];
+    rects.push([0.29, 0.44 - i * 0.01, 0.02, 0.009]);
+    angles.push(270);
+  }
+  const tm = { text, rects, angles };
+
+  // Cursor at (0.30, 0.485): 0.015 from Horizontal vs 0.035 from Vert1 (2.3x closer to Horizontal!)
+  const hitH = findNearestCharIndex(tm, 0.30, 0.485, aspect);
+  assert.equal(
+    hitH,
+    5,
+    `cursor closer to Horizontal stole Vert1: got idx=${hitH} (${JSON.stringify(text[hitH])})`
+  );
+
+  // Cursor at (0.30, 0.460): 0.010 from Vert1 vs 0.040 from Horizontal (4x closer to Vert1!)
+  const hitV = findNearestCharIndex(tm, 0.30, 0.460, aspect);
+  assert.ok(
+    hitV >= 12 && hitV < 17,
+    `cursor closer to Vert1 missed Vert1: got idx=${hitV} (${JSON.stringify(text[hitV])})`
+  );
+});
+

@@ -163,6 +163,19 @@ fn no_space_before_char(ch: char) -> bool {
     )
 }
 
+#[inline]
+fn page_floor_scale(map: &PageTextMap) -> f32 {
+    let max_pt = map
+        .page_width_pt
+        .unwrap_or(0.0)
+        .max(map.page_height_pt.unwrap_or(0.0));
+    if max_pt > 1200.0 && max_pt.is_finite() {
+        (842.0 / max_pt).clamp(0.01, 1.0)
+    } else {
+        1.0
+    }
+}
+
 struct LineBuilder {
     dir: LineDir,
     text: String,
@@ -174,6 +187,9 @@ struct LineBuilder {
     tail_band_hi: f32,
     tail_band_c: f32,
     ref_band: f32,
+    ref_band_floor: f32,
+    geo_space_floor: f32,
+    saw_tall_glyph: bool,
     last_adv_start: f32,
     last_adv_end: f32,
     heights: Vec<f32>,
@@ -206,8 +222,10 @@ impl LineBuilder {
         }
     }
 
-    fn new(g: &GlyphChar, dir: LineDir) -> Self {
+    fn new(g: &GlyphChar, dir: LineDir, floor_scale: f32) -> Self {
         let (adv_start, adv_end, band_lo, band_hi, band_size) = Self::project(dir, g);
+        let ref_band_floor = (0.004 * floor_scale).max(1e-5);
+        let geo_space_floor = (0.0012 * floor_scale).max(1e-5);
         let mut lb = Self {
             dir,
             text: String::new(),
@@ -218,7 +236,10 @@ impl LineBuilder {
             tail_band_lo: band_lo,
             tail_band_hi: band_hi,
             tail_band_c: (band_lo + band_hi) * 0.5,
-            ref_band: band_size.max(1e-5),
+            ref_band: band_size.max(ref_band_floor),
+            ref_band_floor,
+            geo_space_floor,
+            saw_tall_glyph: band_size > ref_band_floor * 1.15,
             last_adv_start: adv_start,
             last_adv_end: adv_end,
             heights: vec![g.h],
@@ -315,7 +336,7 @@ impl LineBuilder {
         let last_ch = self.text.chars().last();
         let explicit_space = self.pending_space && gap > -em_adv * 0.12;
         let geometric_space = !self.pending_space
-            && gap > (em_adv * 0.16).max(1e-5)
+            && gap > (em_adv * 0.16).max(self.geo_space_floor)
             && !last_ch.map(no_space_after_char).unwrap_or(false)
             && !no_space_before_char(ch)
             && !(last_ch.map(is_cjk_char).unwrap_or(false) && is_cjk_char(ch));
@@ -363,19 +384,27 @@ impl LineBuilder {
         self.last_adv_start = adv_start;
         self.last_adv_end = self.last_adv_end.max(adv_end);
 
-        // Smoothly track line cross-band using normal-sized glyphs (ignoring tiny punctuation/superscripts)
+        // Smoothly track line cross-band using normal-sized glyphs (ignoring tiny punctuation/superscripts).
+        // When a line starts with multiple tight-box punctuation chars ("--note", "__init", "...Hello"),
+        // promote `ref_band` cleanly once the first full-height glyph arrives.
         if band_size >= self.ref_band * 0.55 && band_size <= self.ref_band * 1.85 {
             self.tail_band_lo = self.tail_band_lo * 0.65 + band_lo * 0.35;
             self.tail_band_hi = self.tail_band_hi * 0.65 + band_hi * 0.35;
             self.tail_band_c = (self.tail_band_lo + self.tail_band_hi) * 0.5;
-            self.ref_band = (self.ref_band * 0.7 + band_size * 0.3).max(1e-5);
+            self.ref_band = (self.ref_band * 0.7 + band_size * 0.3).max(self.ref_band_floor);
+            if band_size > self.ref_band_floor * 1.15 {
+                self.saw_tall_glyph = true;
+            }
             self.heights.push(g.h);
             self.centers_y.push(g.y + g.h * 0.5);
-        } else if self.heights.len() < 2 && band_size > self.ref_band {
+        } else if (!self.saw_tall_glyph || self.heights.len() < 2) && band_size > self.ref_band {
             self.tail_band_lo = band_lo;
             self.tail_band_hi = band_hi;
             self.tail_band_c = (band_lo + band_hi) * 0.5;
-            self.ref_band = band_size.max(1e-5);
+            self.ref_band = band_size.max(self.ref_band_floor);
+            if band_size > self.ref_band_floor * 1.15 {
+                self.saw_tall_glyph = true;
+            }
             self.heights.push(g.h);
             self.centers_y.push(g.y + g.h * 0.5);
         }
@@ -383,7 +412,7 @@ impl LineBuilder {
     }
 
     fn finish(mut self) -> VisualLine {
-        let med_h = median_f32(&mut self.heights).max(1e-5);
+        let med_h = median_f32(&mut self.heights).max(self.ref_band_floor);
         let med_cy = median_f32(&mut self.centers_y);
         let first_word_width = match (self.first_word_left, self.first_word_right) {
             (Some(l), Some(r)) => (r - l).max(0.0),
@@ -441,6 +470,7 @@ fn detect_line_dir(
     angles: &[f32],
     next_start: usize,
     aspect: f32,
+    floor_scale: f32,
 ) -> LineDir {
     // Prefer exact character orientation from PDFium (FPDFText_GetCharAngle + /Rotate) when present.
     if let Some(dir) = dir_from_visual_angle(g0.angle_deg) {
@@ -453,7 +483,7 @@ fn detect_line_dir(
     };
     // If g0 lacked a reported angle, inherit g1's explicit angle when g0 and g1 align along it.
     if let Some(g1_dir) = dir_from_visual_angle(g1.angle_deg) {
-        let probe = LineBuilder::new(g0, g1_dir);
+        let probe = LineBuilder::new(g0, g1_dir, floor_scale);
         if probe.same_visual_line(&g1, aspect) {
             return g1_dir;
         }
@@ -497,6 +527,7 @@ fn detect_line_dir(
 fn build_visual_lines(map: &PageTextMap, aspect: f32) -> Vec<VisualLine> {
     let chars: Vec<char> = map.text.chars().collect();
     let len = chars.len().min(map.rects.len());
+    let floor_scale = page_floor_scale(map);
     let mut lines: Vec<VisualLine> = Vec::new();
     let mut current: Option<LineBuilder> = None;
 
@@ -551,12 +582,12 @@ fn build_visual_lines(map: &PageTextMap, aspect: f32) -> Vec<VisualLine> {
                 if !finished.text.is_empty() {
                     lines.push(finished);
                 }
-                let dir = detect_line_dir(&g, &chars, &map.rects, &map.angles, i + 1, aspect);
-                current = Some(LineBuilder::new(&g, dir));
+                let dir = detect_line_dir(&g, &chars, &map.rects, &map.angles, i + 1, aspect, floor_scale);
+                current = Some(LineBuilder::new(&g, dir, floor_scale));
             }
             None => {
-                let dir = detect_line_dir(&g, &chars, &map.rects, &map.angles, i + 1, aspect);
-                current = Some(LineBuilder::new(&g, dir));
+                let dir = detect_line_dir(&g, &chars, &map.rects, &map.angles, i + 1, aspect, floor_scale);
+                current = Some(LineBuilder::new(&g, dir, floor_scale));
             }
         }
     }
@@ -571,7 +602,11 @@ fn build_visual_lines(map: &PageTextMap, aspect: f32) -> Vec<VisualLine> {
     lines
 }
 
-fn build_column_groups(lines: &[VisualLine], aspect: f32) -> (Vec<ColumnGroup>, Vec<usize>) {
+fn build_column_groups(
+    lines: &[VisualLine],
+    aspect: f32,
+    h_ratio_floor: f32,
+) -> (Vec<ColumnGroup>, Vec<usize>) {
     let mut groups: Vec<ColumnGroup> = Vec::new();
     let mut line_to_group = vec![0usize; lines.len()];
     if lines.is_empty() {
@@ -585,7 +620,7 @@ fn build_column_groups(lines: &[VisualLine], aspect: f32) -> (Vec<ColumnGroup>, 
         let avg_h = (prev.ref_h + cur.ref_h) * 0.5;
         let em_w = avg_h * aspect;
         let dy = cur.center_y - prev.center_y;
-        let h_ratio = prev.ref_h.max(cur.ref_h) / prev.ref_h.min(cur.ref_h).max(1e-5);
+        let h_ratio = prev.ref_h.max(cur.ref_h) / prev.ref_h.min(cur.ref_h).max(h_ratio_floor);
         let horiz_overlap = prev.right.min(cur.right) - prev.left.max(cur.left);
 
         let same_group = prev.dir == LineDir::Horizontal
@@ -948,7 +983,13 @@ fn looks_like_key_value_line(s: &str) -> bool {
     !key.contains('.') && !key.contains(';') && !key.contains('?') && !key.contains('!')
 }
 
-fn should_join_lines(a: &VisualLine, b: &VisualLine, group: &ColumnGroup, aspect: f32) -> bool {
+fn should_join_lines(
+    a: &VisualLine,
+    b: &VisualLine,
+    group: &ColumnGroup,
+    aspect: f32,
+    h_ratio_floor: f32,
+) -> bool {
     let avg_h = (a.ref_h + b.ref_h) * 0.5;
     let em_w = avg_h * aspect;
     let dy = b.center_y - a.center_y;
@@ -964,7 +1005,7 @@ fn should_join_lines(a: &VisualLine, b: &VisualLine, group: &ColumnGroup, aspect
     }
 
     // 3. Major font-size shift (heading <-> body, body <-> footnote)
-    let h_ratio = a.ref_h.max(b.ref_h) / a.ref_h.min(b.ref_h).max(1e-5);
+    let h_ratio = a.ref_h.max(b.ref_h) / a.ref_h.min(b.ref_h).max(h_ratio_floor);
     if h_ratio > 1.32 {
         return false;
     }
@@ -1190,11 +1231,11 @@ fn join_two_line_texts(acc: &mut String, next_raw: &str, prev_ends_soft_hyphen: 
     acc.push_str(next);
 }
 
-fn assemble_flowing_lines(lines: &[VisualLine], aspect: f32) -> String {
+fn assemble_flowing_lines(lines: &[VisualLine], aspect: f32, h_ratio_floor: f32) -> String {
     if lines.is_empty() {
         return String::new();
     }
-    let (groups, line_to_group) = build_column_groups(lines, aspect);
+    let (groups, line_to_group) = build_column_groups(lines, aspect, h_ratio_floor);
     let mut out = String::new();
 
     for i in 0..lines.len() {
@@ -1216,7 +1257,10 @@ fn assemble_flowing_lines(lines: &[VisualLine], aspect: f32) -> String {
         if same_row_side_by_side {
             out.push(' ');
             out.push_str(&cur.text);
-        } else if both_horizontal && g_prev == g_cur && should_join_lines(prev, cur, &groups[g_cur], aspect) {
+        } else if both_horizontal
+            && g_prev == g_cur
+            && should_join_lines(prev, cur, &groups[g_cur], aspect, h_ratio_floor)
+        {
             join_two_line_texts(&mut out, &cur.text, prev.ends_with_soft_hyphen);
         } else {
             out.push('\n');
@@ -1236,9 +1280,10 @@ pub fn reconstruct_flowing_text(map: &PageTextMap, aspect: f32) -> String {
     } else {
         1.414
     };
+    let h_ratio_floor = (0.0005 * page_floor_scale(map)).max(1e-5);
     let lines = build_visual_lines(map, safe_aspect);
     if !lines.is_empty() {
-        return assemble_flowing_lines(&lines, safe_aspect);
+        return assemble_flowing_lines(&lines, safe_aspect, h_ratio_floor);
     }
 
     // Fallback when a PDF exposes Unicode text without valid character bounding boxes
@@ -1580,7 +1625,7 @@ pub fn reconstruct_ocr_words_text(words: &[OcrWordBox], aspect: f32) -> String {
         });
     }
 
-    assemble_flowing_lines(&visual_lines, safe_aspect)
+    assemble_flowing_lines(&visual_lines, safe_aspect, 0.0005)
 }
 
 #[cfg(test)]
@@ -1616,11 +1661,7 @@ mod tests {
 
     #[test]
     fn joins_wrapped_vietnamese_paragraphs_and_preserves_paragraph_breaks() {
-        let mut map = PageTextMap {
-            text: String::new(),
-            rects: Vec::new(),
-            angles: Vec::new(),
-        };
+        let mut map = PageTextMap::default();
         let cw = 0.011;
         let ch = 0.015;
         // Paragraph 1 (first-line indent 0.18, wraps to 0.12)
@@ -1680,11 +1721,7 @@ mod tests {
 
     #[test]
     fn eliminates_mid_line_pdfium_crlf_and_ocr_baseline_jitter() {
-        let mut map = PageTextMap {
-            text: String::new(),
-            rects: Vec::new(),
-            angles: Vec::new(),
-        };
+        let mut map = PageTextMap::default();
         let words = [
             ("Cộng", 0.12, 0.200, 0.018),
             ("hòa", 0.21, 0.203, 0.014),
@@ -1703,11 +1740,7 @@ mod tests {
 
     #[test]
     fn preserves_list_items_and_joins_hanging_indent_continuations() {
-        let mut map = PageTextMap {
-            text: String::new(),
-            rects: Vec::new(),
-            angles: Vec::new(),
-        };
+        let mut map = PageTextMap::default();
         let cw = 0.011;
         let ch = 0.015;
         push_synthetic_line(
@@ -1749,11 +1782,7 @@ mod tests {
 
     #[test]
     fn dehyphenates_english_words_and_preserves_vietnamese_document_codes() {
-        let mut map = PageTextMap {
-            text: String::new(),
-            rects: Vec::new(),
-            angles: Vec::new(),
-        };
+        let mut map = PageTextMap::default();
         let cw = 0.012;
         let ch = 0.015;
         push_synthetic_line(
@@ -1786,11 +1815,7 @@ mod tests {
 
     #[test]
     fn keeps_all_caps_heading_separate_from_mixed_case_motto() {
-        let mut map = PageTextMap {
-            text: String::new(),
-            rects: Vec::new(),
-            angles: Vec::new(),
-        };
+        let mut map = PageTextMap::default();
         let cw = 0.012;
         let ch = 0.014;
         push_synthetic_line(
@@ -1821,11 +1846,7 @@ mod tests {
 
     #[test]
     fn preserves_mid_word_vietnamese_split_without_inserting_space() {
-        let mut map = PageTextMap {
-            text: String::new(),
-            rects: Vec::new(),
-            angles: Vec::new(),
-        };
+        let mut map = PageTextMap::default();
         // Simulate font fallback splitting "chính" into "ch" + CRLF + "í" + CRLF + "nh" at adjacent x
         push_synthetic_line(&mut map, "ch", 0.120, 0.200, 0.012, 0.015, true);
         push_synthetic_line(&mut map, "í", 0.144, 0.200, 0.008, 0.015, true);
@@ -1838,11 +1859,7 @@ mod tests {
 
     #[test]
     fn keeps_single_char_vertical_number_column_as_horizontal_lines() {
-        let mut map = PageTextMap {
-            text: String::new(),
-            rects: Vec::new(),
-            angles: Vec::new(),
-        };
+        let mut map = PageTextMap::default();
         // Normal upright single-digit column "1", "2", "3" stacked vertically must NOT be
         // misclassified as a single 270°-rotated vertical word "123".
         push_synthetic_line(&mut map, "1", 0.10, 0.200, 0.008, 0.015, true);
@@ -1861,11 +1878,7 @@ mod tests {
 
     #[test]
     fn uses_explicit_char_angles_before_shape_fallback() {
-        let mut map = PageTextMap {
-            text: String::new(),
-            rects: Vec::new(),
-            angles: Vec::new(),
-        };
+        let mut map = PageTextMap::default();
         // Tightly stacked upright digits (1.15x leading, bottom-to-top) with explicit 0° angles
         for (i, ch) in ['3', '2', '1'].iter().enumerate() {
             map.text.push(*ch);
@@ -2040,11 +2053,7 @@ mod tests {
             (vec!["Số", "lượng"], "Số lượng"),
             (vec!["Document", "approval", "status"], "Document approval status"),
         ] {
-            let mut map = PageTextMap {
-                text: String::new(),
-                rects: Vec::new(),
-                angles: Vec::new(),
-            };
+            let mut map = PageTextMap::default();
             for (i, ln) in lines_in.iter().enumerate() {
                 push_synthetic_line(
                     &mut map,
@@ -2075,11 +2084,7 @@ mod tests {
             (vec!["I", "II", "III", "IV"], "I\nII\nIII\nIV"),
             (vec!["I.", "II."], "I.\nII."),
         ] {
-            let mut map = PageTextMap {
-                text: String::new(),
-                rects: Vec::new(),
-                angles: Vec::new(),
-            };
+            let mut map = PageTextMap::default();
             for (i, ln) in lines_in.iter().enumerate() {
                 push_synthetic_line(
                     &mut map,
@@ -2105,9 +2110,9 @@ mod tests {
         let page_h = 4000.0f32;
         let aspect = page_h / page_w;
         let mut map = PageTextMap {
-            text: String::new(),
-            rects: Vec::new(),
-            angles: Vec::new(),
+            page_width_pt: Some(page_w),
+            page_height_pt: Some(page_h),
+            ..Default::default()
         };
         // 2 pt glyphs on 6000x4000 pt CAD sheet: period width ~ 0.45 pt -> 7.5e-5 < 0.0001
         let glyphs: &[(char, f32, f32)] = &[
@@ -2124,5 +2129,31 @@ mod tests {
             map.angles.push(0.0);
         }
         assert_eq!(reconstruct_flowing_text(&map, aspect), "1.2 mm");
+    }
+
+    #[test]
+    fn tight_box_punctuation_prefixes_on_a4_do_not_split_characters() {
+        let page_w = 595.28f32;
+        let page_h = 841.89f32;
+        let aspect = page_h / page_w;
+        for word in ["-10", "\"Hi\"", "--note", "__init", "...Hello"] {
+            let mut map = PageTextMap::default();
+            let mut x = 72.0f32;
+            for ch in word.chars() {
+                let is_low = matches!(ch, '-' | '"' | '_' | '.');
+                let gw = if is_low { 3.0 } else { 5.2 };
+                let gh = if is_low { 1.0 } else { 7.5 };
+                let gy = if is_low { 125.0 } else { 120.0 };
+                map.text.push(ch);
+                map.rects.push([x / page_w, gy / page_h, gw / page_w, gh / page_h]);
+                map.angles.push(0.0);
+                x += gw + 0.55;
+            }
+            let out = reconstruct_flowing_text(&map, aspect);
+            assert_eq!(
+                out, word,
+                "tight-box A4 line {word:?} got mangled into {out:?}"
+            );
+        }
     }
 }

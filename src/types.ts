@@ -281,6 +281,9 @@ export interface PageTextMap {
   rects: [number, number, number, number][];
   /** Optional visual clockwise angle in degrees `[0, 360)` per character, or `-1` if unknown. */
   angles?: number[];
+  /** Visual page dimensions in PDF points (used to scale normalized floors on large CAD sheets). */
+  page_width_pt?: number;
+  page_height_pt?: number;
 }
 
 export interface PrinterInfo {

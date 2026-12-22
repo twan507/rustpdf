@@ -693,12 +693,15 @@ fn union_norm_rects(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 
 fn build_page_text_map(api: &PdfiumApi, page: &OwnedPage) -> PageTextMap {
     let geom = page.geometry();
+    let (disp_w, disp_h) = geom.display_size();
     let text_page = unsafe { (api.fpdf_text_load_page)(page.page) };
     if text_page.is_null() {
         return PageTextMap {
             text: String::new(),
             rects: Vec::new(),
             angles: Vec::new(),
+            page_width_pt: Some(disp_w),
+            page_height_pt: Some(disp_h),
         };
     }
     let count = unsafe { (api.fpdf_text_count_chars)(text_page) }.max(0);
@@ -778,11 +781,14 @@ fn build_page_text_map(api: &PdfiumApi, page: &OwnedPage) -> PageTextMap {
         text,
         rects,
         angles,
+        page_width_pt: Some(disp_w),
+        page_height_pt: Some(disp_h),
     }
 }
 
 /// Fill missing character angles (`< 0.0`, e.g. spaces or symbols without a reported PDFium angle)
-/// from immediately preceding / following characters within the same line (not crossing CR/LF).
+/// from immediately preceding / following characters within the same line (not crossing CR/LF)
+/// in strictly linear O(N) time (one forward sweep + one backward sweep).
 fn propagate_missing_angles(text: &str, rects: &[[f32; 4]], angles: &mut [f32]) {
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len().min(rects.len()).min(angles.len());
@@ -800,37 +806,36 @@ fn propagate_missing_angles(text: &str, rects: &[[f32; 4]], angles: &mut [f32]) 
         }
     };
     let is_nl = |c: char| matches!(c, '\r' | '\n' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}');
-    let orig = angles.to_vec();
+
+    // Forward pass: nearest preceding valid angle on the same line
+    let mut prev_valid = vec![usize::MAX; n];
+    let mut last = usize::MAX;
     for i in 0..n {
-        if orig[i] >= 0.0 || is_nl(chars[i]) {
+        if is_nl(chars[i]) {
+            last = usize::MAX;
+        } else if angles[i] >= 0.0 {
+            last = i;
+        } else {
+            prev_valid[i] = last;
+        }
+    }
+
+    // Backward pass: nearest following valid angle on the same line + immediate resolution
+    let orig = angles.to_vec();
+    let mut next = usize::MAX;
+    for i in (0..n).rev() {
+        if is_nl(chars[i]) {
+            next = usize::MAX;
             continue;
         }
-        let mut prev_idx: Option<usize> = None;
-        let mut p = i;
-        while p > 0 {
-            p -= 1;
-            if is_nl(chars[p]) {
-                break;
-            }
-            if orig[p] >= 0.0 {
-                prev_idx = Some(p);
-                break;
-            }
+        if orig[i] >= 0.0 {
+            next = i;
+            continue;
         }
-        let mut next_idx: Option<usize> = None;
-        let mut q = i + 1;
-        while q < n {
-            if is_nl(chars[q]) {
-                break;
-            }
-            if orig[q] >= 0.0 {
-                next_idx = Some(q);
-                break;
-            }
-            q += 1;
-        }
-        angles[i] = match (prev_idx, next_idx) {
-            (Some(pi), Some(ni)) => {
+        let pi = prev_valid[i];
+        let ni = next;
+        angles[i] = match (pi != usize::MAX, ni != usize::MAX) {
+            (true, true) => {
                 if dir_bucket(orig[pi]) == dir_bucket(orig[ni]) {
                     orig[pi]
                 } else {
@@ -848,9 +853,9 @@ fn propagate_missing_angles(text: &str, rects: &[[f32; 4]], angles: &mut [f32]) 
                     }
                 }
             }
-            (Some(pi), None) => orig[pi],
-            (None, Some(ni)) => orig[ni],
-            (None, None) => -1.0,
+            (true, false) => orig[pi],
+            (false, true) => orig[ni],
+            (false, false) => -1.0,
         };
     }
 }
@@ -1102,5 +1107,29 @@ mod tests {
             "6000pt CAD 2pt period was dropped (rects={:?})",
             tm_cad.rects
         );
+    }
+
+    #[test]
+    fn propagate_missing_angles_handles_50000_spaces_in_linear_time() {
+        let n = 50_000usize;
+        let mut text = String::with_capacity(n + 2);
+        text.push('A');
+        for _ in 0..n {
+            text.push(' ');
+        }
+        text.push('B');
+        let mut rects = vec![[0.0f32; 4]; n + 2];
+        rects[0] = [0.10, 0.20, 0.012, 0.015];
+        rects[n + 1] = [0.20, 0.20, 0.012, 0.015];
+        let mut angles = vec![-1.0f32; n + 2];
+        angles[0] = 270.0;
+        angles[n + 1] = 270.0;
+
+        let t0 = std::time::Instant::now();
+        propagate_missing_angles(&text, &rects, &mut angles);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(angles[1], 270.0);
+        assert_eq!(angles[n], 270.0);
+        assert!(ms < 50.0, "propagate_missing_angles took {ms:.1} ms on 50k spaces (limit 50 ms)");
     }
 }

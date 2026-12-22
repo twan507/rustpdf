@@ -228,7 +228,7 @@ pub struct WatermarkConfig {
     pub angle_deg: f32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PageTextMap {
     pub text: String,
     pub rects: Vec<[f32; 4]>,
@@ -236,6 +236,11 @@ pub struct PageTextMap {
     /// `FPDFText_GetCharAngle` with the page `/Rotate`), or `-1.0` when unavailable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub angles: Vec<f32>,
+    /// Visual page width/height in PDF points (used to scale normalized floors on large CAD sheets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_width_pt: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_height_pt: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

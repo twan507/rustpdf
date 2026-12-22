@@ -31,6 +31,8 @@ interface ParsedVisualLine {
   fullText: string;
   left: number;
   right: number;
+  top: number;
+  bottom: number;
   centerY: number;
   refH: number;
   refBand: number;
@@ -190,16 +192,29 @@ function percentileNum(vals: number[], p: number): number {
   return sorted[Math.min(sorted.length - 1, idx)];
 }
 
+function pageFloorScale(tm: PageTextMap): number {
+  const maxPt = Math.max(tm.page_width_pt ?? 0, tm.page_height_pt ?? 0);
+  if (Number.isFinite(maxPt) && maxPt > 1200) {
+    return Math.max(0.01, Math.min(1.0, 842.0 / maxPt));
+  }
+  return 1.0;
+}
+
 interface LineBuilder {
   dir: LineDir;
   items: LineGlyphItem[];
   text: string;
   left: number;
   right: number;
+  top: number;
+  bottom: number;
   tailBandLo: number;
   tailBandHi: number;
   tailBandC: number;
   refBand: number;
+  refBandFloor: number;
+  geoSpaceFloor: number;
+  sawTallGlyph: boolean;
   lastAdvStart: number;
   lastAdvEnd: number;
   heights: number[];
@@ -235,11 +250,14 @@ function createLineBuilder(
   x: number,
   y: number,
   w: number,
-  h: number
+  h: number,
+  floorScale = 1.0
 ): LineBuilder {
   const isSoft = isSoftHyphenChar(ch);
   const expanded = isSoft ? "\u00AD" : expandLigature(ch);
   const [advStart, advEnd, bandLo, bandHi, bandSize] = projectGlyph(dir, x, y, w, h);
+  const refBandFloor = Math.max(0.004 * floorScale, 1e-5);
+  const geoSpaceFloor = Math.max(0.0012 * floorScale, 1e-5);
   return {
     dir,
     items: [
@@ -259,10 +277,15 @@ function createLineBuilder(
     text: expanded,
     left: x,
     right: x + w,
+    top: y,
+    bottom: y + h,
     tailBandLo: bandLo,
     tailBandHi: bandHi,
     tailBandC: (bandLo + bandHi) * 0.5,
-    refBand: Math.max(bandSize, 1e-5),
+    refBand: Math.max(bandSize, refBandFloor),
+    refBandFloor,
+    geoSpaceFloor,
+    sawTallGlyph: bandSize > refBandFloor * 1.15,
     lastAdvStart: advStart,
     lastAdvEnd: advEnd,
     heights: [h],
@@ -375,7 +398,7 @@ function pushGlyphToLine(
   const explicitSpace = lb.pendingSpace && gap > -emAdv * 0.12;
   const geometricSpace =
     !lb.pendingSpace &&
-    gap > Math.max(emAdv * 0.16, 1e-5) &&
+    gap > Math.max(emAdv * 0.16, lb.geoSpaceFloor) &&
     !noSpaceAfterChar(lastCh) &&
     !noSpaceBeforeChar(ch) &&
     !(isCjkChar(lastCh) && isCjkChar(ch));
@@ -417,6 +440,8 @@ function pushGlyphToLine(
 
   lb.left = Math.min(lb.left, x);
   lb.right = Math.max(lb.right, x + w);
+  lb.top = Math.min(lb.top, y);
+  lb.bottom = Math.max(lb.bottom, y + h);
   lb.lastAdvStart = advStart;
   lb.lastAdvEnd = Math.max(lb.lastAdvEnd, advEnd);
 
@@ -424,14 +449,20 @@ function pushGlyphToLine(
     lb.tailBandLo = lb.tailBandLo * 0.65 + bandLo * 0.35;
     lb.tailBandHi = lb.tailBandHi * 0.65 + bandHi * 0.35;
     lb.tailBandC = (lb.tailBandLo + lb.tailBandHi) * 0.5;
-    lb.refBand = Math.max(lb.refBand * 0.7 + bandSize * 0.3, 1e-5);
+    lb.refBand = Math.max(lb.refBand * 0.7 + bandSize * 0.3, lb.refBandFloor);
+    if (bandSize > lb.refBandFloor * 1.15) {
+      lb.sawTallGlyph = true;
+    }
     lb.heights.push(h);
     lb.centersY.push(y + h * 0.5);
-  } else if (lb.heights.length < 2 && bandSize > lb.refBand) {
+  } else if ((!lb.sawTallGlyph || lb.heights.length < 2) && bandSize > lb.refBand) {
     lb.tailBandLo = bandLo;
     lb.tailBandHi = bandHi;
     lb.tailBandC = (bandLo + bandHi) * 0.5;
-    lb.refBand = Math.max(bandSize, 1e-5);
+    lb.refBand = Math.max(bandSize, lb.refBandFloor);
+    if (bandSize > lb.refBandFloor * 1.15) {
+      lb.sawTallGlyph = true;
+    }
     lb.heights.push(h);
     lb.centersY.push(y + h * 0.5);
   }
@@ -440,7 +471,7 @@ function pushGlyphToLine(
 function finalizeLine(lb: LineBuilder): ParsedVisualLine | null {
   const fullText = lb.text.trim();
   if (!fullText || lb.items.length === 0) return null;
-  const refH = Math.max(medianNum(lb.heights), 1e-5);
+  const refH = Math.max(medianNum(lb.heights), lb.refBandFloor);
   const centerY = medianNum(lb.centersY);
   const firstWordWidth =
     lb.firstWordLeft !== null && lb.firstWordRight !== null
@@ -454,6 +485,8 @@ function finalizeLine(lb: LineBuilder): ParsedVisualLine | null {
     fullText,
     left: lb.left,
     right: lb.right,
+    top: lb.top,
+    bottom: lb.bottom,
     centerY,
     refH,
     refBand: lb.refBand,
@@ -497,7 +530,8 @@ function detectLineDir(
   nextStart: number,
   aspect: number,
   angleDeg?: number,
-  angles?: number[]
+  angles?: number[],
+  floorScale = 1.0
 ): LineDir {
   // Prefer exact visual angle from PDFium (FPDFText_GetCharAngle + /Rotate) when available.
   const angleDir = dirFromVisualAngle(angleDeg);
@@ -512,7 +546,7 @@ function detectLineDir(
   const g1Angle = angles && g1.idx < angles.length ? angles[g1.idx] : undefined;
   const g1Dir = dirFromVisualAngle(g1Angle);
   if (g1Dir !== null) {
-    const probe = createLineBuilder(g1Dir, 0, "x", x0, y0, w0, h0);
+    const probe = createLineBuilder(g1Dir, 0, "x", x0, y0, w0, h0, floorScale);
     if (sameVisualLine(probe, g1.x, g1.y, g1.w, g1.h, aspect, g1Angle)) {
       return g1Dir;
     }
@@ -667,7 +701,8 @@ function shouldJoinLines(
   a: ParsedVisualLine,
   b: ParsedVisualLine,
   group: ColumnGroup,
-  aspect: number
+  aspect: number,
+  hRatioFloor: number
 ): boolean {
   const avgH = (a.refH + b.refH) * 0.5;
   const emW = avgH * aspect;
@@ -680,7 +715,7 @@ function shouldJoinLines(
   if (Math.min(a.right, b.right) <= Math.max(a.left, b.left) - emW * 0.5) return false;
 
   // 3. Major font-size shift (heading <-> body, body <-> footnote)
-  const hRatio = Math.max(a.refH, b.refH) / Math.max(1e-5, Math.min(a.refH, b.refH));
+  const hRatio = Math.max(a.refH, b.refH) / Math.max(hRatioFloor, Math.min(a.refH, b.refH));
   if (hRatio > 1.32) return false;
 
   // 4. Vertical paragraph gap
@@ -878,6 +913,8 @@ function getParsedLayout(tm: PageTextMap, aspectInput?: number): ParsedPageLayou
   const codePoints = Array.from(tm.text);
   const len = Math.min(codePoints.length, tm.rects.length);
   const angles = tm.angles;
+  const floorScale = pageFloorScale(tm);
+  const hRatioFloor = Math.max(0.0005 * floorScale, 1e-5);
   const charToLine = new Int32Array(len).fill(-1);
   const lines: ParsedVisualLine[] = [];
   let current: LineBuilder | null = null;
@@ -959,106 +996,119 @@ function getParsedLayout(tm: PageTextMap, aspectInput?: number): ParsedPageLayou
         i + 1,
         aspect,
         ang,
-        angles
+        angles,
+        floorScale
       );
-      current = createLineBuilder(dir, i, raw, rx, ry, rw, rh);
+      current = createLineBuilder(dir, i, raw, rx, ry, rw, rh, floorScale);
     }
   }
   commitCurrent();
 
-  // Resolve visual direction & effective line index for spaces and angle-less chars
-  // by inheriting from immediately preceding / following characters within the same line.
+  // Resolve visual direction & effective line index for spaces and angle-less chars in O(N):
+  // one forward pass + one backward pass (never crossing CR/LF newlines).
   const charEffectiveLine = new Int32Array(charToLine);
   const charDir = new Uint8Array(len);
+  const prevIdxArr = new Int32Array(len).fill(-1);
+  // Dir code in sweep arrays: 0 = unknown, 1 = horizontal, 2 = vertical_up, 3 = vertical_down
+  const prevDirArr = new Uint8Array(len);
+  const toSweepDir = (d: LineDir): number =>
+    d === "vertical_up" ? 2 : d === "vertical_down" ? 3 : 1;
+
+  let lastIdx = -1;
+  let lastDir = 0;
   for (let i = 0; i < len; i++) {
     const li = charToLine[i];
     if (li >= 0) {
-      charDir[i] = lineDirCode(lines[li].dir);
+      const dc = lineDirCode(lines[li].dir);
+      charDir[i] = dc;
+      lastIdx = i;
+      lastDir = dc + 1;
+      continue;
     }
+    if (isNewlineChar(codePoints[i] ?? "")) {
+      lastIdx = -1;
+      lastDir = 0;
+      continue;
+    }
+    const ownDir = angles && i < angles.length ? dirFromVisualAngle(angles[i]) : null;
+    if (ownDir !== null) {
+      lastIdx = i;
+      lastDir = toSweepDir(ownDir);
+    }
+    prevIdxArr[i] = lastIdx;
+    prevDirArr[i] = lastDir;
   }
-  for (let i = 0; i < len; i++) {
-    if (charToLine[i] >= 0) continue;
-    const raw = codePoints[i] ?? "";
-    if (isNewlineChar(raw)) continue;
 
-    let prevIdx = -1;
-    let prevDir: LineDir | null = null;
-    for (let p = i - 1; p >= 0; p--) {
-      if (isNewlineChar(codePoints[p] ?? "")) break;
-      if (charToLine[p] >= 0) {
-        prevIdx = p;
-        prevDir = lines[charToLine[p]].dir;
-        break;
-      }
-      const pAng = angles && p < angles.length ? dirFromVisualAngle(angles[p]) : null;
-      if (pAng !== null) {
-        prevIdx = p;
-        prevDir = pAng;
-        break;
-      }
+  let nextIdx = -1;
+  let nextDir = 0;
+  for (let i = len - 1; i >= 0; i--) {
+    const li = charToLine[i];
+    if (li >= 0) {
+      nextIdx = i;
+      nextDir = charDir[i] + 1;
+      continue;
     }
-
-    let nextIdx = -1;
-    let nextDir: LineDir | null = null;
-    for (let q = i + 1; q < len; q++) {
-      if (isNewlineChar(codePoints[q] ?? "")) break;
-      if (charToLine[q] >= 0) {
-        nextIdx = q;
-        nextDir = lines[charToLine[q]].dir;
-        break;
-      }
-      const nAng = angles && q < angles.length ? dirFromVisualAngle(angles[q]) : null;
-      if (nAng !== null) {
-        nextIdx = q;
-        nextDir = nAng;
-        break;
-      }
+    if (isNewlineChar(codePoints[i] ?? "")) {
+      nextIdx = -1;
+      nextDir = 0;
+      continue;
     }
+    const pIdx = prevIdxArr[i];
+    const pDir = prevDirArr[i];
+    const nIdx = nextIdx;
+    const nDir = nextDir;
 
-    let resolvedDir: LineDir | null = null;
-    if (prevIdx >= 0 && nextIdx >= 0) {
-      const prevLi = charToLine[prevIdx];
-      const nextLi = charToLine[nextIdx];
+    let resolvedSweepDir = 0;
+    if (pIdx >= 0 && nIdx >= 0) {
+      const prevLi = charToLine[pIdx];
+      const nextLi = charToLine[nIdx];
       if (prevLi >= 0 && prevLi === nextLi) {
         charEffectiveLine[i] = prevLi;
-        resolvedDir = lines[prevLi].dir;
-      } else if (prevDir === nextDir) {
-        resolvedDir = prevDir;
+        resolvedSweepDir = pDir;
+      } else if (pDir === nDir) {
+        resolvedSweepDir = pDir;
       } else {
         const ownDir = angles && i < angles.length ? dirFromVisualAngle(angles[i]) : null;
         if (ownDir !== null) {
-          resolvedDir = ownDir;
+          resolvedSweepDir = toSweepDir(ownDir);
         } else {
           const [rx, ry, rw, rh] = tm.rects[i];
           if (rw > 1e-6 && rh > 1e-6) {
             const cx = rx + rw * 0.5;
             const cy = ry + rh * 0.5;
-            const [px, py, pw, ph] = tm.rects[prevIdx];
-            const [nx, ny, nw, nh] = tm.rects[nextIdx];
-            const dp = Math.hypot(px + pw * 0.5 - cx, py + ph * 0.5 - cy);
-            const dn = Math.hypot(nx + nw * 0.5 - cx, ny + nh * 0.5 - cy);
-            resolvedDir = dp <= dn ? prevDir : nextDir;
+            const [px, py, pw, ph] = tm.rects[pIdx];
+            const [nx, ny, nw, nh] = tm.rects[nIdx];
+            const dp = Math.hypot(px + pw * 0.5 - cx, (py + ph * 0.5 - cy) * aspect);
+            const dn = Math.hypot(nx + nw * 0.5 - cx, (ny + nh * 0.5 - cy) * aspect);
+            resolvedSweepDir = dp <= dn ? pDir : nDir;
           } else {
-            resolvedDir = prevDir;
+            resolvedSweepDir = pDir;
           }
         }
       }
-    } else if (prevDir !== null) {
-      resolvedDir = prevDir;
-      if (prevIdx >= 0 && charToLine[prevIdx] >= 0) {
-        charEffectiveLine[i] = charToLine[prevIdx];
+    } else if (pDir > 0) {
+      resolvedSweepDir = pDir;
+      if (pIdx >= 0 && charToLine[pIdx] >= 0) {
+        charEffectiveLine[i] = charToLine[pIdx];
       }
-    } else if (nextDir !== null) {
-      resolvedDir = nextDir;
-      if (nextIdx >= 0 && charToLine[nextIdx] >= 0) {
-        charEffectiveLine[i] = charToLine[nextIdx];
+    } else if (nDir > 0) {
+      resolvedSweepDir = nDir;
+      if (nIdx >= 0 && charToLine[nIdx] >= 0) {
+        charEffectiveLine[i] = charToLine[nIdx];
       }
     } else if (angles && i < angles.length) {
-      resolvedDir = dirFromVisualAngle(angles[i]);
+      const ownDir = dirFromVisualAngle(angles[i]);
+      if (ownDir !== null) resolvedSweepDir = toSweepDir(ownDir);
     }
 
-    if (resolvedDir !== null) {
-      charDir[i] = lineDirCode(resolvedDir);
+    if (resolvedSweepDir > 0) {
+      charDir[i] = resolvedSweepDir - 1;
+    }
+
+    const ownAfter = angles && i < angles.length ? dirFromVisualAngle(angles[i]) : null;
+    if (ownAfter !== null) {
+      nextIdx = i;
+      nextDir = toSweepDir(ownAfter);
     }
   }
 
@@ -1072,7 +1122,7 @@ function getParsedLayout(tm: PageTextMap, aspectInput?: number): ParsedPageLayou
       const avgH = (prev.refH + cur.refH) * 0.5;
       const emW = avgH * aspect;
       const dy = cur.centerY - prev.centerY;
-      const hRatio = Math.max(prev.refH, cur.refH) / Math.max(1e-5, Math.min(prev.refH, cur.refH));
+      const hRatio = Math.max(prev.refH, cur.refH) / Math.max(hRatioFloor, Math.min(prev.refH, cur.refH));
       const horizOverlap = Math.min(prev.right, cur.right) - Math.max(prev.left, cur.left);
 
       const sameGroup =
@@ -1111,7 +1161,7 @@ function getParsedLayout(tm: PageTextMap, aspectInput?: number): ParsedPageLayou
     ) {
       sameRowWithNext[li] = true;
     } else if (a.groupIdx === b.groupIdx) {
-      joinWithNext[li] = shouldJoinLines(a, b, groups[a.groupIdx], aspect);
+      joinWithNext[li] = shouldJoinLines(a, b, groups[a.groupIdx], aspect, hRatioFloor);
     }
   }
 
@@ -1134,9 +1184,9 @@ function getParsedLayout(tm: PageTextMap, aspectInput?: number): ParsedPageLayou
 
 /**
  * Find the nearest selectable character index in `tm` to normalized page point `(nx, ny)`.
- * Skips zero-area synthetic control characters (`\r`, `\n`, synthetic spaces) and weights
- * cross-line proximity strongly (vertical offset for horizontal lines, horizontal offset for
- * vertical rotated lines) so drag selection stays locked to the cursor's line.
+ * Phase 1 selects the closest visual line by true aspect-scaled Euclidean distance to the line's
+ * bounding strip (so horizontal and vertical rotated lines compete symmetrically without stealing
+ * selections across larger distances). Phase 2 selects the closest boxed character within that line.
  */
 export function findNearestCharIndex(
   tm: PageTextMap,
@@ -1148,37 +1198,96 @@ export function findNearestCharIndex(
   if (len === 0) return -1;
 
   const layout = getParsedLayout(tm, aspect);
+  const asp = layout.aspect;
+
+  if (layout.lines.length > 0) {
+    // Phase 1: Pick the visual line closest to (nx, ny) by true aspect-scaled Euclidean distance.
+    let bestLineIdx = -1;
+    let bestLineDistSq = Infinity;
+    let bestLineCenterSq = Infinity;
+
+    for (let li = 0; li < layout.lines.length; li++) {
+      const ln = layout.lines[li];
+      const dx = nx < ln.left ? ln.left - nx : nx > ln.right ? nx - ln.right : 0;
+      const dy = (ny < ln.top ? ln.top - ny : ny > ln.bottom ? ny - ln.bottom : 0) * asp;
+      const distSq = dx * dx + dy * dy;
+      const cx = (ln.left + ln.right) * 0.5;
+      const cy = (ln.top + ln.bottom) * 0.5;
+      const cdx = cx - nx;
+      const cdy = (cy - ny) * asp;
+      const centerSq = cdx * cdx + cdy * cdy;
+
+      if (
+        distSq < bestLineDistSq - 1e-12 ||
+        (Math.abs(distSq - bestLineDistSq) <= 1e-12 && centerSq < bestLineCenterSq)
+      ) {
+        bestLineDistSq = distSq;
+        bestLineCenterSq = centerSq;
+        bestLineIdx = li;
+      }
+    }
+
+    // Phase 2: Pick the nearest boxed character inside the winning visual line.
+    if (bestLineIdx >= 0) {
+      const ln = layout.lines[bestLineIdx];
+      const isVertical = ln.dir !== "horizontal";
+      let bestIdx = -1;
+      let bestScore = Infinity;
+      let bestCenterDist = Infinity;
+
+      const considerChar = (idx: number) => {
+        if (idx < 0 || idx >= len) return;
+        const [rx, ry, rw, rh] = tm.rects[idx];
+        if (rw <= 1e-6 || rh <= 1e-6) return;
+        const vx = nx < rx ? rx - nx : nx > rx + rw ? nx - (rx + rw) : 0;
+        const vy = (ny < ry ? ry - ny : ny > ry + rh ? ny - (ry + rh) : 0) * asp;
+        // Along the winning line, prioritize primary reading-axis alignment cleanly.
+        const score = isVertical
+          ? vy * vy + (vx * 0.25) * (vx * 0.25)
+          : vx * vx + (vy * 0.25) * (vy * 0.25);
+        const cx = rx + rw * 0.5;
+        const cy = ry + rh * 0.5;
+        const centerDist = (cx - nx) * (cx - nx) + (cy - ny) * asp * ((cy - ny) * asp);
+        if (
+          score < bestScore - 1e-12 ||
+          (Math.abs(score - bestScore) <= 1e-12 && centerDist < bestCenterDist)
+        ) {
+          bestScore = score;
+          bestCenterDist = centerDist;
+          bestIdx = idx;
+        }
+      };
+
+      for (const item of ln.items) {
+        if (item.hasBox) {
+          considerChar(item.idx);
+        }
+      }
+      if (bestIdx >= 0) {
+        return bestIdx;
+      }
+    }
+  }
+
+  // Fallback when no visual lines could be constructed
   let bestIdx = -1;
   let bestScore = Infinity;
   let bestCenterDist = Infinity;
-
   for (let i = 0; i < len; i++) {
     const [rx, ry, rw, rh] = tm.rects[i];
     if (rw <= 1e-6 || rh <= 1e-6) continue;
-
-    let isVertical = i < layout.charDir.length ? layout.charDir[i] !== 0 : false;
-    if (!isVertical && i >= layout.charDir.length && tm.angles && i < tm.angles.length) {
-      const aDir = dirFromVisualAngle(tm.angles[i]);
-      isVertical = aDir !== null && aDir !== "horizontal";
-    }
-
     const vx = nx < rx ? rx - nx : nx > rx + rw ? nx - (rx + rw) : 0;
-    const vy = ny < ry ? ry - ny : ny > ry + rh ? ny - (ry + rh) : 0;
-    const score = isVertical
-      ? vx * 4.5 * (vx * 4.5) + vy * vy
-      : vx * vx + vy * 4.5 * (vy * 4.5);
-
+    const vy = (ny < ry ? ry - ny : ny > ry + rh ? ny - (ry + rh) : 0) * asp;
+    const score = vx * vx + vy * vy;
     const cx = rx + rw * 0.5;
     const cy = ry + rh * 0.5;
-    const centerDist = (cx - nx) * (cx - nx) + (cy - ny) * (cy - ny);
-
+    const centerDist = (cx - nx) * (cx - nx) + (cy - ny) * asp * ((cy - ny) * asp);
     if (score < bestScore - 1e-12 || (Math.abs(score - bestScore) <= 1e-12 && centerDist < bestCenterDist)) {
       bestScore = score;
       bestCenterDist = centerDist;
       bestIdx = i;
     }
   }
-
   return bestIdx;
 }
 
