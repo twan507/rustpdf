@@ -1228,6 +1228,10 @@ impl<'a> OwnedDoc<'a> {
         self.save_to_bytes_with_flags(FPDF_NO_INCREMENTAL)
     }
 
+    pub fn save_to_bytes_incremental(&self) -> PdfResult<Vec<u8>> {
+        self.save_to_bytes_with_flags(FPDF_INCREMENTAL)
+    }
+
     /// Saves a fully decrypted copy via `FPDF_REMOVE_SECURITY` (flag 3).
     pub fn save_to_bytes_decrypted(&self) -> PdfResult<Vec<u8>> {
         self.save_to_bytes_with_flags(FPDF_REMOVE_SECURITY)

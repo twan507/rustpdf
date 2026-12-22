@@ -10555,3 +10555,938 @@ fn test_l4_b_shared_top_level_image_explicit_mask_and_invisible_objects() {
         assert!(txt.contains("SAFE_TEXT_OUTSIDE"));
     }
 }
+
+// =========================================================================
+// Lượt 4 — Nhóm C: Digital Signatures (points 24, 25, 26, 27, 29, 30)
+// =========================================================================
+
+fn build_two_color_stamp_png() -> Vec<u8> {
+        let w = 120u32;
+        let h = 60u32;
+        let mut img = image::RgbaImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let px = if y < h / 2 {
+                    image::Rgba([230, 20, 20, 255]) // bright RED top half
+                } else {
+                    image::Rgba([20, 220, 30, 255]) // bright GREEN bottom half (distinct from blue box border)
+                };
+                img.put_pixel(x, y, px);
+            }
+        }
+        let mut buf = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut buf);
+        img.write_to(&mut cursor, image::ImageFormat::Png).unwrap();
+        buf
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_l4_c_point24_byterange_gap_mismatch_rejected() {
+        use lopdf::{dictionary, Document, Object, Stream, StringFormat};
+
+        // 1. Build base PDF containing a decoy hex string `<1122334455667788>` in /Info
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let cid = doc.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            b"BT /F1 14 Tf 72 720 Td (Original Contract) Tj ET\n".to_vec(),
+        ));
+        let p1 = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+            "Contents" => cid,
+        });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![p1.into()], "Count" => 1,
+        }));
+        let root_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        let info_id = doc.add_object(dictionary! {
+            "Decoy" => Object::String(vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88], StringFormat::Hexadecimal),
+        });
+        doc.trailer.set(b"Root", root_id);
+        doc.trailer.set(b"Info", info_id);
+        let mut base_pdf = Vec::new();
+        doc.save_to(&mut base_pdf).unwrap();
+
+        let decoy_needle = b"<1122334455667788>";
+        let decoy_start = base_pdf
+            .windows(decoy_needle.len())
+            .position(|w| w == decoy_needle)
+            .expect("decoy hex string must appear in base_pdf");
+        let decoy_end = decoy_start + decoy_needle.len();
+        let l1 = decoy_start;
+        let o2 = decoy_end;
+        let l2 = base_pdf.len() - decoy_end;
+
+        // Compute a genuine detached CMS signature over [0..l1] || [o2..base_pdf.len()]!
+        let real_der = crate::signing::sign_detached_for_test(
+            "Point24 Forger",
+            &base_pdf[0..l1],
+            &base_pdf[o2..o2 + l2],
+        )
+        .expect("sign_detached_for_test");
+
+        // Append an incremental update containing /Type /Sig whose /ByteRange points at the DECOY gap
+        // while /Contents holds `real_der` (completely different bytes from the decoy gap!).
+        let prev_doc = Document::load_mem(&base_pdf).unwrap();
+        let mut inc = lopdf::IncrementalDocument::create_from(base_pdf.clone(), prev_doc);
+        let page_id = *inc.get_prev_documents().get_pages().get(&1).unwrap();
+        let sig_id = inc.new_document.add_object(dictionary! {
+            "Type" => "Sig",
+            "Filter" => "Adobe.PPKLite",
+            "SubFilter" => "adbe.pkcs7.detached",
+            "Name" => Object::String(b"Point24 Forger".to_vec(), StringFormat::Literal),
+            "ByteRange" => vec![
+                Object::Integer(0),
+                Object::Integer(l1 as i64),
+                Object::Integer(o2 as i64),
+                Object::Integer(l2 as i64),
+            ],
+            "Contents" => Object::String(real_der, StringFormat::Hexadecimal),
+        });
+        let widget_id = inc.new_document.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Sig",
+            "T" => Object::String(b"ForgedGapSig".to_vec(), StringFormat::Literal),
+            "V" => sig_id, "P" => page_id,
+            "Rect" => vec![50.into(), 50.into(), 200.into(), 100.into()],
+            "F" => 132i64,
+        });
+        inc.opt_clone_object_to_new_document(page_id).unwrap();
+        inc.new_document
+            .get_dictionary_mut(page_id)
+            .unwrap()
+            .set(b"Annots", vec![widget_id.into()]);
+        let acro_id = inc.new_document.add_object(dictionary! {
+            "Fields" => vec![widget_id.into()],
+            "SigFlags" => 3i64,
+        });
+        inc.opt_clone_object_to_new_document(root_id).unwrap();
+        inc.new_document
+            .get_dictionary_mut(root_id)
+            .unwrap()
+            .set(b"AcroForm", acro_id);
+        let mut forged_pdf = Vec::new();
+        inc.save_to(&mut forged_pdf).unwrap();
+
+        let sigs = crate::signing::verify_pdf_signatures(&forged_pdf).expect("verify forged");
+        assert_eq!(sigs.len(), 1);
+        assert!(
+            !sigs[0].byte_range_valid,
+            "Point 24: ByteRange gap mismatching /Contents MUST be rejected (got {:?})",
+            sigs[0]
+        );
+        assert_eq!(sigs[0].status_detail, "invalid_byte_range");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_l4_c_point25_shadow_attacks_and_encrypted_verify() {
+        use crate::types::{SignCertSource, SignPdfReq};
+        use lopdf::{dictionary, Document, Object, Stream, StringFormat};
+
+        let make_sign_req = |label: &str, rect: NormRect| SignPdfReq {
+            source: SignCertSource::SelfSigned {
+                common_name: label.to_string(),
+            },
+            page_index: 0,
+            rect,
+            signer_label: label.to_string(),
+            reason: "Approve".to_string(),
+            location: "VN".to_string(),
+            stamp_png_bytes: None,
+        };
+
+        // Helper: create signed 1-page PDF (optional custom page content)
+        let build_and_sign = |content: &[u8]| -> Vec<u8> {
+            let mut doc = Document::with_version("1.7");
+            let pages_id = doc.new_object_id();
+            let font_id = doc.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            });
+            let cid = doc.add_object(Stream::new(lopdf::Dictionary::new(), content.to_vec()));
+            let p1 = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+                "Contents" => cid,
+            });
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![p1.into()], "Count" => 1,
+            }));
+            let root_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set(b"Root", root_id);
+            let mut base = Vec::new();
+            doc.save_to(&mut base).unwrap();
+
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("base.pdf", base).unwrap();
+            mgr.sign_pdf(
+                &info.doc_id,
+                &make_sign_req("Signer 1", NormRect { x: 0.08, y: 0.78, w: 0.30, h: 0.08 }),
+            )
+            .unwrap();
+            mgr.get_raw_bytes(&info.doc_id).unwrap()
+        };
+
+        let signed1 = build_and_sign(b"BT /F1 14 Tf 72 720 Td (Original Terms) Tj ET\n");
+
+        // (25.1a) Shadow Attack: add a NEW visible non-sig form widget (/FT /Tx) with /AP covering page, then sign again
+        {
+            let prev = Document::load_mem(&signed1).unwrap();
+            let mut inc = lopdf::IncrementalDocument::create_from(signed1.clone(), prev);
+            let page_id = *inc.get_prev_documents().get_pages().get(&1).unwrap();
+            let ap_stream = inc.new_document.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Form", "FormType" => 1i64,
+                    "BBox" => vec![0.into(), 0.into(), 500.into(), 700.into()],
+                },
+                b"1 1 1 rg 0 0 500 700 re f\n".to_vec(),
+            )));
+            let fake_widget = inc.new_document.add_object(dictionary! {
+                "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+                "T" => Object::String(b"ShadowOverlay".to_vec(), StringFormat::Literal),
+                "Rect" => vec![20.into(), 20.into(), 520.into(), 720.into()],
+                "P" => page_id,
+                "AP" => dictionary! { "N" => ap_stream },
+            });
+            inc.opt_clone_object_to_new_document(page_id).unwrap();
+            let mut annots = inc
+                .get_prev_documents()
+                .get_dictionary(page_id)
+                .ok()
+                .and_then(|d| d.get(b"Annots").ok())
+                .and_then(|o| o.as_array().ok())
+                .cloned()
+                .unwrap_or_default();
+            annots.push(fake_widget.into());
+            inc.new_document
+                .get_dictionary_mut(page_id)
+                .unwrap()
+                .set(b"Annots", annots);
+            let mut attacked = Vec::new();
+            inc.save_to(&mut attacked).unwrap();
+            // Follow with a valid 2nd signature so sig[0] would be classified as subsequent_signatures if vulnerable
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("shadow_widget.pdf", attacked).unwrap();
+            mgr.sign_pdf(
+                &info.doc_id,
+                &make_sign_req("Signer 2", NormRect { x: 0.55, y: 0.78, w: 0.30, h: 0.08 }),
+            )
+            .unwrap();
+            let sigs = mgr.verify_pdf_signatures(&info.doc_id).unwrap();
+            assert_eq!(
+                sigs[0].subsequent_changes, "content_modified",
+                "25.1a: visible non-sig form widget shadow attack MUST be content_modified, got {:?}",
+                sigs[0]
+            );
+        }
+
+        // (25.1b) Oversized /FT /Sig widget (> 50% page area)
+        {
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("oversize_sig.pdf", signed1.clone()).unwrap();
+            mgr.sign_pdf(
+                &info.doc_id,
+                &make_sign_req("Big Sig", NormRect { x: 0.05, y: 0.05, w: 0.85, h: 0.85 }),
+            )
+            .unwrap();
+            let sigs = mgr.verify_pdf_signatures(&info.doc_id).unwrap();
+            assert_eq!(
+                sigs[0].subsequent_changes, "content_modified",
+                "25.1b: /FT /Sig widget covering >50% page MUST be content_modified, got {:?}",
+                sigs[0]
+            );
+        }
+
+        // (25.2a) /Catalog /OCProperties modified
+        {
+            let prev = Document::load_mem(&signed1).unwrap();
+            let root_id = prev.trailer.get(b"Root").unwrap().as_reference().unwrap();
+            let mut inc = lopdf::IncrementalDocument::create_from(signed1.clone(), prev);
+            inc.opt_clone_object_to_new_document(root_id).unwrap();
+            inc.new_document
+                .get_dictionary_mut(root_id)
+                .unwrap()
+                .set(b"OCProperties", dictionary! { "OCGs" => Vec::<Object>::new() });
+            let mut attacked = Vec::new();
+            inc.save_to(&mut attacked).unwrap();
+            let sigs = crate::signing::verify_pdf_signatures(&attacked).unwrap();
+            assert_eq!(
+                sigs[0].subsequent_changes, "content_modified",
+                "25.2a: /OCProperties modification MUST be content_modified, got {:?}",
+                sigs[0]
+            );
+        }
+
+        // (25.2b) /AcroForm /NeedAppearances true
+        {
+            let prev = Document::load_mem(&signed1).unwrap();
+            let root_id = prev.trailer.get(b"Root").unwrap().as_reference().unwrap();
+            let acro_ref = prev
+                .get_dictionary(root_id)
+                .unwrap()
+                .get(b"AcroForm")
+                .unwrap()
+                .as_reference()
+                .unwrap();
+            let mut inc = lopdf::IncrementalDocument::create_from(signed1.clone(), prev);
+            inc.opt_clone_object_to_new_document(acro_ref).unwrap();
+            inc.new_document
+                .get_dictionary_mut(acro_ref)
+                .unwrap()
+                .set(b"NeedAppearances", true);
+            let mut attacked = Vec::new();
+            inc.save_to(&mut attacked).unwrap();
+            let sigs = crate::signing::verify_pdf_signatures(&attacked).unwrap();
+            assert_eq!(
+                sigs[0].subsequent_changes, "content_modified",
+                "25.2b: /NeedAppearances change MUST be content_modified, got {:?}",
+                sigs[0]
+            );
+        }
+
+        // (25.2c) Page /UserUnit, /TrimBox, /Group changes
+        for (key, val) in [
+            (b"UserUnit".as_slice(), Object::Real(2.0)),
+            (
+                b"TrimBox".as_slice(),
+                Object::Array(vec![10.into(), 10.into(), 500.into(), 700.into()]),
+            ),
+            (
+                b"Group".as_slice(),
+                Object::Dictionary(dictionary! { "Type" => "Group", "S" => "Transparency" }),
+            ),
+        ] {
+            let prev = Document::load_mem(&signed1).unwrap();
+            let page_id = *prev.get_pages().get(&1).unwrap();
+            let mut inc = lopdf::IncrementalDocument::create_from(signed1.clone(), prev);
+            inc.opt_clone_object_to_new_document(page_id).unwrap();
+            inc.new_document
+                .get_dictionary_mut(page_id)
+                .unwrap()
+                .set(key, val);
+            let mut attacked = Vec::new();
+            inc.save_to(&mut attacked).unwrap();
+            let sigs = crate::signing::verify_pdf_signatures(&attacked).unwrap();
+            assert_eq!(
+                sigs[0].subsequent_changes,
+                "content_modified",
+                "25.2c: changing /{} MUST be content_modified, got {:?}",
+                String::from_utf8_lossy(key),
+                sigs[0]
+            );
+        }
+
+        // (25.2d) Newly added /Resources key referenced by original page /Contents
+        {
+            let signed_with_ref = build_and_sign(
+                b"BT /F1 14 Tf 72 720 Td (Original) Tj ET\nq /FmAttack Do Q\n",
+            );
+            let prev = Document::load_mem(&signed_with_ref).unwrap();
+            let page_id = *prev.get_pages().get(&1).unwrap();
+            let mut inc = lopdf::IncrementalDocument::create_from(signed_with_ref.clone(), prev);
+            let fake_form = inc.new_document.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Form", "FormType" => 1i64,
+                    "BBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                },
+                b"1 1 1 rg 0 0 595 842 re f\n".to_vec(),
+            )));
+            inc.opt_clone_object_to_new_document(page_id).unwrap();
+            let res_obj = inc
+                .get_prev_documents()
+                .get_dictionary(page_id)
+                .unwrap()
+                .get(b"Resources")
+                .unwrap()
+                .clone();
+            let mut res_dict = match res_obj {
+                Object::Reference(rid) => inc
+                    .get_prev_documents()
+                    .get_dictionary(rid)
+                    .unwrap()
+                    .clone(),
+                Object::Dictionary(d) => d,
+                _ => lopdf::Dictionary::new(),
+            };
+            res_dict.set(b"XObject", dictionary! { "FmAttack" => fake_form });
+            inc.new_document
+                .get_dictionary_mut(page_id)
+                .unwrap()
+                .set(b"Resources", res_dict);
+            let mut attacked = Vec::new();
+            inc.save_to(&mut attacked).unwrap();
+            let sigs = crate::signing::verify_pdf_signatures(&attacked).unwrap();
+            assert_eq!(
+                sigs[0].subsequent_changes, "content_modified",
+                "25.2d: adding used /Resources key /FmAttack MUST be content_modified, got {:?}",
+                sigs[0]
+            );
+        }
+
+        // (25.3a) Encrypted signed PDF with indirect /ID + content tampering after signing ->
+        // `load_lopdf_for_verify` must decrypt via `load_lopdf_decrypted`, preserve /Location metadata,
+        // and classify post-sign content modification as "content_modified"!
+        {
+            let plain = build_plain_text_and_image_pdf();
+            let enc_direct = crate::security::encrypt_pdf_bytes(&plain, "sigpw25", "sigpw25").unwrap();
+            let enc_indirect = make_indirect_file_id_pdf(&enc_direct);
+            let mgr = DocumentManager::new();
+            let info = mgr
+                .open_detached_bytes(
+                    enc_indirect,
+                    "enc_ind_sig.pdf".into(),
+                    None,
+                    false,
+                    Some("sigpw25".into()),
+                )
+                .unwrap();
+            mgr.sign_pdf(
+                &info.doc_id,
+                &make_sign_req("Enc Signer", NormRect { x: 0.08, y: 0.78, w: 0.30, h: 0.08 }),
+            )
+            .unwrap();
+            // Tamper with page content via insert_rect_object (PDFium saves incrementally, preserving encryption)
+            mgr.insert_rect_object(
+                &info.doc_id,
+                0,
+                NormRect { x: 0.2, y: 0.2, w: 0.2, h: 0.1 },
+                [255, 0, 0, 255],
+                [0, 0, 0, 255],
+                1.0,
+            )
+            .unwrap();
+            let tampered_enc = mgr.get_raw_bytes(&info.doc_id).unwrap();
+            // Also verify indirect-/ID trailer variant so plain lopdf load_mem_with_options fails!
+            let tampered_enc_ind = make_indirect_file_id_pdf(&tampered_enc);
+            let sigs = crate::pdfium_ffi::with_pdfium(|api| {
+                let doc = crate::pdfium_ffi::OwnedDoc::from_bytes(
+                    api,
+                    tampered_enc_ind.clone(),
+                    Some("sigpw25"),
+                )?;
+                crate::signing::verify_pdf_signatures_with_doc_pw(
+                    api,
+                    &doc,
+                    &tampered_enc_ind,
+                    Some("sigpw25"),
+                )
+            })
+            .unwrap();
+            assert_eq!(sigs.len(), 1);
+            assert_eq!(
+                sigs[0].location, "VN",
+                "25.3a: load_lopdf_for_verify must recover lopdf metadata (/Location) on indirect-/ID encrypted PDF"
+            );
+            assert_eq!(
+                sigs[0].subsequent_changes, "content_modified",
+                "25.3a: tampered encrypted PDF with indirect /ID MUST be content_modified, got {:?}",
+                sigs[0]
+            );
+        }
+
+        // (25.3b) When `load_lopdf_for_verify` cannot parse/decrypt the updated PDF (returns None)
+        // — e.g. encrypted signed PDF with trailing update when lopdf cannot decrypt —
+        // verification MUST fail closed to "content_modified", NEVER "unsigned_updates"!
+        {
+            let plain = build_plain_text_and_image_pdf();
+            let enc = crate::security::encrypt_pdf_bytes(&plain, "sigpw25b", "sigpw25b").unwrap();
+            let mgr = DocumentManager::new();
+            let info = mgr
+                .open_detached_bytes(
+                    enc,
+                    "enc_unreadable_lopdf.pdf".into(),
+                    None,
+                    false,
+                    Some("sigpw25b".into()),
+                )
+                .unwrap();
+            mgr.sign_pdf(
+                &info.doc_id,
+                &make_sign_req("Enc Signer B", NormRect { x: 0.08, y: 0.78, w: 0.30, h: 0.08 }),
+            )
+            .unwrap();
+            let mut updated_enc = mgr.get_raw_bytes(&info.doc_id).unwrap();
+            // Append non-whitespace trailing update so covers_whole_document == false
+            updated_enc.extend_from_slice(b"\n% trailing update\n%%EOF\n");
+            // Open with PDFium using the password, but pass password=None to verify_pdf_signatures_with_doc_pw
+            // so `load_lopdf_for_verify` returns None (simulating any encryption/structure lopdf cannot read).
+            let sigs = crate::pdfium_ffi::with_pdfium(|api| {
+                let doc = crate::pdfium_ffi::OwnedDoc::from_bytes(
+                    api,
+                    updated_enc.clone(),
+                    Some("sigpw25b"),
+                )?;
+                crate::signing::verify_pdf_signatures_with_doc_pw(api, &doc, &updated_enc, None)
+            })
+            .unwrap();
+            assert_eq!(sigs.len(), 1);
+            assert_eq!(
+                sigs[0].subsequent_changes, "content_modified",
+                "25.3b: unreadable lopdf update MUST fail closed to content_modified (not unsigned_updates), got {:?}",
+                sigs[0]
+            );
+            assert_eq!(sigs[0].status_detail, "valid_content_modified");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_l4_c_point26_placeholder_collision_in_reason_and_body() {
+        use crate::types::{SignCertSource, SignPdfReq};
+        use lopdf::{dictionary, Document, Object, Stream, StringFormat};
+
+        let placeholder_str = "[0 1000000000 1000000000 1000000000]";
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let content = format!(
+            "BT /F1 12 Tf 72 720 Td ({}) Tj ET\n",
+            placeholder_str
+        )
+        .into_bytes();
+        let cid = doc.add_object(Stream::new(lopdf::Dictionary::new(), content));
+        let p1 = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+            "Contents" => cid,
+        });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![p1.into()], "Count" => 1,
+        }));
+        let root_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        let info_id = doc.add_object(dictionary! {
+            "Subject" => Object::String(placeholder_str.as_bytes().to_vec(), StringFormat::Literal),
+            "DummyHex" => Object::String(vec![0u8; 16384], StringFormat::Hexadecimal),
+        });
+        doc.trailer.set(b"Root", root_id);
+        doc.trailer.set(b"Info", info_id);
+        let mut base = Vec::new();
+        doc.save_to(&mut base).unwrap();
+
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("collision.pdf", base).unwrap();
+
+        // First-time sign with placeholder literal inside Reason, Location, AND Signer label!
+        mgr.sign_pdf(
+            &info.doc_id,
+            &SignPdfReq {
+                source: SignCertSource::SelfSigned {
+                    common_name: "Collision Signer 1".to_string(),
+                },
+                page_index: 0,
+                rect: NormRect { x: 0.08, y: 0.78, w: 0.35, h: 0.09 },
+                signer_label: placeholder_str.to_string(),
+                reason: placeholder_str.to_string(),
+                location: placeholder_str.to_string(),
+                stamp_png_bytes: None,
+            },
+        )
+        .expect("Point 26: first sign with placeholder in Reason/body must succeed");
+
+        let sigs1 = mgr.verify_pdf_signatures(&info.doc_id).unwrap();
+        assert_eq!(sigs1.len(), 1);
+        assert!(
+            sigs1[0].byte_range_valid && sigs1[0].crypto_valid && sigs1[0].covers_whole_document,
+            "Point 26: first signature must verify cleanly, got {:?}",
+            sigs1[0]
+        );
+        assert_eq!(sigs1[0].reason, placeholder_str);
+        assert_eq!(sigs1[0].location, placeholder_str);
+
+        // Second (incremental) sign ALSO with placeholder literal inside Reason!
+        mgr.sign_pdf(
+            &info.doc_id,
+            &SignPdfReq {
+                source: SignCertSource::SelfSigned {
+                    common_name: "Collision Signer 2".to_string(),
+                },
+                page_index: 0,
+                rect: NormRect { x: 0.52, y: 0.78, w: 0.35, h: 0.09 },
+                signer_label: "Signer 2".to_string(),
+                reason: placeholder_str.to_string(),
+                location: placeholder_str.to_string(),
+                stamp_png_bytes: None,
+            },
+        )
+        .expect("Point 26: incremental sign with placeholder in Reason must succeed");
+
+        let sigs2 = mgr.verify_pdf_signatures(&info.doc_id).unwrap();
+        assert_eq!(sigs2.len(), 2);
+        assert!(sigs2[0].byte_range_valid && sigs2[0].crypto_valid);
+        assert_eq!(sigs2[0].subsequent_changes, "subsequent_signatures");
+        assert!(
+            sigs2[1].byte_range_valid && sigs2[1].crypto_valid && sigs2[1].covers_whole_document,
+            "Point 26: second signature must verify cleanly, got {:?}",
+            sigs2[1]
+        );
+        assert_eq!(sigs2[1].reason, placeholder_str);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_l4_c_point27_first_sign_preserves_indirect_acroform_fields() {
+        use crate::types::{SignCertSource, SignPdfReq};
+        use lopdf::{dictionary, Document, Object, Stream, StringFormat};
+
+        for direct_acro in [false, true] {
+            let mut doc = Document::with_version("1.7");
+            let pages_id = doc.new_object_id();
+            let font_id = doc.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            });
+            let cid = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                b"BT /F1 12 Tf 72 720 Td (Form Doc) Tj ET\n".to_vec(),
+            ));
+            let p1 = doc.new_object_id();
+            let existing_field = doc.add_object(dictionary! {
+                "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+                "T" => Object::String(b"ExistingField".to_vec(), StringFormat::Literal),
+                "V" => Object::String(b"KeepMe".to_vec(), StringFormat::Literal),
+                "P" => p1,
+                "Rect" => vec![72.into(), 600.into(), 250.into(), 630.into()],
+            });
+            doc.objects.insert(
+                p1,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Page", "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                    "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+                    "Contents" => cid,
+                    "Annots" => vec![existing_field.into()],
+                }),
+            );
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![p1.into()], "Count" => 1,
+            }));
+            let fields_arr_id = doc.add_object(Object::Array(vec![existing_field.into()]));
+            let acro_dict = dictionary! { "Fields" => fields_arr_id };
+            let acro_val = if direct_acro {
+                Object::Dictionary(acro_dict)
+            } else {
+                Object::Reference(doc.add_object(acro_dict))
+            };
+            let root_id = doc.add_object(dictionary! {
+                "Type" => "Catalog", "Pages" => pages_id, "AcroForm" => acro_val,
+            });
+            doc.trailer.set(b"Root", root_id);
+            let mut base = Vec::new();
+            doc.save_to(&mut base).unwrap();
+
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("indirect_fields.pdf", base).unwrap();
+            mgr.sign_pdf(
+                &info.doc_id,
+                &SignPdfReq {
+                    source: SignCertSource::SelfSigned {
+                        common_name: "Form Signer".to_string(),
+                    },
+                    page_index: 0,
+                    rect: NormRect { x: 0.1, y: 0.78, w: 0.30, h: 0.08 },
+                    signer_label: "Form Signer".to_string(),
+                    reason: String::new(),
+                    location: String::new(),
+                    stamp_png_bytes: None,
+                },
+            )
+            .unwrap();
+            let signed = mgr.get_raw_bytes(&info.doc_id).unwrap();
+            let lo = Document::load_mem(&signed).unwrap();
+            let rid = lo.trailer.get(b"Root").unwrap().as_reference().unwrap();
+            let acro_obj = lo.get_dictionary(rid).unwrap().get(b"AcroForm").unwrap();
+            let acro_d = match acro_obj {
+                Object::Reference(id) => lo.get_dictionary(*id).unwrap(),
+                Object::Dictionary(d) => d,
+                _ => panic!("missing AcroForm"),
+            };
+            let fields_obj = acro_d.get(b"Fields").unwrap();
+            let fields_arr = match fields_obj {
+                Object::Reference(id) => lo.get_object(*id).unwrap().as_array().unwrap(),
+                Object::Array(a) => a,
+                _ => panic!("missing Fields array"),
+            };
+            let names: Vec<String> = fields_arr
+                .iter()
+                .filter_map(|it| {
+                    let d = match it {
+                        Object::Reference(id) => lo.get_dictionary(*id).ok()?,
+                        Object::Dictionary(d) => d,
+                        _ => return None,
+                    };
+                    d.get(b"T").ok().and_then(|o| o.as_str().ok()).map(|b| String::from_utf8_lossy(b).to_string())
+                })
+                .collect();
+            assert!(
+                names.iter().any(|n| n == "ExistingField"),
+                "Point 27 (direct_acro={direct_acro}): ExistingField was dropped from /AcroForm /Fields! Got {:?}",
+                names
+            );
+            assert!(
+                names.len() >= 2,
+                "Point 27 (direct_acro={direct_acro}): expected >= 2 fields, got {:?}",
+                names
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_l4_c_point29_rotated_page_stamp_upright_first_and_incremental() {
+        use crate::types::{SignCertSource, SignPdfReq};
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        let stamp_png = build_two_color_stamp_png();
+        for rot in [0i64, 90, 180, 270] {
+            let mut doc = Document::with_version("1.7");
+            let pages_id = doc.new_object_id();
+            let cid = doc.add_object(Stream::new(lopdf::Dictionary::new(), Vec::new()));
+            let p1 = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Rotate" => rot,
+                "Contents" => cid,
+            });
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![p1.into()], "Count" => 1,
+            }));
+            let root_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set(b"Root", root_id);
+            let mut base = Vec::new();
+            doc.save_to(&mut base).unwrap();
+
+            let rect1 = NormRect { x: 0.10, y: 0.10, w: 0.55, h: 0.16 };
+            let rect2 = NormRect { x: 0.10, y: 0.45, w: 0.55, h: 0.16 };
+
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("rot_sign.pdf", base).unwrap();
+            // First-time sign
+            mgr.sign_pdf(
+                &info.doc_id,
+                &SignPdfReq {
+                    source: SignCertSource::SelfSigned { common_name: "Rot Signer 1".to_string() },
+                    page_index: 0,
+                    rect: rect1,
+                    signer_label: "Rot Signer 1".to_string(),
+                    reason: "Check".to_string(),
+                    location: "VN".to_string(),
+                    stamp_png_bytes: Some(stamp_png.clone()),
+                },
+            )
+            .unwrap();
+            // Incremental 2nd sign
+            mgr.sign_pdf(
+                &info.doc_id,
+                &SignPdfReq {
+                    source: SignCertSource::SelfSigned { common_name: "Rot Signer 2".to_string() },
+                    page_index: 0,
+                    rect: rect2,
+                    signer_label: "Rot Signer 2".to_string(),
+                    reason: "Check 2".to_string(),
+                    location: "VN".to_string(),
+                    stamp_png_bytes: Some(stamp_png.clone()),
+                },
+            )
+            .unwrap();
+
+            let signed = mgr.get_raw_bytes(&info.doc_id).unwrap();
+            let (bw_u32, bh_u32, bgra) = crate::pdfium_ffi::with_pdfium(|api| {
+                let d = crate::pdfium_ffi::OwnedDoc::from_bytes(api, signed.clone(), None)?;
+                crate::render::render_page_bgra(api, &d, 0, 1.0, 2048)
+            })
+            .unwrap();
+            let bw = bw_u32 as usize;
+            let bh = bh_u32 as usize;
+
+            for (label, r) in [("first_sign", rect1), ("incremental_sign", rect2)] {
+                let x0 = ((r.x * bw as f32).floor() as usize).min(bw - 1);
+                let x1 = (((r.x + r.w) * bw as f32).ceil() as usize).min(bw);
+                let y0 = ((r.y * bh as f32).floor() as usize).min(bh - 1);
+                let y1 = (((r.y + r.h) * bh as f32).ceil() as usize).min(bh);
+
+                let mut red_cnt = 0usize;
+                let mut red_sx = 0.0f64;
+                let mut red_sy = 0.0f64;
+                let mut blue_cnt = 0usize;
+                let mut blue_sx = 0.0f64;
+                let mut blue_sy = 0.0f64;
+                let mut min_x = usize::MAX;
+                let mut max_x = 0usize;
+                let mut min_y = usize::MAX;
+                let mut max_y = 0usize;
+
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let off = (y * bw + x) * 4;
+                        let b = bgra[off];
+                        let g = bgra[off + 1];
+                        let rr = bgra[off + 2];
+                        if rr > 170 && g < 90 && b < 90 {
+                            red_cnt += 1;
+                            red_sx += x as f64;
+                            red_sy += y as f64;
+                            min_x = min_x.min(x);
+                            max_x = max_x.max(x);
+                            min_y = min_y.min(y);
+                            max_y = max_y.max(y);
+                        } else if g > 170 && b < 90 && rr < 90 {
+                            blue_cnt += 1;
+                            blue_sx += x as f64;
+                            blue_sy += y as f64;
+                            min_x = min_x.min(x);
+                            max_x = max_x.max(x);
+                            min_y = min_y.min(y);
+                            max_y = max_y.max(y);
+                        }
+                    }
+                }
+                assert!(
+                    red_cnt > 100 && blue_cnt > 100,
+                    "Point 29 (rot={rot}, {label}): stamp not rendered (red={red_cnt}, blue={blue_cnt})"
+                );
+                let red_cx = red_sx / red_cnt as f64;
+                let red_cy = red_sy / red_cnt as f64;
+                let blue_cx = blue_sx / blue_cnt as f64;
+                let blue_cy = blue_sy / blue_cnt as f64;
+                assert!(
+                    red_cy + 5.0 < blue_cy,
+                    "Point 29 (rot={rot}, {label}): RED top half must be visually ABOVE BLUE bottom half (red_cy={red_cy:.1}, blue_cy={blue_cy:.1})"
+                );
+                assert!(
+                    (red_cx - blue_cx).abs() < 4.0,
+                    "Point 29 (rot={rot}, {label}): RED and BLUE must be stacked vertically, not rotated sideways (red_cx={red_cx:.1}, blue_cx={blue_cx:.1})"
+                );
+                // Stamp should appear in the visual LEFT half of the signature box
+                let box_mid_x = (x0 + x1) as f64 * 0.5;
+                assert!(
+                    red_cx < box_mid_x && blue_cx < box_mid_x,
+                    "Point 29 (rot={rot}, {label}): stamp must be in visual LEFT side of box (red_cx={red_cx:.1}, mid={box_mid_x:.1})"
+                );
+                // Stamp is 2:1 landscape -> rendered width > rendered height * 1.4
+                let stamp_w = (max_x - min_x + 1) as f64;
+                let stamp_h = (max_y - min_y + 1) as f64;
+                assert!(
+                    stamp_w > stamp_h * 1.4,
+                    "Point 29 (rot={rot}, {label}): stamp aspect ratio distorted ({stamp_w}x{stamp_h})"
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_l4_c_point30_pdf_has_signatures_doctimestamp_and_hex_escaped() {
+        use crate::types::{PdfMetadataUpdate, SignCertSource, SignPdfReq};
+        use lopdf::{dictionary, Document, Object, Stream, StringFormat};
+
+        // (a) DocTimeStamp only (unlinked from AcroForm/Fields so PDFium GetSignatureCount == 0!)
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let cid = doc.add_object(Stream::new(lopdf::Dictionary::new(), Vec::new()));
+        let p1 = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Contents" => cid,
+        });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![p1.into()], "Count" => 1,
+        }));
+        let ts_id = doc.add_object(dictionary! {
+            "Type" => "DocTimeStamp",
+            "Filter" => "Adobe.PPKLite",
+            "SubFilter" => "ETSI.RFC3161",
+            "ByteRange" => vec![0.into(), 10.into(), 20.into(), 30.into()],
+            "Contents" => Object::String(vec![0x30, 0x00], StringFormat::Hexadecimal),
+        });
+        let root_id = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => pages_id, "Extensions" => dictionary! { "TS" => ts_id },
+        });
+        doc.trailer.set(b"Root", root_id);
+        let mut ts_pdf = Vec::new();
+        doc.save_to(&mut ts_pdf).unwrap();
+
+        assert!(
+            crate::signing::pdf_has_signatures(&ts_pdf, None),
+            "Point 30a: pdf_has_signatures MUST return true for DocTimeStamp-only PDF"
+        );
+        // Also verify metadata update preserves DocTimeStamp bytes incrementally!
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("ts_only.pdf", ts_pdf.clone()).unwrap();
+        mgr.set_doc_metadata(
+            &info.doc_id,
+            &PdfMetadataUpdate {
+                title: "After TS".into(),
+                author: String::new(),
+                subject: String::new(),
+                keywords: String::new(),
+            },
+        )
+        .unwrap();
+        let after_meta = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        assert!(
+            after_meta.starts_with(&ts_pdf),
+            "Point 30a: set_doc_metadata on DocTimeStamp PDF must save incrementally!"
+        );
+
+        // (b) Hex-escaped PDF names `/#53ig` and `/Byte#52ange`
+        let plain = build_plain_text_and_image_pdf();
+        let mgr2 = DocumentManager::new();
+        let info2 = mgr2.open_bytes("hex_sig.pdf", plain).unwrap();
+        mgr2.sign_pdf(
+            &info2.doc_id,
+            &SignPdfReq {
+                source: SignCertSource::SelfSigned { common_name: "Hex Esc Signer".into() },
+                page_index: 0,
+                rect: NormRect { x: 0.1, y: 0.8, w: 0.3, h: 0.08 },
+                signer_label: "Hex Esc Signer".into(),
+                reason: String::new(),
+                location: String::new(),
+                stamp_png_bytes: None,
+            },
+        )
+        .unwrap();
+        let mut hex_sig_pdf = mgr2.get_raw_bytes(&info2.doc_id).unwrap();
+        // Replace every literal `/ByteRange` -> `/Byte#52ange` and `/Sig` -> `/#53ig` (rebuild xref via raw edit or verify lopdf parses)
+        // Use a valid PDF with exact offsets via rebuilding xref after hex-escaping the name tokens:
+        let raw_str = String::from_utf8_lossy(&hex_sig_pdf);
+        assert!(raw_str.contains("/ByteRange") && raw_str.contains("/Sig"));
+        // Build a minimal valid PDF directly with `/Type /#53ig` and `/Byte#52ange`:
+        let obj1 = b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>\nendobj\n";
+        let obj2 = b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n";
+        let obj3 = b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Annots [4 0 R] >>\nendobj\n";
+        let obj4 = b"4 0 obj\n<< /Type /Annot /Subtype /Widget /FT /#53ig /T (S1) /V 6 0 R /P 3 0 R /Rect [10 10 100 50] >>\nendobj\n";
+        let obj5 = b"5 0 obj\n<< /Fields [4 0 R] /#53igFlags 3 >>\nendobj\n";
+        let obj6 = b"6 0 obj\n<< /Type /#53ig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /Byte#52ange [0 10 20 30] /Contents <3000> >>\nendobj\n";
+        hex_sig_pdf.clear();
+        hex_sig_pdf.extend_from_slice(b"%PDF-1.7\n");
+        let mut offs = Vec::new();
+        for o in [obj1.as_slice(), obj2, obj3, obj4, obj5, obj6] {
+            offs.push(hex_sig_pdf.len());
+            hex_sig_pdf.extend_from_slice(o);
+        }
+        let xref_off = hex_sig_pdf.len();
+        hex_sig_pdf.extend_from_slice(b"xref\n0 7\n0000000000 65535 f \n");
+        for off in offs {
+            hex_sig_pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        hex_sig_pdf.extend_from_slice(
+            format!("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n").as_bytes(),
+        );
+        assert!(
+            !hex_sig_pdf.windows(10).any(|w| w == b"/ByteRange")
+                && !hex_sig_pdf.windows(4).any(|w| w == b"/Sig"),
+            "fixture must not contain literal /ByteRange or /Sig"
+        );
+        assert!(
+            crate::signing::pdf_has_signatures(&hex_sig_pdf, None),
+            "Point 30b: pdf_has_signatures MUST detect hex-escaped /#53ig and /Byte#52ange"
+        );
+    }

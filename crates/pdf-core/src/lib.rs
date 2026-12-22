@@ -490,7 +490,11 @@ impl DocumentManager {
                 && password.is_some()
                 && OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), None).is_err();
             op(api, &doc)?;
-            let saved = doc.save_to_bytes()?;
+            let saved = if signing::pdf_has_signatures_with_doc(&doc, &bytes, password.as_deref()) {
+                doc.save_to_bytes_incremental()?
+            } else {
+                doc.save_to_bytes_full()?
+            };
             security::verify_pdfium_saved_protection(
                 api,
                 orig_enc,
@@ -558,7 +562,11 @@ impl DocumentManager {
                 && password.is_some()
                 && OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), None).is_err();
             let result = op(api, &doc)?;
-            let saved = doc.save_to_bytes()?;
+            let saved = if signing::pdf_has_signatures_with_doc(&doc, &bytes, password.as_deref()) {
+                doc.save_to_bytes_incremental()?
+            } else {
+                doc.save_to_bytes_full()?
+            };
             security::verify_pdfium_saved_protection(
                 api,
                 orig_enc,
@@ -1265,7 +1273,11 @@ impl DocumentManager {
                 && password.is_some()
                 && OwnedDoc::from_arc_bytes(api, Arc::clone(&prep_bytes), None).is_err();
             objects::reorder_object_z_step(api, &doc, page_index, obj_index, mode)?;
-            let saved = doc.save_to_bytes()?;
+            let saved = if is_signed || doc.has_signatures() {
+                doc.save_to_bytes_incremental()?
+            } else {
+                doc.save_to_bytes_full()?
+            };
             security::verify_pdfium_saved_protection(
                 api,
                 orig_enc,
@@ -2497,7 +2509,11 @@ impl DocumentManager {
                 req.embed_searchable_layer,
             )?;
             let new_bytes = if out.modified_doc {
-                let saved = doc.save_to_bytes()?;
+                let saved = if signing::pdf_has_signatures_with_doc(&doc, &bytes, pw.as_deref()) {
+                    doc.save_to_bytes_incremental()?
+                } else {
+                    doc.save_to_bytes_full()?
+                };
                 security::verify_pdfium_saved_protection(
                     api,
                     orig_enc,
