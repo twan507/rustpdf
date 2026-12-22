@@ -4512,3 +4512,148 @@ fn test_redact_cleaned_scan_page_rotated_90_and_landscape_image() {
     let _ = std::fs::remove_file(&tmp_l_in);
     let _ = std::fs::remove_file(&tmp_l_out);
 }
+
+#[test]
+fn test_extract_rotated_90_and_270_text_blocks_on_unrotated_page() {
+    use lopdf::{dictionary, Dictionary, Document, Object, Stream};
+    let mut doc = Document::with_version("1.5");
+    let font = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let tree = doc.new_object_id();
+    // Unrotated A4 portrait page (595 x 842) with:
+    // - one horizontal paragraph
+    // - one 90° CCW rotated 3-line block (e.g. landscape table / drawing title block)
+    // - one 270° CCW (90° CW) rotated 3-line block
+    let ops = concat!(
+        "BT /F1 12 Tf 1 0 0 1 72 780 Tm (Horizontal heading line) Tj ET\n",
+        "BT /F1 12 Tf 0 1 -1 0 120 200 Tm (Rotated ninety first line) Tj ET\n",
+        "BT /F1 12 Tf 0 1 -1 0 138 200 Tm (Rotated ninety second line) Tj ET\n",
+        "BT /F1 12 Tf 0 1 -1 0 156 200 Tm (Rotated ninety third line) Tj ET\n",
+        "BT /F1 12 Tf 0 -1 1 0 480 650 Tm (Rotated two-seventy line one) Tj ET\n",
+        "BT /F1 12 Tf 0 -1 1 0 462 650 Tm (Rotated two-seventy line two) Tj ET\n",
+        "BT /F1 12 Tf 0 -1 1 0 444 650 Tm (Rotated two-seventy line three) Tj ET\n",
+    );
+    let content = doc.add_object(Stream::new(Dictionary::new(), ops.as_bytes().to_vec()));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => tree,
+        "Contents" => content,
+        "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        "Resources" => dictionary! {
+            "Font" => dictionary! { "F1" => font },
+        },
+    });
+    doc.objects.insert(
+        tree,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        }),
+    );
+    let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+    doc.trailer.set("Root", root);
+    let mut pdf_bytes = Vec::new();
+    doc.save_to(&mut pdf_bytes).unwrap();
+
+    let tmp = std::env::temp_dir().join("rustpdf_test_rot_90_270.pdf");
+    std::fs::write(&tmp, &pdf_bytes).unwrap();
+    let mgr = DocumentManager::new();
+    let info = mgr.open_pdf(tmp.to_str().unwrap(), None).unwrap();
+    let extracted = mgr.extract_page_text(&info.doc_id, 0).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+
+    let lines: Vec<&str> = extracted.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    assert!(lines.contains(&"Horizontal heading line"), "missing horizontal line in: {extracted:?}");
+    assert!(lines.contains(&"Rotated ninety first line"), "90° line 1 shattered in: {extracted:?}");
+    assert!(lines.contains(&"Rotated ninety second line"), "90° line 2 shattered in: {extracted:?}");
+    assert!(lines.contains(&"Rotated ninety third line"), "90° line 3 shattered in: {extracted:?}");
+    assert!(lines.contains(&"Rotated two-seventy line one"), "270° line 1 shattered in: {extracted:?}");
+    assert!(lines.contains(&"Rotated two-seventy line two"), "270° line 2 shattered in: {extracted:?}");
+    assert!(lines.contains(&"Rotated two-seventy line three"), "270° line 3 shattered in: {extracted:?}");
+}
+
+#[test]
+fn test_extract_non_bmp_surrogate_pair_math_symbols() {
+    use lopdf::{dictionary, Dictionary, Document, Object, Stream};
+    let mut doc = Document::with_version("1.5");
+    // ToUnicode CMap mapping ASCII bytes x -> U+1D465 (𝑥), y -> U+1D466 (𝑦), E -> U+1F600 (😀)
+    let cmap = concat!(
+        "/CIDInit /ProcSet findresource begin\n",
+        "12 dict begin\n",
+        "begincmap\n",
+        "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n",
+        "/CMapName /Adobe-Identity-UCS def\n",
+        "/CMapType 2 def\n",
+        "1 begincodespacerange\n",
+        "<00> <FF>\n",
+        "endcodespacerange\n",
+        "5 beginbfchar\n",
+        "<20> <0020>\n",
+        "<2B> <002B>\n",
+        "<78> <D835DC65>\n",
+        "<79> <D835DC66>\n",
+        "<45> <D83DDE00>\n",
+        "endbfchar\n",
+        "endcmap\n",
+        "CMapName currentdict /CMap defineresource pop\n",
+        "end\n",
+        "end\n",
+    );
+    let tounicode = doc.add_object(Stream::new(Dictionary::new(), cmap.as_bytes().to_vec()));
+    let font = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+        "ToUnicode" => tounicode,
+    });
+    let tree = doc.new_object_id();
+    let ops = "BT /F1 16 Tf 72 720 Td (x + y E) Tj ET";
+    let content = doc.add_object(Stream::new(Dictionary::new(), ops.as_bytes().to_vec()));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => tree,
+        "Contents" => content,
+        "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        "Resources" => dictionary! {
+            "Font" => dictionary! { "F1" => font },
+        },
+    });
+    doc.objects.insert(
+        tree,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        }),
+    );
+    let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+    doc.trailer.set("Root", root);
+    let mut pdf_bytes = Vec::new();
+    doc.save_to(&mut pdf_bytes).unwrap();
+
+    let tmp = std::env::temp_dir().join("rustpdf_test_non_bmp.pdf");
+    std::fs::write(&tmp, &pdf_bytes).unwrap();
+    let mgr = DocumentManager::new();
+    let info = mgr.open_pdf(tmp.to_str().unwrap(), None).unwrap();
+    let tm = mgr.get_page_text_map(&info.doc_id, 0).unwrap();
+    let extracted = mgr.extract_page_text(&info.doc_id, 0).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+
+    assert_eq!(
+        tm.text.chars().count(),
+        tm.rects.len(),
+        "text char count and rects length must stay equal"
+    );
+    assert!(extracted.contains("𝑥 + 𝑦"), "non-BMP math symbols lost in extract: {extracted:?}");
+    assert!(extracted.contains('😀'), "non-BMP emoji lost in extract: {extracted:?}");
+    let x_pos = tm.text.chars().position(|c| c == '𝑥').expect("𝑥 in text map");
+    assert!(
+        tm.rects[x_pos][2] > 0.001 && tm.rects[x_pos][3] > 0.001,
+        "merged surrogate rect for 𝑥 should be non-empty: {:?}",
+        tm.rects[x_pos]
+    );
+}

@@ -13,7 +13,10 @@ interface LineGlyphItem {
   spaceBefore: boolean;
 }
 
+type LineDir = "horizontal" | "vertical_up" | "vertical_down";
+
 interface ParsedVisualLine {
+  dir: LineDir;
   items: LineGlyphItem[];
   firstIdx: number;
   lastIdx: number;
@@ -22,6 +25,7 @@ interface ParsedVisualLine {
   right: number;
   centerY: number;
   refH: number;
+  refBand: number;
   firstWordWidth: number;
   endsWithSoftHyphen: boolean;
   hasTabularGap: boolean;
@@ -175,16 +179,17 @@ function percentileNum(vals: number[], p: number): number {
 }
 
 interface LineBuilder {
+  dir: LineDir;
   items: LineGlyphItem[];
   text: string;
   left: number;
   right: number;
-  tailTop: number;
-  tailBottom: number;
-  tailCy: number;
-  refH: number;
-  lastX: number;
-  lastRight: number;
+  tailBandLo: number;
+  tailBandHi: number;
+  tailBandC: number;
+  refBand: number;
+  lastAdvStart: number;
+  lastAdvEnd: number;
   heights: number[];
   centersY: number[];
   firstWordLeft: number | null;
@@ -195,7 +200,24 @@ interface LineBuilder {
   hasTabularGap: boolean;
 }
 
+function projectGlyph(
+  dir: LineDir,
+  x: number,
+  y: number,
+  w: number,
+  h: number
+): [number, number, number, number, number] {
+  if (dir === "horizontal") return [x, x + w, y, y + h, h];
+  if (dir === "vertical_up") return [-(y + h), -y, x, x + w, w];
+  return [y, y + h, x, x + w, w];
+}
+
+function lineEmAdv(dir: LineDir, refBand: number, aspect: number): number {
+  return dir === "horizontal" ? refBand * aspect : refBand / aspect;
+}
+
 function createLineBuilder(
+  dir: LineDir,
   idx: number,
   ch: string,
   x: number,
@@ -205,7 +227,9 @@ function createLineBuilder(
 ): LineBuilder {
   const isSoft = isSoftHyphenChar(ch);
   const expanded = isSoft ? "\u00AD" : expandLigature(ch);
+  const [advStart, advEnd, bandLo, bandHi, bandSize] = projectGlyph(dir, x, y, w, h);
   return {
+    dir,
     items: [
       {
         idx,
@@ -223,12 +247,12 @@ function createLineBuilder(
     text: expanded,
     left: x,
     right: x + w,
-    tailTop: y,
-    tailBottom: y + h,
-    tailCy: y + h * 0.5,
-    refH: Math.max(h, 0.004),
-    lastX: x,
-    lastRight: x + w,
+    tailBandLo: bandLo,
+    tailBandHi: bandHi,
+    tailBandC: (bandLo + bandHi) * 0.5,
+    refBand: Math.max(bandSize, 0.004),
+    lastAdvStart: advStart,
+    lastAdvEnd: advEnd,
     heights: [h],
     centersY: [y + h * 0.5],
     firstWordLeft: x,
@@ -244,42 +268,49 @@ function sameVisualLine(
   lb: LineBuilder,
   x: number,
   y: number,
-  _w: number,
+  w: number,
   h: number,
   aspect: number
 ): boolean {
-  const curTop = y;
-  const curBottom = y + h;
-  const curCy = y + h * 0.5;
-  const maxH = Math.max(h, lb.refH);
-  const minH = Math.min(h, lb.refH);
-  const emW = lb.refH * aspect;
+  const [advStart, _advEnd, bandLo, bandHi, bandSize] = projectGlyph(lb.dir, x, y, w, h);
+  const bandC = (bandLo + bandHi) * 0.5;
+  const maxB = Math.max(bandSize, lb.refBand);
+  const minB = Math.min(bandSize, lb.refBand);
+  const emAdv = lineEmAdv(lb.dir, lb.refBand, aspect);
 
-  const wrappedLeft = x < lb.lastX - Math.max(emW * 1.2, 0.012);
-  if (wrappedLeft) {
+  const wrapped = advStart < lb.lastAdvStart - Math.max(emAdv * 1.2, 0.012);
+  if (wrapped) {
     return false;
   }
 
-  const overlap = Math.min(curBottom, lb.tailBottom) - Math.max(curTop, lb.tailTop);
-  if (overlap >= minH * 0.25 && Math.abs(curCy - lb.tailCy) <= maxH * 0.65) {
+  if (lb.dir !== "horizontal") {
+    const gap = advStart - lb.lastAdvEnd;
+    if (gap > Math.max(emAdv * 4.5, 0.08)) {
+      return false;
+    }
+  }
+
+  const overlap = Math.min(bandHi, lb.tailBandHi) - Math.max(bandLo, lb.tailBandLo);
+  if (overlap >= minB * 0.25 && Math.abs(bandC - lb.tailBandC) <= maxB * 0.65) {
     return true;
   }
 
   // Superscript / subscript / small punctuation close to previous glyph
   if (
-    h < lb.refH * 0.85 &&
-    x - lb.lastRight <= emW * 1.5 &&
-    curBottom >= lb.tailTop - lb.refH * 0.25 &&
-    curTop <= lb.tailBottom + lb.refH * 0.25
+    bandSize < lb.refBand * 0.85 &&
+    advStart - lb.lastAdvEnd <= emAdv * 1.5 &&
+    bandHi >= lb.tailBandLo - lb.refBand * 0.25 &&
+    bandLo <= lb.tailBandHi + lb.refBand * 0.25
   ) {
     return true;
   }
 
   // Larger inline glyph sharing the same baseline
+  const maxEmAdv = lineEmAdv(lb.dir, maxB, aspect);
   if (
-    lb.refH < h * 0.85 &&
-    x - lb.lastRight <= maxH * aspect * 2.0 &&
-    (Math.abs(curBottom - lb.tailBottom) <= maxH * 0.45 || overlap >= minH * 0.4)
+    lb.refBand < bandSize * 0.85 &&
+    advStart - lb.lastAdvEnd <= maxEmAdv * 2.0 &&
+    (Math.abs(bandHi - lb.tailBandHi) <= maxB * 0.45 || overlap >= minB * 0.4)
   ) {
     return true;
   }
@@ -318,14 +349,16 @@ function pushGlyphToLine(
     return;
   }
 
-  const emW = lb.refH * aspect;
-  const gap = x - lb.lastRight;
-  const lastCh = lb.text.length > 0 ? lb.text[lb.text.length - 1] : "";
+  const [advStart, advEnd, bandLo, bandHi, bandSize] = projectGlyph(lb.dir, x, y, w, h);
+  const emAdv = lineEmAdv(lb.dir, lb.refBand, aspect);
+  const gap = advStart - lb.lastAdvEnd;
+  const lastCh =
+    lb.items.length > 0 ? lb.items[lb.items.length - 1].expanded : "";
 
-  const explicitSpace = lb.pendingSpace && gap > -emW * 0.12;
+  const explicitSpace = lb.pendingSpace && gap > -emAdv * 0.12;
   const geometricSpace =
     !lb.pendingSpace &&
-    gap > Math.max(emW * 0.16, 0.0012) &&
+    gap > Math.max(emAdv * 0.16, 0.0012) &&
     !noSpaceAfterChar(lastCh) &&
     !noSpaceBeforeChar(ch) &&
     !(isCjkChar(lastCh) && isCjkChar(ch));
@@ -339,7 +372,7 @@ function pushGlyphToLine(
       lb.firstWordDone = true;
     }
   }
-  if (gap >= Math.max(emW * 3.5, 0.045)) {
+  if (lb.dir === "horizontal" && gap >= Math.max(emAdv * 3.5, 0.045)) {
     lb.hasTabularGap = true;
   }
 
@@ -367,21 +400,21 @@ function pushGlyphToLine(
 
   lb.left = Math.min(lb.left, x);
   lb.right = Math.max(lb.right, x + w);
-  lb.lastX = x;
-  lb.lastRight = Math.max(lb.lastRight, x + w);
+  lb.lastAdvStart = advStart;
+  lb.lastAdvEnd = Math.max(lb.lastAdvEnd, advEnd);
 
-  if (h >= lb.refH * 0.55 && h <= lb.refH * 1.85) {
-    lb.tailTop = lb.tailTop * 0.65 + y * 0.35;
-    lb.tailBottom = lb.tailBottom * 0.65 + (y + h) * 0.35;
-    lb.tailCy = (lb.tailTop + lb.tailBottom) * 0.5;
-    lb.refH = Math.max(lb.refH * 0.7 + h * 0.3, 0.004);
+  if (bandSize >= lb.refBand * 0.55 && bandSize <= lb.refBand * 1.85) {
+    lb.tailBandLo = lb.tailBandLo * 0.65 + bandLo * 0.35;
+    lb.tailBandHi = lb.tailBandHi * 0.65 + bandHi * 0.35;
+    lb.tailBandC = (lb.tailBandLo + lb.tailBandHi) * 0.5;
+    lb.refBand = Math.max(lb.refBand * 0.7 + bandSize * 0.3, 0.004);
     lb.heights.push(h);
     lb.centersY.push(y + h * 0.5);
-  } else if (lb.heights.length < 2 && h > lb.refH) {
-    lb.tailTop = y;
-    lb.tailBottom = y + h;
-    lb.tailCy = y + h * 0.5;
-    lb.refH = Math.max(h, 0.004);
+  } else if (lb.heights.length < 2 && bandSize > lb.refBand) {
+    lb.tailBandLo = bandLo;
+    lb.tailBandHi = bandHi;
+    lb.tailBandC = (bandLo + bandHi) * 0.5;
+    lb.refBand = Math.max(bandSize, 0.004);
     lb.heights.push(h);
     lb.centersY.push(y + h * 0.5);
   }
@@ -397,6 +430,7 @@ function finalizeLine(lb: LineBuilder): ParsedVisualLine | null {
       ? Math.max(0, lb.firstWordRight - lb.firstWordLeft)
       : 0;
   return {
+    dir: lb.dir,
     items: lb.items,
     firstIdx: lb.items[0].idx,
     lastIdx: lb.items[lb.items.length - 1].idx,
@@ -405,11 +439,92 @@ function finalizeLine(lb: LineBuilder): ParsedVisualLine | null {
     right: lb.right,
     centerY,
     refH,
+    refBand: lb.refBand,
     firstWordWidth,
     endsWithSoftHyphen: lb.endsWithSoftHyphen,
     hasTabularGap: lb.hasTabularGap,
     groupIdx: 0,
   };
+}
+
+function peekNextBoxGlyph(
+  codePoints: string[],
+  rects: [number, number, number, number][],
+  len: number,
+  start: number
+): { x: number; y: number; w: number; h: number; idx: number; sawSpace: boolean } | null {
+  let sawSpace = false;
+  for (let j = start; j < len; j++) {
+    const ch = codePoints[j] ?? "";
+    if (isIgnorableChar(ch) || isNewlineChar(ch)) continue;
+    if (isHorizontalSpace(ch)) {
+      sawSpace = true;
+      continue;
+    }
+    const [x, y, w, h] = rects[j];
+    if (w > 0.0001 && h > 0.0001) {
+      return { x, y, w, h, idx: j, sawSpace };
+    }
+  }
+  return null;
+}
+
+function detectLineDir(
+  x0: number,
+  y0: number,
+  w0: number,
+  h0: number,
+  codePoints: string[],
+  rects: [number, number, number, number][],
+  len: number,
+  nextStart: number,
+  aspect: number
+): LineDir {
+  const g1 = peekNextBoxGlyph(codePoints, rects, len, nextStart);
+  if (!g1) return "horizontal";
+  const dxIso = g1.x + g1.w * 0.5 - (x0 + w0 * 0.5);
+  const dyIso = (g1.y + g1.h * 0.5 - (y0 + h0 * 0.5)) * aspect;
+  if (Math.abs(dyIso) <= Math.abs(dxIso) * 1.5) return "horizontal";
+
+  const xOverlap = Math.min(x0 + w0, g1.x + g1.w) - Math.max(x0, g1.x);
+  const maxW = Math.max(w0, g1.w);
+  const minW = Math.min(w0, g1.w);
+  if (xOverlap < minW * 0.25 || Math.abs(dxIso) > maxW * 0.65) return "horizontal";
+
+  const emAdv = maxW / aspect;
+  if (dyIso < 0) {
+    const gapUp = y0 - (g1.y + g1.h);
+    const maxGap = g1.sawSpace ? emAdv * 1.5 : emAdv * 0.85;
+    if (gapUp >= -emAdv * 0.4 && gapUp <= maxGap) return "vertical_up";
+  } else {
+    const gapDown = g1.y - (y0 + h0);
+    const rotatedShape = w0 >= h0 * aspect * 1.05 || g1.w >= g1.h * aspect * 1.05;
+    const tightDown = !g1.sawSpace && gapDown >= -emAdv * 0.4 && gapDown <= emAdv * 0.22;
+    const spacedDown = g1.sawSpace && gapDown >= -emAdv * 0.25 && gapDown <= emAdv * 1.0;
+    const g2 = peekNextBoxGlyph(codePoints, rects, len, g1.idx + 1);
+    let next2ContinuesDown = false;
+    let next2GoesHorizontal = false;
+    if (g2) {
+      const dx2 = g2.x + g2.w * 0.5 - (g1.x + g1.w * 0.5);
+      const dy2 = (g2.y + g2.h * 0.5 - (g1.y + g1.h * 0.5)) * aspect;
+      const xo2 = Math.min(g1.x + g1.w, g2.x + g2.w) - Math.max(g1.x, g2.x);
+      const gap2 = g2.y - (g1.y + g1.h);
+      const maxGap2 = g2.sawSpace ? emAdv * 1.2 : emAdv * 0.45;
+      next2ContinuesDown =
+        dy2 > Math.abs(dx2) * 1.5 &&
+        xo2 >= Math.min(g1.w, g2.w) * 0.25 &&
+        gap2 >= -emAdv * 0.4 &&
+        gap2 <= maxGap2;
+      next2GoesHorizontal = dx2 > Math.abs(dy2) * 1.5;
+    }
+    if (
+      (tightDown && (rotatedShape || next2ContinuesDown) && !next2GoesHorizontal) ||
+      (spacedDown && rotatedShape && !next2GoesHorizontal)
+    ) {
+      return "vertical_down";
+    }
+  }
+  return "horizontal";
 }
 
 function finalizeColumnGroup(lines: ParsedVisualLine[], indices: number[]): ColumnGroup {
@@ -766,7 +881,8 @@ function getParsedLayout(tm: PageTextMap, aspectInput?: number): ParsedPageLayou
       pushGlyphToLine(current, i, raw, rx, ry, rw, rh, aspect);
     } else {
       commitCurrent();
-      current = createLineBuilder(i, raw, rx, ry, rw, rh);
+      const dir = detectLineDir(rx, ry, rw, rh, codePoints, tm.rects, len, i + 1, aspect);
+      current = createLineBuilder(dir, i, raw, rx, ry, rw, rh);
     }
   }
   commitCurrent();
@@ -785,7 +901,12 @@ function getParsedLayout(tm: PageTextMap, aspectInput?: number): ParsedPageLayou
       const horizOverlap = Math.min(prev.right, cur.right) - Math.max(prev.left, cur.left);
 
       const sameGroup =
-        dy >= -avgH * 0.3 && dy <= avgH * 4.5 && hRatio <= 1.45 && horizOverlap > -emW * 0.5;
+        prev.dir === "horizontal" &&
+        cur.dir === "horizontal" &&
+        dy >= -avgH * 0.3 &&
+        dy <= avgH * 4.5 &&
+        hRatio <= 1.45 &&
+        horizOverlap > -emW * 0.5;
 
       if (sameGroup) {
         curIndices.push(li);
@@ -807,6 +928,7 @@ function getParsedLayout(tm: PageTextMap, aspectInput?: number): ParsedPageLayou
   for (let li = 0; li + 1 < lines.length; li++) {
     const a = lines[li];
     const b = lines[li + 1];
+    if (a.dir !== "horizontal" || b.dir !== "horizontal") continue;
     const avgH = (a.refH + b.refH) * 0.5;
     if (
       Math.abs(b.centerY - a.centerY) <= avgH * 0.5 &&
@@ -969,7 +1091,10 @@ export function buildTextSelection(
     let sliceText = "";
     let endsSoft = false;
     let curRect: NormRect | null = null;
-    const maxRectGap = Math.max(line.refH * layout.aspect * 1.8, 0.025);
+    const maxRectGap = Math.max(
+      lineEmAdv(line.dir, line.refBand, layout.aspect) * 1.8,
+      0.025
+    );
 
     for (const item of line.items) {
       if (item.idx < lo || item.idx > hi) continue;
@@ -984,8 +1109,14 @@ export function buildTextSelection(
         if (!curRect) {
           curRect = { x: item.x, y: item.y, w: item.w, h: item.h };
         } else {
-          const closeX = item.x <= curRect.x + curRect.w + maxRectGap && item.x >= curRect.x - 0.01;
-          if (closeX) {
+          const closeAlongLine =
+            line.dir === "horizontal"
+              ? item.x <= curRect.x + curRect.w + maxRectGap && item.x >= curRect.x - 0.01
+              : line.dir === "vertical_down"
+                ? item.y <= curRect.y + curRect.h + maxRectGap && item.y >= curRect.y - 0.01
+                : curRect.y <= item.y + item.h + maxRectGap &&
+                  item.y <= curRect.y + curRect.h + 0.01;
+          if (closeAlongLine) {
             const left = Math.min(curRect.x, item.x);
             const top = Math.min(curRect.y, item.y);
             const right = Math.max(curRect.x + curRect.w, item.x + item.w);

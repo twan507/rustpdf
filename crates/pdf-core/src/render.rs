@@ -621,6 +621,63 @@ pub fn extract_bookmarks(api: &PdfiumApi, doc: &OwnedDoc) -> Vec<BookmarkNode> {
     walk(api, doc.doc, root, 0)
 }
 
+fn char_norm_rect(
+    api: &PdfiumApi,
+    text_page: *mut c_void,
+    geom: &crate::coords::PageGeometry,
+    idx: c_int,
+    is_ws: bool,
+) -> [f32; 4] {
+    let mut r = FsRectF::default();
+    let ok = unsafe { (api.fpdf_text_get_loose_char_box)(text_page, idx, &mut r) };
+    let mut norm = if ok != 0 {
+        let min_x = r.left.min(r.right);
+        let max_x = r.left.max(r.right);
+        let min_y = r.bottom.min(r.top);
+        let max_y = r.bottom.max(r.top);
+        let nr = geom.pdf_rect_to_norm_ui([min_x, min_y, max_x, max_y]);
+        [nr.x, nr.y, nr.w, nr.h]
+    } else {
+        [0.0, 0.0, 0.0, 0.0]
+    };
+
+    // Fall back to tight FPDFText_GetCharBox when loose box fails for visible glyphs
+    if (norm[2] <= 0.0001 || norm[3] <= 0.0001) && !is_ws {
+        if let Some(get_char_box) = api.fpdf_text_get_char_box {
+            let (mut l, mut ri, mut b, mut t) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            let ok2 = unsafe { get_char_box(text_page, idx, &mut l, &mut ri, &mut b, &mut t) };
+            if ok2 != 0 {
+                let min_x = (l as f32).min(ri as f32);
+                let max_x = (l as f32).max(ri as f32);
+                let min_y = (b as f32).min(t as f32);
+                let max_y = (b as f32).max(t as f32);
+                let nr = geom.pdf_rect_to_norm_ui([min_x, min_y, max_x, max_y]);
+                if nr.w > 0.0001 && nr.h > 0.0001 {
+                    norm = [nr.x, nr.y, nr.w, nr.h];
+                }
+            }
+        }
+    }
+    norm
+}
+
+fn union_norm_rects(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let a_ok = a[2] > 0.0001 && a[3] > 0.0001;
+    let b_ok = b[2] > 0.0001 && b[3] > 0.0001;
+    match (a_ok, b_ok) {
+        (true, true) => {
+            let x0 = a[0].min(b[0]);
+            let y0 = a[1].min(b[1]);
+            let x1 = (a[0] + a[2]).max(b[0] + b[2]);
+            let y1 = (a[1] + a[3]).max(b[1] + b[3]);
+            [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
+        }
+        (true, false) => a,
+        (false, true) => b,
+        (false, false) => [0.0, 0.0, 0.0, 0.0],
+    }
+}
+
 fn build_page_text_map(api: &PdfiumApi, page: &OwnedPage) -> PageTextMap {
     let geom = page.geometry();
     let text_page = unsafe { (api.fpdf_text_load_page)(page.page) };
@@ -634,8 +691,33 @@ fn build_page_text_map(api: &PdfiumApi, page: &OwnedPage) -> PageTextMap {
     let mut text = String::with_capacity(count as usize);
     let mut rects = Vec::with_capacity(count as usize);
 
-    for i in 0..count {
+    let mut i = 0;
+    while i < count {
         let mut u = unsafe { (api.fpdf_text_get_unicode)(text_page, i) };
+
+        // Pair UTF-16 surrogates (e.g. mathematical italic 𝑥 U+1D465, emoji) into one Unicode scalar.
+        if (0xD800..=0xDBFF).contains(&u) {
+            if i + 1 < count {
+                let u2 = unsafe { (api.fpdf_text_get_unicode)(text_page, i + 1) };
+                if (0xDC00..=0xDFFF).contains(&u2) {
+                    let cp = 0x10000 + ((u - 0xD800) << 10) + (u2 - 0xDC00);
+                    let ch = char::from_u32(cp).unwrap_or(' ');
+                    let r1 = char_norm_rect(api, text_page, &geom, i, false);
+                    let r2 = char_norm_rect(api, text_page, &geom, i + 1, false);
+                    text.push(ch);
+                    rects.push(union_norm_rects(r1, r2));
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if (0xDC00..=0xDFFF).contains(&u) {
+            i += 1;
+            continue;
+        }
+
         // Normalize non-breaking / typographic spaces to regular space
         if matches!(u, 0x00A0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000) {
             u = b' ' as u32;
@@ -645,48 +727,20 @@ fn build_page_text_map(api: &PdfiumApi, page: &OwnedPage) -> PageTextMap {
         }
         // Skip NUL and invisible zero-width / BOM markers
         if matches!(u, 0 | 0xFEFF | 0x200B | 0x200C | 0x200D | 0x2060) {
+            i += 1;
             continue;
         }
         let ch = char::from_u32(u).unwrap_or(' ');
         if ch == '\0' {
+            i += 1;
             continue;
         }
 
-        let mut r = FsRectF::default();
-        let ok = unsafe { (api.fpdf_text_get_loose_char_box)(text_page, i, &mut r) };
-        let mut norm = if ok != 0 {
-            let min_x = r.left.min(r.right);
-            let max_x = r.left.max(r.right);
-            let min_y = r.bottom.min(r.top);
-            let max_y = r.bottom.max(r.top);
-            let nr = geom.pdf_rect_to_norm_ui([min_x, min_y, max_x, max_y]);
-            [nr.x, nr.y, nr.w, nr.h]
-        } else {
-            [0.0, 0.0, 0.0, 0.0]
-        };
-
-        // Fall back to tight FPDFText_GetCharBox when loose box fails for visible glyphs
-        if (norm[2] <= 0.0001 || norm[3] <= 0.0001)
-            && !matches!(ch, '\r' | '\n' | '\t' | ' ')
-        {
-            if let Some(get_char_box) = api.fpdf_text_get_char_box {
-                let (mut l, mut ri, mut b, mut t) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-                let ok2 = unsafe { get_char_box(text_page, i, &mut l, &mut ri, &mut b, &mut t) };
-                if ok2 != 0 {
-                    let min_x = (l as f32).min(ri as f32);
-                    let max_x = (l as f32).max(ri as f32);
-                    let min_y = (b as f32).min(t as f32);
-                    let max_y = (b as f32).max(t as f32);
-                    let nr = geom.pdf_rect_to_norm_ui([min_x, min_y, max_x, max_y]);
-                    if nr.w > 0.0001 && nr.h > 0.0001 {
-                        norm = [nr.x, nr.y, nr.w, nr.h];
-                    }
-                }
-            }
-        }
-
+        let is_ws = matches!(ch, '\r' | '\n' | '\t' | ' ');
+        let norm = char_norm_rect(api, text_page, &geom, i, is_ws);
         text.push(ch);
         rects.push(norm);
+        i += 1;
     }
 
     unsafe { (api.fpdf_text_close_page)(text_page) };

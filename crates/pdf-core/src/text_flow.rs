@@ -13,9 +13,19 @@ struct GlyphChar {
     h: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineDir {
+    Horizontal,
+    /// 90° CCW text reading bottom-to-top (-Y)
+    VerticalUp,
+    /// 270° CCW (90° CW) text reading top-to-bottom (+Y)
+    VerticalDown,
+}
+
 #[derive(Debug, Clone)]
 struct VisualLine {
     text: String,
+    dir: LineDir,
     left: f32,
     right: f32,
     center_y: f32,
@@ -132,17 +142,18 @@ fn no_space_before_char(ch: char) -> bool {
 }
 
 struct LineBuilder {
+    dir: LineDir,
     text: String,
     left: f32,
     right: f32,
     top: f32,
     bottom: f32,
-    tail_top: f32,
-    tail_bottom: f32,
-    tail_cy: f32,
-    ref_h: f32,
-    last_x: f32,
-    last_right: f32,
+    tail_band_lo: f32,
+    tail_band_hi: f32,
+    tail_band_c: f32,
+    ref_band: f32,
+    last_adv_start: f32,
+    last_adv_end: f32,
     heights: Vec<f32>,
     centers_y: Vec<f32>,
     first_word_left: Option<f32>,
@@ -155,19 +166,39 @@ struct LineBuilder {
 }
 
 impl LineBuilder {
-    fn new(g: &GlyphChar) -> Self {
+    /// Project a glyph into `(adv_start, adv_end, band_lo, band_hi, band_size)` along `dir`.
+    #[inline]
+    fn project(dir: LineDir, g: &GlyphChar) -> (f32, f32, f32, f32, f32) {
+        match dir {
+            LineDir::Horizontal => (g.x, g.x + g.w, g.y, g.y + g.h, g.h),
+            LineDir::VerticalUp => (-(g.y + g.h), -g.y, g.x, g.x + g.w, g.w),
+            LineDir::VerticalDown => (g.y, g.y + g.h, g.x, g.x + g.w, g.w),
+        }
+    }
+
+    #[inline]
+    fn em_adv(&self, aspect: f32) -> f32 {
+        match self.dir {
+            LineDir::Horizontal => self.ref_band * aspect,
+            LineDir::VerticalUp | LineDir::VerticalDown => self.ref_band / aspect,
+        }
+    }
+
+    fn new(g: &GlyphChar, dir: LineDir) -> Self {
+        let (adv_start, adv_end, band_lo, band_hi, band_size) = Self::project(dir, g);
         let mut lb = Self {
+            dir,
             text: String::new(),
             left: g.x,
             right: g.x + g.w,
             top: g.y,
             bottom: g.y + g.h,
-            tail_top: g.y,
-            tail_bottom: g.y + g.h,
-            tail_cy: g.y + g.h * 0.5,
-            ref_h: g.h.max(0.004),
-            last_x: g.x,
-            last_right: g.x + g.w,
+            tail_band_lo: band_lo,
+            tail_band_hi: band_hi,
+            tail_band_c: (band_lo + band_hi) * 0.5,
+            ref_band: band_size.max(0.004),
+            last_adv_start: adv_start,
+            last_adv_end: adv_end,
             heights: vec![g.h],
             centers_y: vec![g.y + g.h * 0.5],
             first_word_left: Some(g.x),
@@ -188,40 +219,48 @@ impl LineBuilder {
     }
 
     fn same_visual_line(&self, g: &GlyphChar, aspect: f32) -> bool {
-        let cur_top = g.y;
-        let cur_bottom = g.y + g.h;
-        let cur_cy = g.y + g.h * 0.5;
-        let max_h = g.h.max(self.ref_h);
-        let min_h = g.h.min(self.ref_h);
-        let em_w = self.ref_h * aspect;
+        let (adv_start, _adv_end, band_lo, band_hi, band_size) = Self::project(self.dir, g);
+        let band_c = (band_lo + band_hi) * 0.5;
+        let max_b = band_size.max(self.ref_band);
+        let min_b = band_size.min(self.ref_band);
+        let em_adv = self.em_adv(aspect);
 
-        let wrapped_left = g.x < self.last_x - (em_w * 1.2).max(0.012);
-        if wrapped_left {
-            if (cur_cy - self.tail_cy).abs() > self.ref_h * 0.35 {
-                return false;
-            }
-            // Same Y band jumping far backwards -> separate visual segment/line
+        let wrapped = adv_start < self.last_adv_start - (em_adv * 1.2).max(0.012);
+        if wrapped {
             return false;
         }
 
-        let overlap = cur_bottom.min(self.tail_bottom) - cur_top.max(self.tail_top);
-        if overlap >= min_h * 0.25 && (cur_cy - self.tail_cy).abs() <= max_h * 0.65 {
+        // For vertical rotated text, guard against jumping far away along the vertical axis
+        // (e.g. a separate column or horizontal heading above/below).
+        if self.dir != LineDir::Horizontal {
+            let gap = adv_start - self.last_adv_end;
+            if gap > (em_adv * 4.5).max(0.08) {
+                return false;
+            }
+        }
+
+        let overlap = band_hi.min(self.tail_band_hi) - band_lo.max(self.tail_band_lo);
+        if overlap >= min_b * 0.25 && (band_c - self.tail_band_c).abs() <= max_b * 0.65 {
             return true;
         }
 
         // Superscript / subscript / small punctuation close to previous glyph
-        if g.h < self.ref_h * 0.85
-            && (g.x - self.last_right) <= em_w * 1.5
-            && cur_bottom >= self.tail_top - self.ref_h * 0.25
-            && cur_top <= self.tail_bottom + self.ref_h * 0.25
+        if band_size < self.ref_band * 0.85
+            && (adv_start - self.last_adv_end) <= em_adv * 1.5
+            && band_hi >= self.tail_band_lo - self.ref_band * 0.25
+            && band_lo <= self.tail_band_hi + self.ref_band * 0.25
         {
             return true;
         }
 
         // Inline larger glyph sharing the same baseline
-        if self.ref_h < g.h * 0.85
-            && (g.x - self.last_right) <= max_h * aspect * 2.0
-            && ((cur_bottom - self.tail_bottom).abs() <= max_h * 0.45 || overlap >= min_h * 0.4)
+        let max_em_adv = match self.dir {
+            LineDir::Horizontal => max_b * aspect,
+            LineDir::VerticalUp | LineDir::VerticalDown => max_b / aspect,
+        };
+        if self.ref_band < band_size * 0.85
+            && (adv_start - self.last_adv_end) <= max_em_adv * 2.0
+            && ((band_hi - self.tail_band_hi).abs() <= max_b * 0.45 || overlap >= min_b * 0.4)
         {
             return true;
         }
@@ -242,13 +281,14 @@ impl LineBuilder {
             return;
         }
 
-        let em_w = self.ref_h * aspect;
-        let gap = g.x - self.last_right;
+        let (adv_start, adv_end, band_lo, band_hi, band_size) = Self::project(self.dir, g);
+        let em_adv = self.em_adv(aspect);
+        let gap = adv_start - self.last_adv_end;
 
         let last_ch = self.text.chars().last();
-        let explicit_space = self.pending_space && gap > -em_w * 0.12;
+        let explicit_space = self.pending_space && gap > -em_adv * 0.12;
         let geometric_space = !self.pending_space
-            && gap > (em_w * 0.16).max(0.0012)
+            && gap > (em_adv * 0.16).max(0.0012)
             && !last_ch.map(no_space_after_char).unwrap_or(false)
             && !no_space_before_char(ch)
             && !(last_ch.map(is_cjk_char).unwrap_or(false) && is_cjk_char(ch));
@@ -263,7 +303,7 @@ impl LineBuilder {
                 self.first_word_done = true;
             }
         }
-        if gap >= (em_w * 3.5).max(0.045) {
+        if self.dir == LineDir::Horizontal && gap >= (em_adv * 3.5).max(0.045) {
             self.has_tabular_gap = true;
         }
 
@@ -293,22 +333,22 @@ impl LineBuilder {
         self.right = self.right.max(g.x + g.w);
         self.top = self.top.min(g.y);
         self.bottom = self.bottom.max(g.y + g.h);
-        self.last_x = g.x;
-        self.last_right = self.last_right.max(g.x + g.w);
+        self.last_adv_start = adv_start;
+        self.last_adv_end = self.last_adv_end.max(adv_end);
 
-        // Smoothly track line vertical band using normal-sized glyphs (ignoring tiny punctuation/superscripts)
-        if g.h >= self.ref_h * 0.55 && g.h <= self.ref_h * 1.85 {
-            self.tail_top = self.tail_top * 0.65 + g.y * 0.35;
-            self.tail_bottom = self.tail_bottom * 0.65 + (g.y + g.h) * 0.35;
-            self.tail_cy = (self.tail_top + self.tail_bottom) * 0.5;
-            self.ref_h = (self.ref_h * 0.7 + g.h * 0.3).max(0.004);
+        // Smoothly track line cross-band using normal-sized glyphs (ignoring tiny punctuation/superscripts)
+        if band_size >= self.ref_band * 0.55 && band_size <= self.ref_band * 1.85 {
+            self.tail_band_lo = self.tail_band_lo * 0.65 + band_lo * 0.35;
+            self.tail_band_hi = self.tail_band_hi * 0.65 + band_hi * 0.35;
+            self.tail_band_c = (self.tail_band_lo + self.tail_band_hi) * 0.5;
+            self.ref_band = (self.ref_band * 0.7 + band_size * 0.3).max(0.004);
             self.heights.push(g.h);
             self.centers_y.push(g.y + g.h * 0.5);
-        } else if self.heights.len() < 2 && g.h > self.ref_h {
-            self.tail_top = g.y;
-            self.tail_bottom = g.y + g.h;
-            self.tail_cy = g.y + g.h * 0.5;
-            self.ref_h = g.h.max(0.004);
+        } else if self.heights.len() < 2 && band_size > self.ref_band {
+            self.tail_band_lo = band_lo;
+            self.tail_band_hi = band_hi;
+            self.tail_band_c = (band_lo + band_hi) * 0.5;
+            self.ref_band = band_size.max(0.004);
             self.heights.push(g.h);
             self.centers_y.push(g.y + g.h * 0.5);
         }
@@ -325,6 +365,7 @@ impl LineBuilder {
         let trimmed = self.text.trim().to_string();
         VisualLine {
             text: trimmed,
+            dir: self.dir,
             left: self.left,
             right: self.right,
             center_y: med_cy,
@@ -334,6 +375,94 @@ impl LineBuilder {
             has_tabular_gap: self.has_tabular_gap,
         }
     }
+}
+
+fn peek_next_box_glyph(
+    chars: &[char],
+    rects: &[[f32; 4]],
+    start: usize,
+) -> Option<(GlyphChar, usize, bool)> {
+    let len = chars.len().min(rects.len());
+    let mut saw_space = false;
+    for j in start..len {
+        let ch = chars[j];
+        if is_ignorable_char(ch) || is_newline_char(ch) {
+            continue;
+        }
+        if is_horizontal_space(ch) {
+            saw_space = true;
+            continue;
+        }
+        let r = rects[j];
+        if r[2] > 0.0001 && r[3] > 0.0001 {
+            return Some((
+                GlyphChar { ch, x: r[0], y: r[1], w: r[2], h: r[3] },
+                j,
+                saw_space,
+            ));
+        }
+    }
+    None
+}
+
+fn detect_line_dir(
+    g0: &GlyphChar,
+    chars: &[char],
+    rects: &[[f32; 4]],
+    next_start: usize,
+    aspect: f32,
+) -> LineDir {
+    let Some((g1, j1, saw_space)) = peek_next_box_glyph(chars, rects, next_start) else {
+        return LineDir::Horizontal;
+    };
+    let dx_iso = (g1.x + g1.w * 0.5) - (g0.x + g0.w * 0.5);
+    let dy_iso = ((g1.y + g1.h * 0.5) - (g0.y + g0.h * 0.5)) * aspect;
+    if dy_iso.abs() <= dx_iso.abs() * 1.5 {
+        return LineDir::Horizontal;
+    }
+    let x_overlap = (g0.x + g0.w).min(g1.x + g1.w) - g0.x.max(g1.x);
+    let max_w = g0.w.max(g1.w);
+    let min_w = g0.w.min(g1.w);
+    if x_overlap < min_w * 0.25 || dx_iso.abs() > max_w * 0.65 {
+        return LineDir::Horizontal;
+    }
+    let em_adv = max_w / aspect;
+    if dy_iso < 0.0 {
+        let gap_up = g0.y - (g1.y + g1.h);
+        let max_gap = if saw_space { em_adv * 1.5 } else { em_adv * 0.85 };
+        if gap_up >= -em_adv * 0.40 && gap_up <= max_gap {
+            return LineDir::VerticalUp;
+        }
+    } else {
+        let gap_down = g1.y - (g0.y + g0.h);
+        let rotated_shape = g0.w >= g0.h * aspect * 1.05 || g1.w >= g1.h * aspect * 1.05;
+        let tight_down = !saw_space && gap_down >= -em_adv * 0.40 && gap_down <= em_adv * 0.22;
+        let spaced_down = saw_space && gap_down >= -em_adv * 0.25 && gap_down <= em_adv * 1.0;
+        let next2_continues_down =
+            peek_next_box_glyph(chars, rects, j1 + 1).is_some_and(|(g2, _, sp2)| {
+                let dx2 = (g2.x + g2.w * 0.5) - (g1.x + g1.w * 0.5);
+                let dy2 = ((g2.y + g2.h * 0.5) - (g1.y + g1.h * 0.5)) * aspect;
+                let xo2 = (g1.x + g1.w).min(g2.x + g2.w) - g1.x.max(g2.x);
+                let gap2 = g2.y - (g1.y + g1.h);
+                let max_gap2 = if sp2 { em_adv * 1.2 } else { em_adv * 0.45 };
+                dy2 > dx2.abs() * 1.5
+                    && xo2 >= g1.w.min(g2.w) * 0.25
+                    && gap2 >= -em_adv * 0.40
+                    && gap2 <= max_gap2
+            });
+        let next2_goes_horizontal =
+            peek_next_box_glyph(chars, rects, j1 + 1).is_some_and(|(g2, _, _)| {
+                let dx2 = (g2.x + g2.w * 0.5) - (g1.x + g1.w * 0.5);
+                let dy2 = ((g2.y + g2.h * 0.5) - (g1.y + g1.h * 0.5)) * aspect;
+                dx2 > dy2.abs() * 1.5
+            });
+        if (tight_down && (rotated_shape || next2_continues_down) && !next2_goes_horizontal)
+            || (spaced_down && rotated_shape && !next2_goes_horizontal)
+        {
+            return LineDir::VerticalDown;
+        }
+    }
+    LineDir::Horizontal
 }
 
 fn build_visual_lines(map: &PageTextMap, aspect: f32) -> Vec<VisualLine> {
@@ -391,10 +520,12 @@ fn build_visual_lines(map: &PageTextMap, aspect: f32) -> Vec<VisualLine> {
                 if !finished.text.is_empty() {
                     lines.push(finished);
                 }
-                current = Some(LineBuilder::new(&g));
+                let dir = detect_line_dir(&g, &chars, &map.rects, i + 1, aspect);
+                current = Some(LineBuilder::new(&g, dir));
             }
             None => {
-                current = Some(LineBuilder::new(&g));
+                let dir = detect_line_dir(&g, &chars, &map.rects, i + 1, aspect);
+                current = Some(LineBuilder::new(&g, dir));
             }
         }
     }
@@ -426,7 +557,9 @@ fn build_column_groups(lines: &[VisualLine], aspect: f32) -> (Vec<ColumnGroup>, 
         let h_ratio = prev.ref_h.max(cur.ref_h) / prev.ref_h.min(cur.ref_h).max(0.0005);
         let horiz_overlap = prev.right.min(cur.right) - prev.left.max(cur.left);
 
-        let same_group = dy >= -avg_h * 0.3
+        let same_group = prev.dir == LineDir::Horizontal
+            && cur.dir == LineDir::Horizontal
+            && dy >= -avg_h * 0.3
             && dy <= avg_h * 4.5
             && h_ratio <= 1.45
             && horiz_overlap > -em_w * 0.5;
@@ -954,14 +1087,16 @@ fn assemble_flowing_lines(lines: &[VisualLine], aspect: f32) -> String {
         let g_prev = line_to_group[i - 1];
         let g_cur = line_to_group[i];
 
+        let both_horizontal = prev.dir == LineDir::Horizontal && cur.dir == LineDir::Horizontal;
         let avg_h = (prev.ref_h + cur.ref_h) * 0.5;
-        let same_row_side_by_side = (cur.center_y - prev.center_y).abs() <= avg_h * 0.5
+        let same_row_side_by_side = both_horizontal
+            && (cur.center_y - prev.center_y).abs() <= avg_h * 0.5
             && cur.left >= prev.right - avg_h * aspect * 0.2;
 
         if same_row_side_by_side {
             out.push(' ');
             out.push_str(&cur.text);
-        } else if g_prev == g_cur && should_join_lines(prev, cur, &groups[g_cur], aspect) {
+        } else if both_horizontal && g_prev == g_cur && should_join_lines(prev, cur, &groups[g_cur], aspect) {
             join_two_line_texts(&mut out, &cur.text, prev.ends_with_soft_hyphen);
         } else {
             out.push('\n');
@@ -1148,6 +1283,7 @@ pub fn reconstruct_ocr_words_text(words: &[OcrWordBox], aspect: f32) -> String {
 
         visual_lines.push(VisualLine {
             text,
+            dir: LineDir::Horizontal,
             left,
             right,
             center_y,
@@ -1406,5 +1542,26 @@ mod tests {
 
         let out = reconstruct_flowing_text(&map, 1.414);
         assert_eq!(out, "chính sách");
+    }
+
+    #[test]
+    fn keeps_single_char_vertical_number_column_as_horizontal_lines() {
+        let mut map = PageTextMap {
+            text: String::new(),
+            rects: Vec::new(),
+        };
+        // Normal upright single-digit column "1", "2", "3" stacked vertically must NOT be
+        // misclassified as a single 270°-rotated vertical word "123".
+        push_synthetic_line(&mut map, "1", 0.10, 0.200, 0.008, 0.015, true);
+        push_synthetic_line(&mut map, "2", 0.10, 0.226, 0.008, 0.015, true);
+        push_synthetic_line(&mut map, "3", 0.10, 0.252, 0.008, 0.015, false);
+
+        let lines = build_visual_lines(&map, 1.414);
+        assert_eq!(lines.len(), 3);
+        assert!(lines.iter().all(|l| l.dir == LineDir::Horizontal));
+        assert_eq!(
+            lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(),
+            vec!["1", "2", "3"]
+        );
     }
 }
