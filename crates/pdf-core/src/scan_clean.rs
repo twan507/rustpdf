@@ -1127,6 +1127,336 @@ fn interpolate_unknown_cells(vals: &mut [[f32; 3]], known: &[bool], w: usize, h:
     }
 }
 
+/// Detect smooth 1D illumination shadows (book spine / binding edge darkening) along each of
+/// the 4 page edges `[left, right, top, bottom]` at per-pixel resolution. Returns `(edge_x, edge_y)`
+/// multiplicative illumination profiles `k ∈ [0.18..=1.0]` (`1.0` outside shadows) and whether any
+/// edge shadow was detected. Skips leading solid black scanner borders and rejects partial-edge
+/// gradients, photos, grey sidebars, and tapered black borders via per-quarter smoothness checks.
+fn detect_edge_shadows(img: &RgbImage) -> (Vec<f32>, Vec<f32>, bool) {
+    let (w, h) = img.dimensions();
+    let (wu, hu) = (w as usize, h as usize);
+    let mut edge_x = vec![1.0f32; wu];
+    let mut edge_y = vec![1.0f32; hu];
+    if wu < 64 || hu < 64 {
+        return (edge_x, edge_y, false);
+    }
+    let raw = img.as_raw();
+
+    let median_f = |vals: &mut [f32]| -> f32 {
+        if vals.is_empty() {
+            return 0.0;
+        }
+        vals.sort_by(|a, b| a.total_cmp(b));
+        vals[vals.len() / 2]
+    };
+
+    // Detect 1D edge shadow along one side:
+    // side 0 = left (x=0..), 1 = right (x=w-1..), 2 = top (y=0..), 3 = bottom (y=h-1..).
+    // Returns `Some((x_start, curve))` where `curve[d]` is the illumination factor at `d` px from edge.
+    let detect_one = |side: usize| -> Option<(usize, Vec<f32>)> {
+        let (perp_len, par_len) = if side < 2 { (wu, hu) } else { (hu, wu) };
+        let max_d = ((perp_len * 35 / 100).min(750)).min(perp_len / 2);
+        if max_d < 32 || par_len < 64 {
+            return None;
+        }
+        // Sample 4 quarters along the parallel axis, trimming outer 5% margins so perpendicular
+        // borders or folded corners do not contaminate this edge's profile.
+        let p_lo = (par_len * 5 / 100).max(2);
+        let p_hi = (par_len - p_lo).max(p_lo + 16);
+        let p_span = p_hi - p_lo;
+        let samples_per_q = 36usize;
+        let mut q_coords: [Vec<usize>; 4] = Default::default();
+        for q in 0..4usize {
+            let q0 = p_lo + (p_span * q) / 4;
+            let q1 = p_lo + (p_span * (q + 1)) / 4;
+            let n = samples_per_q.min((q1 - q0).max(1));
+            let mut v = Vec::with_capacity(n);
+            for k in 0..n {
+                let pos = q0 + ((q1 - q0) * (2 * k + 1)) / (2 * n);
+                v.push(pos.min(par_len - 1));
+            }
+            q_coords[q] = v;
+        }
+
+        let mut ql = vec![vec![0.0f32; max_d]; 4];
+        let mut qrgb = vec![vec![[0.0f32; 3]; max_d]; 4];
+        let mut buf_l = Vec::with_capacity(samples_per_q);
+        let mut buf_px = Vec::with_capacity(samples_per_q);
+        let mut filt_r = Vec::with_capacity(samples_per_q);
+        let mut filt_g = Vec::with_capacity(samples_per_q);
+        let mut filt_b = Vec::with_capacity(samples_per_q);
+        let mut filt_l = Vec::with_capacity(samples_per_q);
+
+        for d in 0..max_d {
+            let perp_coord = match side {
+                0 | 2 => d,
+                1 => wu - 1 - d,
+                _ => hu - 1 - d,
+            };
+            for q in 0..4usize {
+                buf_l.clear();
+                buf_px.clear();
+                for &par in &q_coords[q] {
+                    let (x, y) = if side < 2 { (perp_coord, par) } else { (par, perp_coord) };
+                    let o = (y * wu + x) * 3;
+                    let cf = [raw[o] as f32, raw[o + 1] as f32, raw[o + 2] as f32];
+                    let l = luma_f(cf);
+                    buf_l.push(l);
+                    buf_px.push((l, cf));
+                }
+                buf_l.sort_by(|a, b| a.total_cmp(b));
+                let p85 = buf_l[(buf_l.len() * 85 / 100).min(buf_l.len() - 1)];
+                let cut = p85 * 0.60;
+                filt_r.clear();
+                filt_g.clear();
+                filt_b.clear();
+                filt_l.clear();
+                for &(l, cf) in &buf_px {
+                    if l >= cut {
+                        filt_r.push(cf[0]);
+                        filt_g.push(cf[1]);
+                        filt_b.push(cf[2]);
+                        filt_l.push(l);
+                    }
+                }
+                if filt_l.is_empty() {
+                    ql[q][d] = p85;
+                    qrgb[q][d] = [p85, p85, p85];
+                } else {
+                    ql[q][d] = median_f(&mut filt_l);
+                    qrgb[q][d] = [
+                        median_f(&mut filt_r),
+                        median_f(&mut filt_g),
+                        median_f(&mut filt_b),
+                    ];
+                }
+            }
+        }
+
+        // Combine quarters using the 2nd-brightest of 4 quarters so a photo/logo in 1-2 quarters
+        // cannot darken the consensus paper profile.
+        let mut prof_l = vec![0.0f32; max_d];
+        let mut prof_rgb = vec![[0.0f32; 3]; max_d];
+        for d in 0..max_d {
+            let mut order = [0usize, 1, 2, 3];
+            order.sort_by(|&a, &b| ql[a][d].total_cmp(&ql[b][d]));
+            let pick = order[2];
+            prof_l[d] = ql[pick][d];
+            prof_rgb[d] = qrgb[pick][d];
+        }
+
+        // Outer reference paper tone from the far quarter of the scan band.
+        let ref_lo = (max_d * 3) / 4;
+        let mut outer_ls: Vec<f32> = prof_l[ref_lo..max_d].to_vec();
+        let outer_l = median_f(&mut outer_ls);
+        let mut outer_rs: Vec<f32> = prof_rgb[ref_lo..max_d].iter().map(|c| c[0]).collect();
+        let mut outer_gs: Vec<f32> = prof_rgb[ref_lo..max_d].iter().map(|c| c[1]).collect();
+        let mut outer_bs: Vec<f32> = prof_rgb[ref_lo..max_d].iter().map(|c| c[2]).collect();
+        let outer_rgb = [
+            median_f(&mut outer_rs),
+            median_f(&mut outer_gs),
+            median_f(&mut outer_bs),
+        ];
+        if outer_l < 85.0 || (!looks_like_paper_rgb(outer_rgb, 85.0) && sat_of(outer_rgb) > 35.0) {
+            return None;
+        }
+
+        // Skip any leading solid black scanner border (`prof_l < 0.35*outer_l` ending in a cliff).
+        let border_max = (max_d / 3).min(140);
+        let mut x_start = 0usize;
+        for d in 0..border_max {
+            if prof_l[d] < (outer_l * 0.35).min(80.0) && d + 4 < max_d {
+                if prof_l[d + 4] - prof_l[d] >= 40.0 {
+                    x_start = d + 4;
+                }
+            } else if d > x_start + 6 {
+                break;
+            }
+        }
+        if x_start + 24 >= max_d {
+            return None;
+        }
+
+        // Light 3-tap smooth on `prof_l[x_start..]` keeping exact endpoint at `d = 0`.
+        let sub = &prof_l[x_start..];
+        let m = sub.len();
+        let mut sm = vec![0.0f32; m];
+        sm[0] = sub[0].min(sub[1]);
+        for i in 1..(m - 1) {
+            sm[i] = 0.25 * sub[i - 1] + 0.50 * sub[i] + 0.25 * sub[i + 1];
+        }
+        sm[m - 1] = sub[m - 1];
+
+        let edge_l = sm[0];
+        let drop = outer_l - edge_l;
+        if drop < 14.0 || drop < outer_l * 0.08 || edge_l < outer_l * 0.18 {
+            return None;
+        }
+
+        // Locate where the shadow merges back into outer paper.
+        let end_thr = outer_l - (drop * 0.06).max(3.5);
+        let mut shadow_end = m - 1;
+        for i in 10..m {
+            if sm[i] >= end_thr {
+                shadow_end = i;
+                break;
+            }
+        }
+        if shadow_end < 12 {
+            return None;
+        }
+
+        // Criterion 2: monotonically brightening away from the edge (rejects flat grey sidebars).
+        let mut mono_ok = 0usize;
+        let mut mono_tot = 0usize;
+        let mut max_step4 = 0.0f32;
+        for i in 0..shadow_end.saturating_sub(2) {
+            mono_tot += 1;
+            if sm[i + 2] >= sm[i] - 2.5 {
+                mono_ok += 1;
+            }
+            if i + 4 <= shadow_end {
+                max_step4 = max_step4.max((sm[i + 4] - sm[i]).abs());
+            }
+        }
+        if mono_tot == 0 || mono_ok * 100 < mono_tot * 82 {
+            return None;
+        }
+        let mid = shadow_end / 2;
+        if sm[mid] - edge_l < drop * 0.22 || outer_l - sm[mid] < drop * 0.06 {
+            return None;
+        }
+        // Criterion 3: smooth slope (no sharp box/border cliff inside or at shadow boundary).
+        let bound_hi = (shadow_end + 4).min(m - 1);
+        for i in shadow_end.saturating_sub(6)..bound_hi.saturating_sub(3) {
+            max_step4 = max_step4.max((sm[i + 4] - sm[i]).abs());
+        }
+        if max_step4 > drop * 0.42 + 6.0 {
+            return None;
+        }
+
+        // Criterion 4: at least 3 of 4 independent quarters must show a consistent, smooth,
+        // neutral darkening toward this edge (rejects partial-edge gradients, photos, and
+        // tapered black borders whose cliff sits at a different x in each quarter).
+        let mut consistent_qs: Vec<(usize, f32)> = Vec::with_capacity(4);
+        for q in 0..4usize {
+            let mut q_out_v: Vec<f32> = ql[q][ref_lo..max_d].to_vec();
+            let q_outer = median_f(&mut q_out_v);
+            let q_edge = ql[q][x_start].min(ql[q][x_start + 1]);
+            let q_drop = q_outer - q_edge;
+            if q_outer < 80.0
+                || q_edge < q_outer * 0.16
+                || q_drop < drop * 0.50
+                || q_drop > drop * 1.75
+            {
+                continue;
+            }
+            let q_mid = ql[q][x_start + mid];
+            if q_mid - q_edge < q_drop * 0.18 {
+                continue;
+            }
+            let mut q_max_step4 = 0.0f32;
+            for i in 0..shadow_end.saturating_sub(4) {
+                let d0 = x_start + i;
+                q_max_step4 = q_max_step4.max((ql[q][d0 + 4] - ql[q][d0]).abs());
+            }
+            if q_max_step4 > q_drop * 0.48 + 10.0 {
+                continue;
+            }
+            let cd = chroma_diff(qrgb[q][(x_start + 2).min(max_d - 1)], outer_rgb);
+            if cd > 26.0 {
+                continue;
+            }
+            consistent_qs.push((q, q_outer));
+        }
+        if consistent_qs.len() < 3 {
+            return None;
+        }
+
+        // Build smooth, monotonically non-decreasing illumination ratio curve `k[d] ∈ [0.18..1.0]`
+        // from the median ratio across the consistent quarters (immune to a rotated white corner
+        // wedge or logo in an excluded quarter).
+        let mut raw_k = vec![1.0f32; shadow_end + 1];
+        let mut qk = Vec::with_capacity(4);
+        for i in 0..=shadow_end {
+            qk.clear();
+            for &(q, q_outer) in &consistent_qs {
+                qk.push((ql[q][x_start + i] / q_outer).clamp(0.18, 1.0));
+            }
+            raw_k[i] = median_f(&mut qk);
+        }
+        let mut curve = vec![1.0f32; shadow_end + 1];
+        curve[0] = raw_k[0].min(raw_k[1]);
+        for i in 1..shadow_end {
+            curve[i] = (0.25 * raw_k[i - 1] + 0.50 * raw_k[i] + 0.25 * raw_k[i + 1]).clamp(0.18, 1.0);
+        }
+        curve[shadow_end] = raw_k[shadow_end];
+        // Enforce monotonicity from outer boundary inward so local grain bumps never under-correct.
+        for i in (0..shadow_end).rev() {
+            if curve[i] > curve[i + 1] {
+                curve[i] = curve[i + 1];
+            }
+        }
+        Some((x_start, curve))
+    };
+
+    let mut any = false;
+    if let Some((xs, curve)) = detect_one(0) {
+        any = true;
+        for (i, &k) in curve.iter().enumerate() {
+            if xs + i < wu {
+                edge_x[xs + i] = edge_x[xs + i].min(k);
+            }
+        }
+    }
+    if let Some((xs, curve)) = detect_one(1) {
+        any = true;
+        for (i, &k) in curve.iter().enumerate() {
+            if xs + i < wu {
+                let idx = wu - 1 - (xs + i);
+                edge_x[idx] = edge_x[idx].min(k);
+            }
+        }
+    }
+    if let Some((ys, curve)) = detect_one(2) {
+        any = true;
+        for (i, &k) in curve.iter().enumerate() {
+            if ys + i < hu {
+                edge_y[ys + i] = edge_y[ys + i].min(k);
+            }
+        }
+    }
+    if let Some((ys, curve)) = detect_one(3) {
+        any = true;
+        for (i, &k) in curve.iter().enumerate() {
+            if ys + i < hu {
+                let idx = hu - 1 - (ys + i);
+                edge_y[idx] = edge_y[idx].min(k);
+            }
+        }
+    }
+    (edge_x, edge_y, any)
+}
+
+/// Divide out detected per-pixel 1D edge shadows in place so paper turns uniformly bright up to
+/// the exact page edge while text and faint ruled lines inside the shadow preserve their true tone.
+fn apply_edge_shadows(img: &mut RgbImage, edge_x: &[f32], edge_y: &[f32]) {
+    let w = img.width() as usize;
+    img.par_chunks_mut(3 * w).enumerate().for_each(|(y, row)| {
+        let ky = edge_y[y];
+        for x in 0..w {
+            let k = edge_x[x] * ky;
+            if k < 0.999 {
+                let inv = 1.0 / k.max(0.15);
+                let o = x * 3;
+                row[o] = (row[o] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                row[o + 1] = (row[o + 1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                row[o + 2] = (row[o + 2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    });
+}
+
 /// Coarse paper/illumination estimate derived from real paper cells and harmonically
 /// interpolated across large dark/coloured content regions (photos, fills, covers).
 struct Background {
@@ -1603,6 +1933,14 @@ impl Background {
             // Rule (d): soft, low-contrast paper stain / foxing blotch (interior or edge-touching).
             // Distinguished from grey fills, gradients, highlighters, and B&W photos by having BOTH
             // shallow contrast vs paper AND soft, smooth transitions on every boundary and inside.
+            // Never steal full-edge spine shadows (handled with 1D `mv_g`/`mh` refinement below).
+            let span_y = max_gy - min_gy + 1;
+            let span_x = max_gx - min_gx + 1;
+            let may_be_full_edge_shadow = is_neutral_comp
+                && ((touches_left && span_y * 100 >= gh * 55)
+                    || (touches_right && span_y * 100 >= gh * 55)
+                    || (touches_top && span_x * 100 >= gw * 55)
+                    || (touches_bottom && span_x * 100 >= gw * 55));
             let mut b_rgb_sorted = all_b_rgb.clone();
             let p50_b_rgb = percentile(&mut b_rgb_sorted, 50, 100);
             let p95_b_rgb = percentile(&mut b_rgb_sorted, 95, 100);
@@ -1610,7 +1948,8 @@ impl Background {
             let mut in_rgb_sorted = all_in_rgb.clone();
             let p50_in_rgb = percentile(&mut in_rgb_sorted, 50, 100);
             let p90_in_rgb = percentile(&mut in_rgb_sorted, 90, 100);
-            let is_soft_stain = p10_l >= (ref_l * 0.68).max(145.0)
+            let is_soft_stain = !may_be_full_edge_shadow
+                && p10_l >= (ref_l * 0.68).max(145.0)
                 && p90_cd <= 55.0
                 && p50_b_rgb <= 10.0
                 && p95_b_rgb <= 20.0
@@ -1785,8 +2124,6 @@ impl Background {
                         || (internal_drop >= 20.0 && med_bjump <= total_drop * 0.55))
             };
 
-            let span_y = max_gy - min_gy + 1;
-            let span_x = max_gx - min_gx + 1;
             let spine_left = check_spine(touches_left, span_y, gh, &v_b_all, &h_b_diffs_right, &in_dy_abs, inc_right, in_dx_abs.len());
             let spine_right = check_spine(touches_right, span_y, gh, &v_b_all, &h_b_diffs_left, &in_dy_abs, dec_right, in_dx_abs.len());
             let spine_top = check_spine(touches_top, span_x, gw, &h_b_all, &v_b_diffs_down, &in_dx_abs, inc_down, in_dy_abs.len());
@@ -4646,7 +4983,15 @@ fn clean_page_with_overlays_cancel(
     let straighten_skipped = opts.straighten && has_overlays;
     let do_straighten = opts.straighten && !has_overlays;
 
-    // Estimate background illumination ONCE on raw source pixels using validated `safe_dpi`.
+    // Remove smooth 1D book-spine / edge shadows at per-pixel resolution BEFORE block-based
+    // background estimation so steep narrow shadows (20-300 px, 20-70% deep) whiten cleanly up to
+    // the exact page edge while text and ruled lines inside the shadow retain their exact tone.
+    let (edge_x, edge_y, has_edge_shadow) = detect_edge_shadows(&norm);
+    if has_edge_shadow {
+        apply_edge_shadows(&mut norm, &edge_x, &edge_y);
+    }
+
+    // Estimate background illumination ONCE on edge-shadow-compensated pixels using `safe_dpi`.
     let bg = Background::estimate(&norm, safe_dpi);
 
     // Keep raw 300-dpi copy only when border detection needs raw pixels after normalization.
@@ -10937,6 +11282,183 @@ mod tests {
         assert!(
             elapsed_ms < 4000.0,
             "despeckle over 300,000 dots took {elapsed_ms:.1} ms in debug (O(K^2) regression?)"
+        );
+    }
+
+    #[test]
+    fn narrow_steep_edge_shadows_whiten_cleanly_and_keep_lines_and_text_tone() {
+        // Mirrors cong-van-5/mau4 (45 px left shadow, 55% deep, pale blue notebook lines on
+        // paper (238,238,240), skew +0.45°) AND cong-van-5/mau1 (60 px left shadow on green
+        // paper (228,240,222)) AND narrow 28 px 65%-deep right/top shadow.
+        let (w, h) = (1800u32, 2200u32);
+        let mut im = RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
+        // 18 horizontal pale blue ruled lines running edge-to-edge (0..w)
+        for k in 0..18u32 {
+            let y0 = 180 + k * 104;
+            for y in y0..(y0 + 3).min(h) {
+                for x in 0..w {
+                    im.put_pixel(x, y, Rgb([165, 195, 230]));
+                }
+            }
+        }
+        // Vertical red margin line at x=260
+        for y in 0..h {
+            for x in 260..264 {
+                im.put_pixel(x, y, Rgb([235, 150, 150]));
+            }
+        }
+        // Dark text lines starting at x=300 (plus one short label INSIDE shadow at x=22..140)
+        for row in 0..6u32 {
+            let y0 = 140 + row * 104;
+            for x in 300..1400 {
+                if (x / 14) % 7 == 6 {
+                    continue;
+                }
+                for dy in 0..18 {
+                    if dy < 3 || dy > 14 || (x % 14) < 3 {
+                        im.put_pixel(x, y0 + dy, Rgb([28, 36, 120]));
+                    }
+                }
+            }
+        }
+        // Multiply by paper (238,238,240), rotate +0.45°, then apply 45 px 55%-deep left shadow + noise ±8
+        for p in im.pixels_mut() {
+            p[0] = (p[0] as f32 * 238.0 / 255.0).round() as u8;
+            p[1] = (p[1] as f32 * 238.0 / 255.0).round() as u8;
+            p[2] = (p[2] as f32 * 240.0 / 255.0).round() as u8;
+        }
+        let mut tilted = rotate_about_centre(&im, 0.45);
+        let mut seed = 0x1357_9bdfu64;
+        for y in 0..h {
+            for x in 0..w {
+                let sh = 1.0 - 0.55 * (-(x as f32) / 45.0).exp();
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let n = ((seed >> 58) as i32 - 32) / 4; // [-8..+7]
+                let p = tilted.get_pixel(x, y).0;
+                tilted.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        (p[0] as f32 * sh + n as f32).round().clamp(0.0, 255.0) as u8,
+                        (p[1] as f32 * sh + n as f32).round().clamp(0.0, 255.0) as u8,
+                        (p[2] as f32 * sh + n as f32).round().clamp(0.0, 255.0) as u8,
+                    ]),
+                );
+            }
+        }
+        // Mild 3x3 optical blur (matching GaussianBlur(0.7) in real scans / make5.py)
+        let mut blurred = tilted.clone();
+        for y in 1..(h - 1) {
+            for x in 1..(w - 1) {
+                let mut acc = [0u32; 3];
+                let weights = [
+                    (0i32, 0i32, 4u32), (-1, 0, 2), (1, 0, 2), (0, -1, 2), (0, 1, 2),
+                    (-1, -1, 1), (1, -1, 1), (-1, 1, 1), (1, 1, 1),
+                ];
+                for (dx, dy, wt) in weights {
+                    let p = tilted.get_pixel((x as i32 + dx) as u32, (y as i32 + dy) as u32).0;
+                    for k in 0..3 {
+                        acc[k] += p[k] as u32 * wt;
+                    }
+                }
+                blurred.put_pixel(x, y, Rgb([(acc[0] / 16) as u8, (acc[1] / 16) as u8, (acc[2] / 16) as u8]));
+            }
+        }
+        let mut jpg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 70)
+            .encode_image(&blurred)
+            .unwrap();
+        let decoded = image::load_from_memory(&jpg).unwrap().to_rgb8();
+
+        let page = clean_page(decoded, 300.0, 0, &ScanCleanOptions::default());
+        let comp = composite_for_display(&page, 0);
+
+        // (1) Left shadow strip (x = 0..120, y = 240..1900): must NOT leave a black band or turn
+        //     pale blue ruled lines into black mask ink!
+        let left_mask_ink = mask_ink_in(&page.mask, 0, 240, 120, 1900);
+        assert!(
+            left_mask_ink <= 40,
+            "narrow 45px left edge shadow left dark mask strip/blackened rules ({left_mask_ink} 600-dpi mask px)"
+        );
+        // Open paper between ruled lines inside the deepest shadow (x = 2..50, y = 415..475) must be white
+        let mut dirty_edge = 0usize;
+        for y in 415..475 {
+            for x in 2..50 {
+                if luma(comp.get_pixel(x, y)) < 240 {
+                    dirty_edge += 1;
+                }
+            }
+        }
+        assert!(
+            dirty_edge <= 15,
+            "paper in 45px left edge shadow did not whiten cleanly ({dirty_edge}/2880 dirty px)"
+        );
+        // Ruled line inside the shadow (x = 8..45) must keep the same pale luminance as outside (x = 400..600)
+        let min_line_l = |x0: u32, x1: u32| -> f32 {
+            let mut sum = 0.0f32;
+            let mut cnt = 0usize;
+            for x in x0..x1 {
+                let mut mn = 255u8;
+                for y in 482..504 {
+                    mn = mn.min(luma(comp.get_pixel(x, y)));
+                }
+                sum += mn as f32;
+                cnt += 1;
+            }
+            sum / cnt as f32
+        };
+        let in_shadow_line = min_line_l(8, 45);
+        let out_shadow_line = min_line_l(400, 600);
+        assert!(
+            (in_shadow_line - out_shadow_line).abs() <= 20.0 && in_shadow_line >= 120.0,
+            "ruled line tone inside 45px shadow drifted: in={in_shadow_line:.1}, out={out_shadow_line:.1}"
+        );
+
+        // (2) Pale green paper (228,240,222) with 60 px 55%-deep left shadow & 28 px 65%-deep top shadow
+        let mut green = RgbImage::from_pixel(1600, 1800, Rgb([228, 240, 222]));
+        for row in 0..10u32 {
+            let y0 = 260 + row * 120;
+            for x in 220..1380 {
+                if (x / 14) % 7 == 6 {
+                    continue;
+                }
+                for dy in 0..16 {
+                    if dy < 3 || dy > 12 || (x % 14) < 3 {
+                        green.put_pixel(x, y0 + dy, Rgb([30, 32, 48]));
+                    }
+                }
+            }
+        }
+        for y in 0..1800u32 {
+            let sh_top = 1.0 - 0.65 * (-(y as f32) / 28.0).exp();
+            for x in 0..1600u32 {
+                let sh_left = 1.0 - 0.55 * (-(x as f32) / 60.0).exp();
+                let sh = sh_left * sh_top;
+                let p = green.get_pixel(x, y).0;
+                green.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        (p[0] as f32 * sh).round().clamp(0.0, 255.0) as u8,
+                        (p[1] as f32 * sh).round().clamp(0.0, 255.0) as u8,
+                        (p[2] as f32 * sh).round().clamp(0.0, 255.0) as u8,
+                    ]),
+                );
+            }
+        }
+        let gpage = clean_page(green, 300.0, 0, &ScanCleanOptions::default());
+        let gcomp = composite_for_display(&gpage, 0);
+        let left_g_dirty = (200..1600u32)
+            .flat_map(|y| (0..40u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| luma(gcomp.get_pixel(x, y)) < 240)
+            .count();
+        let top_g_dirty = (0..40u32)
+            .flat_map(|y| (200..1400u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| luma(gcomp.get_pixel(x, y)) < 240)
+            .count();
+        assert!(
+            left_g_dirty <= 20 && top_g_dirty <= 20,
+            "narrow 60px left / 28px top shadows on green paper left edge smudges (left={left_g_dirty}, top={top_g_dirty})"
         );
     }
 }
