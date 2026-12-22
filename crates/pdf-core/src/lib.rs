@@ -159,6 +159,13 @@ struct DocSession {
     revision: u64,
     undo_stack: VecDeque<UndoEntry>,
     redo_stack: VecDeque<UndoEntry>,
+    /// Per-document lock serializing all `save_doc` / `save_doc_variant` writes for this doc
+    /// without blocking other open documents or in-memory edits.
+    save_lock: Arc<Mutex<()>>,
+    /// Monotonic counter assigned before acquiring `save_lock` so the last-invoked save call's
+    /// target path always wins even if OS mutex wakeup order is non-FIFO.
+    save_order_counter: u64,
+    last_path_order: u64,
 }
 
 impl DocSession {
@@ -325,6 +332,9 @@ impl DocumentManager {
             revision: 1,
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),
+            save_lock: Arc::new(Mutex::new(())),
+            save_order_counter: 0,
+            last_path_order: 0,
         };
         let info = Self::build_info_cached(&session);
         self.sessions.lock().unwrap().insert(doc_id, session);
@@ -346,6 +356,9 @@ impl DocumentManager {
             revision: 1,
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),
+            save_lock: Arc::new(Mutex::new(())),
+            save_order_counter: 0,
+            last_path_order: 0,
         };
         let info = Self::build_info_cached(&session);
         self.sessions.lock().unwrap().insert(doc_id, session);
@@ -394,6 +407,9 @@ impl DocumentManager {
             revision: 1,
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),
+            save_lock: Arc::new(Mutex::new(())),
+            save_order_counter: 0,
+            last_path_order: 0,
         };
         let info = Self::build_info_cached(&session);
         self.sessions.lock().unwrap().insert(doc_id, session);
@@ -456,8 +472,21 @@ impl DocumentManager {
     where
         F: FnOnce(&str, &[u8]) -> PdfResult<()>,
     {
-        // Snapshot bytes, path, and revision under the lock, then release before disk I/O so
-        // slow SMB/NAS/OneDrive writes never block other tabs or concurrent commands.
+        // 1. Obtain the per-document save lock & assign monotonic call order BEFORE waiting so
+        //    concurrent saves for the SAME document run strictly one after another (without
+        //    blocking other tabs or in-memory edits) and the last-invoked save's path wins.
+        let (save_lock, call_order) = {
+            let mut guard = self.sessions.lock().unwrap();
+            let s = guard
+                .get_mut(doc_id)
+                .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
+            s.save_order_counter += 1;
+            (Arc::clone(&s.save_lock), s.save_order_counter)
+        };
+        let _save_guard = save_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 2. Snapshot the LATEST bytes, path, and revision AFTER acquiring `save_lock`, then
+        //    release `sessions.lock()` before disk I/O.
         let (bytes, path, snap_rev) = {
             let guard = self.sessions.lock().unwrap();
             let s = guard
@@ -472,16 +501,20 @@ impl DocumentManager {
 
         write_fn(&path, bytes.as_slice())?;
 
+        // 3. Commit path (only if no newer save call already took precedence) and clear `dirty`
+        //    only if the document was not modified while the disk write was in flight.
         let mut guard = self.sessions.lock().unwrap();
         let s = guard
             .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-        s.file_path = Some(path.clone());
-        s.file_name = PathBuf::from(&path)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| s.file_name.clone());
-        // Only clear `dirty` if the document was not modified while the disk write was in flight.
+        if call_order >= s.last_path_order {
+            s.last_path_order = call_order;
+            s.file_path = Some(path.clone());
+            s.file_name = PathBuf::from(&path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| s.file_name.clone());
+        }
         if s.revision == snap_rev {
             s.dirty = false;
         }
@@ -2488,88 +2521,91 @@ impl DocumentManager {
         compress_preset: Option<CompressPreset>,
         password: Option<String>,
     ) -> PdfResult<DocInfo> {
-        let (bytes, cur_pw, is_enc) = self.read_snapshot_with_enc(doc_id)?;
         let target_pw = password.filter(|p| !p.is_empty());
+        // Plain Save As (no flatten/compress/new password) shares exact serialization, path order,
+        // and revision-checked dirty clearing with `save_doc`.
+        if !flatten_all && compress_preset.is_none() && target_pw.is_none() {
+            return self.save_doc(doc_id, Some(output_path));
+        }
 
-        let work_bytes = if !flatten_all && compress_preset.is_none() && target_pw.is_none() {
-            bytes
+        let save_lock = {
+            let guard = self.sessions.lock().unwrap();
+            let s = guard
+                .get(doc_id)
+                .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
+            Arc::clone(&s.save_lock)
+        };
+        let _save_guard = save_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let (bytes, cur_pw, is_enc) = self.read_snapshot_with_enc(doc_id)?;
+
+        // If setting a new explicit password, we only need decrypted bytes; otherwise preserve
+        // the original encryption/permissions verbatim.
+        let (plain, orig_prot) = if !is_enc {
+            (bytes, None)
+        } else if target_pw.is_some() {
+            let (p, _) = security::decrypt_for_read(&bytes, cur_pw.as_deref())?;
+            (p, None)
         } else {
-            // If setting a new explicit password, we only need decrypted bytes; otherwise preserve
-            // the original encryption/permissions verbatim.
-            let (plain, orig_prot) = if !is_enc {
-                (bytes, None)
-            } else if target_pw.is_some() {
-                let (p, _) = security::decrypt_for_read(&bytes, cur_pw.as_deref())?;
-                (p, None)
-            } else {
-                security::decrypt_for_edit(&bytes, cur_pw.as_deref())?
-            };
+            security::decrypt_for_edit(&bytes, cur_pw.as_deref())?
+        };
 
-            let stage1 = if flatten_all {
-                with_pdfium(|api| {
-                    let doc = OwnedDoc::from_bytes(api, plain, None)?;
-                    let all_pages: Vec<usize> = (0..doc.page_count()).collect();
-                    annotations::flatten_annotations(api, &doc, &all_pages)?;
-                    doc.save_to_bytes()
-                })?
-            } else {
-                plain
-            };
+        let stage1 = if flatten_all {
+            with_pdfium(|api| {
+                let doc = OwnedDoc::from_bytes(api, plain, None)?;
+                let all_pages: Vec<usize> = (0..doc.page_count()).collect();
+                annotations::flatten_annotations(api, &doc, &all_pages)?;
+                doc.save_to_bytes()
+            })?
+        } else {
+            plain
+        };
 
-            let stage2 = if let Some(preset) = compress_preset {
-                let req = CompressPdfReq {
-                    mode: CompressMode::Preset { preset },
-                    strip_metadata_junk: true,
-                    deduplicate_streams: true,
-                    output_path: None,
-                };
-                let cancel = AtomicBool::new(false);
-                with_pdfium(|api| {
-                    compress::compress_pdf_bytes(api, &stage1, &req, &cancel, |_| {})
-                })?
-                .bytes
-            } else {
-                stage1
+        let stage2 = if let Some(preset) = compress_preset {
+            let req = CompressPdfReq {
+                mode: CompressMode::Preset { preset },
+                strip_metadata_junk: true,
+                deduplicate_streams: true,
+                output_path: None,
             };
+            let cancel = AtomicBool::new(false);
+            with_pdfium(|api| {
+                compress::compress_pdf_bytes(api, &stage1, &req, &cancel, |_| {})
+            })?
+            .bytes
+        } else {
+            stage1
+        };
 
-            if let Some(ref pw) = target_pw {
-                let enc = security::encrypt_pdf_bytes(&stage2, pw, pw)?;
-                // Verify PDFium reopens the newly encrypted variant with the requested password
-                // and rejects opening without a password before writing to disk.
-                with_pdfium(|api| {
-                    if OwnedDoc::from_bytes(api, enc.clone(), None).is_ok() {
-                        return Err(PdfError::Other(
-                            "Encrypted variant opened without password".into(),
-                        ));
-                    }
-                    let d = OwnedDoc::from_bytes(api, enc.clone(), Some(pw.as_str()))?;
-                    if !d.is_encrypted() {
-                        return Err(PdfError::Other(
-                            "Encrypted variant did not retain encryption".into(),
-                        ));
-                    }
-                    Ok(())
-                })?;
-                enc
-            } else {
-                security::maybe_reapply_protection(stage2, orig_prot.as_ref())?
-            }
+        let work_bytes = if let Some(ref pw) = target_pw {
+            let enc = security::encrypt_pdf_bytes(&stage2, pw, pw)?;
+            // Verify PDFium reopens the newly encrypted variant with the requested password
+            // and rejects opening without a password before writing to disk.
+            with_pdfium(|api| {
+                if OwnedDoc::from_bytes(api, enc.clone(), None).is_ok() {
+                    return Err(PdfError::Other(
+                        "Encrypted variant opened without password".into(),
+                    ));
+                }
+                let d = OwnedDoc::from_bytes(api, enc.clone(), Some(pw.as_str()))?;
+                if !d.is_encrypted() {
+                    return Err(PdfError::Other(
+                        "Encrypted variant did not retain encryption".into(),
+                    ));
+                }
+                Ok(())
+            })?;
+            enc
+        } else {
+            security::maybe_reapply_protection(stage2, orig_prot.as_ref())?
         };
 
         atomic_write_file(output_path, &work_bytes)?;
 
-        let mut guard = self.sessions.lock().unwrap();
+        let guard = self.sessions.lock().unwrap();
         let s = guard
-            .get_mut(doc_id)
+            .get(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-        if !flatten_all && compress_preset.is_none() && target_pw.is_none() {
-            s.file_path = Some(output_path.to_string());
-            s.file_name = PathBuf::from(output_path)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| s.file_name.clone());
-            s.dirty = false;
-        }
         Ok(Self::build_info_cached(s))
     }
 

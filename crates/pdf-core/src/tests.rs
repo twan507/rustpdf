@@ -12644,3 +12644,114 @@ fn build_two_color_stamp_png() -> Vec<u8> {
             );
         }
     }
+
+    // =========================================================================
+    // Lượt 5 — A5: Per-doc save serialization & save_doc_variant revision check
+    // =========================================================================
+
+    #[test]
+    fn test_l5_a5_concurrent_saves_serialized_no_stale_overwrite_and_last_path_wins() {
+        let mgr = std::sync::Arc::new(DocumentManager::new());
+        let plain = build_plain_text_and_image_pdf();
+        let info = mgr.open_bytes("a5_race.pdf", plain).unwrap();
+        let doc_id = info.doc_id.clone();
+
+        // Make rev 2
+        mgr.rotate_pages(&doc_id, &[0], 90).unwrap();
+        let rev2_bytes = mgr.get_raw_bytes(&doc_id).unwrap();
+
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("rustpdf_l5_a5_{pid}"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path_main = root.join("doc.pdf");
+        let path_p1 = root.join("p1.pdf");
+        let path_p2 = root.join("p2.pdf");
+
+        // (1) Save 1 (slow) starts on rev 2; while it is in flight, doc is edited to rev 3 and
+        // Save 2 is invoked on the SAME path. After both finish, disk MUST hold rev 3 (never
+        // overwritten by stale rev 2!) and `dirty` must match disk state.
+        {
+            let (tx_entered, rx_entered) = std::sync::mpsc::channel::<()>();
+            let (tx_release, rx_release) = std::sync::mpsc::channel::<()>();
+
+            let mgr1 = std::sync::Arc::clone(&mgr);
+            let id1 = doc_id.clone();
+            let pm1 = path_main.to_string_lossy().to_string();
+            let h1 = std::thread::spawn(move || {
+                mgr1.save_doc_with(&id1, Some(&pm1), |p, b| {
+                    let _ = tx_entered.send(());
+                    let _ = rx_release.recv();
+                    crate::atomic_write_file(p, b).map_err(crate::PdfError::Io)
+                })
+            });
+
+            rx_entered.recv().unwrap();
+            // Edit document to rev 3 while Save 1 is in flight!
+            mgr.rotate_pages(&doc_id, &[0], 90).unwrap();
+            let rev3_bytes = mgr.get_raw_bytes(&doc_id).unwrap();
+            assert_ne!(rev3_bytes, rev2_bytes);
+
+            // Launch Save 2 (same path) on thread 2; give it 40ms to race if unserialized, then release Save 1
+            let mgr2 = std::sync::Arc::clone(&mgr);
+            let id2 = doc_id.clone();
+            let pm2 = path_main.to_string_lossy().to_string();
+            let h2 = std::thread::spawn(move || mgr2.save_doc(&id2, Some(&pm2)));
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let _ = tx_release.send(());
+
+            let _ = h1.join().unwrap().unwrap();
+            let _ = h2.join().unwrap().unwrap();
+
+            let on_disk = std::fs::read(&path_main).unwrap();
+            let final_info = mgr.get_doc_info(&doc_id).unwrap();
+            assert!(
+                on_disk == rev3_bytes,
+                "A5: slow Save 1 overwrote newer rev 3 on disk with stale rev 2! (on_disk len={}, rev3 len={}, dirty={})",
+                on_disk.len(),
+                rev3_bytes.len(),
+                final_info.dirty
+            );
+            assert!(!final_info.dirty, "A5: doc should be clean once latest rev 3 is on disk");
+        }
+
+        // (2) Save As P1 (slow) called first, then Save As P2 (fast, via save_doc_variant) called second:
+        // Final `file_path` MUST be P2 (the later save call), NEVER overwritten back to P1!
+        {
+            let (tx_entered, rx_entered) = std::sync::mpsc::channel::<()>();
+            let (tx_release, rx_release) = std::sync::mpsc::channel::<()>();
+
+            let mgr1 = std::sync::Arc::clone(&mgr);
+            let id1 = doc_id.clone();
+            let p1_s = path_p1.to_string_lossy().to_string();
+            let h1 = std::thread::spawn(move || {
+                mgr1.save_doc_with(&id1, Some(&p1_s), |p, b| {
+                    let _ = tx_entered.send(());
+                    let _ = rx_release.recv();
+                    crate::atomic_write_file(p, b).map_err(crate::PdfError::Io)
+                })
+            });
+
+            rx_entered.recv().unwrap();
+            let mgr2 = std::sync::Arc::clone(&mgr);
+            let id2 = doc_id.clone();
+            let p2_s = path_p2.to_string_lossy().to_string();
+            let h2 = std::thread::spawn(move || {
+                mgr2.save_doc_variant(&id2, &p2_s, false, None, None)
+            });
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let _ = tx_release.send(());
+
+            let _ = h1.join().unwrap().unwrap();
+            let _ = h2.join().unwrap().unwrap();
+
+            let final_info = mgr.get_doc_info(&doc_id).unwrap();
+            assert_eq!(
+                final_info.file_path.as_deref(),
+                Some(path_p2.to_str().unwrap()),
+                "A5: slow Save As P1 overwrote file_path after newer Save As P2!"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
