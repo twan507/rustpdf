@@ -4526,6 +4526,13 @@ fn strip_solid_edge_borders_mask(
                     let mut bright_px = 0usize;
                     for sy in by0..=by1 {
                         let row = sy * sw;
+                        // Only evaluate rows belonging to a dark banner band (>= 35% dark across
+                        // `bx0..=bx1`), skipping white-paper rows containing normal black document
+                        // headings that sit between attached left/right scanner borders.
+                        let row_dk = (bx0..=bx1).filter(|&sx| mask[row + sx] != 0).count();
+                        if row_dk * 100 < span_w * 35 {
+                            continue;
+                        }
                         let v = (y0 + sy) as u32;
                         let mut runs = 0usize;
                         let mut row_bpx = 0usize;
@@ -4592,6 +4599,10 @@ fn strip_solid_edge_borders_mask(
                     let mut text_cols = 0usize;
                     let mut bright_px = 0usize;
                     for sx in bx0..=bx1 {
+                        let col_dk = (by0..=by1).filter(|&sy| mask[sy * sw + sx] != 0).count();
+                        if col_dk * 100 < span_h * 35 {
+                            continue;
+                        }
                         let u = (x0 + sx) as u32;
                         let mut runs = 0usize;
                         let mut col_bpx = 0usize;
@@ -4659,7 +4670,10 @@ fn strip_solid_edge_borders_mask(
                 2 => (0, 1),
                 _ => (0, -1),
             };
-            let max_fringe = 4i32;
+            // Scale fringe search depth inversely with `geo.scale` (ow / sw = dpi / 300) so
+            // low-DPI (100-200 dpi) JPEG/optical border blurs (2-4 native px = 5-9 px at 300 dpi)
+            // clear cleanly while 300+ dpi keeps the exact 4-px limit.
+            let max_fringe = (4.0 / geo.scale.min(1.0)).ceil().clamp(4.0, 10.0) as i32;
             let px_luma_sat = |u: i32, v: i32| -> Option<(f32, f32)> {
                 if u < 0 || v < 0 || u >= wu as i32 || v >= hu as i32 {
                     return None;
@@ -5387,6 +5401,59 @@ pub(crate) fn clean_page_with_overlays(
     clean_page_with_overlays_cancel(src, src_dpi, page_index, opts, has_overlays, &never_cancel)
 }
 
+/// Fast Rayon-parallel center-aligned bilinear resize for RGB images, avoiding the single-threaded
+/// `image::imageops::resize` bottleneck (~250-380 ms/call) when scaling non-300-dpi scans to/from `WORK_DPI`.
+fn resize_rgb_bilinear(src: &RgbImage, dst_w: u32, dst_h: u32) -> RgbImage {
+    let (sw, sh) = src.dimensions();
+    if sw == dst_w && sh == dst_h {
+        return src.clone();
+    }
+    let (sw_u, sh_u, dw_u) = (sw as usize, sh as usize, dst_w as usize);
+    let sraw = src.as_raw();
+    let scale_x = sw as f32 / dst_w.max(1) as f32;
+    let scale_y = sh as f32 / dst_h.max(1) as f32;
+    let max_sx = (sw_u - 1) as f32;
+    let max_sy = (sh_u - 1) as f32;
+
+    let x_lut: Vec<(usize, usize, u32)> = (0..dw_u)
+        .map(|dx| {
+            let fx = ((dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, max_sx);
+            let x0 = fx as usize;
+            let x1 = (x0 + 1).min(sw_u - 1);
+            let wx = ((fx - x0 as f32) * 256.0).round() as u32;
+            (x0 * 3, x1 * 3, wx)
+        })
+        .collect();
+
+    let mut out = RgbImage::new(dst_w, dst_h);
+    out.par_chunks_mut(dw_u * 3).enumerate().for_each(|(dy, row)| {
+        let fy = ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, max_sy);
+        let y0 = fy as usize;
+        let y1 = (y0 + 1).min(sh_u - 1);
+        let wy = ((fy - y0 as f32) * 256.0).round() as u32;
+        let iwy = 256 - wy;
+        let r0 = &sraw[y0 * sw_u * 3..(y0 + 1) * sw_u * 3];
+        let r1 = &sraw[y1 * sw_u * 3..(y1 + 1) * sw_u * 3];
+        for (dx, &(o0, o1, wx)) in x_lut.iter().enumerate() {
+            let iwx = 256 - wx;
+            let w00 = iwx * iwy;
+            let w10 = wx * iwy;
+            let w01 = iwx * wy;
+            let w11 = wx * wy;
+            let dst = dx * 3;
+            for c in 0..3 {
+                let v = r0[o0 + c] as u32 * w00
+                    + r0[o1 + c] as u32 * w10
+                    + r1[o0 + c] as u32 * w01
+                    + r1[o1 + c] as u32 * w11
+                    + 32768;
+                row[dst + c] = (v >> 16) as u8;
+            }
+        }
+    });
+    out
+}
+
 fn clean_page_with_overlays_cancel(
     src: RgbImage,
     src_dpi: f32,
@@ -5416,11 +5483,7 @@ fn clean_page_with_overlays_cancel(
 
     // Keep raw 300-dpi copy only when border detection needs raw pixels after normalization.
     let mut raw_small = if opts.remove_borders && (do_straighten || sw != ow || sh != oh) {
-        Some(if sw == ow && sh == oh {
-            norm.clone()
-        } else {
-            image::imageops::resize(&norm, sw, sh, image::imageops::FilterType::Triangle)
-        })
+        Some(resize_rgb_bilinear(&norm, sw, sh))
     } else {
         None
     };
@@ -5447,11 +5510,7 @@ fn clean_page_with_overlays_cancel(
     let mut specks_removed = 0usize;
 
     let (vertical, angle, ww, wh, field) = if do_straighten {
-        let mut toned_s = if sw == ow && sh == oh {
-            norm.clone()
-        } else {
-            image::imageops::resize(&norm, sw, sh, image::imageops::FilterType::Triangle)
-        };
+        let mut toned_s = resize_rgb_bilinear(&norm, sw, sh);
         let scale_x = ow as f32 / sw as f32;
         let scale_y = oh as f32 / sh as f32;
         // Mask out large continuous-tone content regions (photos, fills, covers) before skew/dewarp
@@ -12182,5 +12241,99 @@ mod tests {
             dstain[0] >= 245 && dstain[1] >= 245 && dstain[2] >= 245,
             "soft stain on dark photocopy paper (luma 129) did not whiten: {dstain:?}"
         );
+    }
+
+    #[test]
+    fn multi_edge_borders_with_page_heading_strip_cleanly_and_deskew_at_low_dpi() {
+        // Models low-DPI (140 dpi) skewed form (-1.7 deg) with T, L, R black scanner borders
+        // blurred across ~3 native px (~6.4 px at 300 dpi) plus a bold black page heading near
+        // the top margin (y ~ 80..115 native px = 170..245 at 300 dpi, inside max_y = 280).
+        let (w, h) = (1160u32, 1640u32);
+        let mut img = RgbImage::from_pixel(w, h, Rgb([222, 236, 226]));
+        let tilt = (-1.7f32).to_radians().tan();
+        let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+        // Bold black heading near top (inside 300-dpi top border strip y < 280)
+        for x in 320..840u32 {
+            if (x / 12) % 3 == 2 {
+                continue;
+            }
+            let y0 = (92.0 + (x as f32 - cx) * tilt).round() as u32;
+            for dy in 0..16u32 {
+                if (x % 12) < 4 || dy < 4 || dy > 11 {
+                    img.put_pixel(x, y0 + dy, Rgb([20, 20, 22]));
+                }
+            }
+        }
+        // Body text lines tilted at -1.7 deg
+        for row in 0..16u32 {
+            let base_y = 240.0 + row as f32 * 76.0;
+            for x in 160..1000u32 {
+                if (x / 14) % 5 == 4 {
+                    continue;
+                }
+                let yc = (base_y + (x as f32 - cx) * tilt).round() as i32;
+                for dy in 0..10i32 {
+                    let y = yc + dy;
+                    if y >= 0 && (y as u32) < h {
+                        img.put_pixel(x, y as u32, Rgb([28, 28, 30]));
+                    }
+                }
+            }
+        }
+        let _ = cy;
+        // Straight 0-deg scanner black borders on T (34 px), L (24 px), R (24 px) with 3-px blur ramp
+        for y in 0..h {
+            for x in 0..w {
+                let mut f = 1.0f32;
+                if y < 34 {
+                    f = 0.0;
+                } else if y < 37 {
+                    f = f.min((y - 33) as f32 / 4.0);
+                }
+                if x < 24 {
+                    f = 0.0;
+                } else if x < 27 {
+                    f = f.min((x - 23) as f32 / 4.0);
+                }
+                if x >= w - 24 {
+                    f = 0.0;
+                } else if x >= w - 27 {
+                    f = f.min((w - 24 - x) as f32 / 4.0);
+                }
+                if f < 1.0 {
+                    let p = img.get_pixel(x, y).0;
+                    img.put_pixel(
+                        x,
+                        y,
+                        Rgb([
+                            (22.0 * (1.0 - f) + p[0] as f32 * f).round() as u8,
+                            (22.0 * (1.0 - f) + p[1] as f32 * f).round() as u8,
+                            (22.0 * (1.0 - f) + p[2] as f32 * f).round() as u8,
+                        ]),
+                    );
+                }
+            }
+        }
+
+        let page = clean_page(img, 140.0, 0, &ScanCleanOptions::default());
+        assert!(
+            (page.report.skew_deg.abs() - 1.7).abs() <= 0.25,
+            "low-DPI multi-border page with top heading must strip borders and deskew to ~1.7 deg, got {:.2}",
+            page.report.skew_deg
+        );
+        let comp = composite_for_display(&page, 0);
+        let (cw, ch) = comp.dimensions();
+        // Top border zone (y=0..85 at 300 dpi, x=cw/4..3*cw/4) must be completely clean white
+        let top_dark = (0..85u32)
+            .flat_map(|y| (cw / 4..3 * cw / 4).map(move |x| (x, y)))
+            .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 220)
+            .count();
+        // Right border zone (x=cw-80..cw, y=ch/4..3*ch/4) must have no residual vertical fringe line
+        let right_dark = (ch / 4..3 * ch / 4)
+            .flat_map(|y| (cw - 80..cw).map(move |x| (x, y)))
+            .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 220)
+            .count();
+        assert!(top_dark < 50, "top scanner border was not removed (top_dark={top_dark})");
+        assert!(right_dark < 50, "right scanner border fringe remained (right_dark={right_dark})");
     }
 }
