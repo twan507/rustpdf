@@ -102,6 +102,18 @@ pub fn unregister_self() {
     let _ = std::fs::remove_file(path);
 }
 
+/// Returns true if any registered RustPDF GUI window (primary or secondary) is currently open.
+pub fn has_live_window() -> bool {
+    #[cfg(windows)]
+    {
+        win32_ipc::has_any_live_window()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn load_imported_tabs(
     manager: &DocumentManager,
     specs: Vec<TransferredTabSpec>,
@@ -322,6 +334,29 @@ pub(crate) mod win32_ipc {
                     CloseHandle(pipe);
                 }
             });
+    }
+
+    pub fn has_any_live_window() -> bool {
+        let dir = peers_dir();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(rec) = serde_json::from_str::<PeerRecord>(&raw) else {
+                continue;
+            };
+            if unsafe { IsWindow(rec.hwnd as *mut c_void) != 0 } {
+                return true;
+            }
+        }
+        false
     }
 
     fn read_live_peers(ipc_state: &WindowIpcState) -> Vec<PeerRecord> {

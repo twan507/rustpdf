@@ -856,6 +856,10 @@ impl UpdateService {
         }
     }
 
+    pub(crate) fn is_installing(&self) -> bool {
+        self.installing.load(Ordering::SeqCst)
+    }
+
     pub fn info(&self) -> UpdateInfo {
         let prefs = commands::load_user_preferences();
         let service_dirs = self.service_dirs();
@@ -983,10 +987,16 @@ impl UpdateService {
         let _ = std::thread::Builder::new()
             .name("update-install".into())
             .spawn(move || {
-                let result = run_service_install_blocking(&dirs, env!("CARGO_PKG_VERSION"));
+                let err = run_service_install_blocking(&dirs, env!("CARGO_PKG_VERSION")).err();
                 let service = app.state::<UpdateService>();
-                *service.service_error.lock().unwrap_or_else(|p| p.into_inner()) = result.err();
+                *service.service_error.lock().unwrap_or_else(|p| p.into_inner()) = err;
                 service.installing.store(false, Ordering::SeqCst);
+                if let Some(ctx) = app.try_state::<crate::update_prompt::PromptCtx>() {
+                    ctx.set_busy(false);
+                    if err.is_some() {
+                        crate::update_prompt::snooze_current(&app);
+                    }
+                }
                 let _ = app.emit("update-info", service.info());
             });
     }

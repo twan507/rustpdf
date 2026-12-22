@@ -372,6 +372,36 @@ async function main() {
               if (window.__E2E_SWITCH_ERROR__) throw window.__E2E_SWITCH_ERROR__;
               return null;
             }
+            if (cmd === "prompt_info") {
+              let cfg = {
+                current: "0.2.3",
+                version: "9.8.7",
+                mode: "service",
+                installed: false,
+                busy: false,
+                in_app: false,
+                lang: "en",
+                theme: "light",
+                error: null
+              };
+              try {
+                const raw = localStorage.getItem("__e2e_prompt_cfg__");
+                if (raw) cfg = { ...cfg, ...JSON.parse(raw) };
+              } catch {}
+              return cfg;
+            }
+            if (cmd === "prompt_later") return null;
+            if (cmd === "prompt_close") return null;
+            if (cmd === "prompt_open_app") return null;
+            if (cmd === "prompt_update") {
+              let cfg = {};
+              try {
+                const raw = localStorage.getItem("__e2e_prompt_cfg__");
+                if (raw) cfg = JSON.parse(raw);
+              } catch {}
+              if (cfg.failCode) throw cfg.failCode;
+              return cfg.version || "9.8.7";
+            }
             if (cmd === "force_exit_app") return null;
             if (cmd === "plugin:window|is_maximized") return false;
             if (cmd === "plugin:window|is_fullscreen") return !!window.__MOCK_FULLSCREEN__;
@@ -4228,7 +4258,122 @@ async function main() {
     );
     assert(!(await evalJs(`new RegExp("${viRe}").test(document.body.innerText)`)), "Suite 32: VI leak in EN resumed app");
     console.log("SUITE 32 PASS: Seamless Version Handoff (unsaved/modal/busy guards, failed handoff keeps tabs, active-first resume order)");
-    console.log("\nALL 32 E2E SUITES PASSED!");
+
+    // =========================================================================
+    // SUITE 33: Update Reminder Window (update.html: versions, Remind later, progress -> done, error link, EN/VI)
+    // =========================================================================
+    const openPromptWith = async (cfg) => {
+      await evalJs(`localStorage.setItem("__e2e_prompt_cfg__", ${JSON.stringify(JSON.stringify(cfg))})`);
+      await send("Page.navigate", { url: `${APP_URL}update.html` });
+      assert(await waitForCond(`!!document.querySelector('[data-tool="prompt-title"]')`, 5000), "Suite 33: update.html did not render");
+    };
+
+    // 1. EN offer: correct current & new versions, zero VI leak, Remind later calls prompt_later
+    await openPromptWith({ current: "0.2.3", version: "9.8.7", in_app: false, lang: "en", theme: "light" });
+    const enOffer = await evalJs(`({
+      title: document.querySelector('[data-tool="prompt-title"]')?.innerText || "",
+      text: document.querySelector('[data-tool="prompt-text"]')?.innerText || "",
+      later: document.querySelector('[data-tool="prompt-later"]')?.innerText || "",
+      upd: document.querySelector('[data-tool="prompt-update"]')?.innerText || "",
+      theme: document.documentElement.getAttribute("data-theme"),
+      body: document.body.innerText
+    })`);
+    assert(
+      enOffer.title.includes("9.8.7") &&
+        enOffer.text.includes("0.2.3") &&
+        enOffer.later.includes("Remind later") &&
+        enOffer.upd.includes("Update now") &&
+        enOffer.theme === "light" &&
+        !new RegExp(viRe).test(enOffer.body),
+      `Suite 33: EN offer mismatch: ${JSON.stringify(enOffer)}`
+    );
+    await evalJs(`window.__E2E_CALLS__ = []; document.querySelector('[data-tool="prompt-later"]').click()`);
+    assert(
+      await waitForCond(`window.__E2E_CALLS__.some(c => c.cmd === 'prompt_later')`, 2000),
+      "Suite 33: clicking Remind later must invoke prompt_later"
+    );
+
+    // 2. Click Update now -> shows progress indicator -> resolves to Done with Open RustPDF & Close
+    await openPromptWith({ current: "0.2.3", version: "9.8.7", in_app: false, lang: "en", theme: "light" });
+    await evalJs(`window.__E2E_HOLD_CMD__ = "prompt_update"; window.__E2E_CALLS__ = []; document.querySelector('[data-tool="prompt-update"]').click()`);
+    assert(
+      await waitForCond(`!!document.querySelector('[data-tool="prompt-progress"]') && typeof window.__E2E_RELEASE_CMD__ === 'function'`, 3000),
+      "Suite 33: progress bar did not appear while installing"
+    );
+    assert(!(await evalJs(`new RegExp("${viRe}").test(document.body.innerText)`)), "Suite 33: VI leak in EN progress state");
+    await evalJs(`window.__E2E_RELEASE_CMD__?.()`);
+    assert(
+      await waitForCond(`!!document.querySelector('[data-tool="prompt-open-app"]') && !!document.querySelector('[data-tool="prompt-close"]')`, 3000),
+      "Suite 33: done state with Open RustPDF and Close buttons did not appear"
+    );
+    const enDone = await evalJs(`({
+      title: document.querySelector('[data-tool="prompt-title"]')?.innerText || "",
+      openText: document.querySelector('[data-tool="prompt-open-app"]')?.innerText || "",
+      body: document.body.innerText
+    })`);
+    assert(
+      enDone.title.includes("9.8.7") &&
+        enDone.openText.includes("Open RustPDF") &&
+        !new RegExp(viRe).test(enDone.body),
+      `Suite 33: EN done mismatch: ${JSON.stringify(enDone)}`
+    );
+    await evalJs(`document.querySelector('[data-tool="prompt-open-app"]').click()`);
+    assert(
+      await waitForCond(`window.__E2E_CALLS__.some(c => c.cmd === 'prompt_open_app')`, 2000),
+      "Suite 33: clicking Open RustPDF must invoke prompt_open_app"
+    );
+
+    // 3. Failure -> shows error message and download link to https://rustpdf.twan.io.vn/
+    await openPromptWith({ current: "0.2.3", version: "9.8.7", in_app: false, lang: "en", theme: "light", failCode: "service" });
+    await evalJs(`window.__E2E_CALLS__ = []; document.querySelector('[data-tool="prompt-update"]').click()`);
+    assert(
+      await waitForCond(`!!document.querySelector('[data-tool="prompt-download-link"]')`, 3000),
+      "Suite 33: failed update must show download link"
+    );
+    const failInfo = await evalJs(`({
+      href: document.querySelector('[data-tool="prompt-download-link"]')?.getAttribute('href'),
+      body: document.body.innerText
+    })`);
+    assert(
+      failInfo.href === "https://rustpdf.twan.io.vn/" && !new RegExp(viRe).test(failInfo.body),
+      `Suite 33: EN error state mismatch: ${JSON.stringify(failInfo)}`
+    );
+    await evalJs(`document.querySelector('[data-tool="prompt-download-link"]').click()`);
+    assert(
+      await waitForCond(`window.__E2E_CALLS__.some(c => c.cmd === 'open_external_url' && c.args.url === 'https://rustpdf.twan.io.vn/')`, 2000),
+      "Suite 33: clicking download link must invoke open_external_url"
+    );
+
+    // 4. Vietnamese + Dark theme: exact Vietnamese labels for offer and completion
+    await openPromptWith({ current: "1.0.0", version: "1.0.1", in_app: false, lang: "vi", theme: "dark" });
+    const viOffer = await evalJs(`({
+      title: document.querySelector('[data-tool="prompt-title"]')?.innerText || "",
+      text: document.querySelector('[data-tool="prompt-text"]')?.innerText || "",
+      later: document.querySelector('[data-tool="prompt-later"]')?.innerText || "",
+      upd: document.querySelector('[data-tool="prompt-update"]')?.innerText || "",
+      theme: document.documentElement.getAttribute("data-theme")
+    })`);
+    assert(
+      viOffer.title === "Có bản mới 1.0.1" &&
+        viOffer.text === "Bạn đang dùng bản 1.0.0." &&
+        viOffer.later === "Nhắc sau" &&
+        viOffer.upd === "Cập nhật ngay" &&
+        viOffer.theme === "dark",
+      `Suite 33: VI/Dark offer mismatch: ${JSON.stringify(viOffer)}`
+    );
+    await evalJs(`document.querySelector('[data-tool="prompt-update"]').click()`);
+    assert(
+      await waitForCond(`(document.querySelector('[data-tool="prompt-title"]')?.innerText || "").includes("Đã cập nhật lên bản 1.0.1")`, 3000),
+      `Suite 33: VI done title mismatch: ${await evalJs(`document.querySelector('[data-tool="prompt-title"]')?.innerText`)}`
+    );
+    assert(
+      (await evalJs(`document.querySelector('[data-tool="prompt-open-app"]')?.innerText || ""`)) === "Mở RustPDF" &&
+        (await evalJs(`document.querySelector('[data-tool="prompt-close"]')?.innerText || ""`)) === "Đóng",
+      "Suite 33: VI done button labels mismatch"
+    );
+    await evalJs(`localStorage.removeItem("__e2e_prompt_cfg__")`);
+    console.log("SUITE 33 PASS: Update Reminder Window (EN/VI, Dark/Light, Remind later, progress -> done, error download link)");
+    console.log("\nALL 33 E2E SUITES PASSED!");
     ws.close();
   } finally {
     try { await closeBrowser(); } catch {}

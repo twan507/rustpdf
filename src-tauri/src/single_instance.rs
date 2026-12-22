@@ -203,7 +203,22 @@ pub fn acquire_or_forward(
 pub fn acquire_primary_no_forward(
     forward_state: Arc<Mutex<ForwardState>>,
 ) -> Option<InstanceMutexGuard> {
-    let mutex_name = win32::wide(SINGLE_INSTANCE_MUTEX);
+    let guard = try_hold_mutex(SINGLE_INSTANCE_MUTEX)?;
+    win32::start_pipe_server(SINGLE_INSTANCE_PIPE.to_string(), forward_state);
+    Some(guard)
+}
+
+#[cfg(not(windows))]
+pub fn acquire_primary_no_forward(
+    _forward_state: Arc<Mutex<ForwardState>>,
+) -> Option<InstanceMutexGuard> {
+    None
+}
+
+/// Acquires a named Windows mutex if no process currently holds it.
+#[cfg(windows)]
+pub fn try_hold_mutex(name: &str) -> Option<InstanceMutexGuard> {
+    let mutex_name = win32::wide(name);
     let handle = unsafe { win32::CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
     let last_err = unsafe { win32::GetLastError() };
     if handle == 0 || handle == win32::INVALID_HANDLE_VALUE {
@@ -215,15 +230,36 @@ pub fn acquire_primary_no_forward(
         }
         return None;
     }
-    win32::start_pipe_server(SINGLE_INSTANCE_PIPE.to_string(), forward_state);
     Some(InstanceMutexGuard { handle })
 }
 
 #[cfg(not(windows))]
-pub fn acquire_primary_no_forward(
-    _forward_state: Arc<Mutex<ForwardState>>,
-) -> Option<InstanceMutexGuard> {
-    None
+pub fn try_hold_mutex(_name: &str) -> Option<InstanceMutexGuard> {
+    Some(InstanceMutexGuard {})
+}
+
+/// Returns true if a named mutex is currently held by any process (does not create it).
+#[cfg(windows)]
+pub fn is_mutex_held(name: &str) -> bool {
+    let mutex_name = win32::wide(name);
+    let handle = unsafe { win32::OpenMutexW(win32::SYNCHRONIZE, 0, mutex_name.as_ptr()) };
+    if handle != 0 && handle != win32::INVALID_HANDLE_VALUE {
+        unsafe {
+            win32::CloseHandle(handle);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_mutex_held(_name: &str) -> bool {
+    false
+}
+
+pub fn is_primary_running() -> bool {
+    is_mutex_held(SINGLE_INSTANCE_MUTEX)
 }
 
 #[cfg(not(windows))]
@@ -245,6 +281,7 @@ pub(crate) mod win32 {
     pub const ERROR_ALREADY_EXISTS: u32 = 183;
     pub const ERROR_PIPE_CONNECTED: u32 = 535;
     pub const SW_RESTORE: i32 = 9;
+    pub const SYNCHRONIZE: u32 = 0x0010_0000;
 
     const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
@@ -263,6 +300,11 @@ pub(crate) mod win32 {
         pub fn CreateMutexW(
             lp_mutex_attributes: *const c_void,
             b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> isize;
+        pub fn OpenMutexW(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
             lp_name: *const u16,
         ) -> isize;
         pub fn GetLastError() -> u32;

@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the main RustPDF window",
-  "windows": ["main"],
+  "description": "Capability for the main RustPDF window and update reminder window",
+  "windows": ["main", "update-prompt"],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",

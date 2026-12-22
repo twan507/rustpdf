@@ -74,6 +74,26 @@ export function useUpdateController(): UpdateController {
     }
   }, []);
 
+  useEffect(() => {
+    let alive = true;
+    let unlisten: (() => void) | undefined;
+    void (async () => {
+      try {
+        const fn = await listen("update-now", () => {
+          if (alive) void install();
+        });
+        if (alive) unlisten = fn;
+        else fn();
+      } catch {
+        // Not running inside the desktop app
+      }
+    })();
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+  }, [install]);
+
   const setAuto = useCallback(async (on: boolean) => {
     if (infoRef.current?.mode === "service") {
       try {

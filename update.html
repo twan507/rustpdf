@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/png" href="/logo.png" />
+    <title>RustPDF</title>
+    <style>
+      :root {
+        --bg: #ffffff;
+        --surface-alt: #eae8e3;
+        --border: #d4d0c8;
+        --text: #1b1f27;
+        --text-muted: #5b6270;
+        --accent: #d94a27;
+        --accent-hover: #bd3b1c;
+        --danger: #dc2626;
+      }
+      html[data-theme="dark"] {
+        --bg: #1e222b;
+        --surface-alt: #2a303c;
+        --border: #343a47;
+        --text: #eef0f4;
+        --text-muted: #9aa3b2;
+        --accent: #eb6424;
+        --accent-hover: #f5793b;
+        --danger: #ef4444;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body,
+      #root {
+        height: 100%;
+        margin: 0;
+        padding: 0;
+        overflow: hidden;
+        background: var(--bg);
+        color: var(--text);
+        font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+        font-size: 13px;
+        user-select: none;
+        -webkit-font-smoothing: antialiased;
+      }
+      .prompt {
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+        padding: 18px 20px 16px;
+        border: 1px solid var(--border);
+        border-top: 3px solid var(--accent);
+        background: var(--bg);
+      }
+      .prompt-main {
+        display: flex;
+        gap: 14px;
+        flex: 1;
+        min-height: 0;
+      }
+      .prompt-logo {
+        width: 44px;
+        height: 44px;
+        flex-shrink: 0;
+        object-fit: contain;
+        pointer-events: none;
+      }
+      .prompt-body {
+        flex: 1;
+        min-width: 0;
+      }
+      .prompt-title {
+        margin: 1px 0 6px;
+        font-size: 16px;
+        font-weight: 700;
+        color: var(--text);
+        line-height: 1.25;
+      }
+      .prompt-text {
+        margin: 0;
+        font-size: 13px;
+        line-height: 1.45;
+        color: var(--text-muted);
+      }
+      .prompt-text.is-error {
+        color: var(--danger);
+      }
+      .prompt-link {
+        display: inline-block;
+        margin-top: 6px;
+        color: var(--accent);
+        font-size: 12px;
+        text-decoration: underline;
+        cursor: pointer;
+      }
+      .prompt-progress {
+        position: relative;
+        display: block;
+        width: 100%;
+        height: 5px;
+        margin-top: 14px;
+        border-radius: 999px;
+        background: var(--surface-alt);
+        overflow: hidden;
+      }
+      .prompt-progress::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        width: 38%;
+        border-radius: 999px;
+        background: var(--accent);
+        animation: prompt-slide 1.2s ease-in-out infinite;
+      }
+      @keyframes prompt-slide {
+        from {
+          transform: translateX(-110%);
+        }
+        to {
+          transform: translateX(270%);
+        }
+      }
+      .prompt-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+        padding-top: 10px;
+      }
+      .btn {
+        min-width: 96px;
+        height: 30px;
+        padding: 0 14px;
+        border-radius: 6px;
+        font-size: 12.5px;
+        font-weight: 600;
+        cursor: pointer;
+        border: 1px solid transparent;
+        transition: background-color 0.12s ease, border-color 0.12s ease;
+      }
+      .btn-secondary {
+        background: var(--surface-alt);
+        color: var(--text);
+        border-color: var(--border);
+      }
+      .btn-secondary:hover {
+        border-color: var(--text-muted);
+      }
+      .btn-primary {
+        background: var(--accent);
+        color: #ffffff;
+      }
+      .btn-primary:hover {
+        background: var(--accent-hover);
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/update-prompt.tsx"></script>
+  </body>
+</html>

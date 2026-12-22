@@ -381,6 +381,7 @@ pub fn finish_resume_show(app: &tauri::AppHandle) {
     });
     if !state.deferred_startup_done.swap(true, Ordering::SeqCst) {
         updater::start(app.clone());
+        crate::update_prompt::spawn_reminder(app.clone());
     }
 }
 

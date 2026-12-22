@@ -5,6 +5,7 @@ mod md_export;
 mod single_instance;
 #[cfg(test)]
 mod test_site;
+mod update_prompt;
 mod update_service;
 mod update_state;
 mod updater;
@@ -67,6 +68,14 @@ pub fn run() {
             // Reject any extra arguments so callers cannot pass paths, URLs, or flags.
             let code = if raw_args.len() == 1 {
                 update_service::main_service()
+            } else {
+                2
+            };
+            std::process::exit(code);
+        }
+        if first == "update-prompt" {
+            let code = if raw_args.len() == 1 {
+                update_prompt::main_prompt()
             } else {
                 2
             };
@@ -167,6 +176,7 @@ pub fn run() {
         })
         .manage(state)
         .manage(updater::UpdateService::new())
+        .manage(update_prompt::PromptCtx::in_app(commands::app_data_dir()))
         .setup(move |app| {
             {
                 let mut fs = forward_state_for_setup.lock().unwrap();
@@ -207,6 +217,7 @@ pub fn run() {
                     .deferred_startup_done
                     .store(true, std::sync::atomic::Ordering::SeqCst);
                 updater::start(app.handle().clone());
+                update_prompt::spawn_reminder(app.handle().clone());
             }
             Ok(())
         })
@@ -220,6 +231,8 @@ pub fn run() {
                         api.prevent_close();
                         let _ = window.emit("app-close-requested", ());
                     }
+                } else if window.label() == update_prompt::WINDOW_LABEL {
+                    update_prompt::snooze_current(window.app_handle());
                 }
             }
             tauri::WindowEvent::Moved(_) => {
@@ -247,6 +260,11 @@ pub fn run() {
             handoff::switch_to_new_version,
             handoff::get_resume_tabs,
             handoff::resume_window_ready,
+            update_prompt::prompt_info,
+            update_prompt::prompt_update,
+            update_prompt::prompt_later,
+            update_prompt::prompt_open_app,
+            update_prompt::prompt_close,
             commands::open_pdf,
             commands::create_blank_pdf,
             commands::close_doc,
