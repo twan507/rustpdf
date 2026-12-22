@@ -688,6 +688,8 @@ export const strings = {
       `Đã làm sạch ${n}\u00A0trang (${before} → ${after}). Ctrl+Z để hoàn tác.`,
     scanCleanSkipped: (pages: string) => `Bỏ qua trang\u00A0${pages} vì không đọc được định dạng ảnh.`,
     scanCleanSkippedPhoto: (pages: string) => `Bỏ qua trang\u00A0${pages} vì là trang ảnh.`,
+    scanCleanStraightenSkipped: (page: number) =>
+      `Không nắn thẳng trang\u00A0${page} vì có chữ hoặc ghi chú.`,
     scanCleanSigWarning:
       "Tệp có chữ ký số. Làm sạch sẽ làm mất hiệu lực chữ ký và không khôi phục lại bản đã ký được sau khi lưu đè. Nên lưu thành tệp\u00A0khác.",
     scanCleanNoPages: "Không có trang scan nào trong phạm vi đã chọn.",
@@ -1679,6 +1681,8 @@ export const strings = {
       `Cleaned ${n} scanned pages (${before} → ${after}). Press Ctrl+Z to undo.`,
     scanCleanSkipped: (pages: string) => `Skipped page ${pages}: image format cannot be read.`,
     scanCleanSkippedPhoto: (pages: string) => `Skipped page ${pages} because it is a photo.`,
+    scanCleanStraightenSkipped: (page: number) =>
+      `Page ${page} is not straightened because it has text or annotations.`,
     scanCleanSigWarning:
       "Signed PDF. Cleaning invalidates the signatures, and once saved over the original the signed version cannot be restored. Save to a new file instead.",
     scanCleanNoPages: "No scanned pages in the selected scope.",

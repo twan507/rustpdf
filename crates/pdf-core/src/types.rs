@@ -715,6 +715,9 @@ pub struct ScanCleanPageReport {
     pub specks_removed: usize,
     /// "text", "text+gray" or "text+color".
     pub layers: String,
+    /// True when straightening/dewarping was skipped because the page has overlays (text, annotations, forms or vector drawings).
+    #[serde(default)]
+    pub straighten_skipped: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

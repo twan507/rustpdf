@@ -672,6 +672,7 @@ export interface ScanCleanPageReport {
   warp_px: number;
   specks_removed: number;
   layers: "text" | "text+gray" | "text+color";
+  straighten_skipped?: boolean;
 }
 
 export interface ScanCleanProgress {

@@ -42,6 +42,9 @@ pub(crate) struct ScanCandidate {
     pub dpi: f32,
     /// Clockwise quarter turns from image pixel orientation to on-screen orientation.
     pub display_quarter_turns: u32,
+    /// True when the page has anything overlaid on the scan image (hidden OCR text, annotations,
+    /// form fields, or vector drawings), so geometry must not shift.
+    pub has_overlays: bool,
 }
 
 fn inherited_attr<'a>(doc: &'a Document, page_id: ObjectId, key: &[u8]) -> Option<&'a Object> {
@@ -97,6 +100,56 @@ fn page_has_visible_text(ops: &Content) -> bool {
             "Tr" => render_mode = op.operands.first().and_then(|o| o.as_i64().ok()).unwrap_or(0),
             "Tj" | "TJ" | "'" | "\"" if render_mode != 3 => return true,
             _ => {}
+        }
+    }
+    false
+}
+
+/// True if the page contains anything overlaid on top of the scan image: any text (including
+/// invisible OCR text), vector path painting / shading, annotations, or AcroForm widgets.
+fn page_has_overlays(doc: &Document, page_id: ObjectId, ops: &Content) -> bool {
+    for op in &ops.operations {
+        match op.operator.as_str() {
+            "Tj" | "TJ" | "'" | "\"" | "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "sh" => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if let Ok(page_dict) = doc.get_dictionary(page_id) {
+        if let Ok(annots_obj) = page_dict.get(b"Annots") {
+            let arr = match annots_obj {
+                Object::Reference(r) => doc.get_object(*r).ok().and_then(|o| o.as_array().ok()),
+                other => other.as_array().ok(),
+            };
+            if let Some(a) = arr {
+                if !a.is_empty() {
+                    return true;
+                }
+            }
+        }
+    }
+    // Also check catalog /AcroForm /Fields referencing this page via /P (rare fallback).
+    if let Ok(cat) = doc.catalog() {
+        if let Ok(af_obj) = cat.get(b"AcroForm") {
+            let af_dict = match af_obj {
+                Object::Reference(r) => doc.get_dictionary(*r).ok(),
+                other => other.as_dict().ok(),
+            };
+            if let Some(fields_arr) = af_dict.and_then(|d| d.get(b"Fields").ok()).and_then(|f| match f {
+                Object::Reference(r) => doc.get_object(*r).ok().and_then(|o| o.as_array().ok()),
+                other => other.as_array().ok(),
+            }) {
+                for f in fields_arr {
+                    if let Ok(fid) = f.as_reference() {
+                        if let Ok(fdict) = doc.get_dictionary(fid) {
+                            if fdict.get(b"P").and_then(|o| o.as_reference()).ok() == Some(page_id) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     false
@@ -209,6 +262,7 @@ pub(crate) fn find_scan_candidates(doc: &Document) -> Vec<ScanCandidate> {
         // CCW quarter turns of the image x-axis in user space
         let ccw = (m[1].atan2(m[0]).to_degrees() / 90.0).round() as i64;
         let turns = (page_rotation(doc, page_id) / 90 - ccw).rem_euclid(4) as u32;
+        let has_overlays = page_has_overlays(doc, page_id, &ops);
         out.push(ScanCandidate {
             page_index,
             image_id,
@@ -216,6 +270,7 @@ pub(crate) fn find_scan_candidates(doc: &Document) -> Vec<ScanCandidate> {
             height: h as u32,
             dpi,
             display_quarter_turns: turns,
+            has_overlays,
         });
     }
     out.retain(|c| pages_drawing.get(&c.image_id) == Some(&1));
@@ -992,12 +1047,34 @@ fn skew_angle(img: &RgbImage) -> (f32, bool) {
         let min = coarse.iter().map(|c| sel(&c.1)).fold(f64::MAX, f64::min);
         max / min.max(1.0)
     };
-    let vertical = peak(|s| s.0) > peak(|s| s.1);
+    let (pv, ph) = (peak(|s| s.0), peak(|s| s.1));
+    if pv.max(ph) < 1.12 {
+        // Projection profile is flat across ±4° (e.g. only a round stamp or sparse handwriting).
+        return (0.0, false);
+    }
+    let vertical = pv > ph;
     let pick = |s: &(f64, f64)| if vertical { s.0 } else { s.1 };
+    let zero_score = pick(&coarse[40].1);
+    let mut coarse_scores: Vec<f64> = coarse.iter().map(|c| pick(&c.1)).collect();
+    coarse_scores.sort_by(|a, b| a.total_cmp(b));
+    let med_score = coarse_scores[coarse_scores.len() / 2];
     let best = coarse.iter().max_by(|a, b| pick(&a.1).total_cmp(&pick(&b.1))).map(|c| c.0).unwrap_or(0.0);
     let fine: Vec<(f32, f64)> =
         (-10..=10).into_par_iter().map(|i| best + i as f32 * 0.01).map(|a| (a, pick(&score(a)))).collect();
-    (fine.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|f| f.0).unwrap_or(0.0), vertical)
+    let (best_angle, best_score) = fine
+        .iter()
+        .copied()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap_or((0.0, zero_score));
+    // Only rotate when the best angle is clearly stronger than 0° and stands out above the baseline.
+    let confident = best_angle.abs() >= 0.15
+        && best_score >= zero_score * 1.06
+        && best_score >= med_score * 1.08;
+    if confident {
+        (best_angle, vertical)
+    } else {
+        (0.0, vertical && pv > ph * 1.12)
+    }
 }
 
 /// Smooth vertical displacement field: line slope as a quadratic in x, interpolated in y.
@@ -1569,43 +1646,61 @@ pub(crate) struct CleanedPage {
     pub background: Option<(RgbImage, bool)>,
 }
 
+#[cfg(test)]
 pub(crate) fn clean_page(src: RgbImage, src_dpi: f32, page_index: usize, opts: &ScanCleanOptions) -> CleanedPage {
+    clean_page_with_overlays(src, src_dpi, page_index, opts, false)
+}
+
+pub(crate) fn clean_page_with_overlays(
+    src: RgbImage,
+    src_dpi: f32,
+    page_index: usize,
+    opts: &ScanCleanOptions,
+    has_overlays: bool,
+) -> CleanedPage {
     let (ow, oh) = src.dimensions();
     let k = WORK_DPI / src_dpi;
     let (sw, sh) = (((ow as f32 * k).round() as u32).max(1), ((oh as f32 * k).round() as u32).max(1));
     let mut norm = src;
 
-    // measurement copy at 300 dpi
-    let small = image::imageops::resize(&norm, sw, sh, image::imageops::FilterType::Triangle);
-    let mut toned_s = small.clone();
-    normalize(&mut toned_s, WORK_DPI);
-    toned_s.par_chunks_mut(3).for_each(|p| {
-        let o = tone_px([p[0] as f32, p[1] as f32, p[2] as f32], &TONE, opts.keep_color);
-        p.copy_from_slice(&o);
-    });
-    let (a0, vertical) = skew_angle(&toned_s);
-    let work = if vertical { orient(&toned_s) } else { toned_s };
-    let angle = if !opts.straighten {
-        0.0
-    } else if vertical {
-        skew_angle(&work).0
+    let straighten_skipped = opts.straighten && has_overlays;
+    let do_straighten = opts.straighten && !has_overlays;
+
+    // measurement copy at 300 dpi (only needed for straightening or border detection)
+    let small = if do_straighten || opts.remove_borders {
+        Some(image::imageops::resize(&norm, sw, sh, image::imageops::FilterType::Triangle))
     } else {
-        a0
+        None
     };
-    let (ww, wh) = work.dimensions();
-    let field = if opts.straighten { dewarp_field(&rotate_about_centre(&work, angle)) } else { Field::flat(ww as f32 / 2.0) };
-    drop(work);
+    let (vertical, angle, ww, wh, field) = if do_straighten {
+        let mut toned_s = small.as_ref().unwrap().clone();
+        normalize(&mut toned_s, WORK_DPI);
+        toned_s.par_chunks_mut(3).for_each(|p| {
+            let o = tone_px([p[0] as f32, p[1] as f32, p[2] as f32], &TONE, opts.keep_color);
+            p.copy_from_slice(&o);
+        });
+        let (a0, vertical) = skew_angle(&toned_s);
+        let work = if vertical { orient(&toned_s) } else { toned_s };
+        let angle = if vertical { skew_angle(&work).0 } else { a0 };
+        let (ww, wh) = work.dimensions();
+        let field = dewarp_field(&rotate_about_centre(&work, angle));
+        drop(work);
+        (vertical, angle, ww, wh, field)
+    } else {
+        (false, 0.0, sw, sh, Field::flat(sw as f32 / 2.0))
+    };
     let warp_px = field.max_abs(ww as f32, wh as f32);
     let (sn, cs) = angle.to_radians().sin_cos();
     let geo = Geo { vertical, small_h: sh as f32, ww: ww as f32, wh: wh as f32, sn, cs, scale: ow as f32 / sw as f32, field };
 
     // scanner border on raw pixels (before normalization hides it)
     let border = if opts.remove_borders {
+        let small_ref = small.as_ref().unwrap();
         let mut rawr = RgbImage::new(ww, wh);
         rawr.par_chunks_mut(3 * ww as usize).enumerate().for_each(|(v, row)| {
             for u in 0..ww as usize {
                 let (x, y) = geo.map(u as f32, v as f32);
-                let c = bilinear_rgb(&small, x / geo.scale, y / geo.scale);
+                let c = bilinear_rgb(small_ref, x / geo.scale, y / geo.scale);
                 for kk in 0..3 {
                     row[u * 3 + kk] = c[kk] as u8;
                 }
@@ -1728,7 +1823,14 @@ pub(crate) fn clean_page(src: RgbImage, src_dpi: f32, page_index: usize, opts: &
         (true, true) => "text+color",
     };
     CleanedPage {
-        report: ScanCleanPageReport { page_index, skew_deg: angle, warp_px, specks_removed, layers: layers.into() },
+        report: ScanCleanPageReport {
+            page_index,
+            skew_deg: angle,
+            warp_px,
+            specks_removed,
+            layers: layers.into(),
+            straighten_skipped,
+        },
         mask,
         background: has_bg.then_some((clean, !has_colour)),
     }
@@ -1875,7 +1977,7 @@ pub fn preview_scan_clean(
         ((sh as f32 * k).round() as u32).max(1),
         image::imageops::FilterType::Triangle,
     );
-    let page = clean_page(src, cand.dpi, page_index, opts);
+    let page = clean_page_with_overlays(src, cand.dpi, page_index, opts, cand.has_overlays);
     let after = composite_for_display(&page, cand.display_quarter_turns);
     let before = rotate_quarter(before, cand.display_quarter_turns);
     let mut before_jpg = Vec::new();
@@ -1929,7 +2031,7 @@ where
             skipped.push(c.page_index);
             continue;
         };
-        let page = clean_page(src, c.dpi, c.page_index, opts);
+        let page = clean_page_with_overlays(src, c.dpi, c.page_index, opts, c.has_overlays);
         write_cleaned_page(&mut doc, c.image_id, &page)?;
         reports.push(page.report);
     }
@@ -2607,5 +2709,121 @@ mod tests {
             !infos[0].photo_like,
             "document page with a half-page photo must NOT be marked photo_like"
         );
+    }
+
+    fn scan_pdf_with_extras(img: Stream, extra_ops: &str, with_annot: bool) -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let img_id = doc.add_object(img);
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let tree = doc.new_object_id();
+        let ops = format!("q 360 0 0 360 0 0 cm /Im0 Do Q {extra_ops}");
+        let content = doc.add_object(Stream::new(Dictionary::new(), ops.into_bytes()));
+        let mut page_dict = dictionary! {
+            "Type" => "Page", "Parent" => tree, "Contents" => content,
+            "MediaBox" => vec![0.into(), 0.into(), 360.into(), 360.into()],
+            "Resources" => dictionary! {
+                "XObject" => dictionary! { "Im0" => img_id },
+                "Font" => dictionary! { "F1" => font },
+            },
+        };
+        if with_annot {
+            let annot = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Text",
+                "Rect" => vec![50.into(), 50.into(), 80.into(), 80.into()],
+                "Contents" => Object::string_literal("Note"),
+            });
+            page_dict.set("Annots", vec![Object::Reference(annot)]);
+        }
+        let page_id = doc.add_object(page_dict);
+        doc.objects.insert(
+            tree,
+            Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![Object::Reference(page_id)], "Count" => 1 }),
+        );
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+        doc.trailer.set("Root", root);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn skewed_scan_with_invisible_ocr_is_not_straightened() {
+        let pdf = scan_pdf_with_extras(
+            jpeg_scan(1.5),
+            "BT /F1 12 Tf 3 Tr 40 300 Td (Hidden OCR layer) Tj ET",
+            false,
+        );
+        let (rep, _, _) = preview_scan_clean(&pdf, 0, &ScanCleanOptions::default()).unwrap();
+        assert!(rep.straighten_skipped, "preview should report straighten_skipped");
+        assert_eq!(rep.skew_deg, 0.0, "page with invisible OCR must not be rotated");
+        assert_eq!(rep.warp_px, 0.0, "page with invisible OCR must not be dewarped");
+
+        let (_, reports, _) = clean_all(&pdf).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].straighten_skipped);
+        assert_eq!(reports[0].skew_deg, 0.0);
+        assert_eq!(reports[0].warp_px, 0.0);
+    }
+
+    #[test]
+    fn skewed_scan_without_overlays_is_straightened() {
+        let pdf = scan_pdf_with_extras(jpeg_scan(1.5), "", false);
+        let (_, reports, _) = clean_all(&pdf).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert!(!reports[0].straighten_skipped);
+        assert!(
+            (reports[0].skew_deg.abs() - 1.5).abs() < 0.2,
+            "clean skewed scan should still be straightened, got skew={}",
+            reports[0].skew_deg
+        );
+    }
+
+    #[test]
+    fn stamp_only_page_is_not_rotated() {
+        let (w, h) = (1200u32, 1200u32);
+        let mut src = RgbImage::from_pixel(w, h, Rgb([235, 232, 226]));
+        // Draw a round stamp (concentric rings + radial ticks) in the middle of the page
+        let (cx, cy) = (600.0f32, 600.0f32);
+        for y in 400..800 {
+            for x in 400..800 {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                let r = (dx * dx + dy * dy).sqrt();
+                let on_outer = (r - 170.0).abs() <= 5.0;
+                let on_inner = (r - 115.0).abs() <= 3.5;
+                let ang = dy.atan2(dx);
+                let on_glyph = r > 125.0 && r < 160.0 && ((ang * 18.0).sin() > 0.35);
+                if on_outer || on_inner || on_glyph {
+                    src.put_pixel(x, y, Rgb([45, 45, 50]));
+                }
+            }
+        }
+        let page = clean_page(src, 300.0, 0, &ScanCleanOptions::default());
+        assert_eq!(
+            page.report.skew_deg, 0.0,
+            "page with only a round stamp should not be rotated, got {}",
+            page.report.skew_deg
+        );
+    }
+
+    #[test]
+    fn skewed_scan_with_annotation_or_vector_is_not_straightened() {
+        let pdf_annot = scan_pdf_with_extras(jpeg_scan(1.5), "", true);
+        let (_, rep_annot, _) = clean_all(&pdf_annot).unwrap();
+        assert_eq!(rep_annot.len(), 1);
+        assert!(rep_annot[0].straighten_skipped, "annotated page must skip straightening");
+        assert_eq!(rep_annot[0].skew_deg, 0.0);
+        assert_eq!(rep_annot[0].warp_px, 0.0);
+
+        // Vector whiteout rectangle drawn on top of the scan
+        let pdf_vec = scan_pdf_with_extras(jpeg_scan(1.5), "q 1 g 50 50 120 30 re f Q", false);
+        let (_, rep_vec, _) = clean_all(&pdf_vec).unwrap();
+        assert_eq!(rep_vec.len(), 1);
+        assert!(rep_vec[0].straighten_skipped, "page with vector drawing must skip straightening");
+        assert_eq!(rep_vec[0].skew_deg, 0.0);
+        assert_eq!(rep_vec[0].warp_px, 0.0);
     }
 }

@@ -6,6 +6,7 @@ import { strings, type Lang } from "../i18n/vi";
 import type {
   DocInfo,
   ScanCleanOptions,
+  ScanCleanPageReport,
   ScanCleanProgress,
   ScanPageInfo,
 } from "../types";
@@ -27,6 +28,7 @@ type Zoom = 1 | 2 | 4;
 
 interface Preview {
   key: string;
+  report: ScanCleanPageReport;
   beforeUrl: string;
   afterUrl: string;
 }
@@ -206,7 +208,12 @@ export const ScanCleanModal: React.FC<ScanCleanModalProps> = ({
             URL.revokeObjectURL(old.beforeUrl);
             URL.revokeObjectURL(old.afterUrl);
           }
-          cacheRef.current.set(page, { key: settingsKey, beforeUrl: res.beforeUrl, afterUrl: res.afterUrl });
+          cacheRef.current.set(page, {
+            key: settingsKey,
+            report: res.report,
+            beforeUrl: res.beforeUrl,
+            afterUrl: res.afterUrl,
+          });
           bumpPreviews();
         } catch (e) {
           if (!alive) break;
@@ -423,6 +430,14 @@ export const ScanCleanModal: React.FC<ScanCleanModalProps> = ({
                     {label}
                   </label>
                 ))}
+
+                {straighten &&
+                  previewIdx !== null &&
+                  cacheRef.current.get(previewIdx)?.report?.straighten_skipped && (
+                    <div className="scanclean-muted" data-tool="scanclean-straighten-skipped">
+                      {t.scanCleanStraightenSkipped(previewIdx + 1)}
+                    </div>
+                  )}
 
                 <div className="field-row">
                   <label>
