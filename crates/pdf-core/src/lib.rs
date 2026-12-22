@@ -154,6 +154,9 @@ struct DocSession {
     bytes: Arc<Vec<u8>>,
     password: Option<String>,
     is_encrypted: bool,
+    /// Cached raw `/Encrypt /P` value computed once on open / password change / undo / redo
+    /// outside `PDFIUM_LOCK` so everyday edits never re-read the original bytes.
+    orig_encrypt_p: Option<i32>,
     /// Cached once on open / sign / undo / redo / full-rewrite so everyday edits never re-parse
     /// the document via `lopdf` just to check whether incremental save is needed.
     has_signatures: bool,
@@ -275,8 +278,8 @@ impl DocumentManager {
     fn inspect_doc(
         bytes: &[u8],
         password: Option<&str>,
-    ) -> PdfResult<(Vec<PageDimensionInfo>, bool, bool)> {
-        with_pdfium(|api| {
+    ) -> PdfResult<(Vec<PageDimensionInfo>, bool, bool, Option<i32>)> {
+        let (pages, is_encrypted, has_signatures) = with_pdfium(|api| {
             let doc = OwnedDoc::from_bytes(api, bytes.to_vec(), password)?;
             let is_encrypted = doc.is_encrypted();
             let has_signatures = signing::pdf_has_signatures_with_doc(&doc, bytes, password);
@@ -294,7 +297,14 @@ impl DocumentManager {
                 });
             }
             Ok((pages, is_encrypted, has_signatures))
-        })
+        })?;
+        // Compute `/Encrypt /P` once OUTSIDE `PDFIUM_LOCK` using O(1) trailing xref lookup.
+        let orig_encrypt_p = if is_encrypted {
+            security::extract_raw_encrypt_p(bytes)
+        } else {
+            None
+        };
+        Ok((pages, is_encrypted, has_signatures, orig_encrypt_p))
     }
 
     fn compute_pages(bytes: &[u8], password: Option<&str>) -> PdfResult<Vec<PageDimensionInfo>> {
@@ -333,7 +343,7 @@ impl DocumentManager {
 
     pub fn open_pdf(&self, path: &str, password: Option<String>) -> PdfResult<DocInfo> {
         let bytes = std::fs::read(path)?;
-        let (cached_pages, is_encrypted, has_signatures) =
+        let (cached_pages, is_encrypted, has_signatures, orig_encrypt_p) =
             Self::inspect_doc(&bytes, password.as_deref())?;
         let effective_password = if is_encrypted { password } else { None };
         let doc_id = Uuid::new_v4().to_string();
@@ -348,6 +358,7 @@ impl DocumentManager {
             bytes: Arc::new(bytes),
             password: effective_password,
             is_encrypted,
+            orig_encrypt_p,
             has_signatures,
             cached_pages,
             dirty: false,
@@ -364,7 +375,8 @@ impl DocumentManager {
     }
 
     pub fn open_bytes(&self, file_name: &str, bytes: Vec<u8>) -> PdfResult<DocInfo> {
-        let (cached_pages, is_encrypted, has_signatures) = Self::inspect_doc(&bytes, None)?;
+        let (cached_pages, is_encrypted, has_signatures, orig_encrypt_p) =
+            Self::inspect_doc(&bytes, None)?;
         let doc_id = Uuid::new_v4().to_string();
         let session = DocSession {
             doc_id: doc_id.clone(),
@@ -373,6 +385,7 @@ impl DocumentManager {
             bytes: Arc::new(bytes),
             password: None,
             is_encrypted,
+            orig_encrypt_p,
             has_signatures,
             cached_pages,
             dirty: false,
@@ -415,7 +428,7 @@ impl DocumentManager {
         dirty: bool,
         password: Option<String>,
     ) -> PdfResult<DocInfo> {
-        let (cached_pages, is_encrypted, has_signatures) =
+        let (cached_pages, is_encrypted, has_signatures, orig_encrypt_p) =
             Self::inspect_doc(&bytes, password.as_deref())?;
         let effective_password = if is_encrypted { password } else { None };
         let doc_id = Uuid::new_v4().to_string();
@@ -426,6 +439,7 @@ impl DocumentManager {
             bytes: Arc::new(bytes),
             password: effective_password,
             is_encrypted,
+            orig_encrypt_p,
             has_signatures,
             cached_pages,
             dirty,
@@ -571,19 +585,24 @@ impl DocumentManager {
     where
         F: FnOnce(&pdfium_ffi::PdfiumApi, &OwnedDoc) -> PdfResult<()>,
     {
-        let (bytes, password, has_signatures) = {
+        let (bytes, password, has_signatures, orig_encrypt_p) = {
             let guard = self.sessions.lock().unwrap();
             let s = guard
                 .get(doc_id)
                 .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-            (s.bytes.clone(), s.password.clone(), s.has_signatures)
+            (
+                s.bytes.clone(),
+                s.password.clone(),
+                s.has_signatures,
+                s.orig_encrypt_p,
+            )
         };
 
         // PDFium-first path: open directly with the original password and save via PDFium
         // (preserving encryption, permissions, and incremental signatures natively), then
-        // verify protection on the output. Uses the session-cached `has_signatures` flag so
-        // everyday edits never trigger `lopdf` parsing.
-        let new_bytes = with_pdfium(|api| {
+        // verify protection on the output. Uses cached `has_signatures` & `orig_encrypt_p` so
+        // everyday edits never parse the full PDF or hold `PDFIUM_LOCK` for `/P` checks.
+        let (new_bytes_arc, orig_enc) = with_pdfium(|api| {
             let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), password.as_deref())?;
             let orig_enc = doc.is_encrypted();
             let orig_needs_pw = orig_enc
@@ -595,18 +614,19 @@ impl DocumentManager {
             } else {
                 doc.save_to_bytes_full()?
             };
+            let saved_arc = Arc::new(saved);
             security::verify_pdfium_saved_protection(
                 api,
                 orig_enc,
                 orig_needs_pw,
-                &bytes,
-                &saved,
+                Arc::clone(&saved_arc),
                 password.as_deref(),
             )?;
-            Ok(saved)
+            Ok((saved_arc, orig_enc))
         })?;
+        security::verify_saved_encrypt_p(orig_enc, orig_encrypt_p, &new_bytes_arc)?;
         let updated_pages = if refresh_pages {
-            Some(Self::compute_pages(&new_bytes, password.as_deref())?)
+            Some(Self::compute_pages(&new_bytes_arc, password.as_deref())?)
         } else {
             None
         };
@@ -615,7 +635,7 @@ impl DocumentManager {
         let s = guard
             .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-        let old = std::mem::replace(&mut s.bytes, Arc::new(new_bytes));
+        let old = std::mem::replace(&mut s.bytes, new_bytes_arc);
         let old_pw = s.password.clone();
         let old_enc = s.is_encrypted;
         s.push_undo(old, old_pw, old_enc);
@@ -646,15 +666,20 @@ impl DocumentManager {
     where
         F: FnOnce(&pdfium_ffi::PdfiumApi, &OwnedDoc) -> PdfResult<R>,
     {
-        let (bytes, password, has_signatures) = {
+        let (bytes, password, has_signatures, orig_encrypt_p) = {
             let guard = self.sessions.lock().unwrap();
             let s = guard
                 .get(doc_id)
                 .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-            (s.bytes.clone(), s.password.clone(), s.has_signatures)
+            (
+                s.bytes.clone(),
+                s.password.clone(),
+                s.has_signatures,
+                s.orig_encrypt_p,
+            )
         };
 
-        let (new_bytes, result) = with_pdfium(|api| {
+        let (new_bytes_arc, orig_enc, result) = with_pdfium(|api| {
             let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), password.as_deref())?;
             let orig_enc = doc.is_encrypted();
             let orig_needs_pw = orig_enc
@@ -666,23 +691,24 @@ impl DocumentManager {
             } else {
                 doc.save_to_bytes_full()?
             };
+            let saved_arc = Arc::new(saved);
             security::verify_pdfium_saved_protection(
                 api,
                 orig_enc,
                 orig_needs_pw,
-                &bytes,
-                &saved,
+                Arc::clone(&saved_arc),
                 password.as_deref(),
             )?;
-            Ok((saved, result))
+            Ok((saved_arc, orig_enc, result))
         })?;
+        security::verify_saved_encrypt_p(orig_enc, orig_encrypt_p, &new_bytes_arc)?;
 
         let (old_rev, new_rev) = {
             let mut guard = self.sessions.lock().unwrap();
             let s = guard
                 .get_mut(doc_id)
                 .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-            let old = std::mem::replace(&mut s.bytes, Arc::new(new_bytes));
+            let old = std::mem::replace(&mut s.bytes, new_bytes_arc);
             let old_pw = s.password.clone();
             let old_enc = s.is_encrypted;
             s.push_undo(old, old_pw, old_enc);
@@ -700,12 +726,17 @@ impl DocumentManager {
     where
         F: FnOnce(&pdfium_ffi::PdfiumApi, &OwnedDoc) -> PdfResult<Vec<u8>>,
     {
-        let (bytes, password, is_encrypted) = {
+        let (bytes, password, is_encrypted, orig_encrypt_p) = {
             let guard = self.sessions.lock().unwrap();
             let s = guard
                 .get(doc_id)
                 .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-            (s.bytes.clone(), s.password.clone(), s.is_encrypted)
+            (
+                s.bytes.clone(),
+                s.password.clone(),
+                s.is_encrypted,
+                s.orig_encrypt_p,
+            )
         };
 
         // Derived-document operations (organize/resize/split_page_grid) construct a brand-new
@@ -726,29 +757,31 @@ impl DocumentManager {
             let out = op(api, &doc)?;
             Ok((out, orig_needs_pw))
         })?;
-        let new_bytes = security::maybe_reapply_protection(new_plain, prot.as_ref())?;
+        let new_bytes_arc = Arc::new(security::maybe_reapply_protection(new_plain, prot.as_ref())?);
         if is_encrypted {
             with_pdfium(|api| {
                 security::verify_pdfium_saved_protection(
                     api,
                     true,
                     orig_needs_pw,
-                    &bytes,
-                    &new_bytes,
+                    Arc::clone(&new_bytes_arc),
                     password.as_deref(),
                 )
             })?;
+            security::verify_saved_encrypt_p(true, orig_encrypt_p, &new_bytes_arc)?;
         }
-        let (updated_pages, _, new_signed) = Self::inspect_doc(&new_bytes, password.as_deref())?;
+        let (updated_pages, _, new_signed, new_encrypt_p) =
+            Self::inspect_doc(&new_bytes_arc, password.as_deref())?;
 
         let mut guard = self.sessions.lock().unwrap();
         let s = guard
             .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-        let old = std::mem::replace(&mut s.bytes, Arc::new(new_bytes));
+        let old = std::mem::replace(&mut s.bytes, new_bytes_arc);
         let old_pw = s.password.clone();
         let old_enc = s.is_encrypted;
         s.has_signatures = new_signed;
+        s.orig_encrypt_p = new_encrypt_p;
         s.push_undo(old, old_pw, old_enc);
         s.cached_pages = updated_pages;
         s.dirty = true;
@@ -772,7 +805,7 @@ impl DocumentManager {
             };
 
             // Run PDFium inspection completely outside `self.sessions.lock()`.
-            let (next_pages, _, next_signed) =
+            let (next_pages, _, next_signed, next_encrypt_p) =
                 Self::inspect_doc(&target_bytes, target_pw.as_deref())?;
 
             let mut guard = self.sessions.lock().unwrap();
@@ -789,6 +822,7 @@ impl DocumentManager {
             let cur_pw = std::mem::replace(&mut s.password, prev.password);
             let cur_enc = std::mem::replace(&mut s.is_encrypted, prev.is_encrypted);
             s.has_signatures = next_signed;
+            s.orig_encrypt_p = next_encrypt_p;
             s.redo_stack.push_back(UndoEntry {
                 bytes: cur_bytes,
                 password: cur_pw,
@@ -821,7 +855,7 @@ impl DocumentManager {
             };
 
             // Run PDFium inspection completely outside `self.sessions.lock()`.
-            let (next_pages, _, next_signed) =
+            let (next_pages, _, next_signed, next_encrypt_p) =
                 Self::inspect_doc(&target_bytes, target_pw.as_deref())?;
 
             let mut guard = self.sessions.lock().unwrap();
@@ -838,6 +872,7 @@ impl DocumentManager {
             let cur_pw = std::mem::replace(&mut s.password, next.password);
             let cur_enc = std::mem::replace(&mut s.is_encrypted, next.is_encrypted);
             s.has_signatures = next_signed;
+            s.orig_encrypt_p = next_encrypt_p;
             s.undo_stack.push_back(UndoEntry {
                 bytes: cur_bytes,
                 password: cur_pw,
@@ -1402,7 +1437,7 @@ impl DocumentManager {
         obj_index: usize,
         mode: &str,
     ) -> PdfResult<DocInfo> {
-        let (bytes, password, is_encrypted, is_signed) = {
+        let (bytes, password, is_encrypted, is_signed, orig_encrypt_p) = {
             let guard = self.sessions.lock().unwrap();
             let s = guard
                 .get(doc_id)
@@ -1412,6 +1447,7 @@ impl DocumentManager {
                 s.password.clone(),
                 s.is_encrypted,
                 s.has_signatures,
+                s.orig_encrypt_p,
             )
         };
 
@@ -1423,7 +1459,7 @@ impl DocumentManager {
             bytes
         };
 
-        let new_bytes = with_pdfium(|api| {
+        let (new_bytes_arc, orig_enc) = with_pdfium(|api| {
             let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&prep_bytes), password.as_deref())?;
             let orig_enc = doc.is_encrypted();
             let orig_needs_pw = orig_enc
@@ -1435,23 +1471,24 @@ impl DocumentManager {
             } else {
                 doc.save_to_bytes_full()?
             };
+            let saved_arc = Arc::new(saved);
             security::verify_pdfium_saved_protection(
                 api,
                 orig_enc,
                 orig_needs_pw,
-                &prep_bytes,
-                &saved,
+                Arc::clone(&saved_arc),
                 password.as_deref(),
             )?;
-            Ok(saved)
+            Ok((saved_arc, orig_enc))
         })?;
+        security::verify_saved_encrypt_p(orig_enc, orig_encrypt_p, &new_bytes_arc)?;
 
         let (old_rev, new_rev) = {
             let mut guard = self.sessions.lock().unwrap();
             let s = guard
                 .get_mut(doc_id)
                 .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-            let old = std::mem::replace(&mut s.bytes, Arc::new(new_bytes));
+            let old = std::mem::replace(&mut s.bytes, new_bytes_arc);
             let old_pw = s.password.clone();
             let old_enc = s.is_encrypted;
             s.push_undo(old, old_pw, old_enc);
@@ -2046,6 +2083,11 @@ impl DocumentManager {
             clean
         };
         let new_signed = signing::pdf_has_signatures(&final_bytes, target_pw.as_deref());
+        let new_encrypt_p = if new_is_encrypted {
+            security::extract_raw_encrypt_p(&final_bytes)
+        } else {
+            None
+        };
 
         let mut guard = self.sessions.lock().unwrap();
         let s = guard
@@ -2055,6 +2097,7 @@ impl DocumentManager {
         let old_pw = std::mem::replace(&mut s.password, target_pw);
         let old_enc = std::mem::replace(&mut s.is_encrypted, new_is_encrypted);
         s.has_signatures = new_signed;
+        s.orig_encrypt_p = new_encrypt_p;
         s.push_undo(old, old_pw, old_enc);
         s.dirty = true;
         s.revision += 1;
@@ -2303,7 +2346,7 @@ impl DocumentManager {
             let kept_pw = if prot.is_some() { pw } else { None };
             (signed, kept_pw)
         };
-        let (updated_pages, new_enc, new_signed) =
+        let (updated_pages, new_enc, new_signed, new_encrypt_p) =
             Self::inspect_doc(&signed_bytes, new_pw.as_deref())?;
 
         let mut guard = self.sessions.lock().unwrap();
@@ -2314,6 +2357,7 @@ impl DocumentManager {
         let old_pw = std::mem::replace(&mut s.password, new_pw);
         let old_enc = std::mem::replace(&mut s.is_encrypted, new_enc);
         s.has_signatures = new_signed;
+        s.orig_encrypt_p = new_encrypt_p;
         s.push_undo(old, old_pw, old_enc);
         s.cached_pages = updated_pages;
         s.dirty = true;
@@ -2413,7 +2457,8 @@ impl DocumentManager {
         })?;
         let final_bytes = security::maybe_reapply_protection(out, prot.as_ref())?;
         let new_bytes = final_bytes.len();
-        let (updated_pages, _, new_signed) = Self::inspect_doc(&final_bytes, pw.as_deref())?;
+        let (updated_pages, _, new_signed, new_encrypt_p) =
+            Self::inspect_doc(&final_bytes, pw.as_deref())?;
         if cancel.load(Ordering::Relaxed) {
             return Err(PdfError::Other("cancelled".into()));
         }
@@ -2425,6 +2470,7 @@ impl DocumentManager {
         let old_pw = s.password.clone();
         let old_enc = s.is_encrypted;
         s.has_signatures = new_signed;
+        s.orig_encrypt_p = new_encrypt_p;
         s.push_undo(old, old_pw, old_enc);
         s.cached_pages = updated_pages;
         s.dirty = true;
@@ -2450,12 +2496,17 @@ impl DocumentManager {
         if rects.is_empty() {
             return Err(PdfError::Other("Redaction rects cannot be empty".into()));
         }
-        let (bytes, password, is_encrypted) = {
+        let (bytes, password, is_encrypted, orig_encrypt_p) = {
             let guard = self.sessions.lock().unwrap();
             let s = guard
                 .get(doc_id)
                 .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-            (s.bytes.clone(), s.password.clone(), s.is_encrypted)
+            (
+                s.bytes.clone(),
+                s.password.clone(),
+                s.is_encrypted,
+                s.orig_encrypt_p,
+            )
         };
 
         // Step 1 (PDFium): inspect page geometry, overlapping Forms (raw image bytes), and
@@ -2485,13 +2536,13 @@ impl DocumentManager {
 
         let needs_shared_img_isolation = page_count > 1 && has_overlapping_images;
 
-        let new_bytes = if is_encrypted && form_hits.is_empty() && !needs_shared_img_isolation {
+        let new_bytes_arc = if is_encrypted && form_hits.is_empty() && !needs_shared_img_isolation {
             // PDFium-first path on encrypted PDFs with no overlapping Form XObjects and no
             // potential cross-page shared top-level images:
             // redact directly in PDFium with the password; only fall back to PDFium-decrypt +
             // lopdf-cleanup + lopdf-reencrypt if post-redaction cleanup (e.g. /Thumb, /Annots,
             // /StructTreeRoot, orphan /Pattern /Shading /XObject) actually needs lopdf edits.
-            let (saved_enc, plain_for_check, post_info) = with_pdfium(|api| {
+            let (saved_enc_arc, plain_for_check, post_info) = with_pdfium(|api| {
                 let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), password.as_deref())?;
                 let post_info = redact::apply_redactions_with_scrubbed_forms(
                     api,
@@ -2501,37 +2552,38 @@ impl DocumentManager {
                     fill_rgba,
                     &[],
                 )?;
-                let saved_enc = doc.save_to_bytes_full()?;
+                let saved_enc_arc = Arc::new(doc.save_to_bytes_full()?);
                 security::verify_pdfium_saved_protection(
                     api,
                     true,
                     orig_needs_pw,
-                    &bytes,
-                    &saved_enc,
+                    Arc::clone(&saved_enc_arc),
                     password.as_deref(),
                 )?;
                 let plain_for_check = doc.save_to_bytes_decrypted()?;
-                Ok((saved_enc, plain_for_check, post_info))
+                Ok((saved_enc_arc, plain_for_check, post_info))
             })?;
+            security::verify_saved_encrypt_p(true, orig_encrypt_p, &saved_enc_arc)?;
 
             let (cleaned_plain, did_modify) =
                 redact::strip_post_redaction_artifacts(&plain_for_check, page_index, &post_info)?;
             if did_modify {
                 let prot = security::extract_protection(&bytes, password.as_deref())?;
-                let re_enc = security::maybe_reapply_protection(cleaned_plain, prot.as_ref())?;
+                let re_enc_arc =
+                    Arc::new(security::maybe_reapply_protection(cleaned_plain, prot.as_ref())?);
                 with_pdfium(|api| {
                     security::verify_pdfium_saved_protection(
                         api,
                         true,
                         orig_needs_pw,
-                        &bytes,
-                        &re_enc,
+                        Arc::clone(&re_enc_arc),
                         password.as_deref(),
                     )
                 })?;
-                re_enc
+                security::verify_saved_encrypt_p(true, orig_encrypt_p, &re_enc_arc)?;
+                re_enc_arc
             } else {
-                saved_enc
+                saved_enc_arc
             }
         } else {
             // Unencrypted PDF OR encrypted PDF needing lopdf Scan Clean form scrub or cross-page
@@ -2578,31 +2630,33 @@ impl DocumentManager {
 
             let (cleaned_plain, _) =
                 redact::strip_post_redaction_artifacts(&saved_plain, page_index, &post_info)?;
-            let out = security::maybe_reapply_protection(cleaned_plain, prot.as_ref())?;
+            let out_arc = Arc::new(security::maybe_reapply_protection(cleaned_plain, prot.as_ref())?);
             if is_encrypted {
                 with_pdfium(|api| {
                     security::verify_pdfium_saved_protection(
                         api,
                         true,
                         orig_needs_pw,
-                        &bytes,
-                        &out,
+                        Arc::clone(&out_arc),
                         password.as_deref(),
                     )
                 })?;
+                security::verify_saved_encrypt_p(true, orig_encrypt_p, &out_arc)?;
             }
-            out
+            out_arc
         };
 
-        let (updated_pages, _, new_signed) = Self::inspect_doc(&new_bytes, password.as_deref())?;
+        let (updated_pages, _, new_signed, new_encrypt_p) =
+            Self::inspect_doc(&new_bytes_arc, password.as_deref())?;
         let mut guard = self.sessions.lock().unwrap();
         let s = guard
             .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-        let old = std::mem::replace(&mut s.bytes, Arc::new(new_bytes));
+        let old = std::mem::replace(&mut s.bytes, new_bytes_arc);
         let old_pw = s.password.clone();
         let old_enc = s.is_encrypted;
         s.has_signatures = new_signed;
+        s.orig_encrypt_p = new_encrypt_p;
         s.push_undo(old, old_pw, old_enc);
         s.cached_pages = updated_pages;
         s.dirty = true;
@@ -2725,23 +2779,28 @@ impl DocumentManager {
     }
 
     pub fn ocr_pages(&self, doc_id: &str, req: &OcrPagesReq) -> PdfResult<OcrPagesResult> {
-        let (bytes, pw, has_signatures) = {
+        let (bytes, pw, has_signatures, orig_encrypt_p) = {
             let guard = self.sessions.lock().unwrap();
             let s = guard
                 .get(doc_id)
                 .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-            ((*s.bytes).clone(), s.password.clone(), s.has_signatures)
+            (
+                Arc::clone(&s.bytes),
+                s.password.clone(),
+                s.has_signatures,
+                s.orig_encrypt_p,
+            )
         };
 
         // PDFium-first path: open directly with the original password and save via PDFium
         // (preserving encryption, permissions, and incremental signatures natively), then
         // verify protection on the output.
-        let (run_out, maybe_new_bytes) = with_pdfium(|api| {
-            let doc = OwnedDoc::from_bytes(api, bytes.clone(), pw.as_deref())?;
+        let (run_out, maybe_new_bytes, orig_enc) = with_pdfium(|api| {
+            let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), pw.as_deref())?;
             let orig_enc = doc.is_encrypted();
             let orig_needs_pw = orig_enc
                 && pw.is_some()
-                && OwnedDoc::from_bytes(api, bytes.clone(), None).is_err();
+                && OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), None).is_err();
             let out = ocr::ocr_pages(
                 api,
                 &doc,
@@ -2755,20 +2814,23 @@ impl DocumentManager {
                 } else {
                     doc.save_to_bytes_full()?
                 };
+                let saved_arc = Arc::new(saved);
                 security::verify_pdfium_saved_protection(
                     api,
                     orig_enc,
                     orig_needs_pw,
-                    &bytes,
-                    &saved,
+                    Arc::clone(&saved_arc),
                     pw.as_deref(),
                 )?;
-                Some(saved)
+                Some(saved_arc)
             } else {
                 None
             };
-            Ok((out, new_bytes))
+            Ok((out, new_bytes, orig_enc))
         })?;
+        if let Some(ref saved_arc) = maybe_new_bytes {
+            security::verify_saved_encrypt_p(orig_enc, orig_encrypt_p, saved_arc)?;
+        }
 
         let mut did_modify = false;
         let doc_info = {
@@ -2776,8 +2838,8 @@ impl DocumentManager {
             let s = guard
                 .get_mut(doc_id)
                 .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-            if let Some(new_bytes) = maybe_new_bytes {
-                let old = std::mem::replace(&mut s.bytes, Arc::new(new_bytes));
+            if let Some(new_bytes_arc) = maybe_new_bytes {
+                let old = std::mem::replace(&mut s.bytes, new_bytes_arc);
                 let old_pw = s.password.clone();
                 let old_enc = s.is_encrypted;
                 s.push_undo(old, old_pw, old_enc);

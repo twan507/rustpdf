@@ -14654,3 +14654,262 @@ fn build_two_color_stamp_png() -> Vec<u8> {
             );
         }
     }
+
+    #[test]
+    fn test_l6_2_50mb_owner_locked_fast_edit_and_o1_encrypt_p() {
+        use lopdf::encryption::crypt_filters::{Aes128CryptFilter, CryptFilter};
+        use lopdf::{
+            dictionary, Document, EncryptionState, EncryptionVersion, Object, Permissions,
+            SaveOptions, Stream,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        // Build a 50 MB PDF (uncompressed 50 MB Form XObject stream) and encrypt it owner-only
+        let mut doc = Document::with_version("1.6");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let big_payload = vec![0x42u8; 50 * 1024 * 1024];
+        let big_stream_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Form", "FormType" => 1i64,
+                "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()],
+            },
+            big_payload,
+        )));
+        let cid = doc.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            b"BT /F1 14 Tf 72 720 Td (50MB Owner-Locked PDF) Tj ET\n".to_vec(),
+        ));
+        let p1 = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => font_id },
+                "XObject" => dictionary! { "BigForm" => big_stream_id },
+            },
+            "Contents" => cid,
+        });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![p1.into()], "Count" => 1,
+        }));
+        let root_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set(b"Root", root_id);
+        let fid = vec![0x5Au8; 16];
+        doc.trailer.set(
+            b"ID",
+            Object::Array(vec![
+                Object::String(fid.clone(), lopdf::StringFormat::Hexadecimal),
+                Object::String(fid, lopdf::StringFormat::Hexadecimal),
+            ]),
+        );
+
+        let mut plain_50mb = Vec::with_capacity(51 * 1024 * 1024);
+        doc.save_to(&mut plain_50mb).unwrap();
+
+        let mut cf: BTreeMap<Vec<u8>, Arc<dyn CryptFilter>> = BTreeMap::new();
+        cf.insert(b"StdCF".to_vec(), Arc::new(Aes128CryptFilter));
+        let state = EncryptionState::try_from(EncryptionVersion::V4 {
+            document: &doc,
+            encrypt_metadata: true,
+            crypt_filters: cf,
+            stream_filter: b"StdCF".to_vec(),
+            string_filter: b"StdCF".to_vec(),
+            owner_password: "Owner50MBPassword",
+            user_password: "",
+            permissions: Permissions::PRINTABLE,
+        })
+        .unwrap();
+        doc.encrypt(&state).unwrap();
+        let mut owner_50mb = Vec::with_capacity(51 * 1024 * 1024);
+        doc.save_to(&mut owner_50mb).unwrap();
+        assert!(owner_50mb.len() >= 50 * 1024 * 1024);
+
+        let mgr = DocumentManager::new();
+        let info_plain = mgr.open_bytes("plain_50mb.pdf", plain_50mb).unwrap();
+        let t_plain = std::time::Instant::now();
+        mgr.add_page_annotation(
+            &info_plain.doc_id,
+            0,
+            &crate::CreateAnnotationReq::Note {
+                x: 0.2,
+                y: 0.2,
+                contents: "Plain 50MB note".into(),
+                color_rgba: [255, 220, 0, 255],
+            },
+        )
+        .unwrap();
+        let plain_ms = t_plain.elapsed().as_millis();
+        mgr.close_doc(&info_plain.doc_id);
+
+        let owner_50mb_arc = Arc::new(owner_50mb.clone());
+        // Measure 5129c35 baseline on the EXACT same 50 MB owner-locked PDF:
+        // open via PDFium + add annotation + save_to_bytes_full (zero verification / zero lopdf).
+        let mut base_times = Vec::new();
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            let _saved = crate::with_pdfium(|api| {
+                let d = crate::pdfium_ffi::OwnedDoc::from_arc_bytes(
+                    api,
+                    Arc::clone(&owner_50mb_arc),
+                    None,
+                )?;
+                crate::annotations::add_page_annotation(
+                    api,
+                    &d,
+                    0,
+                    &crate::CreateAnnotationReq::Note {
+                        x: 0.2,
+                        y: 0.2,
+                        contents: "Baseline 5129c35".into(),
+                        color_rgba: [255, 220, 0, 255],
+                    },
+                )?;
+                d.save_to_bytes_full()
+            })
+            .unwrap();
+            base_times.push(t0.elapsed().as_millis());
+        }
+        base_times.sort_unstable();
+        let baseline_5129c35_owner_ms = base_times[1];
+
+        let t_p = std::time::Instant::now();
+        let p_50mb = crate::security::extract_raw_encrypt_p(&owner_50mb);
+        let extract_p_us = t_p.elapsed().as_micros();
+        assert!(p_50mb.is_some(), "L6.2: O(1) /P parser must read 50 MB owner-locked PDF");
+
+        let full_before = crate::security::LOPDF_ENCRYPT_P_FULL_PARSE_COUNT
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let mut owner_times = Vec::new();
+        for _ in 0..3 {
+            let info_owner = mgr.open_bytes("owner_50mb.pdf", owner_50mb.clone()).unwrap();
+            let t_owner = std::time::Instant::now();
+            mgr.add_page_annotation(
+                &info_owner.doc_id,
+                0,
+                &crate::CreateAnnotationReq::Note {
+                    x: 0.2,
+                    y: 0.2,
+                    contents: "Owner 50MB note".into(),
+                    color_rgba: [255, 220, 0, 255],
+                },
+            )
+            .unwrap();
+            owner_times.push(t_owner.elapsed().as_millis());
+            mgr.close_doc(&info_owner.doc_id);
+        }
+        owner_times.sort_unstable();
+        let owner_ms = owner_times[1];
+        let full_after = crate::security::LOPDF_ENCRYPT_P_FULL_PARSE_COUNT
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let full_delta = full_after.saturating_sub(full_before);
+        let pct_diff = if baseline_5129c35_owner_ms > 0 {
+            ((owner_ms as f64 - baseline_5129c35_owner_ms as f64)
+                / baseline_5129c35_owner_ms as f64)
+                * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "L6_2_BENCH_50MB plain_ms={plain_ms} baseline_5129c35_owner_ms={baseline_5129c35_owner_ms} owner_ms={owner_ms} diff_pct={pct_diff:+.1}% extract_p_us={extract_p_us} full_lopdf_parses={full_delta}"
+        );
+        assert_eq!(
+            full_delta, 0,
+            "L6.2: reading /Encrypt /P MUST NOT invoke full lopdf::Document::load_mem"
+        );
+        assert!(
+            owner_ms <= (baseline_5129c35_owner_ms * 120 / 100).saturating_add(15),
+            "L6.2: owner-locked 50 MB edit ({owner_ms}ms) is >20% slower than 5129c35 baseline ({baseline_5129c35_owner_ms}ms)"
+        );
+
+        // Verify verify_saved_encrypt_p rejects real /P mismatch and skips unreadable /P
+        assert!(
+            crate::security::verify_saved_encrypt_p(true, p_50mb, &owner_50mb).is_ok()
+        );
+        assert!(
+            crate::security::verify_saved_encrypt_p(
+                true,
+                Some(p_50mb.unwrap().wrapping_add(4)),
+                &owner_50mb
+            )
+            .is_err(),
+            "L6.2: verify_saved_encrypt_p must reject changed /P"
+        );
+        assert!(
+            crate::security::verify_saved_encrypt_p(true, p_50mb, b"unreadable").is_ok(),
+            "L6.2: unreadable /P must skip only the /P comparison"
+        );
+
+        // Verify O(1) extract_raw_encrypt_p on classic xref, XRefStream, direct /Encrypt, BOM, indirect /P, garbage
+        let small = build_plain_text_and_image_pdf();
+        let enc_classic = crate::security::encrypt_pdf_bytes(&small, "u2", "o2").unwrap();
+        let p_classic = crate::security::extract_raw_encrypt_p(&enc_classic)
+            .expect("classic xref /P must parse");
+
+        // XRefStream
+        let mut d_xref = Document::load_mem(&enc_classic).unwrap();
+        let mut enc_xrefstm = Vec::new();
+        d_xref
+            .save_with_options(
+                &mut enc_xrefstm,
+                SaveOptions::builder()
+                    .use_object_streams(true)
+                    .use_xref_streams(true)
+                    .build(),
+            )
+            .unwrap();
+        assert_eq!(
+            crate::security::extract_raw_encrypt_p(&enc_xrefstm),
+            Some(p_classic),
+            "L6.2: XRefStream /P must match classic /P"
+        );
+
+        // UTF-8 BOM before %PDF-
+        let mut enc_bom = vec![0xEF, 0xBB, 0xBF];
+        enc_bom.extend_from_slice(&enc_xrefstm);
+        assert_eq!(
+            crate::security::extract_raw_encrypt_p(&enc_bom),
+            Some(p_classic),
+            "L6.2: BOM + XRefStream /P must match"
+        );
+
+        // Direct inline `/Encrypt <<...>>` in trailer
+        let mut d_dir = Document::load_mem(&enc_classic).unwrap();
+        let enc_ref = d_dir.trailer.get(b"Encrypt").unwrap().as_reference().unwrap();
+        let enc_dict = d_dir.get_dictionary(enc_ref).unwrap().clone();
+        d_dir.trailer.set(b"Encrypt", Object::Dictionary(enc_dict));
+        d_dir.objects.remove(&enc_ref);
+        let mut enc_direct = Vec::new();
+        d_dir
+            .save_with_options(
+                &mut enc_direct,
+                SaveOptions::builder().use_xref_streams(false).build(),
+            )
+            .unwrap();
+        assert_eq!(
+            crate::security::extract_raw_encrypt_p(&enc_direct),
+            Some(p_classic),
+            "L6.2: direct inline /Encrypt /P must match"
+        );
+
+        // Indirect `/P N 0 R`
+        let mut d_indp = Document::load_mem(&enc_classic).unwrap();
+        let enc_ref2 = d_indp.trailer.get(b"Encrypt").unwrap().as_reference().unwrap();
+        let p_obj_id = d_indp.add_object(Object::Integer(p_classic as i64));
+        d_indp
+            .get_dictionary_mut(enc_ref2)
+            .unwrap()
+            .set(b"P", Object::Reference(p_obj_id));
+        let mut enc_indp = Vec::new();
+        d_indp.save_to(&mut enc_indp).unwrap();
+        assert_eq!(
+            crate::security::extract_raw_encrypt_p(&enc_indp),
+            Some(p_classic),
+            "L6.2: indirect /P reference must resolve"
+        );
+
+        // Unreadable bytes -> None (never panics or errors)
+        assert_eq!(crate::security::extract_raw_encrypt_p(b"not a pdf"), None);
+    }

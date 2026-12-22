@@ -48,30 +48,28 @@ pub fn is_pdf_encrypted(bytes: &[u8]) -> bool {
     with_pdfium(|api| Ok(is_pdf_encrypted_with_api(api, bytes))).unwrap_or(false)
 }
 
-/// Post-save verification for PDFium in-place edits and re-encrypted outputs: ensures an encrypted
-/// document remains encrypted, reopens with the original password, still rejects opening without a
-/// password if it previously required one, and preserves its raw `/Encrypt /P` permissions value
-/// (allowing PDFium's runtime `FPDF_GetDocPermissions()` to differ when opened with the owner
-/// password vs the user password).
+/// Post-save PDFium verification for in-place edits and re-encrypted outputs (runs inside
+/// `PDFIUM_LOCK`): ensures an encrypted document remains encrypted, reopens with the original
+/// password, and still rejects opening without a password if it previously required one.
+/// Uses `Arc<Vec<u8>>` directly to avoid copying large (50+ MB) PDFs.
 pub(crate) fn verify_pdfium_saved_protection(
     api: &PdfiumApi,
     orig_was_encrypted: bool,
     orig_needs_user_pw: bool,
-    orig_bytes: &[u8],
-    saved_bytes: &[u8],
+    saved_bytes: Arc<Vec<u8>>,
     password: Option<&str>,
 ) -> PdfResult<()> {
     if !orig_was_encrypted {
         return Ok(());
     }
     if orig_needs_user_pw
-        && OwnedDoc::from_bytes(api, saved_bytes.to_vec(), None).is_ok()
+        && OwnedDoc::from_arc_bytes(api, Arc::clone(&saved_bytes), None).is_ok()
     {
         return Err(PdfError::Other(
             "Saved PDF lost its open password protection".into(),
         ));
     }
-    let reopened = OwnedDoc::from_bytes(api, saved_bytes.to_vec(), password).map_err(|e| {
+    let reopened = OwnedDoc::from_arc_bytes(api, saved_bytes, password).map_err(|e| {
         PdfError::Other(format!(
             "Saved encrypted PDF failed verification reopen: {e}"
         ))
@@ -81,32 +79,484 @@ pub(crate) fn verify_pdfium_saved_protection(
             "Saved PDF lost its original encryption/permissions protection".into(),
         ));
     }
-    if let (Some(orig_p), Some(saved_p)) = (
-        extract_raw_encrypt_p(orig_bytes),
-        extract_raw_encrypt_p(saved_bytes),
-    ) {
-        if orig_p != saved_p {
+    Ok(())
+}
+
+/// Compares raw `/Encrypt /P` in `saved_bytes` against the cached original `/P` value.
+/// Runs OUTSIDE `PDFIUM_LOCK` and reads only the trailing xref + single `/Encrypt` object in O(1).
+/// If either `/P` cannot be read quickly, skips only the `/P` comparison without failing the edit.
+pub(crate) fn verify_saved_encrypt_p(
+    orig_was_encrypted: bool,
+    orig_p: Option<i32>,
+    saved_bytes: &[u8],
+) -> PdfResult<()> {
+    if !orig_was_encrypted {
+        return Ok(());
+    }
+    if let (Some(expected_p), Some(saved_p)) = (orig_p, extract_raw_encrypt_p(saved_bytes)) {
+        if expected_p != saved_p {
             return Err(PdfError::Other(format!(
-                "Saved PDF /Encrypt /P permissions changed ({orig_p} -> {saved_p})"
+                "Saved PDF /Encrypt /P permissions changed ({expected_p} -> {saved_p})"
             )));
         }
     }
     Ok(())
 }
 
-/// Returns the byte offset of `%PDF-` in `bytes` (handles UTF-8 BOM or leading preamble bytes),
-/// matching `lopdf::Reader::read`, so all xref offsets from `probe.reference_table` index cleanly.
+/// Returns the byte offset of `%PDF-` within the leading 1024 bytes of `bytes` (handles UTF-8
+/// BOM or leading preamble bytes in O(1), matching `lopdf::Reader::read`).
 fn pdf_header_offset(bytes: &[u8]) -> usize {
-    bytes.windows(5).position(|w| w == b"%PDF-").unwrap_or(0)
+    let head = &bytes[..bytes.len().min(1024)];
+    head.windows(5).position(|w| w == b"%PDF-").unwrap_or(0)
 }
 
-/// Reads the raw `/Encrypt /P` signed 32-bit permissions integer directly from raw PDF bytes.
+#[cfg(test)]
+pub(crate) static LOPDF_ENCRYPT_P_FULL_PARSE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Finds the byte slice of a single top-level balanced `<< ... >>` dictionary starting at
+/// `slice[0..2] == b"<<"`, respecting PDF strings, hex strings, comments, and nested dicts.
+fn extract_balanced_dict_slice(slice: &[u8]) -> Option<&[u8]> {
+    if slice.len() < 4 || &slice[..2] != b"<<" {
+        return None;
+    }
+    let mut i = 0usize;
+    let n = slice.len();
+    let mut dict_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut in_hex = false;
+    while i < n {
+        let b = slice[i];
+        if paren_depth > 0 {
+            if b == b'\\' {
+                i = (i + 2).min(n);
+                continue;
+            } else if b == b'(' {
+                paren_depth += 1;
+            } else if b == b')' {
+                paren_depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if in_hex {
+            if b == b'>' {
+                in_hex = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'%' => {
+                while i < n && slice[i] != b'\n' && slice[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                paren_depth = 1;
+                i += 1;
+            }
+            b'<' if i + 1 < n && slice[i + 1] == b'<' => {
+                dict_depth += 1;
+                i += 2;
+            }
+            b'<' => {
+                in_hex = true;
+                i += 1;
+            }
+            b'>' if i + 1 < n && slice[i + 1] == b'>' => {
+                dict_depth = dict_depth.saturating_sub(1);
+                i += 2;
+                if dict_depth == 0 {
+                    return Some(&slice[..i]);
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Parses a single isolated non-stream indirect object (`N G obj ... endobj`) via a minimal
+/// 1-object mini-PDF without touching the rest of the document.
+fn parse_single_raw_indirect_object(raw_obj: &[u8], id: ObjectId) -> Option<Object> {
+    let mut mini = Vec::with_capacity(raw_obj.len() + 160);
+    mini.extend_from_slice(b"%PDF-1.7\n");
+    let obj_off = mini.len();
+    mini.extend_from_slice(raw_obj);
+    mini.push(b'\n');
+    let xref_off = mini.len();
+    let size = id.0.saturating_add(1);
+    mini.extend_from_slice(
+        format!(
+            "xref\n0 1\n0000000000 65535 f \n{} 1\n{:010} {:05} n \ntrailer\n<< /Size {} /Root {} {} R >>\nstartxref\n{}\n%%EOF\n",
+            id.0, obj_off, id.1, size, id.0, id.1, xref_off
+        )
+        .as_bytes(),
+    );
+    let mut mini_doc = Document::load_mem(&mini).ok()?;
+    mini_doc.objects.remove(&id)
+}
+
+fn parse_single_dict_bytes(raw_dict: &[u8]) -> Option<Dictionary> {
+    let mut raw_obj = Vec::with_capacity(raw_dict.len() + 18);
+    raw_obj.extend_from_slice(b"1 0 obj\n");
+    raw_obj.extend_from_slice(raw_dict);
+    raw_obj.extend_from_slice(b"\nendobj");
+    parse_single_raw_indirect_object(&raw_obj, (1, 0))?
+        .as_dict()
+        .ok()
+        .cloned()
+}
+
+fn find_last_startxref(bytes: &[u8]) -> Option<usize> {
+    let tail_start = bytes.len().saturating_sub(16384);
+    let tail = &bytes[tail_start..];
+    let rel = tail.windows(9).rposition(|w| w == b"startxref")?;
+    let mut i = rel + 9;
+    while i < tail.len() && tail[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let num_start = i;
+    while i < tail.len() && tail[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == num_start {
+        return None;
+    }
+    std::str::from_utf8(&tail[num_start..i]).ok()?.parse::<usize>().ok()
+}
+
+enum FastXrefSection<'a> {
+    Table {
+        table_bytes: &'a [u8],
+        trailer: Dictionary,
+    },
+    Stream {
+        dict: Dictionary,
+        data: Vec<u8>,
+    },
+}
+
+impl<'a> FastXrefSection<'a> {
+    fn trailer_dict(&self) -> &Dictionary {
+        match self {
+            FastXrefSection::Table { trailer, .. } => trailer,
+            FastXrefSection::Stream { dict, .. } => dict,
+        }
+    }
+
+    fn prev_offset(&self) -> Option<usize> {
+        self.trailer_dict()
+            .get(b"Prev")
+            .ok()
+            .and_then(|o| o.as_i64().ok())
+            .and_then(|v| usize::try_from(v).ok())
+    }
+
+    fn lookup_normal_object(&self, obj_id: ObjectId) -> Option<usize> {
+        match self {
+            FastXrefSection::Table { table_bytes, .. } => {
+                let mut i = 0usize;
+                let n = table_bytes.len();
+                // Skip leading `xref` keyword
+                while i < n && table_bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i + 4 <= n && &table_bytes[i..i + 4] == b"xref" {
+                    i += 4;
+                }
+                fn next_line<'b>(buf: &'b [u8], pos: &mut usize) -> Option<&'b [u8]> {
+                    while *pos < buf.len() && matches!(buf[*pos], b'\r' | b'\n') {
+                        *pos += 1;
+                    }
+                    if *pos >= buf.len() {
+                        return None;
+                    }
+                    let start = *pos;
+                    while *pos < buf.len() && !matches!(buf[*pos], b'\r' | b'\n') {
+                        *pos += 1;
+                    }
+                    Some(&buf[start..*pos])
+                }
+                while let Some(hdr_line) = next_line(table_bytes, &mut i) {
+                    let hdr = std::str::from_utf8(hdr_line).ok()?.trim();
+                    if hdr.is_empty() {
+                        continue;
+                    }
+                    let mut parts = hdr.split_ascii_whitespace();
+                    let first_num = parts.next()?.parse::<u32>().ok()?;
+                    let count = parts.next()?.parse::<u32>().ok()?;
+                    let target_in_range = obj_id.0 >= first_num
+                        && obj_id.0 < first_num.saturating_add(count);
+                    if !target_in_range {
+                        for _ in 0..count {
+                            next_line(table_bytes, &mut i)?;
+                        }
+                        continue;
+                    }
+                    let target_idx = obj_id.0 - first_num;
+                    for cur in 0..count {
+                        let line = next_line(table_bytes, &mut i)?;
+                        if cur == target_idx {
+                            let s = std::str::from_utf8(line).ok()?.trim();
+                            let mut ep = s.split_ascii_whitespace();
+                            let off = ep.next()?.parse::<usize>().ok()?;
+                            let gen = ep.next()?.parse::<u16>().ok()?;
+                            let flag = ep.next()?;
+                            if flag == "n" && gen == obj_id.1 {
+                                return Some(off);
+                            }
+                            return None;
+                        }
+                    }
+                    return None;
+                }
+                None
+            }
+            FastXrefSection::Stream { dict, data } => {
+                let w_arr = dict.get(b"W").ok()?.as_array().ok()?;
+                if w_arr.len() != 3 {
+                    return None;
+                }
+                let w0 = usize::try_from(w_arr[0].as_i64().ok()?).ok()?;
+                let w1 = usize::try_from(w_arr[1].as_i64().ok()?).ok()?;
+                let w2 = usize::try_from(w_arr[2].as_i64().ok()?).ok()?;
+                let stride = w0.checked_add(w1)?.checked_add(w2)?;
+                if stride == 0 || stride > 32 {
+                    return None;
+                }
+                let size = u32::try_from(dict.get(b"Size").ok()?.as_i64().ok()?).ok()?;
+                let index_pairs: Vec<(u32, u32)> = match dict.get(b"Index").ok().and_then(|o| o.as_array().ok()) {
+                    Some(arr) if arr.len() >= 2 && arr.len() % 2 == 0 => {
+                        let mut out = Vec::with_capacity(arr.len() / 2);
+                        for chunk in arr.chunks_exact(2) {
+                            let st = u32::try_from(chunk[0].as_i64().ok()?).ok()?;
+                            let cnt = u32::try_from(chunk[1].as_i64().ok()?).ok()?;
+                            out.push((st, cnt));
+                        }
+                        out
+                    }
+                    _ => vec![(0, size)],
+                };
+                let read_be = |slice: &[u8]| -> u64 {
+                    let mut v = 0u64;
+                    for &b in slice {
+                        v = (v << 8) | (b as u64);
+                    }
+                    v
+                };
+                let mut row_base = 0usize;
+                for (start, count) in index_pairs {
+                    if obj_id.0 >= start && obj_id.0 < start.saturating_add(count) {
+                        let row = row_base.checked_add((obj_id.0 - start) as usize)?;
+                        let byte_off = row.checked_mul(stride)?;
+                        let entry = data.get(byte_off..byte_off.checked_add(stride)?)?;
+                        let f_type = if w0 == 0 { 1 } else { read_be(&entry[..w0]) };
+                        let f1 = read_be(&entry[w0..w0 + w1]);
+                        let f2 = if w2 == 0 { 0 } else { read_be(&entry[w0 + w1..]) };
+                        if f_type == 1 && f2 == obj_id.1 as u64 {
+                            return usize::try_from(f1).ok();
+                        }
+                        return None;
+                    }
+                    row_base = row_base.checked_add(count as usize)?;
+                }
+                None
+            }
+        }
+    }
+}
+
+fn parse_fast_xref_section<'a>(
+    bytes: &'a [u8],
+    base: usize,
+    rel_off: usize,
+) -> Option<FastXrefSection<'a>> {
+    const MAX_XREF_SECTION_BYTES: usize = 8 * 1024 * 1024;
+    let abs = base.checked_add(rel_off)?;
+    if abs >= bytes.len() {
+        return None;
+    }
+    let slice = &bytes[abs..];
+    let mut ws = 0usize;
+    while ws < slice.len() && slice[ws].is_ascii_whitespace() {
+        ws += 1;
+    }
+    let body = &slice[ws..];
+    if body.starts_with(b"xref") {
+        let search_len = body.len().min(MAX_XREF_SECTION_BYTES);
+        let tr_rel = body[..search_len].windows(7).position(|w| w == b"trailer")?;
+        let after_tr = &body[tr_rel + 7..];
+        let dd_rel = after_tr.windows(2).position(|w| w == b"<<")?;
+        let raw_dict = extract_balanced_dict_slice(&after_tr[dd_rel..])?;
+        let trailer = parse_single_dict_bytes(raw_dict)?;
+        return Some(FastXrefSection::Table {
+            table_bytes: &body[..tr_rel],
+            trailer,
+        });
+    }
+    // Otherwise expect an XRef stream object: `<num> <gen> obj <<...>> stream ... endstream`
+    let mut i = 0usize;
+    while i < body.len() && body[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return None;
+    }
+    while i < body.len() && body[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let gen_start = i;
+    while i < body.len() && body[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == gen_start {
+        return None;
+    }
+    while i < body.len() && body[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if !body[i..].starts_with(b"obj") {
+        return None;
+    }
+    i += 3;
+    while i < body.len() && body[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let raw_dict = extract_balanced_dict_slice(&body[i..])?;
+    let dict = parse_single_dict_bytes(raw_dict)?;
+    if dict.get(b"Type").and_then(|o| o.as_name()).ok() != Some(b"XRef") {
+        return None;
+    }
+    let stream_len = usize::try_from(dict.get(b"Length").ok()?.as_i64().ok()?).ok()?;
+    if stream_len > MAX_XREF_SECTION_BYTES {
+        return None;
+    }
+    let after_dict = &body[i + raw_dict.len()..];
+    let mut s_pos = 0usize;
+    while s_pos < after_dict.len() && after_dict[s_pos].is_ascii_whitespace() {
+        s_pos += 1;
+    }
+    if !after_dict[s_pos..].starts_with(b"stream") {
+        return None;
+    }
+    s_pos += 6;
+    if after_dict.get(s_pos) == Some(&b'\r') && after_dict.get(s_pos + 1) == Some(&b'\n') {
+        s_pos += 2;
+    } else if after_dict.get(s_pos) == Some(&b'\n') {
+        s_pos += 1;
+    } else {
+        return None;
+    }
+    let raw_stream = after_dict.get(s_pos..s_pos.checked_add(stream_len)?)?.to_vec();
+    let stream = lopdf::Stream::new(dict.clone(), raw_stream);
+    let data = if stream.dict.has(b"Filter") {
+        stream
+            .decompressed_content_with_limit(MAX_XREF_SECTION_BYTES)
+            .ok()?
+    } else {
+        stream.content
+    };
+    Some(FastXrefSection::Stream { dict, data })
+}
+
+/// Reads the raw `/Encrypt /P` signed 32-bit permissions integer in O(1) by parsing ONLY the
+/// trailing xref/trailer section(s) and the single `/Encrypt` object — never calling
+/// `Document::load_mem` on the full PDF. Returns `None` if unreadable.
 pub(crate) fn extract_raw_encrypt_p(bytes: &[u8]) -> Option<i32> {
-    let probe = Document::load_mem(bytes).ok()?;
-    let (enc_dict, _) = extract_raw_encrypt_dict(bytes, &probe)?;
-    let p_obj = enc_dict.get(b"P").ok()?;
-    let resolved = resolve_unencrypted_object_tree(bytes, &probe, p_obj, 0);
-    resolved.as_i64().ok().map(|v| v as i32)
+    let base = pdf_header_offset(bytes);
+    let first_xref = find_last_startxref(bytes)?;
+    let mut sections: Vec<FastXrefSection<'_>> = Vec::new();
+    let mut seen_offsets: Vec<usize> = Vec::new();
+    let mut next_xref: Option<usize> = Some(first_xref);
+    let mut encrypt_entry: Option<Object> = None;
+
+    fn load_next_section<'a>(
+        bytes: &'a [u8],
+        base: usize,
+        sections: &mut Vec<FastXrefSection<'a>>,
+        seen: &mut Vec<usize>,
+        next: &mut Option<usize>,
+    ) -> bool {
+        let Some(off) = *next else {
+            return false;
+        };
+        if seen.len() >= 16 || seen.contains(&off) {
+            *next = None;
+            return false;
+        }
+        seen.push(off);
+        let Some(sec) = parse_fast_xref_section(bytes, base, off) else {
+            *next = None;
+            return false;
+        };
+        *next = sec.prev_offset();
+        let xref_stm_off = sec
+            .trailer_dict()
+            .get(b"XRefStm")
+            .ok()
+            .and_then(|o| o.as_i64().ok())
+            .and_then(|v| usize::try_from(v).ok());
+        sections.push(sec);
+        if let Some(stm_off) = xref_stm_off {
+            if seen.len() < 16 && !seen.contains(&stm_off) {
+                seen.push(stm_off);
+                if let Some(stm_sec) = parse_fast_xref_section(bytes, base, stm_off) {
+                    sections.push(stm_sec);
+                }
+            }
+        }
+        true
+    }
+
+    while load_next_section(bytes, base, &mut sections, &mut seen_offsets, &mut next_xref) {
+        if let Ok(enc) = sections.last().unwrap().trailer_dict().get(b"Encrypt") {
+            encrypt_entry = Some(enc.clone());
+            break;
+        }
+        if sections.len() >= 2 {
+            if let Ok(enc) = sections[sections.len() - 2].trailer_dict().get(b"Encrypt") {
+                encrypt_entry = Some(enc.clone());
+                break;
+            }
+        }
+    }
+    let enc_obj = encrypt_entry?;
+
+    let mut resolve_indirect_fast = |obj_id: ObjectId| -> Option<Object> {
+        let mut idx = 0usize;
+        loop {
+            while idx < sections.len() {
+                if let Some(rel_off) = sections[idx].lookup_normal_object(obj_id) {
+                    let abs = base.checked_add(rel_off)?;
+                    let slice = bytes.get(abs..)?;
+                    let end = scan_non_stream_indirect_object_end(slice)?;
+                    return parse_single_raw_indirect_object(&slice[..end], obj_id);
+                }
+                idx += 1;
+            }
+            if !load_next_section(bytes, base, &mut sections, &mut seen_offsets, &mut next_xref) {
+                return None;
+            }
+        }
+    };
+
+    let enc_dict = match enc_obj {
+        Object::Dictionary(d) => d,
+        Object::Reference(enc_id) => resolve_indirect_fast(enc_id)?.as_dict().ok()?.clone(),
+        _ => return None,
+    };
+
+    let p_obj = enc_dict.get(b"P").ok()?.clone();
+    let p_val = match p_obj {
+        Object::Integer(v) => v,
+        Object::Reference(p_id) => resolve_indirect_fast(p_id)?.as_i64().ok()?,
+        _ => return None,
+    };
+    Some(p_val as i32)
 }
 
 /// Resolves the trailer's `/ID` entry into a direct `Object::Array` of direct `Object::String`
