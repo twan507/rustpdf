@@ -12755,3 +12755,150 @@ fn build_two_color_stamp_png() -> Vec<u8> {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    // =========================================================================
+    // Lượt 5 — A6: Cache `has_signatures` on session; everyday edits on 50 MB
+    // /ObjStm PDF must NOT re-parse via lopdf
+    // =========================================================================
+
+    #[test]
+    fn test_l5_a6_50mb_objstm_everyday_edit_no_lopdf_reparse() {
+        use lopdf::{dictionary, Document, Object, SaveOptions, Stream};
+
+        // Build a valid ~50 MB PDF with `/ObjStm`, `/Type /XRef`, and hex-escaped font name
+        // `/Times#20New#20Roman` (no signatures).
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        // Uncompressed 50 MB dummy stream referenced by page Resources (never decompressed on edit)
+        let big_payload = vec![0x42u8; 50 * 1024 * 1024];
+        let big_stream_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Form", "FormType" => 1i64,
+                          "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()] },
+            big_payload,
+        )));
+        let mut dummy_refs = Vec::new();
+        for i in 0..40 {
+            let oid = doc.add_object(dictionary! { "DummyIdx" => i as i64 });
+            dummy_refs.push(Object::Reference(oid));
+        }
+        let cid = doc.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            b"BT /F1 14 Tf 72 720 Td (Large 50MB PDF with ObjStm) Tj ET\n".to_vec(),
+        ));
+        let p1 = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => font_id, "Times New Roman" => font_id },
+                "XObject" => dictionary! { "BigForm" => big_stream_id },
+            },
+            "Contents" => cid,
+        });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![p1.into()], "Count" => 1,
+        }));
+        let root_id = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => pages_id, "Extras" => dummy_refs,
+        });
+        doc.trailer.set(b"Root", root_id);
+
+        let opts = SaveOptions::builder()
+            .use_object_streams(true)
+            .use_xref_streams(true)
+            .build();
+        let mut pdf_50mb = Vec::with_capacity(51 * 1024 * 1024);
+        doc.save_with_options(&mut pdf_50mb, opts).unwrap();
+        assert!(pdf_50mb.len() >= 50 * 1024 * 1024, "fixture must be >= 50 MB");
+        assert!(
+            pdf_50mb.windows(7).any(|w| w == b"/ObjStm"),
+            "fixture must contain /ObjStm"
+        );
+
+        let mgr = DocumentManager::new();
+        let scans_before_open =
+            crate::signing::LOPDF_SIG_SCAN_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        let info = mgr.open_bytes("big_50mb.pdf", pdf_50mb).unwrap();
+        let scans_after_open =
+            crate::signing::LOPDF_SIG_SCAN_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            scans_after_open.saturating_sub(scans_before_open),
+            0,
+            "A6: opening 50 MB /ObjStm PDF without /ByteRange or DocTimeStamp must run 0 lopdf scans"
+        );
+
+        let scans_before =
+            crate::signing::LOPDF_SIG_SCAN_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        let t0 = std::time::Instant::now();
+        mgr.add_page_annotation(
+            &info.doc_id,
+            0,
+            &crate::CreateAnnotationReq::Note {
+                x: 0.2,
+                y: 0.2,
+                contents: "Quick note on 50MB PDF".to_string(),
+                color_rgba: [255, 220, 0, 255],
+            },
+        )
+        .unwrap();
+        let elapsed_ms = t0.elapsed().as_millis();
+        mgr.rotate_pages(&info.doc_id, &[0], 90).unwrap();
+        let scans_after =
+            crate::signing::LOPDF_SIG_SCAN_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        let delta_scans = scans_after.saturating_sub(scans_before);
+        println!("A6_BENCH_50MB_OBJSTM_ADD_ANNOT_MS={elapsed_ms} lopdf_sig_scans={delta_scans}");
+        assert_eq!(
+            delta_scans, 0,
+            "A6: everyday edits on 50 MB /ObjStm PDF MUST NOT invoke lopdf signature parse (ran {delta_scans} times, took {elapsed_ms} ms)!"
+        );
+
+        // Also verify cached `has_signatures` updates across sign -> undo -> redo -> edit:
+        let plain = build_plain_text_and_image_pdf();
+        let mgr2 = DocumentManager::new();
+        let info2 = mgr2.open_bytes("sig_cache.pdf", plain).unwrap();
+        mgr2.sign_pdf(
+            &info2.doc_id,
+            &crate::types::SignPdfReq {
+                source: crate::types::SignCertSource::SelfSigned {
+                    common_name: "A6 Signer".into(),
+                },
+                page_index: 0,
+                rect: NormRect { x: 0.1, y: 0.8, w: 0.3, h: 0.08 },
+                signer_label: "A6 Signer".into(),
+                reason: String::new(),
+                location: String::new(),
+                stamp_png_bytes: None,
+            },
+        )
+        .unwrap();
+        let signed_bytes = mgr2.get_raw_bytes(&info2.doc_id).unwrap();
+        mgr2.undo(&info2.doc_id).unwrap();
+        mgr2.redo(&info2.doc_id).unwrap();
+        let scans_sig_before =
+            crate::signing::LOPDF_SIG_SCAN_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        mgr2.add_page_annotation(
+            &info2.doc_id,
+            0,
+            &crate::CreateAnnotationReq::Note {
+                x: 0.5,
+                y: 0.5,
+                contents: "Note after redo".to_string(),
+                color_rgba: [255, 220, 0, 255],
+            },
+        )
+        .unwrap();
+        let scans_sig_after =
+            crate::signing::LOPDF_SIG_SCAN_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            scans_sig_after.saturating_sub(scans_sig_before),
+            0,
+            "A6: editing a signed doc after redo must use cached has_signatures with 0 lopdf scans"
+        );
+        let after_note = mgr2.get_raw_bytes(&info2.doc_id).unwrap();
+        assert!(
+            after_note.starts_with(&signed_bytes),
+            "A6: edit after redo of signed doc must still save incrementally!"
+        );
+    }

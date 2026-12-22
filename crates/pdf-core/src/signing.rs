@@ -2168,38 +2168,21 @@ fn locate_sig_dict_placeholders(
     })
 }
 
-/// Sound pre-filter: returns `false` ONLY if the raw bytes cannot possibly contain a `/Sig`,
-/// `/DocTimeStamp`, `/ByteRange`, `/ObjStm`, or any hex-escaped PDF Name (`/...#XX`).
-fn might_contain_signature_tokens(bytes: &[u8]) -> bool {
-    if bytes.windows(10).any(|w| w == b"/ByteRange")
-        || bytes.windows(4).any(|w| w == b"/Sig")
-        || bytes.windows(13).any(|w| w == b"/DocTimeStamp")
-        || bytes.windows(7).any(|w| w == b"/ObjStm")
-    {
-        return true;
-    }
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'/' {
-            i += 1;
-            while i < bytes.len() && !is_pdf_delim_or_ws(bytes[i]) {
-                if bytes[i] == b'#'
-                    && i + 2 < bytes.len()
-                    && bytes[i + 1].is_ascii_hexdigit()
-                    && bytes[i + 2].is_ascii_hexdigit()
-                {
-                    return true;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        i += 1;
-    }
-    false
+/// Fast byte scan used ONLY as a secondary fallback when PDFium reports zero signatures
+/// (e.g., an unlinked `/DocTimeStamp` or signature dictionary outside `/AcroForm /Fields`).
+/// Never scans for `/ObjStm` or generic `/...#XX` names, so normal PDFs never trigger `lopdf`.
+fn has_extra_sig_markers(bytes: &[u8]) -> bool {
+    bytes.windows(10).any(|w| w == b"/ByteRange")
+        || bytes.windows(12).any(|w| w == b"DocTimeStamp")
 }
 
+#[cfg(test)]
+pub(crate) static LOPDF_SIG_SCAN_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 fn lopdf_doc_has_signatures(bytes: &[u8], password: Option<&str>) -> bool {
+    #[cfg(test)]
+    LOPDF_SIG_SCAN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let Some(lo_doc) = load_lopdf_for_verify(bytes, password) else {
         return false;
     };
@@ -2219,12 +2202,11 @@ fn lopdf_doc_has_signatures(bytes: &[u8], password: Option<&str>) -> bool {
     })
 }
 
-/// Returns `true` if `bytes` already contain at least one digital signature or `DocTimeStamp`
-/// (including hex-escaped PDF names and objects compressed inside `/ObjStm`).
+/// Returns `true` if `bytes` already contain at least one digital signature or `DocTimeStamp`.
+/// Checks PDFium first (O(1) and handles hex-escaped names / `/ObjStm` natively); falls back
+/// to `lopdf` ONLY when PDFium reports zero signatures AND raw bytes contain `/ByteRange` or
+/// `DocTimeStamp`.
 pub fn pdf_has_signatures(bytes: &[u8], password: Option<&str>) -> bool {
-    if !might_contain_signature_tokens(bytes) {
-        return false;
-    }
     let pdfium_has = crate::pdfium_ffi::with_pdfium(|api| {
         let doc = OwnedDoc::from_bytes(api, bytes.to_vec(), password)?;
         Ok(doc.has_signatures())
@@ -2232,6 +2214,9 @@ pub fn pdf_has_signatures(bytes: &[u8], password: Option<&str>) -> bool {
     .unwrap_or(false);
     if pdfium_has {
         return true;
+    }
+    if !has_extra_sig_markers(bytes) {
+        return false;
     }
     lopdf_doc_has_signatures(bytes, password)
 }
@@ -2245,7 +2230,7 @@ pub(crate) fn pdf_has_signatures_with_doc(
     if doc.has_signatures() {
         return true;
     }
-    if !might_contain_signature_tokens(bytes) {
+    if !has_extra_sig_markers(bytes) {
         return false;
     }
     lopdf_doc_has_signatures(bytes, password)
