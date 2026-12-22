@@ -4331,16 +4331,33 @@ async function main() {
     const waitForCond = async (expr, timeoutMs = 6000, stepMs = 80) => {
       const end = Date.now() + timeoutMs;
       while (Date.now() < end) {
-        if (await evalJs(expr)) return true;
+        try {
+          if (await evalJs(expr)) return true;
+        } catch {
+          // Ignore transient execution-context destruction while the page reloads/navigates
+        }
         await sleep(stepMs);
       }
       return false;
     };
 
+    let navTokenSeq = 1;
+    const reloadAndWait = async (readyExpr, timeoutMs = 8000) => {
+      const tok = ++navTokenSeq;
+      await evalJs(`window.__E2E_PRE_RELOAD__ = ${tok}`);
+      await send("Page.reload", { ignoreCache: true });
+      return waitForCond(`window.__E2E_PRE_RELOAD__ !== ${tok} && (${readyExpr})`, timeoutMs);
+    };
+    const navigateAndWait = async (url, readyExpr, timeoutMs = 8000) => {
+      const tok = ++navTokenSeq;
+      await evalJs(`window.__E2E_PRE_RELOAD__ = ${tok}`);
+      await send("Page.navigate", { url });
+      return waitForCond(`window.__E2E_PRE_RELOAD__ !== ${tok} && (${readyExpr})`, timeoutMs);
+    };
+
     // Start from a clean page in EN mode
     await evalJs(`localStorage.setItem("rustpdf_lang", "en"); localStorage.setItem("rustpdf_theme", "light"); localStorage.removeItem("__e2e_resume_tabs__");`);
-    await send("Page.reload", { ignoreCache: true });
-    assert(await waitForCond(`!!document.querySelector('[data-tool="file-tab"]')`), "Suite 32: app did not mount after reload");
+    assert(await reloadAndWait(`!!document.querySelector('[data-tool="file-tab"]')`), "Suite 32: app did not mount after reload");
 
     // Open two saved PDFs with distinct page and zoom
     await evalJs(`window.dispatchEvent(new CustomEvent("rustpdf:open-external-files", { detail: ["C:\\\\Docs\\\\First.pdf"] }))`);
@@ -4508,9 +4525,8 @@ async function main() {
       ],
     };
     await evalJs(`localStorage.setItem("__e2e_resume_tabs__", ${JSON.stringify(JSON.stringify(resumeSpec))})`);
-    await send("Page.reload", { ignoreCache: true });
     assert(
-      await waitForCond(`document.querySelectorAll('.doc-tab').length === 3 && window.__E2E_CALLS__.some(c => c.cmd === 'resume_window_ready')`, 6000),
+      await reloadAndWait(`document.querySelectorAll('.doc-tab').length === 3 && window.__E2E_CALLS__.some(c => c.cmd === 'resume_window_ready')`, 8000),
       "Suite 32: resumed tabs did not finish loading"
     );
     const resumeCheck = await evalJs(`(() => {
@@ -4556,9 +4572,8 @@ async function main() {
       localStorage.setItem("__e2e_resume_tabs__", ${JSON.stringify(JSON.stringify(resumeMergeSpec))});
       localStorage.setItem("__e2e_hold_open_path__", "C:\\\\Docs\\\\ResA.pdf");
     `);
-    await send("Page.reload", { ignoreCache: true });
     assert(
-      await waitForCond(`typeof window.__E2E_RELEASE_OPEN__ === 'function' && document.querySelectorAll('.doc-tab').length === 1`, 6000),
+      await reloadAndWait(`typeof window.__E2E_RELEASE_OPEN__ === 'function' && document.querySelectorAll('.doc-tab').length === 1`, 8000),
       "Suite 32: held 2nd resume open_pdf did not pause after active tab mounted"
     );
     // While ResA is still loading in the background, make active tab ResB dirty and open UserAdded.pdf
@@ -4597,9 +4612,8 @@ async function main() {
       localStorage.setItem("__e2e_resume_tabs__", ${JSON.stringify(JSON.stringify({ active: 0, tabs: [] }))});
       localStorage.setItem("__e2e_startup_files__", ${JSON.stringify(JSON.stringify(["C:\\Docs\\FromExplorer.pdf"]))});
     `);
-    await send("Page.reload", { ignoreCache: true });
     assert(
-      await waitForCond(`document.querySelectorAll('.doc-tab').length === 1 && window.__E2E_CALLS__.some(c => c.cmd === 'get_startup_files')`, 5000),
+      await reloadAndWait(`document.querySelectorAll('.doc-tab').length === 1 && window.__E2E_CALLS__.some(c => c.cmd === 'get_startup_files')`, 8000),
       "Suite 32: empty resume did not drain queued Explorer startup files"
     );
     const startupDrainCheck = await evalJs(`(() => {
@@ -4624,9 +4638,8 @@ async function main() {
       ],
     };
     await evalJs(`localStorage.setItem("__e2e_resume_tabs__", ${JSON.stringify(JSON.stringify(mdResumeSpec))})`);
-    await send("Page.reload", { ignoreCache: true });
     assert(
-      await waitForCond(`!!document.querySelector('.md-split-wrap.mode-split')`, 5000),
+      await reloadAndWait(`!!document.querySelector('.md-split-wrap.mode-split')`, 8000),
       "Suite 32: resumed Markdown tab did not restore split view mode"
     );
     console.log("SUITE 32 PASS: Seamless Version Handoff (unsaved/modal/busy guards, switching lock, non-destructive resume merge, Explorer drain, Markdown md_view)");
@@ -4636,8 +4649,7 @@ async function main() {
     // =========================================================================
     const openPromptWith = async (cfg) => {
       await evalJs(`localStorage.setItem("__e2e_prompt_cfg__", ${JSON.stringify(JSON.stringify(cfg))})`);
-      await send("Page.navigate", { url: `${APP_URL}update.html` });
-      assert(await waitForCond(`!!document.querySelector('[data-tool="prompt-title"]')`, 5000), "Suite 33: update.html did not render");
+      assert(await navigateAndWait(`${APP_URL}update.html`, `!!document.querySelector('[data-tool="prompt-title"]')`, 8000), "Suite 33: update.html did not render");
     };
 
     // 1. EN offer: correct current & new versions, zero VI leak, Remind later calls prompt_later
@@ -4760,8 +4772,7 @@ async function main() {
       localStorage.removeItem("__e2e_resume_tabs__");
       localStorage.removeItem("__e2e_startup_files__");
     `);
-    await send("Page.navigate", { url: APP_URL });
-    assert(await waitForCond(`!!document.querySelector('[data-tool="file-tab"]')`, 5000), "Suite 34: app did not mount");
+    assert(await navigateAndWait(APP_URL, `!!document.querySelector('[data-tool="file-tab"]')`, 8000), "Suite 34: app did not mount");
     await evalJs(`window.dispatchEvent(new CustomEvent("rustpdf:open-external-files", { detail: ["C:\\\\Docs\\\\TooltipTest.pdf"] }))`);
     assert(
       await waitForCond(`document.querySelectorAll('.doc-tab').length === 1 && !!document.querySelector('[data-tool="zoom-in"]:not([disabled])')`, 5000),
