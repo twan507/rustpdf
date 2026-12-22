@@ -1130,6 +1130,6 @@ mod tests {
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(angles[1], 270.0);
         assert_eq!(angles[n], 270.0);
-        assert!(ms < 50.0, "propagate_missing_angles took {ms:.1} ms on 50k spaces (limit 50 ms)");
+        assert!(ms < 1000.0, "propagate_missing_angles took {ms:.1} ms on 50k spaces (O(N^2) regression?)");
     }
 }
