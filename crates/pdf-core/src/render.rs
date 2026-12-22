@@ -639,7 +639,7 @@ fn char_norm_rect(
     };
 
     // Fall back to tight FPDFText_GetCharBox when loose box is missing or degenerate for visible glyphs
-    if (norm[2] <= 0.0001 || norm[3] <= 0.0001) && !is_ws {
+    if (norm[2] <= 1e-6 || norm[3] <= 1e-6) && !is_ws {
         if let Some(get_char_box) = api.fpdf_text_get_char_box {
             let (mut l, mut ri, mut b, mut t) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
             let ok2 = unsafe { get_char_box(text_page, idx, &mut l, &mut ri, &mut b, &mut t) };
@@ -647,7 +647,7 @@ fn char_norm_rect(
                 if let Some(nr) =
                     geom.pdf_rect_to_norm_ui_unclamped([l as f32, b as f32, ri as f32, t as f32])
                 {
-                    if nr.w > 0.0001 && nr.h > 0.0001 {
+                    if nr.w > 1e-6 && nr.h > 1e-6 {
                         norm = [nr.x, nr.y, nr.w, nr.h];
                     }
                 }
@@ -675,8 +675,8 @@ fn char_visual_angle_deg(
 }
 
 fn union_norm_rects(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-    let a_ok = a[2] > 0.0001 && a[3] > 0.0001;
-    let b_ok = b[2] > 0.0001 && b[3] > 0.0001;
+    let a_ok = a[2] > 1e-6 && a[3] > 1e-6;
+    let b_ok = b[2] > 1e-6 && b[3] > 1e-6;
     match (a_ok, b_ok) {
         (true, true) => {
             let x0 = a[0].min(b[0]);
@@ -759,8 +759,9 @@ fn build_page_text_map(api: &PdfiumApi, page: &OwnedPage) -> PageTextMap {
         }
 
         let is_ws = matches!(ch, '\r' | '\n' | '\t' | ' ');
+        let is_nl_or_tab = matches!(ch, '\r' | '\n' | '\t');
         let norm = char_norm_rect(api, text_page, &geom, i, is_ws);
-        let ang = if is_ws {
+        let ang = if is_nl_or_tab || (is_ws && (norm[2] <= 1e-6 || norm[3] <= 1e-6)) {
             -1.0
         } else {
             char_visual_angle_deg(api, text_page, &geom, i)
@@ -772,10 +773,85 @@ fn build_page_text_map(api: &PdfiumApi, page: &OwnedPage) -> PageTextMap {
     }
 
     unsafe { (api.fpdf_text_close_page)(text_page) };
+    propagate_missing_angles(&text, &rects, &mut angles);
     PageTextMap {
         text,
         rects,
         angles,
+    }
+}
+
+/// Fill missing character angles (`< 0.0`, e.g. spaces or symbols without a reported PDFium angle)
+/// from immediately preceding / following characters within the same line (not crossing CR/LF).
+fn propagate_missing_angles(text: &str, rects: &[[f32; 4]], angles: &mut [f32]) {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len().min(rects.len()).min(angles.len());
+    if n == 0 {
+        return;
+    }
+    let dir_bucket = |deg: f32| -> u8 {
+        let d = deg.rem_euclid(360.0);
+        if (45.0..135.0).contains(&d) {
+            1
+        } else if (225.0..315.0).contains(&d) {
+            2
+        } else {
+            0
+        }
+    };
+    let is_nl = |c: char| matches!(c, '\r' | '\n' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}');
+    let orig = angles.to_vec();
+    for i in 0..n {
+        if orig[i] >= 0.0 || is_nl(chars[i]) {
+            continue;
+        }
+        let mut prev_idx: Option<usize> = None;
+        let mut p = i;
+        while p > 0 {
+            p -= 1;
+            if is_nl(chars[p]) {
+                break;
+            }
+            if orig[p] >= 0.0 {
+                prev_idx = Some(p);
+                break;
+            }
+        }
+        let mut next_idx: Option<usize> = None;
+        let mut q = i + 1;
+        while q < n {
+            if is_nl(chars[q]) {
+                break;
+            }
+            if orig[q] >= 0.0 {
+                next_idx = Some(q);
+                break;
+            }
+            q += 1;
+        }
+        angles[i] = match (prev_idx, next_idx) {
+            (Some(pi), Some(ni)) => {
+                if dir_bucket(orig[pi]) == dir_bucket(orig[ni]) {
+                    orig[pi]
+                } else {
+                    let r = rects[i];
+                    if r[2] > 1e-6 && r[3] > 1e-6 {
+                        let cx = r[0] + r[2] * 0.5;
+                        let cy = r[1] + r[3] * 0.5;
+                        let rp = rects[pi];
+                        let rn = rects[ni];
+                        let dp = ((rp[0] + rp[2] * 0.5) - cx).hypot((rp[1] + rp[3] * 0.5) - cy);
+                        let dn = ((rn[0] + rn[2] * 0.5) - cx).hypot((rn[1] + rn[3] * 0.5) - cy);
+                        if dp <= dn { orig[pi] } else { orig[ni] }
+                    } else {
+                        orig[pi]
+                    }
+                }
+            }
+            (Some(pi), None) => orig[pi],
+            (None, Some(ni)) => orig[ni],
+            (None, None) => -1.0,
+        };
     }
 }
 
@@ -974,5 +1050,57 @@ mod tests {
         let merged = union_norm_rects(high, low_degenerate);
         assert_eq!(merged, high, "degenerate low surrogate must not stretch merged box to bottom of page");
         assert!(merged[1] + merged[3] < 0.25, "merged rect stretched downward: {merged:?}");
+    }
+
+    #[test]
+    fn rotated_spaces_inherit_line_angle_and_cad_6000pt_preserves_tiny_period() {
+        // 1. A.5: Real spaces in 90° CCW / 270° CCW rotated lines must inherit their line's visual angle
+        let ops_rot = concat!(
+            "BT /F1 12 Tf 0 1 -1 0 120 200 Tm (word1 word2) Tj ET\n",
+            "BT /F1 12 Tf 0 -1 1 0 320 650 Tm (alpha beta) Tj ET\n",
+        );
+        let pdf_rot = make_text_pdf(595.28, 841.89, 0, ops_rot);
+        let tm_rot = crate::pdfium_ffi::with_pdfium(|api| {
+            let doc = OwnedDoc::from_bytes(api, pdf_rot, None)?;
+            get_page_text_map(api, &doc, 0)
+        })
+        .unwrap();
+        let chars: Vec<char> = tm_rot.text.chars().collect();
+        let space_indices: Vec<usize> = chars
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &c)| if c == ' ' { Some(i) } else { None })
+            .collect();
+        assert!(
+            space_indices.len() >= 2,
+            "expected at least 2 spaces in rotated PDF text map, got {:?} (text={:?})",
+            space_indices,
+            tm_rot.text
+        );
+        for &si in &space_indices {
+            let ang = tm_rot.angles[si];
+            assert!(
+                (ang - 270.0).abs() < 1.0 || (ang - 90.0).abs() < 1.0,
+                "space at idx {si} in rotated line must carry 90°/270° visual angle, got {ang} (text={:?})",
+                tm_rot.text
+            );
+        }
+
+        // 2. B.5: 6000x4000 pt CAD sheet with 2 pt text "(1.2 mm)" must NOT drop '.'
+        let ops_cad = "BT /F1 2 Tf 1 0 0 1 100 100 Tm (1.2 mm) Tj ET\n";
+        let pdf_cad = make_text_pdf(6000.0, 4000.0, 0, ops_cad);
+        let (tm_cad, extracted_cad) = crate::pdfium_ffi::with_pdfium(|api| {
+            let doc = OwnedDoc::from_bytes(api, pdf_cad, None)?;
+            let tm = get_page_text_map(api, &doc, 0)?;
+            let txt = extract_page_text(api, &doc, 0)?;
+            Ok((tm, txt))
+        })
+        .unwrap();
+        assert_eq!(
+            extracted_cad.trim(),
+            "1.2 mm",
+            "6000pt CAD 2pt period was dropped (rects={:?})",
+            tm_cad.rects
+        );
     }
 }

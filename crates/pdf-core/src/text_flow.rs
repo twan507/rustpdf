@@ -218,7 +218,7 @@ impl LineBuilder {
             tail_band_lo: band_lo,
             tail_band_hi: band_hi,
             tail_band_c: (band_lo + band_hi) * 0.5,
-            ref_band: band_size.max(0.004),
+            ref_band: band_size.max(1e-5),
             last_adv_start: adv_start,
             last_adv_end: adv_end,
             heights: vec![g.h],
@@ -315,7 +315,7 @@ impl LineBuilder {
         let last_ch = self.text.chars().last();
         let explicit_space = self.pending_space && gap > -em_adv * 0.12;
         let geometric_space = !self.pending_space
-            && gap > (em_adv * 0.16).max(0.0012)
+            && gap > (em_adv * 0.16).max(1e-5)
             && !last_ch.map(no_space_after_char).unwrap_or(false)
             && !no_space_before_char(ch)
             && !(last_ch.map(is_cjk_char).unwrap_or(false) && is_cjk_char(ch));
@@ -368,14 +368,14 @@ impl LineBuilder {
             self.tail_band_lo = self.tail_band_lo * 0.65 + band_lo * 0.35;
             self.tail_band_hi = self.tail_band_hi * 0.65 + band_hi * 0.35;
             self.tail_band_c = (self.tail_band_lo + self.tail_band_hi) * 0.5;
-            self.ref_band = (self.ref_band * 0.7 + band_size * 0.3).max(0.004);
+            self.ref_band = (self.ref_band * 0.7 + band_size * 0.3).max(1e-5);
             self.heights.push(g.h);
             self.centers_y.push(g.y + g.h * 0.5);
         } else if self.heights.len() < 2 && band_size > self.ref_band {
             self.tail_band_lo = band_lo;
             self.tail_band_hi = band_hi;
             self.tail_band_c = (band_lo + band_hi) * 0.5;
-            self.ref_band = band_size.max(0.004);
+            self.ref_band = band_size.max(1e-5);
             self.heights.push(g.h);
             self.centers_y.push(g.y + g.h * 0.5);
         }
@@ -383,7 +383,7 @@ impl LineBuilder {
     }
 
     fn finish(mut self) -> VisualLine {
-        let med_h = median_f32(&mut self.heights).max(0.004);
+        let med_h = median_f32(&mut self.heights).max(1e-5);
         let med_cy = median_f32(&mut self.centers_y);
         let first_word_width = match (self.first_word_left, self.first_word_right) {
             (Some(l), Some(r)) => (r - l).max(0.0),
@@ -422,7 +422,7 @@ fn peek_next_box_glyph(
             continue;
         }
         let r = rects[j];
-        if r[2] > 0.0001 && r[3] > 0.0001 {
+        if r[2] > 1e-6 && r[3] > 1e-6 {
             let angle_deg = angles.get(j).copied().unwrap_or(-1.0);
             return Some((
                 GlyphChar { ch, x: r[0], y: r[1], w: r[2], h: r[3], angle_deg },
@@ -451,6 +451,13 @@ fn detect_line_dir(
     let Some((g1, j1, saw_space)) = peek_next_box_glyph(chars, rects, angles, next_start) else {
         return LineDir::Horizontal;
     };
+    // If g0 lacked a reported angle, inherit g1's explicit angle when g0 and g1 align along it.
+    if let Some(g1_dir) = dir_from_visual_angle(g1.angle_deg) {
+        let probe = LineBuilder::new(g0, g1_dir);
+        if probe.same_visual_line(&g1, aspect) {
+            return g1_dir;
+        }
+    }
     let dx_iso = (g1.x + g1.w * 0.5) - (g0.x + g0.w * 0.5);
     let dy_iso = ((g1.y + g1.h * 0.5) - (g0.y + g0.h * 0.5)) * aspect;
     if dy_iso.abs() <= dx_iso.abs() * 1.5 {
@@ -510,7 +517,7 @@ fn build_visual_lines(map: &PageTextMap, aspect: f32) -> Vec<VisualLine> {
         }
 
         let r = map.rects[i];
-        let has_box = r[2] > 0.0001 && r[3] > 0.0001;
+        let has_box = r[2] > 1e-6 && r[3] > 1e-6;
         if !has_box {
             if is_combining_mark(raw) {
                 if let Some(ref mut cur) = current {
@@ -578,7 +585,7 @@ fn build_column_groups(lines: &[VisualLine], aspect: f32) -> (Vec<ColumnGroup>, 
         let avg_h = (prev.ref_h + cur.ref_h) * 0.5;
         let em_w = avg_h * aspect;
         let dy = cur.center_y - prev.center_y;
-        let h_ratio = prev.ref_h.max(cur.ref_h) / prev.ref_h.min(cur.ref_h).max(0.0005);
+        let h_ratio = prev.ref_h.max(cur.ref_h) / prev.ref_h.min(cur.ref_h).max(1e-5);
         let horiz_overlap = prev.right.min(cur.right) - prev.left.max(cur.left);
 
         let same_group = prev.dir == LineDir::Horizontal
@@ -847,6 +854,83 @@ fn starts_any_list_marker(s: &str) -> bool {
         || starts_roman_list(s)
 }
 
+fn is_ordinal_index_token(s: &str) -> bool {
+    let mut t = s.trim();
+    if t.is_empty() || t.contains(char::is_whitespace) {
+        return false;
+    }
+    if (t.starts_with('(') && t.ends_with(')')) || (t.starts_with('[') && t.ends_with(']')) {
+        t = &t[1..t.len() - 1];
+    } else if let Some(stripped) = t
+        .strip_suffix('.')
+        .or_else(|| t.strip_suffix(')'))
+        .or_else(|| t.strip_suffix(']'))
+    {
+        t = stripped;
+    }
+    if t.is_empty() {
+        return false;
+    }
+    // 1. Number or dotted hierarchical number: 1, 12, 1.1, 1.2.3
+    if t.split('.')
+        .all(|seg| !seg.is_empty() && seg.len() <= 6 && seg.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return true;
+    }
+    // 2. Single index letter: A-Z, a-z, đ, Đ
+    let mut chars = t.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        if ch.is_ascii_alphabetic() || ch == 'đ' || ch == 'Đ' {
+            return true;
+        }
+    }
+    // 3. Canonical Roman numeral (1..89), case-consistent
+    fn is_roman_upper(r: &str) -> bool {
+        if r.is_empty() || !r.bytes().all(|b| matches!(b, b'I' | b'V' | b'X' | b'L')) {
+            return false;
+        }
+        let mut rem = r;
+        if let Some(s) = rem.strip_prefix("XL") {
+            rem = s;
+        } else {
+            if let Some(s) = rem.strip_prefix('L') {
+                rem = s;
+            }
+            let mut xs = 0;
+            while let Some(s) = rem.strip_prefix('X') {
+                rem = s;
+                xs += 1;
+            }
+            if xs > 3 {
+                return false;
+            }
+        }
+        if let Some(s) = rem.strip_prefix("IX").or_else(|| rem.strip_prefix("IV")) {
+            rem = s;
+        } else {
+            if let Some(s) = rem.strip_prefix('V') {
+                rem = s;
+            }
+            let mut is = 0;
+            while let Some(s) = rem.strip_prefix('I') {
+                rem = s;
+                is += 1;
+            }
+            if is > 3 {
+                return false;
+            }
+        }
+        rem.is_empty()
+    }
+    if is_roman_upper(t) {
+        return true;
+    }
+    if t.bytes().all(|b| b.is_ascii_lowercase()) && is_roman_upper(&t.to_ascii_uppercase()) {
+        return true;
+    }
+    false
+}
+
 fn looks_like_key_value_line(s: &str) -> bool {
     let t = s.trim();
     let Some(colon) = t.find(':') else {
@@ -880,7 +964,7 @@ fn should_join_lines(a: &VisualLine, b: &VisualLine, group: &ColumnGroup, aspect
     }
 
     // 3. Major font-size shift (heading <-> body, body <-> footnote)
-    let h_ratio = a.ref_h.max(b.ref_h) / a.ref_h.min(b.ref_h).max(0.0005);
+    let h_ratio = a.ref_h.max(b.ref_h) / a.ref_h.min(b.ref_h).max(1e-5);
     if h_ratio > 1.32 {
         return false;
     }
@@ -909,12 +993,14 @@ fn should_join_lines(a: &VisualLine, b: &VisualLine, group: &ColumnGroup, aspect
         return false;
     }
 
-    // 5b. Narrow single-token table/label columns (e.g. "1"\n"2"\n"3" or "A"\n"B"\n"C")
+    // 5b. Narrow ordinal/index label columns (numbers, single letter, Roman numeral,
+    //     optionally with '.', ')', ']', '(...)', '[...]') stay separate lines while
+    //     ordinary wrapped prose words ("Đơn"/"vị", "Ghi"/"chú", "Số"/"lượng") still join.
     if group.col_width < em_w * 4.5
         && !a.ends_with_soft_hyphen
         && !a.text.ends_with('-')
-        && !a.text.contains(' ')
-        && !b.text.contains(' ')
+        && is_ordinal_index_token(&a.text)
+        && is_ordinal_index_token(&b.text)
     {
         return false;
     }
@@ -1939,5 +2025,104 @@ mod tests {
             .flat_map(|g| g.iter().map(|&i| words[i].text.as_str()))
             .collect();
         assert_eq!(emitted, vec!["Mục", "gặp", "CỘNG", "gặp", "100", "200"]);
+    }
+
+    #[test]
+    fn narrow_column_joins_prose_words_but_keeps_ordinal_labels_separate() {
+        let aspect = 841.89 / 595.28;
+        let ch = 12.0 / 841.89; // 12 pt on A4
+        let cw = 7.0 / 595.28;  // ~7 pt char width (narrow column ~50-60 pt < 4.5 em)
+
+        // Real words in narrow table header / narrow column MUST join (A.6)
+        for (lines_in, expected) in [
+            (vec!["Đơn", "vị"], "Đơn vị"),
+            (vec!["Ghi", "chú"], "Ghi chú"),
+            (vec!["Số", "lượng"], "Số lượng"),
+            (vec!["Document", "approval", "status"], "Document approval status"),
+        ] {
+            let mut map = PageTextMap {
+                text: String::new(),
+                rects: Vec::new(),
+                angles: Vec::new(),
+            };
+            for (i, ln) in lines_in.iter().enumerate() {
+                push_synthetic_line(
+                    &mut map,
+                    ln,
+                    0.10,
+                    0.20 + i as f32 * (ch * 1.25),
+                    cw,
+                    ch,
+                    i + 1 < lines_in.len(),
+                );
+            }
+            let out = reconstruct_flowing_text(&map, aspect);
+            assert_eq!(
+                out, expected,
+                "narrow column words {lines_in:?} should join like 1.0.1, got {out:?}"
+            );
+        }
+
+        // Ordinal/index label columns MUST stay split across lines (A.6)
+        for (lines_in, expected) in [
+            (vec!["1", "2", "3"], "1\n2\n3"),
+            (vec!["1.", "2.", "3."], "1.\n2.\n3."),
+            (vec!["(1)", "(2)"], "(1)\n(2)"),
+            (vec!["[1]", "[2]"], "[1]\n[2]"),
+            (vec!["1.1", "1.2"], "1.1\n1.2"),
+            (vec!["A", "B", "C"], "A\nB\nC"),
+            (vec!["a)", "b)", "đ)"], "a)\nb)\nđ)"),
+            (vec!["I", "II", "III", "IV"], "I\nII\nIII\nIV"),
+            (vec!["I.", "II."], "I.\nII."),
+        ] {
+            let mut map = PageTextMap {
+                text: String::new(),
+                rects: Vec::new(),
+                angles: Vec::new(),
+            };
+            for (i, ln) in lines_in.iter().enumerate() {
+                push_synthetic_line(
+                    &mut map,
+                    ln,
+                    0.10,
+                    0.20 + i as f32 * (ch * 1.25),
+                    cw,
+                    ch,
+                    i + 1 < lines_in.len(),
+                );
+            }
+            let out = reconstruct_flowing_text(&map, aspect);
+            assert_eq!(
+                out, expected,
+                "ordinal column {lines_in:?} should stay separate lines, got {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cad_6000pt_tiny_2pt_period_and_multiline_are_preserved() {
+        let page_w = 6000.0f32;
+        let page_h = 4000.0f32;
+        let aspect = page_h / page_w;
+        let mut map = PageTextMap {
+            text: String::new(),
+            rects: Vec::new(),
+            angles: Vec::new(),
+        };
+        // 2 pt glyphs on 6000x4000 pt CAD sheet: period width ~ 0.45 pt -> 7.5e-5 < 0.0001
+        let glyphs: &[(char, f32, f32)] = &[
+            ('1', 100.0, 1.1),
+            ('.', 101.1, 0.45),
+            ('2', 101.6, 1.1),
+            (' ', 102.7, 0.55),
+            ('m', 103.3, 1.6),
+            ('m', 105.0, 1.6),
+        ];
+        for &(ch, x_pt, w_pt) in glyphs {
+            map.text.push(ch);
+            map.rects.push([x_pt / page_w, 100.0 / page_h, w_pt / page_w, 2.0 / page_h]);
+            map.angles.push(0.0);
+        }
+        assert_eq!(reconstruct_flowing_text(&map, aspect), "1.2 mm");
     }
 }

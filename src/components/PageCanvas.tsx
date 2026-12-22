@@ -29,7 +29,6 @@ import {
   findNearestCharIndex,
   findParagraphBoundsAt,
   findWordBoundsAt,
-  type PageTextMapWithAngles,
 } from "../utils/pdfTextCopy";
 import {
   computePageRenderScale,
@@ -53,6 +52,7 @@ import type {
   PageDimensionInfo,
   PageGuide,
   PageObjectInfo,
+  PageTextMap,
   ParagraphInfo,
   ParagraphRunInput,
   PdfSignatureStatus,
@@ -2872,7 +2872,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
   }
   const tileDebounceRef = useRef<number | null>(null);
   const [tileSeq, setTileSeq] = useState(0);
-  const textMapCacheRef = useRef<Map<string, PageTextMapWithAngles>>(new Map());
+  const textMapCacheRef = useRef<Map<string, PageTextMap>>(new Map());
 
   // The ref is the source of truth: a mouseup can arrive before React has rendered the last
   // mousemove, so handlers must read the drag from here and never wait for a render.
@@ -3216,7 +3216,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
   }, [isPanning]);
 
   const ensureTextMap = useCallback(
-    async (pIdx: number): Promise<PageTextMapWithAngles | null> => {
+    async (pIdx: number): Promise<PageTextMap | null> => {
       const pRev = globalRenderRev * 100000 + (pageRevisions[pIdx] ?? 0);
       const key = `${doc.doc_id}:${pRev}:${pIdx}`;
       const cached = textMapCacheRef.current.get(key);

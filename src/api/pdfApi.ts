@@ -475,7 +475,7 @@ export const pdfApi = {
   removeRecentFile: (path: string) => invoke<RecentFileEntry[]>("remove_recent_file", { path }),
   clearRecentFiles: () => invoke<void>("clear_recent_files"),
   getPageTextMap: (docId: string, pageIndex: number) =>
-    invoke<PageTextMap & { angles?: number[] }>("get_page_text_map", { docId, pageIndex }),
+    invoke<PageTextMap>("get_page_text_map", { docId, pageIndex }),
   listPrinters: () => invoke<PrinterInfo[]>("list_printers"),
   printDoc: (docId: string, cfg: PrintConfig) => invoke<void>("print_doc", { docId, cfg }),
   exportPagesToImages: (

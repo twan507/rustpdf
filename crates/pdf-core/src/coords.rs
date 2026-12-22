@@ -102,7 +102,7 @@ impl PageGeometry {
         let max_y = y1.max(y2);
         let w = max_x - min_x;
         let h = max_y - min_y;
-        if !w.is_finite() || !h.is_finite() || w <= 1e-5 || h <= 1e-5 {
+        if !w.is_finite() || !h.is_finite() || w <= 1e-6 || h <= 1e-6 {
             return None;
         }
         Some(NormRect {

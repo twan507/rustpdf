@@ -1,10 +1,5 @@
 import type { NormRect, PageTextMap } from "../types";
 
-export type PageTextMapWithAngles = PageTextMap & {
-  /** Optional visual clockwise angle in degrees `[0, 360)` per character, or `-1` if unknown. */
-  angles?: number[];
-};
-
 interface LineGlyphItem {
   idx: number;
   expanded: string;
@@ -61,6 +56,10 @@ interface ParsedPageLayout {
   lines: ParsedVisualLine[];
   groups: ColumnGroup[];
   charToLine: Int32Array;
+  /** Resolved line index including intra-line spaces/combining chars between glyphs of the same line. */
+  charEffectiveLine: Int32Array;
+  /** Resolved visual direction per char: 0 = horizontal, 1 = vertical_up, 2 = vertical_down. */
+  charDir: Uint8Array;
   joinWithNext: boolean[];
   sameRowWithNext: boolean[];
 }
@@ -263,7 +262,7 @@ function createLineBuilder(
     tailBandLo: bandLo,
     tailBandHi: bandHi,
     tailBandC: (bandLo + bandHi) * 0.5,
-    refBand: Math.max(bandSize, 0.004),
+    refBand: Math.max(bandSize, 1e-5),
     lastAdvStart: advStart,
     lastAdvEnd: advEnd,
     heights: [h],
@@ -357,7 +356,7 @@ function pushGlyphToLine(
       y,
       w,
       h,
-      hasBox: w > 0.0001 && h > 0.0001,
+      hasBox: w > 1e-6 && h > 1e-6,
       isCombining: true,
       isSoftHyphen: false,
       spaceBefore: false,
@@ -376,7 +375,7 @@ function pushGlyphToLine(
   const explicitSpace = lb.pendingSpace && gap > -emAdv * 0.12;
   const geometricSpace =
     !lb.pendingSpace &&
-    gap > Math.max(emAdv * 0.16, 0.0012) &&
+    gap > Math.max(emAdv * 0.16, 1e-5) &&
     !noSpaceAfterChar(lastCh) &&
     !noSpaceBeforeChar(ch) &&
     !(isCjkChar(lastCh) && isCjkChar(ch));
@@ -425,14 +424,14 @@ function pushGlyphToLine(
     lb.tailBandLo = lb.tailBandLo * 0.65 + bandLo * 0.35;
     lb.tailBandHi = lb.tailBandHi * 0.65 + bandHi * 0.35;
     lb.tailBandC = (lb.tailBandLo + lb.tailBandHi) * 0.5;
-    lb.refBand = Math.max(lb.refBand * 0.7 + bandSize * 0.3, 0.004);
+    lb.refBand = Math.max(lb.refBand * 0.7 + bandSize * 0.3, 1e-5);
     lb.heights.push(h);
     lb.centersY.push(y + h * 0.5);
   } else if (lb.heights.length < 2 && bandSize > lb.refBand) {
     lb.tailBandLo = bandLo;
     lb.tailBandHi = bandHi;
     lb.tailBandC = (bandLo + bandHi) * 0.5;
-    lb.refBand = Math.max(bandSize, 0.004);
+    lb.refBand = Math.max(bandSize, 1e-5);
     lb.heights.push(h);
     lb.centersY.push(y + h * 0.5);
   }
@@ -441,7 +440,7 @@ function pushGlyphToLine(
 function finalizeLine(lb: LineBuilder): ParsedVisualLine | null {
   const fullText = lb.text.trim();
   if (!fullText || lb.items.length === 0) return null;
-  const refH = Math.max(medianNum(lb.heights), 0.004);
+  const refH = Math.max(medianNum(lb.heights), 1e-5);
   const centerY = medianNum(lb.centersY);
   const firstWordWidth =
     lb.firstWordLeft !== null && lb.firstWordRight !== null
@@ -480,7 +479,7 @@ function peekNextBoxGlyph(
       continue;
     }
     const [x, y, w, h] = rects[j];
-    if (w > 0.0001 && h > 0.0001) {
+    if (w > 1e-6 && h > 1e-6) {
       return { x, y, w, h, idx: j, sawSpace };
     }
   }
@@ -497,7 +496,8 @@ function detectLineDir(
   len: number,
   nextStart: number,
   aspect: number,
-  angleDeg?: number
+  angleDeg?: number,
+  angles?: number[]
 ): LineDir {
   // Prefer exact visual angle from PDFium (FPDFText_GetCharAngle + /Rotate) when available.
   const angleDir = dirFromVisualAngle(angleDeg);
@@ -506,6 +506,17 @@ function detectLineDir(
   // Geometric fallback only when character angle is unavailable.
   const g1 = peekNextBoxGlyph(codePoints, rects, len, nextStart);
   if (!g1) return "horizontal";
+
+  // If the first character had no angle, inherit the following character's explicit angle
+  // when both glyphs align along that direction.
+  const g1Angle = angles && g1.idx < angles.length ? angles[g1.idx] : undefined;
+  const g1Dir = dirFromVisualAngle(g1Angle);
+  if (g1Dir !== null) {
+    const probe = createLineBuilder(g1Dir, 0, "x", x0, y0, w0, h0);
+    if (sameVisualLine(probe, g1.x, g1.y, g1.w, g1.h, aspect, g1Angle)) {
+      return g1Dir;
+    }
+  }
   const dxIso = g1.x + g1.w * 0.5 - (x0 + w0 * 0.5);
   const dyIso = (g1.y + g1.h * 0.5 - (y0 + h0 * 0.5)) * aspect;
   if (Math.abs(dyIso) <= Math.abs(dxIso) * 1.5) return "horizontal";
@@ -629,6 +640,29 @@ function looksLikeKeyValueLine(s: string): boolean {
   return !/[.;?!]/.test(key);
 }
 
+function isOrdinalIndexToken(s: string): boolean {
+  let t = s.trim();
+  if (!t || /\s/.test(t)) return false;
+  if ((t.startsWith("(") && t.endsWith(")")) || (t.startsWith("[") && t.endsWith("]"))) {
+    t = t.slice(1, -1);
+  } else if (t.endsWith(".") || t.endsWith(")") || t.endsWith("]")) {
+    t = t.slice(0, -1);
+  }
+  if (!t) return false;
+  // 1. Number or dotted hierarchical number: 1, 12, 1.1, 1.2.3
+  if (/^\d{1,6}(?:\.\d{1,6})*$/.test(t)) return true;
+  // 2. Single index letter: A-Z, a-z, đ, Đ
+  if (/^[a-zA-ZđĐ]$/.test(t)) return true;
+  // 3. Canonical Roman numeral (1..89), case-consistent
+  if (
+    /^(?:XL|L?X{0,3})(?:IX|IV|V?I{0,3})$/.test(t) ||
+    /^(?:xl|l?x{0,3})(?:ix|iv|v?i{0,3})$/.test(t)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function shouldJoinLines(
   a: ParsedVisualLine,
   b: ParsedVisualLine,
@@ -646,7 +680,7 @@ function shouldJoinLines(
   if (Math.min(a.right, b.right) <= Math.max(a.left, b.left) - emW * 0.5) return false;
 
   // 3. Major font-size shift (heading <-> body, body <-> footnote)
-  const hRatio = Math.max(a.refH, b.refH) / Math.max(0.0005, Math.min(a.refH, b.refH));
+  const hRatio = Math.max(a.refH, b.refH) / Math.max(1e-5, Math.min(a.refH, b.refH));
   if (hRatio > 1.32) return false;
 
   // 4. Vertical paragraph gap
@@ -668,13 +702,15 @@ function shouldJoinLines(
     return false;
   }
 
-  // 5b. Narrow single-token table/label columns (e.g. "1"\n"2"\n"3" or "A"\n"B"\n"C")
+  // 5b. Narrow ordinal/index label columns (numbers, single letter, Roman numeral,
+  //     optionally with '.', ')', ']', '(...)', '[...]') stay separate lines while
+  //     ordinary wrapped prose words ("Đơn"/"vị", "Ghi"/"chú", "Số"/"lượng") still join.
   if (
     group.colWidth < emW * 4.5 &&
     !a.endsWithSoftHyphen &&
     !a.fullText.endsWith("-") &&
-    !a.fullText.includes(" ") &&
-    !b.fullText.includes(" ")
+    isOrdinalIndexToken(a.fullText) &&
+    isOrdinalIndexToken(b.fullText)
   ) {
     return false;
   }
@@ -827,7 +863,11 @@ function joinTwoLineTexts(acc: string, nextRaw: string, prevEndsSoftHyphen: bool
   return `${prev} ${next}`;
 }
 
-function getParsedLayout(tm: PageTextMapWithAngles, aspectInput?: number): ParsedPageLayout {
+function lineDirCode(dir: LineDir): number {
+  return dir === "vertical_up" ? 1 : dir === "vertical_down" ? 2 : 0;
+}
+
+function getParsedLayout(tm: PageTextMap, aspectInput?: number): ParsedPageLayout {
   const aspect = safeAspect(aspectInput);
   const aspectKey = Math.round(aspect * 100);
   const cached = layoutCache.get(tm);
@@ -868,7 +908,7 @@ function getParsedLayout(tm: PageTextMapWithAngles, aspectInput?: number): Parse
     }
 
     const [rx, ry, rw, rh] = tm.rects[i];
-    const hasBox = rw > 0.0001 && rh > 0.0001;
+    const hasBox = rw > 1e-6 && rh > 1e-6;
     if (!hasBox) {
       if (isCombiningMark(raw) && current) {
         current.items.push({
@@ -908,11 +948,119 @@ function getParsedLayout(tm: PageTextMapWithAngles, aspectInput?: number): Parse
       pushGlyphToLine(current, i, raw, rx, ry, rw, rh, aspect);
     } else {
       commitCurrent();
-      const dir = detectLineDir(rx, ry, rw, rh, codePoints, tm.rects, len, i + 1, aspect, ang);
+      const dir = detectLineDir(
+        rx,
+        ry,
+        rw,
+        rh,
+        codePoints,
+        tm.rects,
+        len,
+        i + 1,
+        aspect,
+        ang,
+        angles
+      );
       current = createLineBuilder(dir, i, raw, rx, ry, rw, rh);
     }
   }
   commitCurrent();
+
+  // Resolve visual direction & effective line index for spaces and angle-less chars
+  // by inheriting from immediately preceding / following characters within the same line.
+  const charEffectiveLine = new Int32Array(charToLine);
+  const charDir = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    const li = charToLine[i];
+    if (li >= 0) {
+      charDir[i] = lineDirCode(lines[li].dir);
+    }
+  }
+  for (let i = 0; i < len; i++) {
+    if (charToLine[i] >= 0) continue;
+    const raw = codePoints[i] ?? "";
+    if (isNewlineChar(raw)) continue;
+
+    let prevIdx = -1;
+    let prevDir: LineDir | null = null;
+    for (let p = i - 1; p >= 0; p--) {
+      if (isNewlineChar(codePoints[p] ?? "")) break;
+      if (charToLine[p] >= 0) {
+        prevIdx = p;
+        prevDir = lines[charToLine[p]].dir;
+        break;
+      }
+      const pAng = angles && p < angles.length ? dirFromVisualAngle(angles[p]) : null;
+      if (pAng !== null) {
+        prevIdx = p;
+        prevDir = pAng;
+        break;
+      }
+    }
+
+    let nextIdx = -1;
+    let nextDir: LineDir | null = null;
+    for (let q = i + 1; q < len; q++) {
+      if (isNewlineChar(codePoints[q] ?? "")) break;
+      if (charToLine[q] >= 0) {
+        nextIdx = q;
+        nextDir = lines[charToLine[q]].dir;
+        break;
+      }
+      const nAng = angles && q < angles.length ? dirFromVisualAngle(angles[q]) : null;
+      if (nAng !== null) {
+        nextIdx = q;
+        nextDir = nAng;
+        break;
+      }
+    }
+
+    let resolvedDir: LineDir | null = null;
+    if (prevIdx >= 0 && nextIdx >= 0) {
+      const prevLi = charToLine[prevIdx];
+      const nextLi = charToLine[nextIdx];
+      if (prevLi >= 0 && prevLi === nextLi) {
+        charEffectiveLine[i] = prevLi;
+        resolvedDir = lines[prevLi].dir;
+      } else if (prevDir === nextDir) {
+        resolvedDir = prevDir;
+      } else {
+        const ownDir = angles && i < angles.length ? dirFromVisualAngle(angles[i]) : null;
+        if (ownDir !== null) {
+          resolvedDir = ownDir;
+        } else {
+          const [rx, ry, rw, rh] = tm.rects[i];
+          if (rw > 1e-6 && rh > 1e-6) {
+            const cx = rx + rw * 0.5;
+            const cy = ry + rh * 0.5;
+            const [px, py, pw, ph] = tm.rects[prevIdx];
+            const [nx, ny, nw, nh] = tm.rects[nextIdx];
+            const dp = Math.hypot(px + pw * 0.5 - cx, py + ph * 0.5 - cy);
+            const dn = Math.hypot(nx + nw * 0.5 - cx, ny + nh * 0.5 - cy);
+            resolvedDir = dp <= dn ? prevDir : nextDir;
+          } else {
+            resolvedDir = prevDir;
+          }
+        }
+      }
+    } else if (prevDir !== null) {
+      resolvedDir = prevDir;
+      if (prevIdx >= 0 && charToLine[prevIdx] >= 0) {
+        charEffectiveLine[i] = charToLine[prevIdx];
+      }
+    } else if (nextDir !== null) {
+      resolvedDir = nextDir;
+      if (nextIdx >= 0 && charToLine[nextIdx] >= 0) {
+        charEffectiveLine[i] = charToLine[nextIdx];
+      }
+    } else if (angles && i < angles.length) {
+      resolvedDir = dirFromVisualAngle(angles[i]);
+    }
+
+    if (resolvedDir !== null) {
+      charDir[i] = lineDirCode(resolvedDir);
+    }
+  }
 
   // Group visual lines into column regions
   const groups: ColumnGroup[] = [];
@@ -924,7 +1072,7 @@ function getParsedLayout(tm: PageTextMapWithAngles, aspectInput?: number): Parse
       const avgH = (prev.refH + cur.refH) * 0.5;
       const emW = avgH * aspect;
       const dy = cur.centerY - prev.centerY;
-      const hRatio = Math.max(prev.refH, cur.refH) / Math.max(0.0005, Math.min(prev.refH, cur.refH));
+      const hRatio = Math.max(prev.refH, cur.refH) / Math.max(1e-5, Math.min(prev.refH, cur.refH));
       const horizOverlap = Math.min(prev.right, cur.right) - Math.max(prev.left, cur.left);
 
       const sameGroup =
@@ -975,6 +1123,8 @@ function getParsedLayout(tm: PageTextMapWithAngles, aspectInput?: number): Parse
     lines,
     groups,
     charToLine,
+    charEffectiveLine,
+    charDir,
     joinWithNext,
     sameRowWithNext,
   };
@@ -989,7 +1139,7 @@ function getParsedLayout(tm: PageTextMapWithAngles, aspectInput?: number): Parse
  * vertical rotated lines) so drag selection stays locked to the cursor's line.
  */
 export function findNearestCharIndex(
-  tm: PageTextMapWithAngles,
+  tm: PageTextMap,
   nx: number,
   ny: number,
   aspect?: number
@@ -1004,11 +1154,10 @@ export function findNearestCharIndex(
 
   for (let i = 0; i < len; i++) {
     const [rx, ry, rw, rh] = tm.rects[i];
-    if (rw <= 0.0001 || rh <= 0.0001) continue;
+    if (rw <= 1e-6 || rh <= 1e-6) continue;
 
-    const lineIdx = i < layout.charToLine.length ? layout.charToLine[i] : -1;
-    let isVertical = lineIdx >= 0 && layout.lines[lineIdx].dir !== "horizontal";
-    if (lineIdx < 0 && tm.angles && i < tm.angles.length) {
+    let isVertical = i < layout.charDir.length ? layout.charDir[i] !== 0 : false;
+    if (!isVertical && i >= layout.charDir.length && tm.angles && i < tm.angles.length) {
       const aDir = dirFromVisualAngle(tm.angles[i]);
       isVertical = aDir !== null && aDir !== "horizontal";
     }
@@ -1038,7 +1187,7 @@ export function findNearestCharIndex(
  * Respects both explicit whitespace and geometric inter-word spaces.
  */
 export function findWordBoundsAt(
-  tm: PageTextMapWithAngles,
+  tm: PageTextMap,
   idx: number,
   aspect?: number
 ): [number, number] | null {
@@ -1067,14 +1216,14 @@ export function findWordBoundsAt(
  * Find continuous paragraph boundaries `[lo, hi]` around character index `idx` for triple-click selection.
  */
 export function findParagraphBoundsAt(
-  tm: PageTextMapWithAngles,
+  tm: PageTextMap,
   idx: number,
   aspect?: number
 ): [number, number] | null {
   const layout = getParsedLayout(tm, aspect);
   if (idx < 0 || idx >= layout.len) return null;
 
-  const lineIdx = layout.charToLine[idx];
+  const lineIdx = layout.charToLine[idx] >= 0 ? layout.charToLine[idx] : layout.charEffectiveLine[idx];
   if (lineIdx < 0) return null;
 
   let startLine = lineIdx;
@@ -1098,7 +1247,7 @@ export function findParagraphBoundsAt(
  *   while preserving intentional paragraph, heading, list, and table breaks.
  */
 export function buildTextSelection(
-  tm: PageTextMapWithAngles,
+  tm: PageTextMap,
   a: number,
   b: number,
   aspect?: number

@@ -279,6 +279,8 @@ export interface RecentFileEntry {
 export interface PageTextMap {
   text: string;
   rects: [number, number, number, number][];
+  /** Optional visual clockwise angle in degrees `[0, 360)` per character, or `-1` if unknown. */
+  angles?: number[];
 }
 
 export interface PrinterInfo {
