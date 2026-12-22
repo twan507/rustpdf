@@ -1187,10 +1187,10 @@ impl Background {
             let p90_in_rgb = percentile(&mut in_rgb_sorted, 90, 100);
             let is_soft_stain = p10_l >= (ref_l * 0.68).max(145.0)
                 && p90_cd <= 55.0
-                && p50_b_rgb <= 8.5
-                && p95_b_rgb <= 14.0
-                && max_b_rgb <= 22.0
-                && (all_in_rgb.is_empty() || (p50_in_rgb <= 4.5 && p90_in_rgb <= 9.5));
+                && p50_b_rgb <= 10.0
+                && p95_b_rgb <= 20.0
+                && max_b_rgb <= 28.0
+                && (all_in_rgb.is_empty() || (p50_in_rgb <= 5.0 && p90_in_rgb <= 11.0));
 
             if is_soft_stain {
                 for &u in &cells {
@@ -5574,14 +5574,14 @@ mod tests {
                 );
             }
         }
-        // Dark text across stain 2 and normal paper
-        for line in 0..4 {
-            let y0 = 140 + line * 90;
+        // Dark dense paragraph text crossing both stains 1 & 2 (introduces JPEG ringing along stain borders)
+        for line in 0..8 {
+            let y0 = 140 + line * 48;
             for x in 140..1260 {
-                if (x / 28) % 4 == 3 {
+                if (x / 26) % 4 == 3 {
                     continue;
                 }
-                for dy in 0..14 {
+                for dy in 0..12 {
                     img.put_pixel(x, y0 + dy, Rgb([28, 26, 30]));
                 }
             }
@@ -5629,10 +5629,10 @@ mod tests {
         let page = clean_page(scanned, 300.0, 0, &opts);
         let comp = composite_for_display(&page, 0);
 
-        // All 3 soft stains must turn pure white (sample stain paper between text lines y=320..334 & y=410..424)
+        // All 3 soft stains must turn pure white (sample stain paper between text lines y=332..344 & y=380..392)
         for &(label, x0, y0, x1, y1) in &[
-            ("interior yellow stain", 340u32, 345u32, 460u32, 400u32),
-            ("tea stain near signature", 880, 345, 1020, 400),
+            ("interior yellow stain under dense JPEG text", 340u32, 348u32, 460u32, 376u32),
+            ("tea stain near signature", 880, 396, 1020, 424),
             ("edge-touching stain", 40, 1220, 200, 1340),
         ] {
             let m = mean_rgb_in(&comp, x0, y0, x1, y1);
