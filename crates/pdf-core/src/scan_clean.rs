@@ -1011,12 +1011,24 @@ impl Background {
             };
         }
 
-        // Stage 2: classify neutral darkened regions (`shadow_cand`) into real illumination
-        // shadows (gentle page-wide lighting or steep 1D book-spine shadows) vs bounded grey
-        // fills, greyscale gradients, and B&W photographs.
+        // Stage 2: classify darkened / tinted regions (`shadow_cand`) into real illumination
+        // shadows (gentle page-wide lighting or steep 1D book-spine shadows) and soft, low-contrast
+        // paper stains vs bounded grey fills, greyscale gradients, and B&W photographs.
+        let min_stain_l = (ref_l * 0.62).max(130.0);
         let shadow_cand: Vec<bool> = (0..n)
-            .map(|i| !is_paper[i] && surf_l[i] >= min_shadow_l && chroma_diff(surf[i], paper_ref) <= 26.0)
+            .map(|i| {
+                if is_paper[i] {
+                    return false;
+                }
+                let cd = chroma_diff(surf[i], paper_ref);
+                let is_neutral_shadow = surf_l[i] >= min_shadow_l && cd <= 26.0;
+                let is_soft_stain_cand = surf_l[i] >= min_stain_l && cd <= 58.0 && sat_of(surf[i]) <= 85.0;
+                is_neutral_shadow || is_soft_stain_cand
+            })
             .collect();
+        let rgb_step = |a: [f32; 3], b: [f32; 3]| -> f32 {
+            (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs())
+        };
         let mut visited = vec![false; n];
         let mut comp_stack = Vec::new();
         let edge_tol_x = ((gw * 5) / 100).max(1);
@@ -1063,12 +1075,10 @@ impl Background {
             let touches_right = max_gx + edge_tol_x + 1 >= gw;
             let touches_top = min_gy <= edge_tol_y;
             let touches_bottom = max_gy + edge_tol_y + 1 >= gh;
-            if !(touches_left || touches_right || touches_top || touches_bottom) {
-                // Interior-only darkened island (grey box, gradient, or B&W photo surrounded by paper).
-                continue;
-            }
+            let touches_any_edge = touches_left || touches_right || touches_top || touches_bottom;
 
             let mut all_b_diffs = Vec::new();
+            let mut all_b_rgb = Vec::new();
             let mut h_b_diffs_right = Vec::new(); // paper on right of comp (left-edge shadow boundary)
             let mut h_b_diffs_left = Vec::new();  // paper on left of comp (right-edge shadow boundary)
             let mut v_b_diffs_down = Vec::new();  // paper below comp (top-edge shadow boundary)
@@ -1078,21 +1088,26 @@ impl Background {
 
             let mut in_dx_abs = Vec::new();
             let mut in_dy_abs = Vec::new();
+            let mut all_in_rgb = Vec::new();
             let mut inc_right = 0usize;
             let mut dec_right = 0usize;
             let mut inc_down = 0usize;
             let mut dec_down = 0usize;
             let mut comp_lumas = Vec::with_capacity(cells.len());
+            let mut comp_cdiffs = Vec::with_capacity(cells.len());
 
             for &u in &cells {
                 let (ux, uy) = (u % gw, u / gw);
                 let lu = surf_l[u];
+                let cu = surf[u];
                 comp_lumas.push(lu);
+                comp_cdiffs.push(chroma_diff(cu, paper_ref));
                 if ux > 0 {
                     let v = u - 1;
                     if is_paper[v] {
                         let d = (surf_l[v] - lu).abs();
                         all_b_diffs.push(d);
+                        all_b_rgb.push(rgb_step(surf[v], cu));
                         h_b_all.push(d);
                         h_b_diffs_left.push(d);
                     }
@@ -1102,11 +1117,13 @@ impl Background {
                     if is_paper[v] {
                         let d = (surf_l[v] - lu).abs();
                         all_b_diffs.push(d);
+                        all_b_rgb.push(rgb_step(surf[v], cu));
                         h_b_all.push(d);
                         h_b_diffs_right.push(d);
                     } else if shadow_cand[v] {
                         let diff = surf_l[v] - lu;
                         in_dx_abs.push(diff.abs());
+                        all_in_rgb.push(rgb_step(surf[v], cu));
                         if diff >= -3.0 {
                             inc_right += 1;
                         }
@@ -1120,6 +1137,7 @@ impl Background {
                     if is_paper[v] {
                         let d = (surf_l[v] - lu).abs();
                         all_b_diffs.push(d);
+                        all_b_rgb.push(rgb_step(surf[v], cu));
                         v_b_all.push(d);
                         v_b_diffs_up.push(d);
                     }
@@ -1129,11 +1147,13 @@ impl Background {
                     if is_paper[v] {
                         let d = (surf_l[v] - lu).abs();
                         all_b_diffs.push(d);
+                        all_b_rgb.push(rgb_step(surf[v], cu));
                         v_b_all.push(d);
                         v_b_diffs_down.push(d);
                     } else if shadow_cand[v] {
                         let diff = surf_l[v] - lu;
                         in_dy_abs.push(diff.abs());
+                        all_in_rgb.push(rgb_step(surf[v], cu));
                         if diff >= -3.0 {
                             inc_down += 1;
                         }
@@ -1145,6 +1165,42 @@ impl Background {
             }
 
             if all_b_diffs.is_empty() {
+                continue;
+            }
+
+            let p10_l = percentile(&mut comp_lumas.clone(), 10, 100);
+            let p90_l = percentile(&mut comp_lumas.clone(), 90, 100);
+            let p90_cd = percentile(&mut comp_cdiffs.clone(), 90, 100);
+            let internal_drop = (p90_l - p10_l).max(0.0);
+            let total_drop = (ref_l - p10_l).max(1.0);
+            let is_neutral_comp = p90_cd <= 26.0;
+
+            // Rule (d): soft, low-contrast paper stain / foxing blotch (interior or edge-touching).
+            // Distinguished from grey fills, gradients, highlighters, and B&W photos by having BOTH
+            // shallow contrast vs paper AND soft, smooth transitions on every boundary and inside.
+            let mut b_rgb_sorted = all_b_rgb.clone();
+            let p50_b_rgb = percentile(&mut b_rgb_sorted, 50, 100);
+            let p95_b_rgb = percentile(&mut b_rgb_sorted, 95, 100);
+            let max_b_rgb = b_rgb_sorted.last().copied().unwrap_or(0.0);
+            let mut in_rgb_sorted = all_in_rgb.clone();
+            let p50_in_rgb = percentile(&mut in_rgb_sorted, 50, 100);
+            let p90_in_rgb = percentile(&mut in_rgb_sorted, 90, 100);
+            let is_soft_stain = p10_l >= (ref_l * 0.68).max(145.0)
+                && p90_cd <= 55.0
+                && p50_b_rgb <= 8.5
+                && p95_b_rgb <= 14.0
+                && max_b_rgb <= 22.0
+                && (all_in_rgb.is_empty() || (p50_in_rgb <= 4.5 && p90_in_rgb <= 9.5));
+
+            if is_soft_stain {
+                for &u in &cells {
+                    is_paper[u] = true;
+                }
+                continue;
+            }
+
+            if !touches_any_edge || !is_neutral_comp {
+                // Interior-only or high-chroma darkened island (grey box, gradient, or B&W/colour photo).
                 continue;
             }
 
@@ -1163,10 +1219,6 @@ impl Background {
                     || (gentle_in_cnt * 100 >= all_in_abs.len() * 90 && med_in <= 4.0));
 
             // Rule (b): steep 1D book-spine / binding-edge shadow along any of the 4 edges.
-            let p10_l = percentile(&mut comp_lumas.clone(), 10, 100);
-            let p90_l = percentile(&mut comp_lumas.clone(), 90, 100);
-            let internal_drop = (p90_l - p10_l).max(0.0);
-            let total_drop = (ref_l - p10_l).max(1.0);
 
             let check_spine = |touches_edge: bool,
                                span: usize,
@@ -5323,6 +5375,145 @@ mod tests {
         assert!(
             max_diff <= 15.0,
             "red stamp star rendered two-tone: center={center_rgb:?}, arm={arm_rgb:?} (diff={max_diff:.1})"
+        );
+    }
+
+    #[test]
+    fn soft_paper_stains_whiten_while_sharp_fills_gradients_and_bw_photos_keep_tone() {
+        let (w, h) = (1400u32, 1600u32);
+        let paper = [236u8, 229, 208];
+        let mut img = RgbImage::from_pixel(w, h, Rgb(paper));
+
+        // Add soft Gaussian-blurred paper stains matching make.py (yellow-beige + deeper tea stain):
+        // 1) interior stain at (400, 360), r=140, blur sigma=40, tint=(238,226,196)
+        // 2) stain behind text+blue stroke at (950, 420), r=150, blur sigma=40, tint=(218,202,165)
+        // 3) stain near bottom-left edge at (120, 1280), r=150, blur sigma=35, tint=(232,218,184)
+        let stains: &[(f32, f32, f32, f32, [f32; 3])] = &[
+            (400.0, 360.0, 140.0, 40.0, [238.0 / 255.0, 226.0 / 255.0, 196.0 / 255.0]),
+            (950.0, 420.0, 150.0, 40.0, [218.0 / 255.0, 202.0 / 255.0, 165.0 / 255.0]),
+            (120.0, 1280.0, 150.0, 35.0, [232.0 / 255.0, 218.0 / 255.0, 184.0 / 255.0]),
+        ];
+        for y in 0..h {
+            for x in 0..w {
+                let mut mul = [1.0f32; 3];
+                for &(cx, cy, r, sig, tint) in stains {
+                    let d = (x as f32 - cx).hypot(y as f32 - cy);
+                    // Smooth erf-like radial falloff matching GaussianBlur(sig) on a disk of radius r
+                    let t = 0.5 * (1.0 - ((d - r) / (sig * 1.15)).tanh());
+                    for k in 0..3 {
+                        mul[k] *= 1.0 - t * (1.0 - tint[k]);
+                    }
+                }
+                img.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        (paper[0] as f32 * mul[0]).round() as u8,
+                        (paper[1] as f32 * mul[1]).round() as u8,
+                        (paper[2] as f32 * mul[2]).round() as u8,
+                    ]),
+                );
+            }
+        }
+        // Dark text across stain 2 and normal paper
+        for line in 0..4 {
+            let y0 = 140 + line * 90;
+            for x in 140..1260 {
+                if (x / 28) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..14 {
+                    img.put_pixel(x, y0 + dy, Rgb([28, 26, 30]));
+                }
+            }
+        }
+        // Blue signature line across stain 2
+        for i in 0..240u32 {
+            let x = 840 + i;
+            let y = (460.0 + 18.0 * (i as f32 / 22.0).sin()) as u32;
+            for dy in 0..6 {
+                img.put_pixel(x, y + dy, Rgb([38, 56, 165]));
+            }
+        }
+        // Sharp-edged light grey-180 box (same brightness range as a stain, but SHARP border -> MUST stay grey!)
+        for y in 740..980 {
+            for x in 200..520 {
+                img.put_pixel(x, y, Rgb([180, 178, 174]));
+            }
+        }
+        // Smooth greyscale gradient box (236 -> 115) on the right -> MUST stay grey!
+        for y in 740..980 {
+            for x in 680..1220 {
+                let t = (x - 680) as f32 / 540.0;
+                let v = (236.0 - 121.0 * t).round() as u8;
+                img.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+        // B&W photo below -> MUST stay grey!
+        for y in 1120..1460 {
+            for x in 680..1220 {
+                let fx = (x - 680) as f32 / 540.0;
+                let fy = (y - 1120) as f32 / 340.0;
+                let v = (225.0 - fy * 135.0 + 18.0 * (fx * 10.0).sin()).clamp(65.0, 232.0) as u8;
+                img.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+
+        // Apply realistic scan noise (amp=9), slight optical blur, and JPEG quality 80 matching make.py
+        let scanned = simulate_scan_degradation(&img, [255, 255, 255], 9);
+
+        let opts = ScanCleanOptions {
+            straighten: false,
+            remove_borders: false,
+            ..Default::default()
+        };
+        let page = clean_page(scanned, 300.0, 0, &opts);
+        let comp = composite_for_display(&page, 0);
+
+        // All 3 soft stains must turn pure white (sample stain paper between text lines y=320..334 & y=410..424)
+        for &(label, x0, y0, x1, y1) in &[
+            ("interior yellow stain", 340u32, 345u32, 460u32, 400u32),
+            ("tea stain near signature", 880, 345, 1020, 400),
+            ("edge-touching stain", 40, 1220, 200, 1340),
+        ] {
+            let m = mean_rgb_in(&comp, x0, y0, x1, y1);
+            for k in 0..3 {
+                assert!(
+                    m[k] >= 245.0,
+                    "{label} was not whitened: ch {k}={:.1} (mean={m:?})",
+                    m[k]
+                );
+            }
+        }
+        // Blue signature over stain 2 must remain blue
+        let mut blue_px = 0usize;
+        for y in 435..495 {
+            for x in 840..1080 {
+                let p = comp.get_pixel(x, y).0;
+                if p[2] > p[0].saturating_add(50) && p[2] > 110 {
+                    blue_px += 1;
+                }
+            }
+        }
+        assert!(blue_px > 600, "blue signature over stain lost (blue_px={blue_px})");
+
+        // Sharp grey-180 box, grey gradient, and B&W photo must ALL keep their grey tone
+        let box_got = mean_rgb_in(&comp, 240, 780, 480, 940);
+        assert!(
+            box_got[0] < 210.0 && (box_got[0] - 180.0).abs() <= 25.0,
+            "sharp grey-180 box was bleached as a stain: {box_got:?}"
+        );
+        let grad_got = mean_rgb_in(&comp, 960, 780, 1180, 940);
+        let grad_orig = mean_rgb_in(&img, 960, 780, 1180, 940);
+        assert!(
+            (grad_got[0] - grad_orig[0]).abs() <= 24.0 && grad_got[0] < 195.0,
+            "grey gradient was bleached: got {grad_got:?}, orig {grad_orig:?}"
+        );
+        let bw_got = mean_rgb_in(&comp, 740, 1240, 1160, 1420);
+        let bw_orig = mean_rgb_in(&img, 740, 1240, 1160, 1420);
+        assert!(
+            (bw_got[0] - bw_orig[0]).abs() <= 26.0 && bw_got[0] < 195.0,
+            "B&W photo was bleached: got {bw_got:?}, orig {bw_orig:?}"
         );
     }
 }
