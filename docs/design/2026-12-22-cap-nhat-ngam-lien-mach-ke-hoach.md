@@ -255,7 +255,7 @@ Test:
 **Tệp:** tạo `src-tauri/src/update_prompt.rs`, `update.html`, `src/update-prompt.tsx`; sửa `vite.config.ts` (hai trang vào), `src-tauri/capabilities/default.json` (cửa sổ `update-prompt`), `src-tauri/src/lib.rs`, `src/i18n/vi.ts`.
 
 - `rustpdf.exe update-prompt`: thoát 0 ngay khi không có địa chỉ, không có `%APPDATA%\RustPDF`, không có `ready` mới hơn, `update_reminders` tắt, chưa tới giờ, hoặc có RustPDF đang mở. Chỉ một tiến trình nhắc mỗi phiên đăng nhập (mutex `Local\RustPDF_UpdatePrompt`).
-- App đang mở: cửa sổ giữ vai chính xem mỗi 60 giây (lần đầu sau 20 giây) và tự mở cùng cửa sổ này.
+- App đang mở: cửa sổ giữ vai chính đọc lại `update.json` mỗi 3 giây (lần đầu sau 20 giây; mỗi phút thì cửa sổ nhắc bật chậm tới 45 giây, cqdt-qn đã gặp) và tự mở cùng cửa sổ này.
 - Giờ nhắc: `%APPDATA%\RustPDF\update_remind.json` `{version, until}`, 24 giờ. Bản khác thì nhắc ngay. `until` xa hơn 24 giờ kể từ bây giờ là do đồng hồ từng sai: coi như tới giờ.
 - `SHQueryUserNotificationState` báo khoá máy, trình chiếu hay toàn màn hình: chờ, xem lại mỗi phút, tối đa 6 giờ.
 - Cửa sổ 440 × 190, không viền, giữa màn hình, luôn ở trên, `focused(false)`, theo ngôn ngữ và giao diện sáng/tối đã lưu.
