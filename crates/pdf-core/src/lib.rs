@@ -2511,10 +2511,9 @@ impl DocumentManager {
 
         // Step 1 (PDFium): inspect page geometry, overlapping Forms (raw image bytes), and
         // overlapping top-level images directly via PDFium with the original password — no lopdf yet!
-        let (pdf_boxes, form_hits, has_overlapping_images, page_count, orig_needs_pw) =
+        let (pdf_boxes, form_hits, has_overlapping_images, orig_needs_pw) =
             with_pdfium(|api| {
                 let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), password.as_deref())?;
-                let page_count = doc.page_count();
                 let orig_needs_pw = is_encrypted
                     && password.is_some()
                     && OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), None).is_err();
@@ -2529,12 +2528,11 @@ impl DocumentManager {
                     pdf_boxes,
                     form_hits,
                     has_overlapping_images,
-                    page_count,
                     orig_needs_pw,
                 ))
             })?;
 
-        let needs_shared_img_isolation = page_count > 1 && has_overlapping_images;
+        let needs_shared_img_isolation = has_overlapping_images;
 
         let new_bytes_arc = if is_encrypted && form_hits.is_empty() && !needs_shared_img_isolation {
             // PDFium-first path on encrypted PDFs with no overlapping Form XObjects and no
@@ -2604,6 +2602,11 @@ impl DocumentManager {
                     redact::isolate_shared_page_images_in_bytes(&work_bytes, page_index)?
                 {
                     work_bytes = Arc::new(isolated);
+                }
+                if let Some(split) =
+                    redact::split_same_page_multi_draw_images_byte_level(&work_bytes, page_index)?
+                {
+                    work_bytes = Arc::new(split);
                 }
             }
 

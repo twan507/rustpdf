@@ -15269,3 +15269,350 @@ fn build_two_color_stamp_png() -> Vec<u8> {
             );
         }
     }
+
+    #[test]
+    fn test_l6_4_shared_image_isolation_all_three_cases() {
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        fn sample_rgb_at_pdf(
+            mgr: &DocumentManager,
+            doc_id: &str,
+            page_idx: usize,
+            pdf_x: f32,
+            pdf_y: f32,
+            page_w: f32,
+            page_h: f32,
+        ) -> (u8, u8, u8) {
+            let bytes = mgr.get_raw_bytes(doc_id).unwrap();
+            let (w, h, bgra) = crate::with_pdfium(|api| {
+                let d = crate::pdfium_ffi::OwnedDoc::from_bytes(api, bytes, None)?;
+                crate::render::render_page_bgra(api, &d, page_idx, 1.0, 16384)
+            })
+            .unwrap();
+            let px = ((pdf_x / page_w) * w as f32)
+                .round()
+                .clamp(0.0, (w - 1) as f32) as usize;
+            let py = (((page_h - pdf_y) / page_h) * h as f32)
+                .round()
+                .clamp(0.0, (h - 1) as f32) as usize;
+            let off = (py * w as usize + px) * 4;
+            (bgra[off + 2], bgra[off + 1], bgra[off])
+        }
+
+        // --- Case 1: Same page, clipped image AND transparent (/SMask) image each drawn TWICE ---
+        {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+
+            // 40x40 solid red image for clipped draw
+            let mut red_px = Vec::with_capacity(40 * 40 * 3);
+            for _ in 0..(40 * 40) {
+                red_px.extend_from_slice(&[220u8, 30, 30]);
+            }
+            let im_clip = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => 40i64, "Height" => 40i64,
+                    "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8i64,
+                },
+                red_px,
+            )));
+
+            // 40x40 solid green image + SMask (left half opaque 255, right half transparent 0)
+            let mut green_px = Vec::with_capacity(40 * 40 * 3);
+            let mut alpha_px = Vec::with_capacity(40 * 40);
+            for _y in 0..40 {
+                for x in 0..40 {
+                    green_px.extend_from_slice(&[20u8, 190, 40]);
+                    alpha_px.push(if x < 20 { 255u8 } else { 0u8 });
+                }
+            }
+            let smask_id = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => 40i64, "Height" => 40i64,
+                    "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8i64,
+                },
+                alpha_px,
+            )));
+            let im_alpha = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => 40i64, "Height" => 40i64,
+                    "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8i64,
+                    "SMask" => smask_id,
+                },
+                green_px,
+            )));
+
+            let cid = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                concat!(
+                    // Separate yellow backdrops behind the non-redacted right halves of both SMask
+                    // draws (disjoint from the redaction box [50..100, 200..250]) to verify alpha survives
+                    "q 1 1 0 rg 105 200 50 100 re f Q\n",
+                    "q 1 1 0 rg 345 195 110 110 re f Q\n",
+                    // Clipped image draw #1 at [50..150, 600..700], clipped to [65..135, 615..685]
+                    "q 65 615 70 70 re W n 100 0 0 100 50 600 cm /ImClip Do Q\n",
+                    // Clipped image draw #2 at [350..450, 600..700], clipped to [365..435, 615..685]
+                    "q 365 615 70 70 re W n 100 0 0 100 350 600 cm /ImClip Do Q\n",
+                    // Transparent SMask image draw #1 at [50..150, 200..300]
+                    "q 100 0 0 100 50 200 cm /ImAlpha Do Q\n",
+                    // Transparent SMask image draw #2 at [350..450, 200..300]
+                    "q 100 0 0 100 350 200 cm /ImAlpha Do Q\n",
+                )
+                .as_bytes()
+                .to_vec(),
+            ));
+            let p1 = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! {
+                        "ImClip" => im_clip,
+                        "ImAlpha" => im_alpha,
+                    },
+                },
+                "Contents" => cid,
+            });
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![p1.into()], "Count" => 1,
+            }));
+            let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set(b"Root", root);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("l6_4_case1.pdf", bytes).unwrap();
+            // Redact bottom-left quadrant of draw #1 of ImClip [50..100, 600..650]
+            // and bottom-left quadrant of draw #1 of ImAlpha [50..100, 200..250]
+            let r_clip = NormRect {
+                x: 50.0 / 595.0,
+                y: (842.0 - 650.0) / 842.0,
+                w: 50.0 / 595.0,
+                h: 50.0 / 842.0,
+            };
+            let r_alpha = NormRect {
+                x: 50.0 / 595.0,
+                y: (842.0 - 250.0) / 842.0,
+                w: 50.0 / 595.0,
+                h: 50.0 / 842.0,
+            };
+            mgr.apply_redactions(&info.doc_id, 0, &[r_clip, r_alpha], [0, 0, 0, 255])
+                .expect("L6.4 Case 1 redaction must succeed");
+
+            // Draw #2 of ImClip at corresponding quadrant (380, 630) MUST stay bright red, NOT blackened!
+            let (r2, g2, b2) = sample_rgb_at_pdf(&mgr, &info.doc_id, 0, 380.0, 630.0, 595.0, 842.0);
+            assert!(
+                r2 > 180 && g2 < 80 && b2 < 80,
+                "L6.4 Case 1: clipped draw #2 was blackened! rgb=({r2},{g2},{b2})"
+            );
+            // Draw #1 of ImClip outside its clip path (145, 695) MUST stay white (clip preserved!)
+            let (cw_r, cw_g, cw_b) =
+                sample_rgb_at_pdf(&mgr, &info.doc_id, 0, 145.0, 695.0, 595.0, 842.0);
+            assert!(
+                cw_r > 240 && cw_g > 240 && cw_b > 240,
+                "L6.4 Case 1: clip path on draw #1 was lost! rgb=({cw_r},{cw_g},{cw_b})"
+            );
+            // Draw #2 of ImAlpha at opaque left quadrant (375, 225) MUST stay bright green, NOT blackened!
+            let (ar, ag, ab) = sample_rgb_at_pdf(&mgr, &info.doc_id, 0, 375.0, 225.0, 595.0, 842.0);
+            assert!(
+                ag > 150 && ar < 80 && ab < 80,
+                "L6.4 Case 1: SMask draw #2 was blackened! rgb=({ar},{ag},{ab})"
+            );
+            // Draw #2 of ImAlpha at transparent right half (425, 275) MUST show yellow backdrop!
+            let (yr, yg, yb) = sample_rgb_at_pdf(&mgr, &info.doc_id, 0, 425.0, 275.0, 595.0, 842.0);
+            assert!(
+                yr > 220 && yg > 220 && yb < 50,
+                "L6.4 Case 1: SMask draw #2 lost transparency! rgb=({yr},{yg},{yb})"
+            );
+            // Draw #1 of ImAlpha at transparent top-right half (125, 275) MUST still show yellow backdrop!
+            let (y1r, y1g, y1b) =
+                sample_rgb_at_pdf(&mgr, &info.doc_id, 0, 125.0, 275.0, 595.0, 842.0);
+            assert!(
+                y1r > 220 && y1g > 220 && y1b < 50,
+                "L6.4 Case 1: SMask draw #1 lost transparency outside redaction! rgb=({y1r},{y1g},{y1b})"
+            );
+        }
+
+        // --- Case 2: Single-page PDF sharing an image between top-level page and a Form XObject ---
+        {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let mut blue_px = Vec::with_capacity(40 * 40 * 3);
+            for _ in 0..(40 * 40) {
+                blue_px.extend_from_slice(&[20u8, 80, 230]);
+            }
+            let shared_im = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => 40i64, "Height" => 40i64,
+                    "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8i64,
+                },
+                blue_px,
+            )));
+            let form_id = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Form", "FormType" => 1i64,
+                    "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                    "Resources" => dictionary! {
+                        "XObject" => dictionary! { "Im0" => shared_im },
+                    },
+                },
+                b"q 100 0 0 100 0 0 cm /Im0 Do Q\n".to_vec(),
+            )));
+            let cid = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                concat!(
+                    // Top-level clipped draw at [50..150, 500..600]
+                    "q 55 505 90 90 re W n 100 0 0 100 50 500 cm /Im0 Do Q\n",
+                    // Form XObject draw at [300..400, 500..600] sharing the same Image object
+                    "q 1 0 0 1 300 500 cm /Fm0 Do Q\n",
+                )
+                .as_bytes()
+                .to_vec(),
+            ));
+            let p1 = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! {
+                        "Im0" => shared_im,
+                        "Fm0" => form_id,
+                    },
+                },
+                "Contents" => cid,
+            });
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![p1.into()], "Count" => 1,
+            }));
+            let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set(b"Root", root);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("l6_4_case2.pdf", bytes).unwrap();
+            let r_top = NormRect {
+                x: 50.0 / 595.0,
+                y: (842.0 - 550.0) / 842.0,
+                w: 50.0 / 595.0,
+                h: 50.0 / 842.0,
+            };
+            mgr.apply_redactions(&info.doc_id, 0, &[r_top], [0, 0, 0, 255])
+                .expect("L6.4 Case 2 redaction must succeed");
+
+            // Image inside /Fm0 at corresponding bottom-left quadrant (325, 525) MUST stay blue!
+            let (r, g, b) = sample_rgb_at_pdf(&mgr, &info.doc_id, 0, 325.0, 525.0, 595.0, 842.0);
+            assert!(
+                b > 180 && r < 60 && g < 120,
+                "L6.4 Case 2: single-page Form XObject image was blackened! rgb=({r},{g},{b})"
+            );
+        }
+
+        // --- Case 3: Multi-page PDF with minor xref defect (lopdf::Document::load_mem fails, PDFium opens) ---
+        {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let mut purple_px = Vec::with_capacity(40 * 40 * 3);
+            for _ in 0..(40 * 40) {
+                purple_px.extend_from_slice(&[170u8, 40, 220]);
+            }
+            let shared_im = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => 40i64, "Height" => 40i64,
+                    "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8i64,
+                },
+                purple_px,
+            )));
+            let c1 = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                b"q 55 505 90 90 re W n 100 0 0 100 50 500 cm /Im0 Do Q\n".to_vec(),
+            ));
+            let c2 = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                b"q 100 0 0 100 50 500 cm /Im0 Do Q\n".to_vec(),
+            ));
+            let p1 = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => shared_im } },
+                "Contents" => c1,
+            });
+            let p2 = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => shared_im } },
+                "Contents" => c2,
+            });
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![p1.into(), p2.into()], "Count" => 2,
+            }));
+            let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set(b"Root", root);
+            let mut raw_pdf = Vec::new();
+            doc.save_with_options(
+                &mut raw_pdf,
+                lopdf::SaveOptions::builder()
+                    .use_xref_streams(true)
+                    .build(),
+            )
+            .unwrap();
+            // Inject an unsupported `/Filter/BogusXRef` into the XRef stream dictionary so
+            // `lopdf::Document::load_mem` fails to decode the xref stream while PDFium cleanly
+            // falls back to rebuilding xref and opens both pages!
+            // Put every indirect object header inline after `endobj ` (not at start-of-line) and
+            // corrupt `startxref` -> lopdf fails both xref resolution and line-start object scan,
+            // while PDFium parses all inline objects cleanly and rebuilds the xref!
+            let sx_pos = raw_pdf
+                .windows(9)
+                .rposition(|w| w == b"startxref")
+                .expect("expected startxref");
+            let mut body = raw_pdf[..sx_pos].to_vec();
+            // Replace `endobj\n` / `endobj\r\n` with `endobj ` and drop newline after `%PDF-1.5`
+            let mut broken_bytes = Vec::with_capacity(body.len() + 32);
+            let mut i = 0usize;
+            while i < body.len() {
+                if i == 0 && body.starts_with(b"%PDF-1.5\n") {
+                    broken_bytes.extend_from_slice(b"%PDF-1.5 ");
+                    i += 9;
+                } else if body[i..].starts_with(b"endobj\n") {
+                    broken_bytes.extend_from_slice(b"endobj ");
+                    i += 7;
+                } else if body[i..].starts_with(b"endobj\r\n") {
+                    broken_bytes.extend_from_slice(b"endobj ");
+                    i += 8;
+                } else {
+                    broken_bytes.push(body[i]);
+                    i += 1;
+                }
+            }
+            broken_bytes.extend_from_slice(b"\nstartxref\n99999999\n%%EOF\n");
+            let _ = &mut body;
+            assert!(
+                Document::load_mem(&broken_bytes).is_err(),
+                "L6.4 Case 3 setup: expected lopdf::Document::load_mem to reject inline-object broken xref PDF"
+            );
+
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("l6_4_case3.pdf", broken_bytes).unwrap();
+            assert_eq!(info.page_count, 2);
+            let r_p1 = NormRect {
+                x: 50.0 / 595.0,
+                y: (842.0 - 550.0) / 842.0,
+                w: 50.0 / 595.0,
+                h: 50.0 / 842.0,
+            };
+            mgr.apply_redactions(&info.doc_id, 0, &[r_p1], [0, 0, 0, 255])
+                .expect("L6.4 Case 3 redaction must succeed");
+
+            // Page 2 at (75, 525) MUST stay purple, NOT blackened!
+            let (r, g, b) = sample_rgb_at_pdf(&mgr, &info.doc_id, 1, 75.0, 525.0, 595.0, 842.0);
+            assert!(
+                r > 130 && b > 170 && g < 80,
+                "L6.4 Case 3: page 2 shared image was blackened when lopdf failed initial load! rgb=({r},{g},{b})"
+            );
+        }
+    }

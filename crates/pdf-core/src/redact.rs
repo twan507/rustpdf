@@ -666,22 +666,47 @@ pub(crate) fn collect_overlapping_forms_via_pdfium(
     Ok((hits, has_overlapping_images))
 }
 
-/// Clones any top-level Image XObject on `page_index` that is ALSO referenced by another page (or
-/// inside a Form XObject) and repoints `page_index`'s own `/Resources /XObject` entry to the
-/// clone WITHOUT touching `/Contents`. That allows the PDFium redaction pass to call
+fn clone_image_stream_with_masks(doc: &mut Document, old_id: ObjectId) -> Option<ObjectId> {
+    let mut cloned = match doc.get_object(old_id).ok()? {
+        Object::Stream(s) => s.clone(),
+        _ => return None,
+    };
+    for mask_key in [b"SMask".as_slice(), b"Mask".as_slice()] {
+        if let Ok(Object::Reference(mid)) = cloned.dict.get(mask_key).cloned() {
+            if let Ok(Object::Stream(ms)) = doc.get_object(mid).cloned() {
+                let new_mid = doc.add_object(Object::Stream(ms));
+                cloned.dict.set(mask_key, Object::Reference(new_mid));
+            }
+        }
+    }
+    Some(doc.add_object(Object::Stream(cloned)))
+}
+
+fn load_doc_with_pdfium_fallback(pdf_bytes: &[u8]) -> Option<Document> {
+    if let Ok(doc) = Document::load_mem(pdf_bytes) {
+        return Some(doc);
+    }
+    let resaved = crate::pdfium_ffi::with_pdfium(|api| {
+        let d = OwnedDoc::from_bytes(api, pdf_bytes.to_vec(), None)?;
+        d.save_to_bytes_decrypted()
+    })
+    .ok()?;
+    Document::load_mem(&resaved).ok()
+}
+
+/// Clones any top-level Image XObject on `page_index` that is ALSO referenced by another page or
+/// inside a Form XObject / appearance stream and repoints `page_index`'s own `/Resources /XObject`
+/// entry to the clone WITHOUT touching `/Contents`. That allows the PDFium redaction pass to call
 /// `FPDFImageObj_SetBitmap` in-place (preserving clip paths, opacity, and blend modes) without
-/// blackening any other page sharing the same image stream.
+/// blackening any other page or Form sharing the same image stream.
 pub(crate) fn isolate_shared_page_images_in_bytes(
     pdf_bytes: &[u8],
     page_index: usize,
 ) -> PdfResult<Option<Vec<u8>>> {
-    let Ok(mut doc) = Document::load_mem(pdf_bytes) else {
+    let Some(mut doc) = load_doc_with_pdfium_fallback(pdf_bytes) else {
         return Ok(None);
     };
     let pages = doc.get_pages();
-    if pages.len() <= 1 {
-        return Ok(None);
-    }
     let Some(&page_id) = pages.get(&((page_index + 1) as u32)) else {
         return Ok(None);
     };
@@ -690,7 +715,8 @@ pub(crate) fn isolate_shared_page_images_in_bytes(
         return Ok(None);
     }
 
-    // Collect all XObject IDs referenced by OTHER pages (and by any Form XObject's own `/Resources`).
+    // Collect all XObject IDs referenced by OTHER pages and by any Form XObject / appearance
+    // stream's own `/Resources`.
     let mut other_refs: HashSet<ObjectId> = HashSet::new();
     for (&pnum, &other_pid) in &pages {
         if pnum == (page_index + 1) as u32 {
@@ -702,9 +728,14 @@ pub(crate) fn isolate_shared_page_images_in_bytes(
     }
     for obj in doc.objects.values() {
         if let Ok(stream) = obj.as_stream() {
-            if stream.dict.get(b"Subtype").and_then(|o| o.as_name()).ok()
+            let is_form_like = stream
+                .dict
+                .get(b"Subtype")
+                .and_then(|o| o.as_name())
+                .ok()
                 == Some(b"Form".as_slice())
-            {
+                || (stream.dict.has(b"BBox") && stream.dict.has(b"Resources"));
+            if is_form_like {
                 if let Some(res_d) = stream
                     .dict
                     .get(b"Resources")
@@ -748,8 +779,7 @@ pub(crate) fn isolate_shared_page_images_in_bytes(
     for (name, old_id) in shared_imgs {
         let new_id = if let Some(&existing) = cloned_map.get(&old_id) {
             existing
-        } else if let Ok(Object::Stream(s)) = doc.get_object(old_id) {
-            let cid = doc.add_object(Object::Stream(s.clone()));
+        } else if let Some(cid) = clone_image_stream_with_masks(&mut doc, old_id) {
             cloned_map.insert(old_id, cid);
             cid
         } else {
@@ -772,6 +802,317 @@ pub(crate) fn isolate_shared_page_images_in_bytes(
     doc.save_to(&mut out)
         .map_err(|e| PdfError::Other(format!("Failed saving isolated shared images: {e}")))?;
     Ok(Some(out))
+}
+
+fn is_pdf_ws(b: u8) -> bool {
+    matches!(b, 0x00 | 0x09 | 0x0A | 0x0C | 0x0D | 0x20)
+}
+
+fn is_pdf_delim(b: u8) -> bool {
+    matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+}
+
+fn decode_pdf_name_bytes(raw_without_slash: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw_without_slash.len());
+    let mut i = 0usize;
+    while i < raw_without_slash.len() {
+        if raw_without_slash[i] == b'#' && i + 2 < raw_without_slash.len() {
+            let h1 = (raw_without_slash[i + 1] as char).to_digit(16);
+            let h2 = (raw_without_slash[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(raw_without_slash[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Scans a decompressed content stream at byte level for `<Name> Do` invocations whose decoded
+/// name is in `img_names`, returning `(name_start_incl_slash, name_end_excl, decoded_name)`.
+/// Returns `None` if an inline image (`BI`) is encountered so binary inline data is never touched.
+fn scan_image_do_tokens(
+    data: &[u8],
+    img_names: &HashSet<&[u8]>,
+) -> Option<Vec<(usize, usize, Vec<u8>)>> {
+    let mut hits: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    let mut last_name: Option<(usize, usize, Vec<u8>)> = None;
+    let n = data.len();
+    let mut i = 0usize;
+
+    while i < n {
+        let b = data[i];
+        if is_pdf_ws(b) {
+            i += 1;
+            continue;
+        }
+        if b == b'%' {
+            while i < n && data[i] != b'\r' && data[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            last_name = None;
+            i += 1;
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                match data[i] {
+                    b'\\' => i = (i + 2).min(n),
+                    b'(' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b')' => {
+                        depth -= 1;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            continue;
+        }
+        if b == b'<' {
+            last_name = None;
+            if i + 1 < n && data[i + 1] == b'<' {
+                i += 2;
+            } else {
+                i += 1;
+                while i < n && data[i] != b'>' {
+                    i += 1;
+                }
+                if i < n {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'>' {
+            last_name = None;
+            i += if i + 1 < n && data[i + 1] == b'>' { 2 } else { 1 };
+            continue;
+        }
+        if matches!(b, b'[' | b']' | b'{' | b'}' | b')') {
+            last_name = None;
+            i += 1;
+            continue;
+        }
+        if b == b'/' {
+            let start = i;
+            i += 1;
+            let body_start = i;
+            while i < n && !is_pdf_ws(data[i]) && !is_pdf_delim(data[i]) {
+                i += 1;
+            }
+            let decoded = decode_pdf_name_bytes(&data[body_start..i]);
+            last_name = Some((start, i, decoded));
+            continue;
+        }
+        let kw_start = i;
+        while i < n && !is_pdf_ws(data[i]) && !is_pdf_delim(data[i]) {
+            i += 1;
+        }
+        let kw = &data[kw_start..i];
+        if kw == b"BI" {
+            return None;
+        }
+        if kw == b"Do" {
+            if let Some((ns, ne, decoded)) = last_name.take() {
+                if img_names.contains(decoded.as_slice()) {
+                    hits.push((ns, ne, decoded));
+                }
+            }
+        } else {
+            last_name = None;
+        }
+    }
+
+    Some(hits)
+}
+
+/// Splits any Image XObject drawn multiple times on `page_index` into distinct cloned Image
+/// XObjects by splicing ONLY the `/Name` bytes right before the 2nd+ `Do` operator in the
+/// decompressed content stream (no `Content::decode`/`Content::encode`), then verifies that the
+/// pre-redaction rendered page matches the original pixel-for-pixel before returning `Some`.
+pub(crate) fn split_same_page_multi_draw_images_byte_level(
+    pdf_bytes: &[u8],
+    page_index: usize,
+) -> PdfResult<Option<Vec<u8>>> {
+    let Some(mut doc) = load_doc_with_pdfium_fallback(pdf_bytes) else {
+        return Ok(None);
+    };
+    let pages = doc.get_pages();
+    let Some(&page_id) = pages.get(&((page_index + 1) as u32)) else {
+        return Ok(None);
+    };
+    let my_xobjs = crate::compress::collect_page_xobjects(&doc, page_id);
+    if my_xobjs.is_empty() {
+        return Ok(None);
+    }
+
+    let img_xobjs: HashMap<Vec<u8>, ObjectId> = my_xobjs
+        .iter()
+        .filter(|(_, xid)| {
+            doc.get_object(**xid)
+                .ok()
+                .and_then(|o| o.as_stream().ok())
+                .and_then(|s| s.dict.get(b"Subtype").ok())
+                .and_then(|o| o.as_name().ok())
+                == Some(b"Image".as_slice())
+        })
+        .map(|(k, &v)| (k.clone(), v))
+        .collect();
+    if img_xobjs.is_empty() {
+        return Ok(None);
+    }
+
+    let content_ids = doc.get_page_contents(page_id);
+    if content_ids.is_empty() {
+        return Ok(None);
+    }
+
+    let img_name_refs: HashSet<&[u8]> = img_xobjs.keys().map(|k| k.as_slice()).collect();
+    let mut streams_raw: Vec<(ObjectId, Vec<u8>, bool)> = Vec::with_capacity(content_ids.len());
+    // (stream_idx, name_start, name_end, img_obj_id)
+    let mut all_draws: Vec<(usize, usize, usize, ObjectId)> = Vec::new();
+    let mut obj_counts: HashMap<ObjectId, usize> = HashMap::new();
+
+    for (s_idx, cid) in content_ids.iter().copied().enumerate() {
+        let Ok(Object::Stream(s)) = doc.get_object(cid) else {
+            return Ok(None);
+        };
+        let was_flate = s.dict.get(b"Filter").and_then(|o| o.as_name()).ok()
+            == Some(b"FlateDecode".as_slice());
+        let raw = if s.dict.has(b"Filter") {
+            let Ok(dec) = s.decompressed_content_with_limit(MAX_DECOMPRESS_BYTES) else {
+                return Ok(None);
+            };
+            dec
+        } else {
+            s.content.clone()
+        };
+        let Some(hits) = scan_image_do_tokens(&raw, &img_name_refs) else {
+            return Ok(None);
+        };
+        for (ns, ne, name) in hits {
+            if let Some(&xid) = img_xobjs.get(&name) {
+                *obj_counts.entry(xid).or_insert(0) += 1;
+                all_draws.push((s_idx, ns, ne, xid));
+            }
+        }
+        streams_raw.push((cid, raw, was_flate));
+    }
+
+    if !obj_counts.values().any(|&c| c > 1) {
+        return Ok(None);
+    }
+
+    let mut used_names: HashSet<Vec<u8>> = my_xobjs.keys().cloned().collect();
+    let mut next_suffix = 1usize;
+    let mut seen_first: HashSet<ObjectId> = HashSet::new();
+    let mut new_xobj_entries: Vec<(Vec<u8>, ObjectId)> = Vec::new();
+    let mut patches_by_stream: HashMap<usize, Vec<(usize, usize, Vec<u8>)>> = HashMap::new();
+
+    for (s_idx, ns, ne, img_id) in all_draws {
+        if obj_counts.get(&img_id).copied().unwrap_or(0) <= 1 {
+            continue;
+        }
+        if seen_first.insert(img_id) {
+            continue;
+        }
+        let Some(new_img_id) = clone_image_stream_with_masks(&mut doc, img_id) else {
+            return Ok(None);
+        };
+        let new_name: Vec<u8> = loop {
+            let cand = format!("RpImg{next_suffix}").into_bytes();
+            next_suffix += 1;
+            if used_names.insert(cand.clone()) {
+                break cand;
+            }
+        };
+        let mut token_bytes = Vec::with_capacity(new_name.len() + 1);
+        token_bytes.push(b'/');
+        token_bytes.extend_from_slice(&new_name);
+        new_xobj_entries.push((new_name, new_img_id));
+        patches_by_stream
+            .entry(s_idx)
+            .or_default()
+            .push((ns, ne, token_bytes));
+    }
+
+    if new_xobj_entries.is_empty() {
+        return Ok(None);
+    }
+
+    // Apply byte-level splices in reverse offset order on each touched content stream.
+    for (s_idx, mut patches) in patches_by_stream {
+        patches.sort_by(|a, b| b.0.cmp(&a.0));
+        let (cid, ref mut raw, was_flate) = streams_raw[s_idx];
+        for (ns, ne, replacement) in patches {
+            raw.splice(ns..ne, replacement);
+        }
+        if let Ok(Object::Stream(ref mut s)) = doc.get_object_mut(cid) {
+            if was_flate {
+                let mut enc = flate2::write::ZlibEncoder::new(
+                    Vec::new(),
+                    flate2::Compression::default(),
+                );
+                if std::io::Write::write_all(&mut enc, raw).is_err() {
+                    return Ok(None);
+                }
+                let Ok(compressed) = enc.finish() else {
+                    return Ok(None);
+                };
+                s.content = compressed;
+                s.dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+                s.dict.remove(b"DecodeParms");
+                s.dict.set("Length", Object::Integer(s.content.len() as i64));
+            } else {
+                s.content = raw.clone();
+                s.dict.remove(b"Filter");
+                s.dict.remove(b"DecodeParms");
+                s.dict.set("Length", Object::Integer(s.content.len() as i64));
+            }
+        }
+    }
+
+    ensure_owned_page_resources(&mut doc, page_id)?;
+    if let Ok(pd) = doc.get_dictionary_mut(page_id) {
+        if let Ok(Object::Dictionary(ref mut res_dict)) = pd.get_mut(b"Resources") {
+            if let Ok(Object::Dictionary(ref mut xd)) = res_dict.get_mut(b"XObject") {
+                for (name, new_id) in new_xobj_entries {
+                    xd.set(name, Object::Reference(new_id));
+                }
+            }
+        }
+    }
+
+    let mut isolated_bytes = Vec::with_capacity(pdf_bytes.len() + 4096);
+    if doc.save_to(&mut isolated_bytes).is_err() {
+        return Ok(None);
+    }
+
+    // Verify pre-redaction rendering matches pixel-for-pixel; if anything differs, keep the
+    // original bytes untouched (5129c35 behavior).
+    let exact_match = crate::pdfium_ffi::with_pdfium(|api| {
+        let d_before = OwnedDoc::from_bytes(api, pdf_bytes.to_vec(), None)?;
+        let d_after = OwnedDoc::from_bytes(api, isolated_bytes.clone(), None)?;
+        let (wb, hb, bgra_b) =
+            crate::render::render_page_bgra(api, &d_before, page_index, 1.0, 16384)?;
+        let (wa, ha, bgra_a) =
+            crate::render::render_page_bgra(api, &d_after, page_index, 1.0, 16384)?;
+        Ok(wb == wa && hb == ha && bgra_b == bgra_a)
+    })
+    .unwrap_or(false);
+
+    if exact_match {
+        Ok(Some(isolated_bytes))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Step 2 (`lopdf`): scrub matching RustPDF Scan Clean Forms WITHOUT touching `/Contents` at all!
