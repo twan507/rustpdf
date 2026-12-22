@@ -369,6 +369,9 @@ fn sat_of(c: [f32; 3]) -> f32 {
     c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
 }
 
+/// Shared minimum paper luminance used by both `is_photo_like` and `Background::estimate`.
+const PAPER_MIN_LUMA: f32 = 135.0;
+
 #[inline]
 fn looks_like_paper_rgb(c: [f32; 3], min_luma: f32) -> bool {
     let l = luma_f(c);
@@ -381,6 +384,9 @@ fn looks_like_paper_rgb(c: [f32; 3], min_luma: f32) -> bool {
     if c[0] >= c[1] && c[1] >= c[2] {
         // Warm / aged / ivory paper may have moderate yellow tint.
         sat <= 55.0 && sat <= mx * 0.28
+    } else if l >= 180.0 && mn >= 170.0 {
+        // Light pastel paper (light blue, light pink, light green).
+        sat <= 60.0 && sat <= mx * 0.26
     } else {
         sat <= 35.0
     }
@@ -423,7 +429,7 @@ pub(crate) fn is_photo_like(img: &RgbImage) -> bool {
             let p = img.get_pixel(x, y).0;
             let cf = [p[0] as f32, p[1] as f32, p[2] as f32];
             let l = luma_f(cf);
-            let is_p = looks_like_paper_rgb(cf, 145.0);
+            let is_p = looks_like_paper_rgb(cf, PAPER_MIN_LUMA);
             let is_bright_p = looks_like_paper_rgb(cf, 170.0);
             let sat = sat_of(cf);
             let idx = sy * sw + sx;
@@ -703,6 +709,21 @@ impl Background {
                 mh[row + gx] = mv;
             }
         }
+        let mut mv_g = vec![[0f32; 3]; n];
+        for gy in 0..gh {
+            let lo = (gy as i64 - r).max(0) as usize;
+            let hi = (gy as i64 + r).min(gh as i64 - 1) as usize;
+            for gx in 0..gw {
+                let mut mv = [0f32; 3];
+                for yy in lo..=hi {
+                    let v = g[yy * gw + gx];
+                    for c in 0..3 {
+                        mv[c] = mv[c].max(v[c]);
+                    }
+                }
+                mv_g[gy * gw + gx] = mv;
+            }
+        }
         let mut mx = vec![[0f32; 3]; n];
         for gy in 0..gh {
             let lo = (gy as i64 - r).max(0) as usize;
@@ -719,11 +740,11 @@ impl Background {
             }
         }
 
-        // Estimate reference paper colour from bright, low-saturation paper-like cells.
+        // Estimate reference paper colour using the same paper predicate as `is_photo_like`.
         let mut paper_cands: Vec<(f32, [f32; 3])> = mx
             .iter()
             .copied()
-            .filter(|&c| looks_like_paper_rgb(c, 135.0))
+            .filter(|&c| looks_like_paper_rgb(c, PAPER_MIN_LUMA))
             .map(|c| (luma_f(c), c))
             .collect();
         if paper_cands.len() < (n / 100).max(1) {
@@ -747,20 +768,47 @@ impl Background {
             paper_ref[k] = ch[ch.len() / 2];
         }
         let ref_l = luma_f(paper_ref);
+        let min_shadow_l = (ref_l * 0.38).max(75.0);
 
-        // Seed paper mask at bright cells matching paper chroma, then grow smoothly into
-        // gradual illumination shadows (book spine, uneven lighting) while stopping at sharp
-        // boundaries of solid grey/colour fills and photographs.
+        // Build directional background surface `surf`: along a steep 1D spine shadow, one axis
+        // (parallel to the spine) bridges text strokes without shifting the shadow ramp.
+        let is_plausible_paper = |c: [f32; 3]| -> bool {
+            luma_f(c) >= min_shadow_l && chroma_diff(c, paper_ref) <= 26.0
+        };
+        let mut surf: Vec<[f32; 3]> = (0..n)
+            .map(|i| {
+                let h_ok = is_plausible_paper(mh[i]);
+                let v_ok = is_plausible_paper(mv_g[i]);
+                match (h_ok, v_ok) {
+                    (true, true) => {
+                        if luma_f(mh[i]) <= luma_f(mv_g[i]) {
+                            mh[i]
+                        } else {
+                            mv_g[i]
+                        }
+                    }
+                    (true, false) => mh[i],
+                    (false, true) => mv_g[i],
+                    (false, false) => mx[i],
+                }
+            })
+            .collect();
+        let surf_l: Vec<f32> = surf.iter().map(|&c| luma_f(c)).collect();
+
+        // Stage 1: seed bright paper cells close to `paper_ref` in luma and chroma.
         let mut is_paper = vec![false; n];
-        let mut queue = std::collections::VecDeque::new();
-        let seed_l_min = (ref_l - 22.0).max(120.0);
-        for (i, &c) in mx.iter().enumerate() {
-            if luma_f(c) >= seed_l_min && chroma_diff(c, paper_ref) <= 22.0 && looks_like_paper_rgb(c, 120.0) {
+        let seed_l_min = (ref_l - 14.0).max(115.0);
+        let mut seed_cnt = 0usize;
+        for i in 0..n {
+            if surf_l[i] >= seed_l_min
+                && chroma_diff(surf[i], paper_ref) <= 22.0
+                && looks_like_paper_rgb(surf[i], (PAPER_MIN_LUMA - 20.0).max(115.0))
+            {
                 is_paper[i] = true;
-                queue.push_back(i);
+                seed_cnt += 1;
             }
         }
-        if queue.is_empty() {
+        if seed_cnt == 0 {
             return Self {
                 gw,
                 gh,
@@ -769,65 +817,274 @@ impl Background {
                 content: vec![true; n],
             };
         }
-        let min_shadow_l = (ref_l * 0.45).max(85.0);
-        let max_step = 12.0f32;
-        while let Some(u) = queue.pop_front() {
-            let lu = luma_f(mx[u]);
-            let (ux, uy) = (u % gw, u / gw);
-            let nbrs = [
-                (ux > 0).then(|| u - 1),
-                (ux + 1 < gw).then(|| u + 1),
-                (uy > 0).then(|| u - gw),
-                (uy + 1 < gh).then(|| u + gw),
-            ];
-            for v in nbrs.into_iter().flatten() {
-                if is_paper[v] {
-                    continue;
+
+        // Stage 2: classify neutral darkened regions (`shadow_cand`) into real illumination
+        // shadows (gentle page-wide lighting or steep 1D book-spine shadows) vs bounded grey
+        // fills, greyscale gradients, and B&W photographs.
+        let shadow_cand: Vec<bool> = (0..n)
+            .map(|i| !is_paper[i] && surf_l[i] >= min_shadow_l && chroma_diff(surf[i], paper_ref) <= 26.0)
+            .collect();
+        let mut visited = vec![false; n];
+        let mut comp_stack = Vec::new();
+        let edge_tol_x = ((gw * 5) / 100).max(1);
+        let edge_tol_y = ((gh * 5) / 100).max(1);
+        let percentile = |vals: &mut [f32], num: usize, den: usize| -> f32 {
+            if vals.is_empty() {
+                return 0.0;
+            }
+            vals.sort_by(|a, b| a.total_cmp(b));
+            let idx = (vals.len() * num / den).min(vals.len() - 1);
+            vals[idx]
+        };
+
+        for start in 0..n {
+            if !shadow_cand[start] || visited[start] {
+                continue;
+            }
+            let mut cells = Vec::new();
+            visited[start] = true;
+            comp_stack.push(start);
+            let (mut min_gx, mut max_gx, mut min_gy, mut max_gy) = (gw, 0usize, gh, 0usize);
+            while let Some(u) = comp_stack.pop() {
+                let (ux, uy) = (u % gw, u / gw);
+                min_gx = min_gx.min(ux);
+                max_gx = max_gx.max(ux);
+                min_gy = min_gy.min(uy);
+                max_gy = max_gy.max(uy);
+                cells.push(u);
+                let nbrs = [
+                    (ux > 0).then(|| u - 1),
+                    (ux + 1 < gw).then(|| u + 1),
+                    (uy > 0).then(|| u - gw),
+                    (uy + 1 < gh).then(|| u + gw),
+                ];
+                for v in nbrs.into_iter().flatten() {
+                    if shadow_cand[v] && !visited[v] {
+                        visited[v] = true;
+                        comp_stack.push(v);
+                    }
                 }
-                let cv = mx[v];
-                let lv = luma_f(cv);
-                if lv >= min_shadow_l && chroma_diff(cv, paper_ref) <= 26.0 && (lu - lv).abs() <= max_step {
-                    is_paper[v] = true;
-                    queue.push_back(v);
+            }
+
+            let touches_left = min_gx <= edge_tol_x;
+            let touches_right = max_gx + edge_tol_x + 1 >= gw;
+            let touches_top = min_gy <= edge_tol_y;
+            let touches_bottom = max_gy + edge_tol_y + 1 >= gh;
+            if !(touches_left || touches_right || touches_top || touches_bottom) {
+                // Interior-only darkened island (grey box, gradient, or B&W photo surrounded by paper).
+                continue;
+            }
+
+            let mut all_b_diffs = Vec::new();
+            let mut h_b_diffs_right = Vec::new(); // paper on right of comp (left-edge shadow boundary)
+            let mut h_b_diffs_left = Vec::new();  // paper on left of comp (right-edge shadow boundary)
+            let mut v_b_diffs_down = Vec::new();  // paper below comp (top-edge shadow boundary)
+            let mut v_b_diffs_up = Vec::new();    // paper above comp (bottom-edge shadow boundary)
+            let mut h_b_all = Vec::new();
+            let mut v_b_all = Vec::new();
+
+            let mut in_dx_abs = Vec::new();
+            let mut in_dy_abs = Vec::new();
+            let mut inc_right = 0usize;
+            let mut dec_right = 0usize;
+            let mut inc_down = 0usize;
+            let mut dec_down = 0usize;
+            let mut comp_lumas = Vec::with_capacity(cells.len());
+
+            for &u in &cells {
+                let (ux, uy) = (u % gw, u / gw);
+                let lu = surf_l[u];
+                comp_lumas.push(lu);
+                if ux > 0 {
+                    let v = u - 1;
+                    if is_paper[v] {
+                        let d = (surf_l[v] - lu).abs();
+                        all_b_diffs.push(d);
+                        h_b_all.push(d);
+                        h_b_diffs_left.push(d);
+                    }
+                }
+                if ux + 1 < gw {
+                    let v = u + 1;
+                    if is_paper[v] {
+                        let d = (surf_l[v] - lu).abs();
+                        all_b_diffs.push(d);
+                        h_b_all.push(d);
+                        h_b_diffs_right.push(d);
+                    } else if shadow_cand[v] {
+                        let diff = surf_l[v] - lu;
+                        in_dx_abs.push(diff.abs());
+                        if diff >= -3.0 {
+                            inc_right += 1;
+                        }
+                        if diff <= 3.0 {
+                            dec_right += 1;
+                        }
+                    }
+                }
+                if uy > 0 {
+                    let v = u - gw;
+                    if is_paper[v] {
+                        let d = (surf_l[v] - lu).abs();
+                        all_b_diffs.push(d);
+                        v_b_all.push(d);
+                        v_b_diffs_up.push(d);
+                    }
+                }
+                if uy + 1 < gh {
+                    let v = u + gw;
+                    if is_paper[v] {
+                        let d = (surf_l[v] - lu).abs();
+                        all_b_diffs.push(d);
+                        v_b_all.push(d);
+                        v_b_diffs_down.push(d);
+                    } else if shadow_cand[v] {
+                        let diff = surf_l[v] - lu;
+                        in_dy_abs.push(diff.abs());
+                        if diff >= -3.0 {
+                            inc_down += 1;
+                        }
+                        if diff <= 3.0 {
+                            dec_down += 1;
+                        }
+                    }
+                }
+            }
+
+            if all_b_diffs.is_empty() {
+                continue;
+            }
+
+            // Rule (a): gentle page-wide illumination gradient (no sharp boundaries, low internal slope).
+            let gentle_b_cnt = all_b_diffs.iter().filter(|&&d| d <= 10.0).count();
+            let mut all_b_sorted = all_b_diffs.clone();
+            let p95_b = percentile(&mut all_b_sorted, 95, 100);
+            let mut all_in_abs = Vec::with_capacity(in_dx_abs.len() + in_dy_abs.len());
+            all_in_abs.extend_from_slice(&in_dx_abs);
+            all_in_abs.extend_from_slice(&in_dy_abs);
+            let gentle_in_cnt = all_in_abs.iter().filter(|&&d| d <= 8.0).count();
+            let med_in = percentile(&mut all_in_abs.clone(), 50, 100);
+            let is_gentle_lighting = gentle_b_cnt * 100 >= all_b_diffs.len() * 85
+                && p95_b <= 14.0
+                && (all_in_abs.is_empty()
+                    || (gentle_in_cnt * 100 >= all_in_abs.len() * 90 && med_in <= 4.0));
+
+            // Rule (b): steep 1D book-spine / binding-edge shadow along any of the 4 edges.
+            let p10_l = percentile(&mut comp_lumas.clone(), 10, 100);
+            let p90_l = percentile(&mut comp_lumas.clone(), 90, 100);
+            let internal_drop = (p90_l - p10_l).max(0.0);
+            let total_drop = (ref_l - p10_l).max(1.0);
+
+            let check_spine = |touches_edge: bool,
+                               span: usize,
+                               axis_len: usize,
+                               parallel_b: &[f32],
+                               perp_b: &[f32],
+                               par_in: &[f32],
+                               mono_ok: usize,
+                               mono_tot: usize|
+             -> bool {
+                if !touches_edge || span * 100 < axis_len * 55 || perp_b.is_empty() {
+                    return false;
+                }
+                let sharp_par_b = parallel_b.iter().filter(|&&d| d > 14.0).count();
+                if !parallel_b.is_empty() && sharp_par_b * 100 >= parallel_b.len() * 15 {
+                    return false;
+                }
+                if !par_in.is_empty() {
+                    let mut p = par_in.to_vec();
+                    if percentile(&mut p, 50, 100) > 4.5 || percentile(&mut p, 90, 100) > 10.0 {
+                        return false;
+                    }
+                }
+                if mono_tot > 0 && mono_ok * 100 < mono_tot * 75 {
+                    return false;
+                }
+                let mut pb = perp_b.to_vec();
+                let med_bjump = percentile(&mut pb, 50, 100);
+                med_bjump <= 42.0
+                    && (med_bjump <= 14.0
+                        || (internal_drop >= 20.0 && med_bjump <= total_drop * 0.55))
+            };
+
+            let span_y = max_gy - min_gy + 1;
+            let span_x = max_gx - min_gx + 1;
+            let is_steep_spine =
+                check_spine(touches_left, span_y, gh, &v_b_all, &h_b_diffs_right, &in_dy_abs, inc_right, in_dx_abs.len())
+                || check_spine(touches_right, span_y, gh, &v_b_all, &h_b_diffs_left, &in_dy_abs, dec_right, in_dx_abs.len())
+                || check_spine(touches_top, span_x, gw, &h_b_all, &v_b_diffs_down, &in_dx_abs, inc_down, in_dy_abs.len())
+                || check_spine(touches_bottom, span_x, gw, &h_b_all, &v_b_diffs_up, &in_dx_abs, dec_down, in_dy_abs.len());
+
+            // Rule (c): full-span center gutter / fold crease touching two opposite edges.
+            let check_gutter = |touches_both: bool,
+                                span: usize,
+                                axis_len: usize,
+                                parallel_b: &[f32],
+                                perp_b: &[f32],
+                                par_in: &[f32]|
+             -> bool {
+                if !touches_both || span * 100 < axis_len * 80 || perp_b.is_empty() {
+                    return false;
+                }
+                let sharp_par_b = parallel_b.iter().filter(|&&d| d > 14.0).count();
+                if !parallel_b.is_empty() && sharp_par_b * 100 >= parallel_b.len() * 15 {
+                    return false;
+                }
+                if !par_in.is_empty() {
+                    let mut p = par_in.to_vec();
+                    if percentile(&mut p, 50, 100) > 4.5 || percentile(&mut p, 90, 100) > 10.0 {
+                        return false;
+                    }
+                }
+                let mut pb = perp_b.to_vec();
+                let med_bjump = percentile(&mut pb, 50, 100);
+                med_bjump <= 42.0
+                    && (med_bjump <= 14.0
+                        || (internal_drop >= 20.0 && med_bjump <= total_drop * 0.55))
+            };
+            let is_gutter = check_gutter(touches_top && touches_bottom, span_y, gh, &v_b_all, &h_b_all, &in_dy_abs)
+                || check_gutter(touches_left && touches_right, span_x, gw, &h_b_all, &v_b_all, &in_dx_abs);
+
+            if is_gentle_lighting || is_steep_spine || is_gutter {
+                for &u in &cells {
+                    is_paper[u] = true;
                 }
             }
         }
 
         let has_non_paper = is_paper.iter().any(|&p| !p);
         if has_non_paper {
-            interpolate_unknown_cells(&mut mx, &is_paper, gw, gh);
+            interpolate_unknown_cells(&mut surf, &is_paper, gw, gh);
         }
 
-        // Smooth background with two separable 3-tap box passes.
+        // Smooth background with a separable 3-tap box pass.
         let mut tmp = vec![[0f32; 3]; n];
-        for _ in 0..2 {
-            for gy in 0..gh {
-                let row = gy * gw;
-                for gx in 0..gw {
-                    let a = mx[row + gx.saturating_sub(1)];
-                    let b = mx[row + gx];
-                    let c = mx[row + (gx + 1).min(gw - 1)];
-                    tmp[row + gx] = [
-                        (a[0] + b[0] + c[0]) / 3.0,
-                        (a[1] + b[1] + c[1]) / 3.0,
-                        (a[2] + b[2] + c[2]) / 3.0,
-                    ];
-                }
+        for gy in 0..gh {
+            let row = gy * gw;
+            for gx in 0..gw {
+                let a = surf[row + gx.saturating_sub(1)];
+                let b = surf[row + gx];
+                let c = surf[row + (gx + 1).min(gw - 1)];
+                tmp[row + gx] = [
+                    (a[0] + b[0] + c[0]) / 3.0,
+                    (a[1] + b[1] + c[1]) / 3.0,
+                    (a[2] + b[2] + c[2]) / 3.0,
+                ];
             }
-            for gy in 0..gh {
-                let y0 = gy.saturating_sub(1) * gw;
-                let y1 = gy * gw;
-                let y2 = (gy + 1).min(gh - 1) * gw;
-                for gx in 0..gw {
-                    let a = tmp[y0 + gx];
-                    let b = tmp[y1 + gx];
-                    let c = tmp[y2 + gx];
-                    mx[y1 + gx] = [
-                        (a[0] + b[0] + c[0]) / 3.0,
-                        (a[1] + b[1] + c[1]) / 3.0,
-                        (a[2] + b[2] + c[2]) / 3.0,
-                    ];
-                }
+        }
+        for gy in 0..gh {
+            let y0 = gy.saturating_sub(1) * gw;
+            let y1 = gy * gw;
+            let y2 = (gy + 1).min(gh - 1) * gw;
+            for gx in 0..gw {
+                let a = tmp[y0 + gx];
+                let b = tmp[y1 + gx];
+                let c = tmp[y2 + gx];
+                surf[y1 + gx] = [
+                    (a[0] + b[0] + c[0]) / 3.0,
+                    (a[1] + b[1] + c[1]) / 3.0,
+                    (a[2] + b[2] + c[2]) / 3.0,
+                ];
             }
         }
 
@@ -837,7 +1094,7 @@ impl Background {
         if has_non_paper {
             let mut solid = vec![false; n];
             for i in 0..n {
-                let b = mx[i];
+                let b = surf[i];
                 let ng = [
                     (g[i][0] * 255.0 / b[0].max(60.0)).min(255.0),
                     (g[i][1] * 255.0 / b[1].max(60.0)).min(255.0),
@@ -932,7 +1189,7 @@ impl Background {
             }
         }
 
-        Self { gw, gh, block: block as f32, cells: mx, content }
+        Self { gw, gh, block: block as f32, cells: surf, content }
     }
 
     fn at(&self, x: f32, y: f32) -> [f32; 3] {
@@ -3532,6 +3789,277 @@ mod tests {
         assert!(
             mask_ink_in(&page.mask, 250, h - 106, 2230, h - 99) > 10_000,
             "standalone footer rule ~8.5 mm from bottom edge was deleted by despeckle"
+        );
+    }
+
+    fn make_text_page_on_paper(w: u32, h: u32, paper: [u8; 3]) -> RgbImage {
+        let mut img = RgbImage::from_pixel(w, h, Rgb(paper));
+        for line in 0..10 {
+            let y0 = 140 + line * 90;
+            for x in 120..(w - 120) {
+                if (x / 28) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..14 {
+                    img.put_pixel(x, y0 + dy, Rgb([28, 28, 32]));
+                }
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn dark_and_pastel_paper_pages_are_not_photo_like() {
+        let cases: &[(&str, [u8; 3])] = &[
+            ("dark paper luma 135", [135, 135, 135]),
+            ("dark paper luma 140", [140, 140, 138]),
+            ("dark paper luma 144", [144, 144, 144]),
+            ("light blue paper", [190, 220, 245]),
+            ("light pink paper", [245, 200, 210]),
+        ];
+        for &(label, paper) in cases {
+            let img = make_text_page_on_paper(1200, 1200, paper);
+            assert!(
+                !is_photo_like(&img),
+                "{label} ({paper:?}) was wrongly marked photo_like"
+            );
+            let opts = ScanCleanOptions {
+                straighten: false,
+                remove_borders: false,
+                ..Default::default()
+            };
+            let page = clean_page(img, 300.0, 0, &opts);
+            let comp = composite_for_display(&page, 0);
+            let paper_mean = mean_rgb_in(&comp, 200, 180, 1000, 215);
+            for k in 0..3 {
+                assert!(
+                    paper_mean[k] >= 245.0,
+                    "{label}: cleaned paper channel {k}={:.1} did not turn white ({paper_mean:?})",
+                    paper_mean[k]
+                );
+            }
+            assert!(
+                mask_ink_in(&page.mask, 120, 135, 1080, 1050) > 20_000,
+                "{label}: text strokes missing from crisp mask"
+            );
+        }
+    }
+
+    #[test]
+    fn bw_photo_and_gray_gradient_keep_tone_while_steep_spine_shadow_whitens() {
+        let (w, h) = (1200u32, 1200u32);
+        let opts = ScanCleanOptions {
+            straighten: false,
+            remove_borders: false,
+            ..Default::default()
+        };
+
+        // 1. Greyscale gradient strip next to white paper (smoothly 242 -> 120 left-to-right)
+        let mut grad_img = RgbImage::from_pixel(w, h, Rgb([242, 240, 236]));
+        for line in 0..3 {
+            let y0 = 100 + line * 60;
+            for x in 120..1080 {
+                if (x / 24) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..12 {
+                    grad_img.put_pixel(x, y0 + dy, Rgb([30, 30, 34]));
+                }
+            }
+        }
+        for y in 420..660 {
+            for x in 200..800 {
+                let t = (x - 200) as f32 / 600.0;
+                let v = (242.0 - 122.0 * t).round() as u8;
+                grad_img.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+        // Also a second greyscale gradient touching the right page edge (x = 760..1200, y = 780..1020)
+        for y in 780..1020 {
+            for x in 760..w {
+                let t = (x - 760) as f32 / (w - 760) as f32;
+                let v = (242.0 - 122.0 * t).round() as u8;
+                grad_img.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+        let grad_page = clean_page(grad_img.clone(), 300.0, 0, &opts);
+        let grad_comp = composite_for_display(&grad_page, 0);
+        // Mid-gradient (orig ~161..181) and dark-gradient (orig ~125..145) must NOT be bleached white
+        let mid_mean = mean_rgb_in(&grad_comp, 500, 460, 620, 620);
+        let orig_mid = mean_rgb_in(&grad_img, 500, 460, 620, 620);
+        assert!(
+            (mid_mean[0] - orig_mid[0]).abs() <= 22.0 && mid_mean[0] < 210.0,
+            "interior grey gradient midtones bleached: got {mid_mean:?}, orig {orig_mid:?}"
+        );
+        let dark_mean = mean_rgb_in(&grad_comp, 680, 460, 780, 620);
+        let orig_dark = mean_rgb_in(&grad_img, 680, 460, 780, 620);
+        assert!(
+            (dark_mean[0] - orig_dark[0]).abs() <= 22.0 && dark_mean[0] < 175.0,
+            "interior grey gradient dark end bleached: got {dark_mean:?}, orig {orig_dark:?}"
+        );
+        let edge_grad_mean = mean_rgb_in(&grad_comp, 1020, 820, 1180, 980);
+        let orig_edge_grad = mean_rgb_in(&grad_img, 1020, 820, 1180, 980);
+        assert!(
+            (edge_grad_mean[0] - orig_edge_grad[0]).abs() <= 22.0 && edge_grad_mean[0] < 185.0,
+            "right-edge grey gradient bleached: got {edge_grad_mean:?}, orig {orig_edge_grad:?}"
+        );
+
+        // 2. B&W photograph next to white paper (smooth sky fading from 240 -> 150 + darker hills/buildings)
+        let mut bw_img = RgbImage::from_pixel(w, h, Rgb([242, 240, 236]));
+        for y in 120..560 {
+            for x in 200..900 {
+                let fy = (y - 120) as f32 / 440.0;
+                let fx = (x - 200) as f32 / 700.0;
+                let v = if fy < 0.55 {
+                    // Smooth sky transitioning from near-white 238 at top to 150 near horizon
+                    (238.0 - (fy / 0.55) * 88.0 + (fx * 6.0).sin() * 6.0).clamp(110.0, 240.0) as u8
+                } else {
+                    // Varied B&W landscape midtones & shadows (70..165)
+                    let hill = 115.0 + 35.0 * (fx * 11.0).sin() + 20.0 * (fy * 19.0).cos();
+                    hill.clamp(65.0, 170.0) as u8
+                };
+                bw_img.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+        for line in 0..5 {
+            let y0 = 660 + line * 80;
+            for x in 140..1060 {
+                if (x / 26) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..12 {
+                    bw_img.put_pixel(x, y0 + dy, Rgb([30, 30, 34]));
+                }
+            }
+        }
+        let bw_page = clean_page(bw_img.clone(), 300.0, 0, &opts);
+        let bw_comp = composite_for_display(&bw_page, 0);
+        let sky_got = mean_rgb_in(&bw_comp, 260, 240, 840, 340);
+        let sky_orig = mean_rgb_in(&bw_img, 260, 240, 840, 340);
+        assert!(
+            (sky_got[0] - sky_orig[0]).abs() <= 25.0 && sky_got[0] < 215.0,
+            "B&W photo sky bleached to white: got {sky_got:?}, orig {sky_orig:?}"
+        );
+        let land_got = mean_rgb_in(&bw_comp, 260, 380, 840, 520);
+        let land_orig = mean_rgb_in(&bw_img, 260, 380, 840, 520);
+        assert!(
+            (land_got[0] - land_orig[0]).abs() <= 25.0,
+            "B&W photo landscape drifted: got {land_got:?}, orig {land_orig:?}"
+        );
+
+        // 3. Steep book-spine shadow (> 12 levels per 8 px, here ~17 levels per 8 px along left edge)
+        //    with crisp black text running directly through the shadowed band.
+        let mut spine_img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                // x = 0..76 darkens steeply from 240 at x=76 down to 108 at x=12 (~16.5 levels / 8 px)
+                let f = if x < 76 {
+                    let t = (x as f32 / 76.0).clamp(0.0, 1.0);
+                    0.45 + 0.55 * t
+                } else {
+                    1.0
+                };
+                spine_img.put_pixel(
+                    x,
+                    y,
+                    Rgb([(240.0 * f) as u8, (238.0 * f) as u8, (234.0 * f) as u8]),
+                );
+            }
+        }
+        // Text lines running across the steep spine shadow (x = 12..1100)
+        for line in 0..10 {
+            let y0 = 140 + line * 90;
+            for x in 12..1100 {
+                if (x / 24) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..14 {
+                    spine_img.put_pixel(x, y0 + dy, Rgb([26, 26, 30]));
+                }
+            }
+        }
+        let spine_page = clean_page(spine_img, 300.0, 0, &opts);
+        let spine_comp = composite_for_display(&spine_page, 0);
+        // Shadowed paper between text lines inside x = 12..72 must whiten cleanly
+        let spine_paper = mean_rgb_in(&spine_comp, 14, 175, 72, 215);
+        for k in 0..3 {
+            assert!(
+                spine_paper[k] >= 242.0,
+                "steep book-spine shadow paper did not brighten: ch {k}={:.1} ({spine_paper:?})",
+                spine_paper[k]
+            );
+        }
+        // Text strokes inside the steep shadow must enter the crisp 600-dpi mask
+        let shadow_ink = mask_ink_in(&spine_page.mask, 12, 136, 74, 1050);
+        let bright_ink = mask_ink_in(&spine_page.mask, 200, 136, 262, 1050);
+        assert!(
+            shadow_ink * 10 >= bright_ink * 6 && shadow_ink > 8000,
+            "text inside steep spine shadow missing from crisp mask: shadow_ink={shadow_ink}, bright_ink={bright_ink}"
+        );
+
+        // 4. Combined page: steep left book-spine shadow + interior grey gradient + B&W photo simultaneously
+        let mut combo_img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let f = if x < 76 {
+                    0.45 + 0.55 * (x as f32 / 76.0)
+                } else {
+                    1.0
+                };
+                combo_img.put_pixel(x, y, Rgb([(240.0 * f) as u8, (238.0 * f) as u8, (234.0 * f) as u8]));
+            }
+        }
+        // Text through the steep spine shadow
+        for line in 0..8 {
+            let y0 = 140 + line * 110;
+            for x in 12..320 {
+                if (x / 24) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..14 {
+                    combo_img.put_pixel(x, y0 + dy, Rgb([26, 26, 30]));
+                }
+            }
+        }
+        // Grey gradient box on the right half
+        for y in 200..440 {
+            for x in 460..1060 {
+                let t = (x - 460) as f32 / 600.0;
+                let v = (240.0 - 120.0 * t).round() as u8;
+                combo_img.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+        // B&W photo below the gradient box
+        for y in 560..960 {
+            for x in 460..1060 {
+                let fy = (y - 560) as f32 / 400.0;
+                let fx = (x - 460) as f32 / 600.0;
+                let v = (232.0 - fy * 140.0 + 18.0 * (fx * 9.0).sin()).clamp(60.0, 236.0) as u8;
+                combo_img.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+        let combo_page = clean_page(combo_img.clone(), 300.0, 0, &opts);
+        let combo_comp = composite_for_display(&combo_page, 0);
+        let combo_spine_paper = mean_rgb_in(&combo_comp, 14, 180, 72, 235);
+        assert!(
+            combo_spine_paper[0] >= 242.0 && combo_spine_paper[1] >= 242.0 && combo_spine_paper[2] >= 242.0,
+            "combined page steep spine shadow did not whiten: {combo_spine_paper:?}"
+        );
+        assert!(
+            mask_ink_in(&combo_page.mask, 12, 136, 74, 960) > 6000,
+            "combined page text inside steep spine shadow missing from mask"
+        );
+        let combo_grad = mean_rgb_in(&combo_comp, 760, 240, 1020, 400);
+        let combo_grad_orig = mean_rgb_in(&combo_img, 760, 240, 1020, 400);
+        assert!(
+            (combo_grad[0] - combo_grad_orig[0]).abs() <= 22.0 && combo_grad[0] < 195.0,
+            "combined page grey gradient bleached: got {combo_grad:?}, orig {combo_grad_orig:?}"
+        );
+        let combo_bw = mean_rgb_in(&combo_comp, 520, 680, 1000, 900);
+        let combo_bw_orig = mean_rgb_in(&combo_img, 520, 680, 1000, 900);
+        assert!(
+            (combo_bw[0] - combo_bw_orig[0]).abs() <= 25.0 && combo_bw[0] < 200.0,
+            "combined page B&W photo bleached: got {combo_bw:?}, orig {combo_bw_orig:?}"
         );
     }
 }
