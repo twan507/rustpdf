@@ -184,6 +184,7 @@ pub(crate) mod win32_ipc {
     extern "system" {
         fn GetWindowRect(h_wnd: *mut c_void, lp_rect: *mut Rect) -> i32;
         fn IsWindow(h_wnd: *mut c_void) -> i32;
+        fn GetWindowThreadProcessId(h_wnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
         fn IsWindowVisible(h_wnd: *mut c_void) -> i32;
         fn IsIconic(h_wnd: *mut c_void) -> i32;
         fn GetCursorPos(lp_point: *mut Point) -> i32;
@@ -352,7 +353,10 @@ pub(crate) mod win32_ipc {
             let Ok(rec) = serde_json::from_str::<PeerRecord>(&raw) else {
                 continue;
             };
-            if unsafe { IsWindow(rec.hwnd as *mut c_void) != 0 } {
+            // Records of killed processes stay behind, and Windows reuses window handles
+            let mut owner = 0u32;
+            unsafe { GetWindowThreadProcessId(rec.hwnd as *mut c_void, &mut owner) };
+            if owner != 0 && owner == rec.pid {
                 return true;
             }
         }
