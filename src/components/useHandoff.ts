@@ -162,8 +162,13 @@ export function useHandoff(
         succeededVersionRef.current = version;
         inFlightRef.current = false;
       })
-      .catch(() => {
+      .catch((err) => {
         inFlightRef.current = false;
+        if (String(err) === "changed") {
+          lastInputAtRef.current = Date.now();
+          setStatusIfChanged("waiting_busy");
+          return;
+        }
         failedVersionRef.current = version;
         setStatusIfChanged("failed");
         onFailedRef.current(version);

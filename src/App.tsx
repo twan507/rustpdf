@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -835,6 +835,44 @@ export const App: React.FC = () => {
     [notify]
   );
   const handoff = useHandoff(getHandoffSnapshot, handleHandoffFailed);
+  const appShellRef = useRef<HTMLDivElement | null>(null);
+  const [showSwitchingOverlay, setShowSwitchingOverlay] = useState(false);
+
+  useLayoutEffect(() => {
+    const shell = appShellRef.current;
+    if (handoff.status !== "switching") {
+      if (shell) shell.inert = false;
+      setShowSwitchingOverlay(false);
+      return;
+    }
+    const prevFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (shell) shell.inert = true;
+    const blockEvent = (e: Event) => {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    };
+    window.addEventListener("keydown", blockEvent, { capture: true });
+    window.addEventListener("beforeinput", blockEvent, { capture: true });
+    window.addEventListener("paste", blockEvent, { capture: true });
+    window.addEventListener("drop", blockEvent, { capture: true });
+    const overlayTimer = window.setTimeout(() => {
+      setShowSwitchingOverlay(true);
+    }, 1000);
+    return () => {
+      window.clearTimeout(overlayTimer);
+      setShowSwitchingOverlay(false);
+      window.removeEventListener("keydown", blockEvent, { capture: true });
+      window.removeEventListener("beforeinput", blockEvent, { capture: true });
+      window.removeEventListener("paste", blockEvent, { capture: true });
+      window.removeEventListener("drop", blockEvent, { capture: true });
+      if (shell) shell.inert = false;
+      if (prevFocus && prevFocus.isConnected) {
+        prevFocus.focus({ preventScroll: true });
+      }
+    };
+  }, [handoff.status]);
+
   const startupRanRef = useRef(false);
 
   const handleToggleLang = useCallback(() => {
@@ -3456,7 +3494,8 @@ export const App: React.FC = () => {
   }, []);
 
   return (
-    <div className={`app-shell${isFullscreen ? " is-fullscreen" : ""}`}>
+    <>
+    <div ref={appShellRef} className={`app-shell${isFullscreen ? " is-fullscreen" : ""}`}>
       {!isFullscreen && (
         <div className="qat-bar" data-tauri-drag-region>
         <div className="qat-left" data-tauri-drag-region>
@@ -5339,5 +5378,18 @@ export const App: React.FC = () => {
 
       {toast && <div className="toast">{toast}</div>}
     </div>
+    {showSwitchingOverlay && updates.info?.new_version && (
+      <div
+        className="handoff-switching-overlay"
+        data-tool="handoff-switching-overlay"
+        role="status"
+        aria-live="polite"
+      >
+        <div className="handoff-switching-card">
+          <span>{t.updateSwitching(updates.info.new_version)}</span>
+        </div>
+      </div>
+    )}
+    </>
   );
 };

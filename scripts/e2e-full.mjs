@@ -4172,11 +4172,53 @@ async function main() {
       "Suite 32: switch_to_new_version must NOT be called while a long tracked command is running"
     );
 
-    // 4. Release tracked command with switch_to_new_version returning error -> tabs stay intact + toast shown
-    await evalJs(`window.__E2E_SWITCH_ERROR__ = "takeover_failed"; window.__E2E_RELEASE_CMD__?.();`);
+    // 4a. Hold switch_to_new_version in flight: UI must be inert, clicks & shortcuts blocked,
+    // overlay shown after 1s, and "changed" error must quietly retry without error toast.
+    await evalJs(`window.__E2E_CALLS__ = []; window.__E2E_HOLD_CMD__ = "switch_to_new_version"; window.__E2E_SWITCH_ERROR__ = "changed"; window.__E2E_RELEASE_CMD__?.();`);
+    assert(
+      await waitForCond(`typeof window.__E2E_RELEASE_CMD__ === 'function'`, 5000),
+      "Suite 32: held switch_to_new_version did not start"
+    );
+    assert(
+      await evalJs(`document.querySelector('.app-shell')?.inert === true`),
+      "Suite 32: .app-shell must be inert while status === 'switching'"
+    );
+    // Try clicking rotate-right via real mouse event and pressing Ctrl+S / ArrowLeft
+    const rotBtnPt = await evalJs(`(() => { const r = document.querySelector('[data-tool="rotate-right"]')?.getBoundingClientRect(); return r ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null; })()`);
+    assert(rotBtnPt, "Suite 32: rotate-right button missing");
+    await mouseMove(rotBtnPt.x, rotBtnPt.y, 0);
+    await mouseDown(rotBtnPt.x, rotBtnPt.y);
+    await mouseUp(rotBtnPt.x, rotBtnPt.y);
+    await keyPress("s", "KeyS", 2 /* Ctrl */);
+    await keyPress("ArrowLeft", "ArrowLeft");
+    await sleep(150);
+    assert(
+      await evalJs(`
+        !window.__E2E_CALLS__.some(c => c.cmd === 'rotate_pages' || c.cmd === 'save_doc') &&
+        !document.querySelectorAll('.doc-tab')[1]?.innerText.includes('*')
+      `),
+      "Suite 32: clicks and shortcuts must be blocked while switching"
+    );
+    // Wait past 1 second for subtle switching overlay
+    assert(
+      await waitForCond(`(document.querySelector('[data-tool="handoff-switching-overlay"]')?.innerText || '').includes('9.8.7')`, 2500),
+      "Suite 32: switching overlay did not appear after 1s"
+    );
+    // Release with "changed": overlay & inert clear, NO error toast, and useHandoff retries automatically
+    await evalJs(`window.__E2E_CALLS__ = []; window.__E2E_RELEASE_CMD__?.();`);
+    assert(
+      await waitForCond(`document.querySelector('.app-shell')?.inert === false && !document.querySelector('[data-tool="handoff-switching-overlay"]')`, 2000),
+      "Suite 32: inert/overlay must clear after 'changed'"
+    );
+    assert(
+      await evalJs(`!(document.querySelector('.toast')?.innerText || '').includes('Could not switch') && document.querySelector('[data-tool="update-pill"]')?.dataset?.state !== 'switch-failed'`),
+      "Suite 32: 'changed' must not show switch error toast or failed pill"
+    );
+    // Next automatic retry hits a real failure ("takeover_failed"): tabs stay intact + toast shown + no loop
+    await evalJs(`window.__E2E_SWITCH_ERROR__ = "takeover_failed";`);
     assert(
       await waitForCond(`window.__E2E_CALLS__.filter(c => c.cmd === 'switch_to_new_version').length === 1`, 5000),
-      "Suite 32: switch_to_new_version should fire once after busy command completes"
+      "Suite 32: useHandoff must automatically retry after 'changed'"
     );
     assert(
       await waitForCond(`document.querySelectorAll('.doc-tab').length === 2 && !!(document.querySelector('.toast')?.innerText || '').includes('9.8.7')`, 2000),

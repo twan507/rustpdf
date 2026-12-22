@@ -378,6 +378,13 @@ impl DocumentManager {
         (count, any_dirty)
     }
 
+    pub fn open_doc_ids(&self) -> (std::collections::BTreeSet<String>, bool) {
+        let guard = self.sessions.lock().unwrap();
+        let ids = guard.keys().cloned().collect();
+        let any_dirty = guard.values().any(|s| s.dirty);
+        (ids, any_dirty)
+    }
+
     pub fn get_doc_info(&self, doc_id: &str) -> PdfResult<DocInfo> {
         let guard = self.sessions.lock().unwrap();
         let s = guard

@@ -5361,3 +5361,25 @@ html[data-theme="dark"] .sig-status-badge.invalid {
   background: var(--accent);
   transition: width 0.2s ease;
 }
+
+.handoff-switching-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(15, 17, 22, 0.24);
+  backdrop-filter: blur(1.5px);
+}
+
+.handoff-switching-card {
+  padding: 12px 20px;
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  font-size: 13px;
+  font-weight: 500;
+}

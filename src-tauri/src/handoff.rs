@@ -13,6 +13,7 @@ use crate::commands::AppState;
 use crate::updater::{is_newer, parse_version};
 use crate::{updater, window_ipc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -385,6 +386,32 @@ pub fn finish_resume_show(app: &tauri::AppHandle) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenDocsSnapshot {
+    pub pdf_ids: BTreeSet<String>,
+    pub md_ids: BTreeSet<String>,
+    pub any_dirty: bool,
+}
+
+/// Pure comparison used before and after `wait_taken` so any edit, close, or newly opened file
+/// during the handoff window aborts the exit and keeps the old window alive.
+pub fn handoff_state_unchanged(before: &OpenDocsSnapshot, after: &OpenDocsSnapshot) -> bool {
+    !before.any_dirty
+        && !after.any_dirty
+        && before.pdf_ids == after.pdf_ids
+        && before.md_ids == after.md_ids
+}
+
+fn snapshot_open_docs(state: &AppState) -> OpenDocsSnapshot {
+    let (pdf_ids, pdf_dirty) = state.manager.open_doc_ids();
+    let (md_ids, md_dirty) = state.md_manager.open_doc_ids();
+    OpenDocsSnapshot {
+        pdf_ids,
+        md_ids,
+        any_dirty: pdf_dirty || md_dirty,
+    }
+}
+
 struct InProgressGuard<'a>(&'a std::sync::atomic::AtomicBool);
 impl Drop for InProgressGuard<'_> {
     fn drop(&mut self) {
@@ -404,10 +431,9 @@ pub async fn switch_to_new_version(
     }
     let _guard = InProgressGuard(&state.handoff_in_progress);
 
-    // Never switch while any document has unsaved edits or no backing path.
-    let (_, pdf_dirty) = state.manager.open_summary();
-    let (_, md_dirty) = state.md_manager.open_summary();
-    if pdf_dirty || md_dirty {
+    // Snapshot open documents and dirty state before launching the new process.
+    let before = snapshot_open_docs(&state);
+    if before.any_dirty {
         return Err("unsaved".into());
     }
     for tab in &tabs {
@@ -442,7 +468,7 @@ pub async fn switch_to_new_version(
         .get_webview_window("main")
         .and_then(|w| capture_window_place(&w));
 
-    tauri::async_runtime::spawn_blocking(move || {
+    let mut child = tauri::async_runtime::spawn_blocking(move || {
         check_new_exe(&exe, env!("CARGO_PKG_VERSION"))?;
         let dir = resume_dir().ok_or_else(|| "missing_localappdata".to_string())?;
         let resume = Resume {
@@ -473,12 +499,21 @@ pub async fn switch_to_new_version(
             let _ = fs::remove_file(&resume_file);
             return Err("takeover_failed".to_string());
         }
-        Ok(())
+        Ok(child)
     })
     .await
     .map_err(|e| e.to_string())??;
 
-    // Takeover succeeded: release primary mutex immediately, unregister peer IPC, and exit cleanly.
+    // Final safety check after takeover: while the child is still waiting for old_pid to exit
+    // (before creating any window), verify nothing became dirty or changed in the open doc set.
+    let after = snapshot_open_docs(&state);
+    if !handoff_state_unchanged(&before, &after) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("changed".to_string());
+    }
+
+    // Takeover succeeded and state is unchanged: release primary mutex, unregister peer IPC, and exit.
     let _ = state.instance_guard.lock().unwrap().take();
     window_ipc::unregister_self();
     app.exit(0);
@@ -647,5 +682,49 @@ mod tests {
         closer.join().unwrap();
         let _ = old.wait();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_docs_snapshot_detects_dirty_or_changed_doc_set() {
+        use std::collections::BTreeSet;
+        let ids = |items: &[&str]| -> BTreeSet<String> {
+            items.iter().map(|s| s.to_string()).collect()
+        };
+        let base = OpenDocsSnapshot {
+            pdf_ids: ids(&["pdf-1", "pdf-2"]),
+            md_ids: ids(&["md-1"]),
+            any_dirty: false,
+        };
+        // Identical clean snapshots -> unchanged
+        assert!(handoff_state_unchanged(&base, &base.clone()));
+        // Any dirty before or after -> changed
+        assert!(!handoff_state_unchanged(
+            &base,
+            &OpenDocsSnapshot { any_dirty: true, ..base.clone() }
+        ));
+        assert!(!handoff_state_unchanged(
+            &OpenDocsSnapshot { any_dirty: true, ..base.clone() },
+            &base
+        ));
+        // Added PDF -> changed
+        assert!(!handoff_state_unchanged(
+            &base,
+            &OpenDocsSnapshot { pdf_ids: ids(&["pdf-1", "pdf-2", "pdf-3"]), ..base.clone() }
+        ));
+        // Closed PDF -> changed
+        assert!(!handoff_state_unchanged(
+            &base,
+            &OpenDocsSnapshot { pdf_ids: ids(&["pdf-1"]), ..base.clone() }
+        ));
+        // Added Markdown -> changed
+        assert!(!handoff_state_unchanged(
+            &base,
+            &OpenDocsSnapshot { md_ids: ids(&["md-1", "md-2"]), ..base.clone() }
+        ));
+        // Swapped doc_id -> changed
+        assert!(!handoff_state_unchanged(
+            &base,
+            &OpenDocsSnapshot { pdf_ids: ids(&["pdf-1", "pdf-9"]), ..base.clone() }
+        ));
     }
 }
