@@ -14106,3 +14106,89 @@ fn build_two_color_stamp_png() -> Vec<u8> {
             }
         }
     }
+
+    #[test]
+    fn test_l5_a10_verify_atomic_snapshot_no_closed_cache_reinsert_and_save_after_close() {
+        let plain = build_plain_text_and_image_pdf();
+
+        // --- A10(3): save_doc finishes writing to disk while tab is closed mid-write -> Ok ---
+        {
+            let mgr = std::sync::Arc::new(DocumentManager::new());
+            let info = mgr.open_bytes("a10_close_mid_save.pdf", plain.clone()).unwrap();
+            let doc_id = info.doc_id.clone();
+            let out_path = std::env::temp_dir().join(format!(
+                "rustpdf_l5_a10_save_close_{}.pdf",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&out_path);
+            let mgr_for_close = std::sync::Arc::clone(&mgr);
+            let doc_id_for_close = doc_id.clone();
+            let save_res = mgr.save_doc_with(&doc_id, Some(out_path.to_str().unwrap()), |p, bytes| {
+                std::fs::write(p, bytes).map_err(crate::PdfError::Io)?;
+                // Close tab AFTER disk write succeeded but BEFORE save_doc_with re-locks sessions:
+                mgr_for_close.close_doc(&doc_id_for_close);
+                Ok(())
+            });
+            assert!(
+                save_res.is_ok(),
+                "A10(3): save_doc after disk write succeeded while tab closed must return Ok, got {:?}",
+                save_res
+            );
+            assert!(out_path.exists());
+            let _ = std::fs::remove_file(&out_path);
+        }
+
+        // --- A10(2): close_doc while with_cached_doc snapshot already taken MUST NOT re-insert into cache ---
+        {
+            let mgr = std::sync::Arc::new(DocumentManager::new());
+            let info = mgr.open_bytes("a10_closed_cache.pdf", plain.clone()).unwrap();
+            let doc_id = info.doc_id.clone();
+            let rev = info.revision;
+            let raw_arc = std::sync::Arc::new(plain.clone());
+
+            // Simulate exact race: `load_snapshot` runs BEFORE `PDFIUM_LOCK`, and inside the
+            // snapshot window (before `with_cached_doc` acquires `PDFIUM_LOCK`), `close_doc` runs!
+            let mgr_close = std::sync::Arc::clone(&mgr);
+            let id_close = doc_id.clone();
+            let _ = crate::pdfium_ffi::with_cached_doc(
+                &doc_id,
+                rev,
+                move || {
+                    let snap = (raw_arc, None);
+                    mgr_close.close_doc(&id_close);
+                    Ok(snap)
+                },
+                |_api, doc| Ok(doc.page_count()),
+            );
+            assert!(
+                !crate::pdfium_ffi::is_doc_in_read_cache(&doc_id),
+                "A10(2): closed doc MUST NOT be re-inserted into global READ_DOC_CACHE!"
+            );
+        }
+
+        // --- A10(1): verify_pdf_signatures takes (rev, bytes, pw) in a single sessions lock ---
+        #[cfg(windows)]
+        {
+            use crate::types::{SignCertSource, SignPdfReq};
+            let mgr = std::sync::Arc::new(DocumentManager::new());
+            let info = mgr.open_bytes("a10_verify.pdf", plain).unwrap();
+            mgr.sign_pdf(
+                &info.doc_id,
+                &SignPdfReq {
+                    source: SignCertSource::SelfSigned {
+                        common_name: "A10 Signer".into(),
+                    },
+                    page_index: 0,
+                    rect: NormRect { x: 0.1, y: 0.8, w: 0.3, h: 0.08 },
+                    signer_label: "A10 Signer".into(),
+                    reason: String::new(),
+                    location: String::new(),
+                    stamp_png_bytes: None,
+                },
+            )
+            .unwrap();
+            let sigs = mgr.verify_pdf_signatures(&info.doc_id).unwrap();
+            assert_eq!(sigs.len(), 1);
+            assert!(sigs[0].byte_range_valid && sigs[0].crypto_valid);
+        }
+    }

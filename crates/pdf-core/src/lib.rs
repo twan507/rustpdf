@@ -457,7 +457,12 @@ impl DocumentManager {
 
     pub fn close_doc(&self, doc_id: &str) {
         self.sessions.lock().unwrap().remove(doc_id);
-        self.invalidate_doc_caches(doc_id);
+        pdfium_ffi::close_cached_doc(doc_id);
+        self.thumb_cache.lock().unwrap().evict_doc(doc_id);
+        self.ocr_page_cache
+            .lock()
+            .unwrap()
+            .retain(|(id, _, _), _| id != doc_id);
     }
 
     pub fn open_summary(&self) -> (usize, bool) {
@@ -510,9 +515,9 @@ impl DocumentManager {
         };
         let _save_guard = save_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        // 2. Snapshot the LATEST bytes, path, and revision AFTER acquiring `save_lock`, then
-        //    release `sessions.lock()` before disk I/O.
-        let (bytes, path, snap_rev) = {
+        // 2. Snapshot the LATEST bytes, path, revision, and fallback info AFTER acquiring
+        //    `save_lock`, then release `sessions.lock()` before disk I/O.
+        let (bytes, path, snap_rev, fallback_info) = {
             let guard = self.sessions.lock().unwrap();
             let s = guard
                 .get(doc_id)
@@ -521,29 +526,38 @@ impl DocumentManager {
                 .map(|p| p.to_string())
                 .or_else(|| s.file_path.clone())
                 .ok_or_else(|| PdfError::Other("No target file path specified".into()))?;
-            (Arc::clone(&s.bytes), path, s.revision)
+            let mut info = Self::build_info_cached(s);
+            info.file_path = Some(path.clone());
+            info.file_name = PathBuf::from(&path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| info.file_name.clone());
+            info.dirty = false;
+            (Arc::clone(&s.bytes), path, s.revision, info)
         };
 
         write_fn(&path, bytes.as_slice())?;
 
         // 3. Commit path (only if no newer save call already took precedence) and clear `dirty`
-        //    only if the document was not modified while the disk write was in flight.
+        //    only if the document was not modified while the disk write was in flight. If the tab
+        //    was closed while I/O was in flight, the file is already safely written -> return Ok.
         let mut guard = self.sessions.lock().unwrap();
-        let s = guard
-            .get_mut(doc_id)
-            .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-        if call_order >= s.last_path_order {
-            s.last_path_order = call_order;
-            s.file_path = Some(path.clone());
-            s.file_name = PathBuf::from(&path)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| s.file_name.clone());
+        if let Some(s) = guard.get_mut(doc_id) {
+            if call_order >= s.last_path_order {
+                s.last_path_order = call_order;
+                s.file_path = Some(path.clone());
+                s.file_name = PathBuf::from(&path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| s.file_name.clone());
+            }
+            if s.revision == snap_rev {
+                s.dirty = false;
+            }
+            Ok(Self::build_info_cached(s))
+        } else {
+            Ok(fallback_info)
         }
-        if s.revision == snap_rev {
-            s.dirty = false;
-        }
-        Ok(Self::build_info_cached(s))
     }
 
     fn mutate_in_place<F>(&self, doc_id: &str, op: F) -> PdfResult<DocInfo>
@@ -852,6 +866,17 @@ impl DocumentManager {
             .get(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
         Ok(s.revision)
+    }
+
+    fn read_snapshot_arc_with_rev(
+        &self,
+        doc_id: &str,
+    ) -> PdfResult<(u64, Arc<Vec<u8>>, Option<String>)> {
+        let guard = self.sessions.lock().unwrap();
+        let s = guard
+            .get(doc_id)
+            .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
+        Ok((s.revision, Arc::clone(&s.bytes), s.password.clone()))
     }
 
     fn read_snapshot_arc(&self, doc_id: &str) -> PdfResult<(Arc<Vec<u8>>, Option<String>)> {
@@ -2300,8 +2325,7 @@ impl DocumentManager {
     }
 
     pub fn verify_pdf_signatures(&self, doc_id: &str) -> PdfResult<Vec<PdfSignatureStatus>> {
-        let rev = self.read_revision(doc_id)?;
-        let (bytes, pw) = self.read_snapshot_arc(doc_id)?;
+        let (rev, bytes, pw) = self.read_snapshot_arc_with_rev(doc_id)?;
         let bytes_for_doc = Arc::clone(&bytes);
         let pw_for_verify = pw.clone();
         with_cached_doc(
@@ -2612,7 +2636,18 @@ impl DocumentManager {
         };
         let _save_guard = save_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        let (bytes, cur_pw, is_enc) = self.read_snapshot_with_enc(doc_id)?;
+        let (bytes, cur_pw, is_enc, fallback_info) = {
+            let guard = self.sessions.lock().unwrap();
+            let s = guard
+                .get(doc_id)
+                .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
+            (
+                (*s.bytes).clone(),
+                s.password.clone(),
+                s.is_encrypted,
+                Self::build_info_cached(s),
+            )
+        };
 
         // If setting a new explicit password, we only need decrypted bytes; otherwise preserve
         // the original encryption/permissions verbatim.
@@ -2678,10 +2713,11 @@ impl DocumentManager {
         atomic_write_file(output_path, &work_bytes)?;
 
         let guard = self.sessions.lock().unwrap();
-        let s = guard
-            .get(doc_id)
-            .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-        Ok(Self::build_info_cached(s))
+        if let Some(s) = guard.get(doc_id) {
+            Ok(Self::build_info_cached(s))
+        } else {
+            Ok(fallback_info)
+        }
     }
 
     pub fn list_ocr_languages(&self) -> PdfResult<Vec<OcrLangInfo>> {

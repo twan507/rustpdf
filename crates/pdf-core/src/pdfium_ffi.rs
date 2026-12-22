@@ -621,10 +621,19 @@ struct CachedReadDoc {
     doc: OwnedDoc<'static>,
 }
 
+struct ReadCacheState {
+    entries: Vec<CachedReadDoc>,
+    closed_ids: std::collections::VecDeque<String>,
+}
+
 const MAX_READ_CACHE: usize = 6;
+const MAX_CLOSED_IDS: usize = 512;
 
 static PDFIUM_INSTANCE: OnceLock<Result<PdfiumApi, String>> = OnceLock::new();
-static PDFIUM_LOCK: Mutex<Vec<CachedReadDoc>> = Mutex::new(Vec::new());
+static PDFIUM_LOCK: Mutex<ReadCacheState> = Mutex::new(ReadCacheState {
+    entries: Vec::new(),
+    closed_ids: std::collections::VecDeque::new(),
+});
 
 fn find_pdfium_path() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
@@ -1088,7 +1097,7 @@ where
     // Taken before PDFIUM_LOCK: the snapshot waits for the session lock, and undo/redo hold that
     // one while waiting for PDFium. It only clones an `Arc`, so a cache hit loses nothing.
     let snapshot = load_snapshot();
-    let mut cache = PDFIUM_LOCK
+    let mut state = PDFIUM_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let api = match PDFIUM_INSTANCE.get_or_init(PdfiumApi::load) {
@@ -1096,39 +1105,71 @@ where
         Err(e) => return Err(PdfError::PdfiumLoad(e.clone())),
     };
 
-    if let Some(pos) = cache
+    // Never re-insert a closed document back into the global read cache if `close_doc` raced
+    // between `load_snapshot()` and acquiring `PDFIUM_LOCK`.
+    if state.closed_ids.iter().any(|id| id == doc_id) {
+        let (bytes, pw) = snapshot?;
+        let doc = OwnedDoc::from_arc_bytes(api, bytes, pw.as_deref())?;
+        return f(api, &doc);
+    }
+
+    if let Some(pos) = state
+        .entries
         .iter()
         .position(|c| c.doc_id == doc_id && c.revision == revision)
     {
-        let last = cache.len() - 1;
+        let last = state.entries.len() - 1;
         if pos != last {
-            let item = cache.remove(pos);
-            cache.push(item);
+            let item = state.entries.remove(pos);
+            state.entries.push(item);
         }
-        let entry = cache.last().unwrap();
+        let entry = state.entries.last().unwrap();
         return f(api, &entry.doc);
     }
 
-    cache.retain(|c| c.doc_id != doc_id);
+    state.entries.retain(|c| c.doc_id != doc_id);
     let (bytes, pw) = snapshot?;
     let doc = OwnedDoc::from_arc_bytes(api, bytes, pw.as_deref())?;
-    while cache.len() >= MAX_READ_CACHE {
-        cache.remove(0);
+    while state.entries.len() >= MAX_READ_CACHE {
+        state.entries.remove(0);
     }
-    cache.push(CachedReadDoc {
+    state.entries.push(CachedReadDoc {
         doc_id: doc_id.to_string(),
         revision,
         doc,
     });
-    let entry = cache.last().unwrap();
+    let entry = state.entries.last().unwrap();
     f(api, &entry.doc)
 }
 
 pub fn evict_cached_doc(doc_id: &str) {
-    let mut cache = PDFIUM_LOCK
+    let mut state = PDFIUM_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.retain(|c| c.doc_id != doc_id);
+    state.entries.retain(|c| c.doc_id != doc_id);
+}
+
+/// Evicts `doc_id` from the read cache and marks it permanently closed so an in-flight
+/// `with_cached_doc` that snapshotted before `close_doc` cannot re-insert it.
+pub fn close_cached_doc(doc_id: &str) {
+    let mut state = PDFIUM_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.entries.retain(|c| c.doc_id != doc_id);
+    if !state.closed_ids.iter().any(|id| id == doc_id) {
+        while state.closed_ids.len() >= MAX_CLOSED_IDS {
+            state.closed_ids.pop_front();
+        }
+        state.closed_ids.push_back(doc_id.to_string());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn is_doc_in_read_cache(doc_id: &str) -> bool {
+    let state = PDFIUM_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.entries.iter().any(|c| c.doc_id == doc_id)
 }
 
 /// Owned PDFium document paired with the pinned backing byte buffer and FormFillEnvironment
