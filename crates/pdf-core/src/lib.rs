@@ -2041,10 +2041,57 @@ impl DocumentManager {
         rects: &[NormRect],
         fill_rgba: [u8; 4],
     ) -> PdfResult<DocInfo> {
-        self.replace_doc_bytes(doc_id, |api, doc| {
-            redact::apply_redactions(api, doc, page_index, rects, fill_rgba)?;
+        if rects.is_empty() {
+            return Err(PdfError::Other("Redaction rects cannot be empty".into()));
+        }
+        let (bytes, password) = {
+            let guard = self.sessions.lock().unwrap();
+            let s = guard
+                .get(doc_id)
+                .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
+            (s.bytes.clone(), s.password.clone())
+        };
+
+        let new_bytes = with_pdfium(|api| {
+            // Compute PDF-space boxes via PDFium geometry (handles /Rotate and /CropBox accurately).
+            let pdf_boxes: Vec<[f32; 4]> = {
+                let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), password.as_deref())?;
+                let page = OwnedPage::load(api, doc.doc, page_index)?;
+                let geom = page.geometry();
+                rects.iter().map(|&nr| geom.norm_ui_rect_to_pdf(nr)).collect()
+            };
+
+            let (scrubbed_bytes, scrubbed_ctms) =
+                redact::scrub_scan_clean_forms_in_bytes(&bytes, page_index, &pdf_boxes, fill_rgba)?;
+
+            let doc = match scrubbed_bytes {
+                Some(b) => OwnedDoc::from_bytes(api, b, password.as_deref())?,
+                None => OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), password.as_deref())?,
+            };
+            redact::apply_redactions_with_scrubbed_forms(
+                api,
+                &doc,
+                page_index,
+                rects,
+                fill_rgba,
+                &scrubbed_ctms,
+            )?;
             doc.save_to_bytes_full()
-        })
+        })?;
+
+        let updated_pages = Self::compute_pages(&new_bytes, password.as_deref())?;
+        let mut guard = self.sessions.lock().unwrap();
+        let s = guard
+            .get_mut(doc_id)
+            .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
+        let old = std::mem::replace(&mut s.bytes, Arc::new(new_bytes));
+        s.push_undo(old);
+        s.cached_pages = updated_pages;
+        s.dirty = true;
+        s.revision += 1;
+        drop(guard);
+        self.invalidate_doc_caches(doc_id);
+        self.get_doc_info(doc_id)
     }
 
     pub fn save_doc_variant(

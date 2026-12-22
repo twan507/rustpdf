@@ -1,5 +1,7 @@
 use crate::ocr::OcrWordBox;
-use crate::pdfium_ffi::{OwnedDoc, OwnedPage, PdfiumApi, FPDF_PAGEOBJ_IMAGE};
+use crate::pdfium_ffi::{
+    FpdfPageObject, OwnedDoc, OwnedPage, PdfiumApi, FPDF_PAGEOBJ_FORM, FPDF_PAGEOBJ_IMAGE,
+};
 use crate::types::{NormRect, SearchMatch, SearchSuggestion};
 use std::collections::HashMap;
 
@@ -442,8 +444,33 @@ pub fn build_fuzzy_suggestions(
         .collect()
 }
 
+fn obj_contains_image(api: &PdfiumApi, obj: FpdfPageObject, depth: usize) -> bool {
+    if obj.is_null() || depth > 8 {
+        return false;
+    }
+    let kind = unsafe { (api.fpdf_page_obj_get_type)(obj) };
+    if kind == FPDF_PAGEOBJ_IMAGE {
+        return true;
+    }
+    if kind == FPDF_PAGEOBJ_FORM {
+        if let (Some(count_fn), Some(get_fn)) =
+            (api.fpdf_form_obj_count_objects, api.fpdf_form_obj_get_object)
+        {
+            let n = unsafe { count_fn(obj) }.max(0) as std::ffi::c_ulong;
+            for i in 0..n {
+                let child = unsafe { get_fn(obj, i) };
+                if obj_contains_image(api, child, depth + 1) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Returns true if a page has essentially no native selectable text (< 6 non-whitespace chars)
-/// AND contains at least one embedded image object (typical scanned/image PDF page).
+/// AND contains at least one embedded image object (either top-level or inside a Form XObject,
+/// such as a scan-cleaned page).
 pub fn page_needs_ocr(
     api: &PdfiumApi,
     doc: &OwnedDoc,
@@ -460,11 +487,8 @@ pub fn page_needs_ocr(
     let obj_count = unsafe { (api.fpdf_page_count_objects)(page.page) }.max(0);
     for i in 0..obj_count {
         let obj = unsafe { (api.fpdf_page_get_object)(page.page, i) };
-        if !obj.is_null() {
-            let kind = unsafe { (api.fpdf_page_obj_get_type)(obj) };
-            if kind == FPDF_PAGEOBJ_IMAGE {
-                return true;
-            }
+        if obj_contains_image(api, obj, 0) {
+            return true;
         }
     }
     false

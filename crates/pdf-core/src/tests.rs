@@ -4106,3 +4106,409 @@ fn test_redaction_refuses_content_nested_in_a_form_object() {
     mgr.apply_redactions(&sheet.doc_id, 0, &[empty_area], [0, 0, 0, 255])
         .expect("empty part of a form is safe to redact");
 }
+
+/// Build a synthetic scanned PDF page with a JPEG image, optional page `/Rotate`, and optional
+/// rotated CTM placement (for a landscape image placed on a portrait page).
+fn build_scan_pdf_for_redact(
+    img: &image::RgbImage,
+    media_w: f32,
+    media_h: f32,
+    rotate: i64,
+    cm: [f32; 6],
+) -> Vec<u8> {
+    use lopdf::{dictionary, Dictionary, Document, Object, Stream};
+    let mut jpg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 90)
+        .encode_image(img)
+        .unwrap();
+    let mut doc = Document::with_version("1.5");
+    let mut img_stream = Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => img.width() as i64,
+            "Height" => img.height() as i64,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+            "Filter" => "DCTDecode",
+        },
+        jpg,
+    );
+    img_stream.allows_compression = false;
+    let img_id = doc.add_object(img_stream);
+    let tree = doc.new_object_id();
+    let ops = format!(
+        "q {} {} {} {} {} {} cm /Im0 Do Q",
+        cm[0], cm[1], cm[2], cm[3], cm[4], cm[5]
+    );
+    let content = doc.add_object(Stream::new(Dictionary::new(), ops.into_bytes()));
+    let mut page_dict = dictionary! {
+        "Type" => "Page",
+        "Parent" => tree,
+        "Contents" => content,
+        "MediaBox" => vec![0.into(), 0.into(), media_w.into(), media_h.into()],
+        "Resources" => dictionary! {
+            "XObject" => dictionary! { "Im0" => img_id },
+        },
+    };
+    if rotate != 0 {
+        page_dict.set("Rotate", rotate);
+    }
+    let page_id = doc.add_object(page_dict);
+    doc.objects.insert(
+        tree,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        }),
+    );
+    let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+    doc.trailer.set("Root", root);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+/// Decode a CCITT G4 1-bit `/ImageMask` stream (`BlackIs1: false`) into a 0=ink / 255=white buffer.
+fn decode_ccitt_g4_mask(stream: &lopdf::Stream, w: u32, h: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((w * h) as usize);
+    fax::decoder::decode_g4(
+        stream.content.iter().copied(),
+        w as u16,
+        Some(h as u16),
+        |trans| {
+            for c in fax::decoder::pels(trans, w as u16) {
+                out.push(match c {
+                    fax::Color::Black => 0u8,
+                    fax::Color::White => 255u8,
+                });
+            }
+        },
+    )
+    .expect("CCITT G4 decode");
+    assert_eq!(out.len(), (w * h) as usize);
+    out
+}
+
+#[test]
+fn test_page_needs_ocr_true_on_scan_cleaned_page() {
+    let mut img = image::RgbImage::from_pixel(1200, 1200, image::Rgb([238, 236, 232]));
+    for line in 0..8 {
+        let y0 = 150 + line * 90;
+        for x in 120..1080 {
+            if (x / 30) % 4 == 3 {
+                continue;
+            }
+            for dy in 0..14 {
+                img.put_pixel(x, y0 + dy, image::Rgb([30, 30, 35]));
+            }
+        }
+    }
+    let pdf = build_scan_pdf_for_redact(&img, 360.0, 360.0, 0, [360.0, 0.0, 0.0, 360.0, 0.0, 0.0]);
+    let opts = crate::ScanCleanOptions {
+        straighten: false,
+        ..Default::default()
+    };
+    let (cleaned, _, _) =
+        crate::scan_clean::clean_scanned_pages(&pdf, &opts, &std::sync::atomic::AtomicBool::new(false), |_, _, _| {})
+            .expect("clean_scanned_pages");
+
+    let needs = crate::pdfium_ffi::with_pdfium(|api| {
+        let doc = crate::pdfium_ffi::OwnedDoc::from_bytes(api, cleaned, None)?;
+        Ok(crate::search::page_needs_ocr(api, &doc, 0, ""))
+    })
+    .expect("pdfium");
+    assert!(needs, "page_needs_ocr must return true on a scan-cleaned Form page");
+}
+
+#[test]
+fn test_redact_cleaned_scan_page_scrubs_fg_and_bg_and_legacy_form() {
+    // 1200x1200 scan: secret black digits + red colour band in top-left, kept digits + red band in bottom-right.
+    let (w, h) = (1200u32, 1200u32);
+    let mut img = image::RgbImage::from_pixel(w, h, image::Rgb([242, 240, 236]));
+    // Secret black digits region: x in [120..420], y in [140..280] (norm x 0.10..0.35, y 0.117..0.233)
+    for y in 160..260 {
+        for x in 150..390 {
+            if (x / 20) % 2 == 0 && (y / 20) % 2 == 0 {
+                img.put_pixel(x, y, image::Rgb([25, 25, 30]));
+            }
+        }
+    }
+    // Secret red stamp right next to it (inside redaction box): x in [150..390], y in [280..360]
+    for y in 280..360 {
+        for x in 150..390 {
+            img.put_pixel(x, y, image::Rgb([210, 30, 40]));
+        }
+    }
+    // Preserved black text + red stamp in bottom-right: x in [720..1080], y in [780..1060]
+    for y in 800..900 {
+        for x in 750..1050 {
+            if (x / 20) % 2 == 0 && (y / 20) % 2 == 0 {
+                img.put_pixel(x, y, image::Rgb([25, 25, 30]));
+            }
+        }
+    }
+    for y in 940..1040 {
+        for x in 750..1050 {
+            img.put_pixel(x, y, image::Rgb([210, 30, 40]));
+        }
+    }
+
+    let raw_pdf = build_scan_pdf_for_redact(&img, 360.0, 360.0, 0, [360.0, 0.0, 0.0, 360.0, 0.0, 0.0]);
+    let opts = crate::ScanCleanOptions {
+        straighten: false,
+        ..Default::default()
+    };
+    let (cleaned_modern, _, _) =
+        crate::scan_clean::clean_scanned_pages(&raw_pdf, &opts, &std::sync::atomic::AtomicBool::new(false), |_, _, _| {})
+            .expect("clean_scanned_pages");
+
+    // Also craft a 1.0.0/1.0.1 legacy Form copy without the private marker key.
+    let mut legacy_doc = lopdf::Document::load_mem(&cleaned_modern).unwrap();
+    for obj in legacy_doc.objects.values_mut() {
+        if let lopdf::Object::Stream(s) = obj {
+            s.dict.remove(b"RustPDFScanClean");
+        }
+    }
+    let cleaned_legacy = crate::compress::serialize_lopdf_doc(&mut legacy_doc).unwrap();
+
+    for (label, pdf_bytes) in [("marked_form", cleaned_modern), ("legacy_1_0_form", cleaned_legacy)] {
+        let tmp_in = std::env::temp_dir().join(format!("rustpdf_redact_sc_{label}_in.pdf"));
+        let tmp_out = std::env::temp_dir().join(format!("rustpdf_redact_sc_{label}_out.pdf"));
+        std::fs::write(&tmp_in, &pdf_bytes).unwrap();
+
+        let mgr = DocumentManager::new();
+        let info = mgr.open_pdf(tmp_in.to_str().unwrap(), None).expect("open cleaned");
+        // Redact box covering x=[0.08..0.38], y=[0.10..0.34] (all secret black + red pixels)
+        let redact_rect = NormRect { x: 0.08, y: 0.10, w: 0.30, h: 0.24 };
+        mgr.apply_redactions(&info.doc_id, 0, &[redact_rect], [0, 0, 0, 255])
+            .unwrap_or_else(|e| panic!("{label}: apply_redactions failed: {e}"));
+        mgr.save_doc(&info.doc_id, Some(tmp_out.to_str().unwrap())).expect("save");
+
+        // Re-open with PDFium (valid PDF) and decode EVERY image stream in the saved file with lopdf.
+        let reopen = mgr.open_pdf(tmp_out.to_str().unwrap(), None).expect("reopen");
+        assert_eq!(reopen.page_count, 1);
+
+        let saved_bytes = std::fs::read(&tmp_out).unwrap();
+        let ldoc = lopdf::Document::load_mem(&saved_bytes).unwrap();
+        let mut saw_fg = false;
+        let mut saw_bg = false;
+        for obj in ldoc.objects.values() {
+            let lopdf::Object::Stream(s) = obj else { continue };
+            if s.dict.get(b"Subtype").and_then(|o| o.as_name()).ok() != Some(b"Image".as_slice()) {
+                continue;
+            }
+            let iw = s.dict.get(b"Width").and_then(|o| o.as_i64()).unwrap() as u32;
+            let ih = s.dict.get(b"Height").and_then(|o| o.as_i64()).unwrap() as u32;
+            let is_mask = s.dict.get(b"ImageMask").and_then(|o| o.as_bool()).unwrap_or(false);
+            if is_mask {
+                saw_fg = true;
+                let mask = decode_ccitt_g4_mask(s, iw, ih);
+                // Secret region (norm x=0.12..0.33, y=0.13..0.22) must have ZERO ink
+                let mut secret_ink = 0usize;
+                for py in ((0.13 * ih as f32) as u32)..((0.22 * ih as f32) as u32) {
+                    for px in ((0.12 * iw as f32) as u32)..((0.33 * iw as f32) as u32) {
+                        if mask[(py * iw + px) as usize] == 0 {
+                            secret_ink += 1;
+                        }
+                    }
+                }
+                assert_eq!(secret_ink, 0, "{label}: secret ink survived in Fg stream ({secret_ink})");
+                // Outside region (norm x=0.62..0.88, y=0.66..0.76) must still have intact ink
+                let mut kept_ink = 0usize;
+                for py in ((0.66 * ih as f32) as u32)..((0.76 * ih as f32) as u32) {
+                    for px in ((0.62 * iw as f32) as u32)..((0.88 * iw as f32) as u32) {
+                        if mask[(py * iw + px) as usize] == 0 {
+                            kept_ink += 1;
+                        }
+                    }
+                }
+                assert!(kept_ink > 1000, "{label}: outside ink lost in Fg stream ({kept_ink})");
+            } else {
+                saw_bg = true;
+                let cs = crate::compress::resolve_colorspace(&ldoc, &s.dict).expect("bg cs");
+                let px = crate::compress::decode_image_stream(&ldoc, s, iw, ih, &cs).expect("bg decode");
+                let crate::compress::DecodedPixels::Rgb(rgb) = px else {
+                    panic!("{label}: expected RGB Bg");
+                };
+                // Redacted red band interior must now be black (no red trace)
+                let (mut r_sum, mut n) = (0u64, 0u64);
+                for py in ((0.24 * ih as f32) as u32)..((0.29 * ih as f32) as u32) {
+                    for px in ((0.14 * iw as f32) as u32)..((0.31 * iw as f32) as u32) {
+                        r_sum += rgb[((py * iw + px) * 3) as usize] as u64;
+                        n += 1;
+                    }
+                }
+                assert!(
+                    (r_sum as f32 / n as f32) < 25.0,
+                    "{label}: red trace survived in Bg stream (mean R={})",
+                    r_sum as f32 / n as f32
+                );
+                // Outside red band must remain red
+                let (mut r_out, mut g_out, mut n_out) = (0u64, 0u64, 0u64);
+                for py in ((0.80 * ih as f32) as u32)..((0.85 * ih as f32) as u32) {
+                    for px in ((0.65 * iw as f32) as u32)..((0.85 * iw as f32) as u32) {
+                        let o = ((py * iw + px) * 3) as usize;
+                        r_out += rgb[o] as u64;
+                        g_out += rgb[o + 1] as u64;
+                        n_out += 1;
+                    }
+                }
+                assert!(
+                    (r_out as f32 / n_out as f32) > 160.0 && (g_out as f32 / n_out as f32) < 80.0,
+                    "{label}: outside red stamp lost in Bg"
+                );
+            }
+        }
+        assert!(saw_fg && saw_bg, "{label}: expected both Fg and Bg streams (fg={saw_fg}, bg={saw_bg})");
+        let _ = std::fs::remove_file(&tmp_in);
+        let _ = std::fs::remove_file(&tmp_out);
+    }
+}
+
+#[test]
+fn test_redact_cleaned_scan_page_rotated_90_and_landscape_image() {
+    // Case A: /Rotate 90 page (MediaBox 360x480 portrait, displayed 480x360 landscape).
+    // In unrotated image (1200x1600):
+    //   pixel (px=200..400, py=1100..1350) is near bottom-left of unrotated page ->
+    //   after 90° CW /Rotate, it appears at TOP-LEFT of the screen:
+    //   unrotated norm: ux = 200..400 / 1200 = 0.167..0.333, uy = 1100..1350 / 1600 = 0.6875..0.84375.
+    //   Rotated 90 CW UI norm (nx = 1 - uy, ny = ux): nx = 0.156..0.3125, ny = 0.167..0.333.
+    let mut img_rot = image::RgbImage::from_pixel(1200, 1600, image::Rgb([240, 238, 234]));
+    for y in 1120..1320 {
+        for x in 220..380 {
+            if (x / 16) % 2 == 0 && (y / 16) % 2 == 0 {
+                img_rot.put_pixel(x, y, image::Rgb([25, 25, 30]));
+            }
+        }
+    }
+    // Preserved ink at top-right of unrotated image -> bottom-right on rotated screen
+    for y in 200..400 {
+        for x in 800..1000 {
+            if (x / 16) % 2 == 0 && (y / 16) % 2 == 0 {
+                img_rot.put_pixel(x, y, image::Rgb([25, 25, 30]));
+            }
+        }
+    }
+    let pdf_rot = build_scan_pdf_for_redact(&img_rot, 360.0, 480.0, 90, [360.0, 0.0, 0.0, 480.0, 0.0, 0.0]);
+    let opts = crate::ScanCleanOptions {
+        straighten: false,
+        ..Default::default()
+    };
+    let (cleaned_rot, _, _) =
+        crate::scan_clean::clean_scanned_pages(&pdf_rot, &opts, &std::sync::atomic::AtomicBool::new(false), |_, _, _| {})
+            .expect("clean rot90");
+
+    let tmp_rot_in = std::env::temp_dir().join("rustpdf_redact_rot90_in.pdf");
+    let tmp_rot_out = std::env::temp_dir().join("rustpdf_redact_rot90_out.pdf");
+    std::fs::write(&tmp_rot_in, &cleaned_rot).unwrap();
+    let mgr = DocumentManager::new();
+    let info = mgr.open_pdf(tmp_rot_in.to_str().unwrap(), None).unwrap();
+    let redact_rot = NormRect { x: 0.14, y: 0.14, w: 0.20, h: 0.22 };
+    mgr.apply_redactions(&info.doc_id, 0, &[redact_rot], [0, 0, 0, 255])
+        .expect("apply_redactions on /Rotate 90 cleaned page");
+    mgr.save_doc(&info.doc_id, Some(tmp_rot_out.to_str().unwrap())).unwrap();
+    let ldoc = lopdf::Document::load_mem(&std::fs::read(&tmp_rot_out).unwrap()).unwrap();
+    let mut checked_rot = false;
+    for obj in ldoc.objects.values() {
+        let lopdf::Object::Stream(s) = obj else { continue };
+        if s.dict.get(b"ImageMask").and_then(|o| o.as_bool()).unwrap_or(false) {
+            checked_rot = true;
+            let iw = s.dict.get(b"Width").and_then(|o| o.as_i64()).unwrap() as u32;
+            let ih = s.dict.get(b"Height").and_then(|o| o.as_i64()).unwrap() as u32;
+            let mask = decode_ccitt_g4_mask(s, iw, ih);
+            let mut secret_ink = 0usize;
+            for py in ((1120.0 / 1600.0 * ih as f32) as u32)..((1320.0 / 1600.0 * ih as f32) as u32) {
+                for px in ((220.0 / 1200.0 * iw as f32) as u32)..((380.0 / 1200.0 * iw as f32) as u32) {
+                    if mask[(py * iw + px) as usize] == 0 {
+                        secret_ink += 1;
+                    }
+                }
+            }
+            assert_eq!(secret_ink, 0, "rot90 secret ink remained: {secret_ink}");
+            let mut kept_ink = 0usize;
+            for py in ((200.0 / 1600.0 * ih as f32) as u32)..((400.0 / 1600.0 * ih as f32) as u32) {
+                for px in ((800.0 / 1200.0 * iw as f32) as u32)..((1000.0 / 1200.0 * iw as f32) as u32) {
+                    if mask[(py * iw + px) as usize] == 0 {
+                        kept_ink += 1;
+                    }
+                }
+            }
+            assert!(kept_ink > 1000, "rot90 outside ink lost: {kept_ink}");
+        }
+    }
+    assert!(checked_rot, "rot90 Fg mask missing");
+    let _ = std::fs::remove_file(&tmp_rot_in);
+    let _ = std::fs::remove_file(&tmp_rot_out);
+
+    // Case B: Landscape image (1600x1200) rotated 90° CCW onto a portrait page (360x480, /Rotate 0)
+    // via CTM [0, 480, -360, 0, 360, 0]:
+    //   x_pdf = 360 * (1 - v), y_pdf = 480 * u.
+    //   Image pixel (px, py) has u = px/1600, v = 1 - py/1200 =>
+    //   x_pdf = 360 * (py/1200), y_pdf = 480 * (px/1600) =>
+    //   UI norm (top-left): nx = py/1200, ny = 1 - px/1600.
+    // Secret ink at px in [1150..1400], py in [150..360] => nx in [0.125..0.30], ny in [0.125..0.281].
+    let mut img_land = image::RgbImage::from_pixel(1600, 1200, image::Rgb([240, 238, 234]));
+    for y in 160..350 {
+        for x in 1180..1380 {
+            if (x / 16) % 2 == 0 && (y / 16) % 2 == 0 {
+                img_land.put_pixel(x, y, image::Rgb([25, 25, 30]));
+            }
+        }
+    }
+    // Preserved ink at px in [200..400], py in [800..1000]
+    for y in 800..1000 {
+        for x in 200..400 {
+            if (x / 16) % 2 == 0 && (y / 16) % 2 == 0 {
+                img_land.put_pixel(x, y, image::Rgb([25, 25, 30]));
+            }
+        }
+    }
+    let pdf_land =
+        build_scan_pdf_for_redact(&img_land, 360.0, 480.0, 0, [0.0, 480.0, -360.0, 0.0, 360.0, 0.0]);
+    let (cleaned_land, _, _) =
+        crate::scan_clean::clean_scanned_pages(&pdf_land, &opts, &std::sync::atomic::AtomicBool::new(false), |_, _, _| {})
+            .expect("clean landscape");
+
+    let tmp_l_in = std::env::temp_dir().join("rustpdf_redact_land_in.pdf");
+    let tmp_l_out = std::env::temp_dir().join("rustpdf_redact_land_out.pdf");
+    std::fs::write(&tmp_l_in, &cleaned_land).unwrap();
+    let info_l = mgr.open_pdf(tmp_l_in.to_str().unwrap(), None).unwrap();
+    let redact_l = NormRect { x: 0.10, y: 0.10, w: 0.24, h: 0.20 };
+    mgr.apply_redactions(&info_l.doc_id, 0, &[redact_l], [0, 0, 0, 255])
+        .expect("apply_redactions on landscape CTM cleaned page");
+    mgr.save_doc(&info_l.doc_id, Some(tmp_l_out.to_str().unwrap())).unwrap();
+    let ldoc_l = lopdf::Document::load_mem(&std::fs::read(&tmp_l_out).unwrap()).unwrap();
+    let mut checked_land = false;
+    for obj in ldoc_l.objects.values() {
+        let lopdf::Object::Stream(s) = obj else { continue };
+        if s.dict.get(b"ImageMask").and_then(|o| o.as_bool()).unwrap_or(false) {
+            checked_land = true;
+            let iw = s.dict.get(b"Width").and_then(|o| o.as_i64()).unwrap() as u32;
+            let ih = s.dict.get(b"Height").and_then(|o| o.as_i64()).unwrap() as u32;
+            let mask = decode_ccitt_g4_mask(s, iw, ih);
+            let mut secret_ink = 0usize;
+            for py in ((160.0 / 1200.0 * ih as f32) as u32)..((350.0 / 1200.0 * ih as f32) as u32) {
+                for px in ((1180.0 / 1600.0 * iw as f32) as u32)..((1380.0 / 1600.0 * iw as f32) as u32) {
+                    if mask[(py * iw + px) as usize] == 0 {
+                        secret_ink += 1;
+                    }
+                }
+            }
+            assert_eq!(secret_ink, 0, "landscape CTM secret ink remained: {secret_ink}");
+            let mut kept_ink = 0usize;
+            for py in ((800.0 / 1200.0 * ih as f32) as u32)..((1000.0 / 1200.0 * ih as f32) as u32) {
+                for px in ((200.0 / 1600.0 * iw as f32) as u32)..((400.0 / 1600.0 * iw as f32) as u32) {
+                    if mask[(py * iw + px) as usize] == 0 {
+                        kept_ink += 1;
+                    }
+                }
+            }
+            assert!(kept_ink > 1000, "landscape CTM outside ink lost: {kept_ink}");
+        }
+    }
+    assert!(checked_land, "landscape Fg mask missing");
+    let _ = std::fs::remove_file(&tmp_l_in);
+    let _ = std::fs::remove_file(&tmp_l_out);
+}
