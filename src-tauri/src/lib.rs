@@ -125,6 +125,15 @@ pub fn run() {
         None => (None, None),
     };
 
+    let mut context = tauri::generate_context!();
+    if is_resuming && !resume_place.as_ref().is_some_and(|p| p.foreground) {
+        // WebView2 takes the keyboard as soon as it is created, even in a hidden window. The user is
+        // working in another program, so leave the keyboard there.
+        for window in &mut context.config_mut().app.windows {
+            window.focus = false;
+        }
+    }
+
     let window_pos = cli.window_pos;
     let forward_state_for_setup = Arc::clone(&forward_state);
     let manager = Arc::new(DocumentManager::new());
@@ -393,7 +402,7 @@ pub fn run() {
             commands::export_markdown_to_pdf,
             commands::convert_markdown_to_pdf_tab,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building RustPDF");
 
     app.run(|_app_handle, event| {

@@ -618,10 +618,23 @@ mod win_place {
         // `show()` has to be called even though `SetWindowPlacement` also shows the window: tao keeps
         // its own visible flag, and while that says "hidden" it hides the window again on the next
         // minimize, maximize or fullscreen.
+        let take_keyboard = p.foreground && !p.minimized;
         set_cloaked(hwnd, true);
+        if !take_keyboard {
+            // Showing a window, above all maximized, also activates it. `WS_EX_NOACTIVATE` prevents
+            // that, so no keystroke meant for the program in front gets lost.
+            let _ = win.set_focusable(false);
+        }
         let _ = win.show();
+        if p.minimized {
+            // tao does not write window styles while a window is minimized
+            let _ = win.set_focusable(true);
+        }
         apply_placement(hwnd, p);
-        if p.foreground && !p.minimized {
+        if !take_keyboard && !p.minimized {
+            let _ = win.set_focusable(true);
+        }
+        if take_keyboard {
             unsafe {
                 SetForegroundWindow(hwnd);
             }
