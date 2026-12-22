@@ -4593,11 +4593,7 @@ mod tests {
             remove_borders: false,
             ..Default::default()
         };
-        let page = clean_page(src.clone(), 300.0, 0, &opts);
-        if std::env::var("SCAN_CLEAN_DUMP_DIR").is_ok() {
-            maybe_dump_png("v1-06-standalone-edge-rules-before", &src);
-            maybe_dump_png("v1-06-standalone-edge-rules-after", &composite_for_display(&page, 0));
-        }
+        let page = clean_page(src, 300.0, 0, &opts);
         assert_eq!(mask_ink_in(&page.mask, 0, 390, 16, 420), 0, "left edge speck remained");
         assert_eq!(mask_ink_in(&page.mask, w - 16, 690, w, 720), 0, "right edge speck remained");
     }
@@ -4665,11 +4661,7 @@ mod tests {
             straighten: false,
             ..Default::default()
         };
-        let page = clean_page(src.clone(), 300.0, 0, &opts);
-        if std::env::var("SCAN_CLEAN_DUMP_DIR").is_ok() {
-            maybe_dump_png("v1-06-standalone-edge-rules-before", &src);
-            maybe_dump_png("v1-06-standalone-edge-rules-after", &composite_for_display(&page, 0));
-        }
+        let page = clean_page(src, 300.0, 0, &opts);
         let comp = composite_for_display(&page, 0);
         let mean = mean_rgb_in(&comp, 460, 460, 616, 616);
         for k in 0..3 {
@@ -4706,11 +4698,7 @@ mod tests {
             straighten: false,
             ..Default::default()
         };
-        let page = clean_page(src.clone(), 300.0, 0, &opts);
-        if std::env::var("SCAN_CLEAN_DUMP_DIR").is_ok() {
-            maybe_dump_png("v1-06-standalone-edge-rules-before", &src);
-            maybe_dump_png("v1-06-standalone-edge-rules-after", &composite_for_display(&page, 0));
-        }
+        let page = clean_page(src, 300.0, 0, &opts);
         let comp = composite_for_display(&page, 0);
         let mean = mean_rgb_in(&comp, 460, 460, 616, 616);
         let target = [30.0f32, 60.0, 160.0];
@@ -4757,11 +4745,7 @@ mod tests {
             remove_borders: false,
             ..Default::default()
         };
-        let page = clean_page(src.clone(), 300.0, 0, &opts);
-        if std::env::var("SCAN_CLEAN_DUMP_DIR").is_ok() {
-            maybe_dump_png("v1-06-standalone-edge-rules-before", &src);
-            maybe_dump_png("v1-06-standalone-edge-rules-after", &composite_for_display(&page, 0));
-        }
+        let page = clean_page(src, 300.0, 0, &opts);
         let comp = composite_for_display(&page, 0);
         // Shadowed paper area near the left margin (between text lines) must turn white
         let left_paper = mean_rgb_in(&comp, 40, 180, 160, 225);
