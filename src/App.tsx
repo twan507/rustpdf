@@ -1647,9 +1647,7 @@ export const App: React.FC = () => {
             resumeDocIds[i] = opened.doc.doc_id;
             if (opened.kind === "pdf") openedPdfIds.push(opened.doc.doc_id);
             setTabs((prev) => insertResumedTab(prev, opened, i));
-            if (!activeOpened) {
-              setActiveDocId((cur) => cur ?? opened.doc.doc_id);
-            }
+            setActiveDocId((cur) => cur ?? opened.doc.doc_id);
           } else {
             failedNames.push(baseName(spec.path));
           }

@@ -448,6 +448,7 @@ mod win_place {
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOACTIVATE: u32 = 0x0010;
+    const DWMWA_CLOAK: u32 = 13;
 
     #[repr(C)]
     #[derive(Default)]
@@ -498,6 +499,16 @@ mod win_place {
             f_win_ini: u32,
         ) -> i32;
         fn MonitorFromRect(lprc: *const Rect, dw_flags: u32) -> *mut c_void;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            h_wnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
     }
 
     fn is_place_on_any_monitor(place: &WindowPlace) -> bool {
@@ -556,27 +567,27 @@ mod win_place {
         })
     }
 
-    pub fn reveal_window_with_place(win: &tauri::WebviewWindow, place: Option<&WindowPlace>) {
-        let Some(p) = place else {
-            let _ = win.show();
-            return;
-        };
-        let Ok(hwnd_handle) = win.hwnd() else {
-            let _ = win.show();
-            return;
-        };
-        let hwnd = hwnd_handle.0 as *mut c_void;
-        let prev_fg = unsafe { GetForegroundWindow() };
+    /// Keeps the window off the screen while it is shown and placed, without hiding it.
+    fn set_cloaked(hwnd: *mut c_void, cloaked: bool) {
+        let value = i32::from(cloaked);
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                (&value as *const i32).cast::<c_void>(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
 
+    fn apply_placement(hwnd: *mut c_void, p: &WindowPlace) {
         let mut wp = WindowPlacement {
             length: std::mem::size_of::<WindowPlacement>() as u32,
             ..Default::default()
         };
         if unsafe { GetWindowPlacement(hwnd, &mut wp) } == 0 {
-            let _ = win.show();
             return;
         }
-
         if p.w >= 320 && p.h >= 240 && is_place_on_any_monitor(p) {
             wp.rc_normal_position = Rect {
                 left: p.x,
@@ -591,25 +602,36 @@ mod win_place {
             0
         };
         wp.show_cmd = target_show_cmd(p);
-
         unsafe {
             SetWindowPlacement(hwnd, &wp);
         }
+    }
 
-        if p.minimized {
+    pub fn reveal_window_with_place(win: &tauri::WebviewWindow, place: Option<&WindowPlace>) {
+        let (Some(p), Ok(handle)) = (place, win.hwnd()) else {
+            let _ = win.show();
             return;
-        }
-        if p.maximized {
-            if p.foreground {
-                unsafe {
-                    SetForegroundWindow(hwnd);
+        };
+        let hwnd = handle.0 as *mut c_void;
+        let prev_fg = unsafe { GetForegroundWindow() };
+
+        // `show()` has to be called even though `SetWindowPlacement` also shows the window: tao keeps
+        // its own visible flag, and while that says "hidden" it hides the window again on the next
+        // minimize, maximize or fullscreen.
+        set_cloaked(hwnd, true);
+        let _ = win.show();
+        apply_placement(hwnd, p);
+        if p.foreground && !p.minimized {
+            unsafe {
+                SetForegroundWindow(hwnd);
+            }
+            let _ = win.set_focus();
+        } else if !prev_fg.is_null() && prev_fg != hwnd {
+            unsafe {
+                if GetForegroundWindow() == hwnd {
+                    SetForegroundWindow(prev_fg);
                 }
-                let _ = win.set_focus();
-            } else if !prev_fg.is_null() && prev_fg != hwnd {
-                unsafe {
-                    if GetForegroundWindow() == hwnd {
-                        SetForegroundWindow(prev_fg);
-                    }
+                if !p.minimized {
                     SetWindowPos(
                         hwnd,
                         prev_fg,
@@ -621,24 +643,8 @@ mod win_place {
                     );
                 }
             }
-        } else if p.foreground {
-            unsafe {
-                SetForegroundWindow(hwnd);
-            }
-            let _ = win.set_focus();
-        } else if !prev_fg.is_null() && prev_fg != hwnd {
-            unsafe {
-                SetWindowPos(
-                    hwnd,
-                    prev_fg,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
         }
+        set_cloaked(hwnd, false);
     }
 }
 

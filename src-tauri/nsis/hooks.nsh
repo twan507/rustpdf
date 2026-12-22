@@ -411,6 +411,7 @@ FunctionEnd
     SetShellVarContext current
     nsExec::ExecToLog '"$SYSDIR\cmd.exe" /d /c rd /s /q "$LOCALAPPDATA\RustPDF\updates"'
     Pop $R0
+    RMDir "$LOCALAPPDATA\RustPDF\resume"
     RMDir "$LOCALAPPDATA\RustPDF"
     !if "${INSTALLMODE}" == "perMachine"
       SetShellVarContext all
