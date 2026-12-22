@@ -2257,6 +2257,7 @@ fn strip_solid_edge_borders(img: &mut RgbImage, norm: &RgbImage, bg: &Background
         }
 
         let mut cleared_any = false;
+        let mut strip_clear = vec![false; sw * sh];
         while let Some(idx) = stack.pop() {
             let (sx, sy) = (idx % sw, idx / sw);
             let (u, v) = (x0 + sx, y0 + sy);
@@ -2267,6 +2268,7 @@ fn strip_solid_edge_borders(img: &mut RgbImage, norm: &RgbImage, bg: &Background
                 !bg.is_content(x, y)
             }) {
                 clear[v * wu + u] = true;
+                strip_clear[idx] = true;
                 cleared_any = true;
             }
             for dy in -1i32..=1 {
@@ -2283,7 +2285,80 @@ fn strip_solid_edge_borders(img: &mut RgbImage, norm: &RgbImage, bg: &Background
                 }
             }
         }
+        // Clear the 1-3 px anti-aliased / JPEG-blurred transition fringe directly along the inner
+        // edge of the cleared solid border, stopping whenever clean white paper is NOT reached
+        // within 4 px (so perpendicular frames touching the border stay intact, and frames
+        // separated by even 1 px of white paper are never crossed).
         if cleared_any {
+            let (in_dx, in_dy): (i32, i32) = match side {
+                0 => (1, 0),
+                1 => (-1, 0),
+                2 => (0, 1),
+                _ => (0, -1),
+            };
+            let max_fringe = 4i32;
+            let px_luma_sat = |u: i32, v: i32| -> Option<(f32, f32)> {
+                if u < 0 || v < 0 || u >= wu as i32 || v >= hu as i32 {
+                    return None;
+                }
+                let p = img.get_pixel(u as u32, v as u32).0;
+                let cf = [p[0] as f32, p[1] as f32, p[2] as f32];
+                Some((luma_f(cf), sat_of(cf)))
+            };
+            for sy in 0..sh {
+                for sx in 0..sw {
+                    if !strip_clear[sy * sw + sx] {
+                        continue;
+                    }
+                    let nsx = sx as i32 + in_dx;
+                    let nsy = sy as i32 + in_dy;
+                    if nsx >= 0
+                        && nsy >= 0
+                        && nsx < sw as i32
+                        && nsy < sh as i32
+                        && strip_clear[nsy as usize * sw + nsx as usize]
+                    {
+                        continue; // interior of cleared border, not its inward boundary
+                    }
+                    let (u0, v0) = ((x0 + sx) as i32, (y0 + sy) as i32);
+                    let mut paper_at: Option<i32> = None;
+                    let mut all_valid = true;
+                    for d in 1..=max_fringe {
+                        let (uu, vv) = (u0 + in_dx * d, v0 + in_dy * d);
+                        let Some((l, s)) = px_luma_sat(uu, vv) else {
+                            break;
+                        };
+                        if l >= 235.0 {
+                            paper_at = Some(d);
+                            break;
+                        }
+                        if s > 28.0 {
+                            all_valid = false;
+                            break;
+                        }
+                        let (gx, gy) = geo.map(uu as f32, vv as f32);
+                        if bg.is_content(gx, gy) {
+                            all_valid = false;
+                            break;
+                        }
+                    }
+                    if let Some(k) = paper_at {
+                        if all_valid && k > 1 {
+                            // Confirm clean paper continues (not a 1-px noise gap before a dark frame)
+                            let next_ok = px_luma_sat(u0 + in_dx * (k + 1), v0 + in_dy * (k + 1))
+                                .map(|(l, _)| l >= 235.0)
+                                .unwrap_or(true);
+                            if next_ok {
+                                for d in 1..k {
+                                    let uu = (u0 + in_dx * d) as usize;
+                                    let vv = (v0 + in_dy * d) as usize;
+                                    clear[vv * wu + uu] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             edges_cleaned += 1;
         }
     };
@@ -5515,5 +5590,64 @@ mod tests {
             (bw_got[0] - bw_orig[0]).abs() <= 26.0 && bw_got[0] < 195.0,
             "B&W photo was bleached: got {bw_got:?}, orig {bw_orig:?}"
         );
+    }
+
+    #[test]
+    fn blurred_jpeg_dark_border_leaves_no_transition_hairline() {
+        let (w, h) = (1400u32, 1600u32);
+        let mut img = RgbImage::from_pixel(w, h, Rgb([236, 229, 208]));
+        // Body text away from edges
+        for line in 0..8 {
+            let y0 = 180 + line * 110;
+            for x in 200..(w - 160) {
+                if (x / 28) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..14 {
+                    img.put_pixel(x, y0 + dy, Rgb([28, 26, 30]));
+                }
+            }
+        }
+        // Left (46 px) and bottom (23 px) solid dark scanner borders matching make.py Page 1
+        for y in 0..h {
+            for x in 0..=46 {
+                img.put_pixel(x, y, Rgb([22, 20, 20]));
+            }
+        }
+        for y in (h - 23)..h {
+            for x in 0..w {
+                img.put_pixel(x, y, Rgb([30, 28, 28]));
+            }
+        }
+        // Add noise + optical blur + JPEG 80 which creates the 1-3 px grey border transition fringe
+        let scanned = simulate_scan_degradation(&img, [255, 255, 255], 9);
+
+        let opts = ScanCleanOptions {
+            straighten: false,
+            remove_borders: true,
+            ..Default::default()
+        };
+        let page = clean_page(scanned, 300.0, 0, &opts);
+        let comp = composite_for_display(&page, 0);
+
+        // Count ANY remaining non-white pixel in the left border + transition zone (x = 0..58)
+        let left_rem = (0..h)
+            .flat_map(|y| (0..58u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 245)
+            .count();
+        assert_eq!(
+            left_rem, 0,
+            "left blurred dark border left {left_rem} hairline/residue pixels in x=0..58"
+        );
+        let bot_rem = ((h - 36)..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 245)
+            .count();
+        assert_eq!(
+            bot_rem, 0,
+            "bottom blurred dark border left {bot_rem} hairline/residue pixels in y={}..{h}",
+            h - 36
+        );
+        assert!(mask_ink_in(&page.mask, 190, 170, w - 150, 1100) > 20_000, "body text lost");
     }
 }
