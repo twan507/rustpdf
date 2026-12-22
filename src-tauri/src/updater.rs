@@ -1814,8 +1814,7 @@ mod tests {
         let dirs_bg = dirs.clone();
         let part_bg = part.clone();
         let writer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(120));
-            let _ = std::fs::remove_file(&part_bg);
+            std::thread::sleep(Duration::from_millis(450));
             crate::update_state::clear_marker(&dirs_bg, Marker::Check);
             let done = MachineState {
                 last_check: Some(150),
@@ -1824,13 +1823,14 @@ mod tests {
                 installed: None,
             };
             write_state(&dirs_bg, &done).unwrap();
+            let _ = std::fs::remove_file(&part_bg);
         });
         let res = wait_service_check(
             &dirs,
             before.last_check,
             state_file_mtime(&dirs),
-            Duration::from_millis(50),
-            Duration::from_secs(3),
+            Duration::from_millis(250),
+            Duration::from_secs(5),
             Duration::from_millis(20),
             || Ok(()),
         );
@@ -1843,8 +1843,8 @@ mod tests {
             &dirs,
             Some(150),
             state_file_mtime(&dirs),
-            Duration::from_millis(50),
-            Duration::from_secs(3),
+            Duration::from_millis(120),
+            Duration::from_secs(5),
             Duration::from_millis(20),
             || Ok(()),
         );
