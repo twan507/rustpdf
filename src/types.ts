@@ -592,17 +592,22 @@ export interface UserPreferences {
   theme: "light" | "dark";
   lang: "en" | "vi";
   auto_update?: boolean;
+  update_reminders?: boolean;
 }
 
 export interface UpdateInfo {
   /** False in builds made without an update address. */
   enabled: boolean;
+  /** "service" uses the SYSTEM update task; "self" uses the 1.0.0 in-app flow. */
+  mode?: "service" | "self";
   /** Check in the background after launch and every six hours. */
   auto: boolean;
+  /** Show a reminder window when a new version is downloaded (per-user). */
+  reminders?: boolean;
   current_version: string;
-  state: "idle" | "checking" | "up_to_date" | "ready" | "error";
+  state: "idle" | "checking" | "up_to_date" | "ready" | "installing" | "installed" | "error";
   new_version: string | null;
-  error: "network" | "bad_data" | "disk" | null;
+  error: "network" | "service" | "install" | "bad_data" | "disk" | null;
 }
 
 export type RulerUnit = "mm" | "cm" | "in" | "pt";

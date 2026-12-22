@@ -38,6 +38,8 @@ pub struct UserPreferences {
     pub lang: String,
     #[serde(default = "default_pref_auto_update")]
     pub auto_update: bool,
+    #[serde(default = "default_pref_update_reminders")]
+    pub update_reminders: bool,
 }
 
 fn default_pref_theme() -> String {
@@ -52,12 +54,17 @@ fn default_pref_auto_update() -> bool {
     true
 }
 
+fn default_pref_update_reminders() -> bool {
+    true
+}
+
 impl Default for UserPreferences {
     fn default() -> Self {
         Self {
             theme: default_pref_theme(),
             lang: default_pref_lang(),
             auto_update: default_pref_auto_update(),
+            update_reminders: default_pref_update_reminders(),
         }
     }
 }
@@ -77,10 +84,11 @@ pub fn normalize_user_preferences(prefs: UserPreferences) -> UserPreferences {
         theme,
         lang,
         auto_update: prefs.auto_update,
+        update_reminders: prefs.update_reminders,
     }
 }
 
-fn app_data_dir() -> Option<PathBuf> {
+pub(crate) fn app_data_dir() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
@@ -91,7 +99,7 @@ fn recent_files_path() -> Option<PathBuf> {
     Some(app_data_dir()?.join("recent_files.json"))
 }
 
-fn preferences_path() -> Option<PathBuf> {
+pub(crate) fn preferences_path() -> Option<PathBuf> {
     Some(app_data_dir()?.join("preferences.json"))
 }
 
@@ -634,6 +642,7 @@ pub fn set_user_preferences(
     theme: Option<String>,
     lang: Option<String>,
     auto_update: Option<bool>,
+    update_reminders: Option<bool>,
 ) -> Result<UserPreferences, String> {
     let mut current = load_user_preferences();
     let theme_updated = theme.is_some();
@@ -645,6 +654,9 @@ pub fn set_user_preferences(
     }
     if let Some(a) = auto_update {
         current.auto_update = a;
+    }
+    if let Some(r) = update_reminders {
+        current.update_reminders = r;
     }
     let next = normalize_user_preferences(current);
     if let Some(path) = preferences_path() {

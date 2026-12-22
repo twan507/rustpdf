@@ -5,11 +5,16 @@
 //! never touches the network. Requests are plain `GET`s that carry no identifying data.
 
 use crate::commands::{self, AppState};
+use crate::update_state::{
+    clear_marker, has_marker, is_plain_file, is_trusted_dir, put_marker, read_state, MachineDirs,
+    MachineState, Marker, SERVICE_TASK,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
@@ -22,6 +27,10 @@ const FIRST_CHECK_DELAY: Duration = Duration::from_secs(5);
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const SERVICE_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+const SERVICE_INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const SERVICE_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const SERVICE_WATCH_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_STATUS_BYTES: u64 = 64 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 500 * 1024 * 1024;
 const RECORD_FILE: &str = "ready.json";
@@ -354,39 +363,526 @@ impl Updater {
     }
 }
 
-/// What the UI shows. `state`: `idle`, `checking`, `up_to_date`, `ready` or `error`.
-#[derive(Debug, Clone, Serialize)]
+/// What the UI shows.
+/// `mode`: `"service"` (SYSTEM scheduled task) or `"self"` (in-app updater from 1.0.0).
+/// `state`: `idle`, `checking`, `up_to_date`, `ready`, `installing`, `installed` or `error`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UpdateInfo {
     pub enabled: bool,
+    pub mode: &'static str,
     pub auto: bool,
+    pub reminders: bool,
     pub current_version: String,
     pub state: &'static str,
     pub new_version: Option<String>,
     pub error: Option<&'static str>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ServiceInfoOpts {
+    pub enabled: bool,
+    pub auto: bool,
+    pub reminders: bool,
+    pub checking: bool,
+    pub installing: bool,
+    pub error: Option<&'static str>,
+    pub ready_file_exists: bool,
+}
+
+/// Pure mapping from machine update state + transient UI flags to `UpdateInfo` for `service` mode.
+pub fn info_from(state: &MachineState, current: &str, opts: ServiceInfoOpts) -> UpdateInfo {
+    if !opts.enabled {
+        return UpdateInfo {
+            enabled: false,
+            mode: "self",
+            auto: opts.auto,
+            reminders: opts.reminders,
+            current_version: current.to_string(),
+            state: "idle",
+            new_version: None,
+            error: None,
+        };
+    }
+    let installed_newer = state
+        .installed
+        .as_ref()
+        .filter(|i| i.ok && is_newer(&i.version, current))
+        .map(|i| i.version.clone());
+    let ready_newer = state
+        .ready
+        .as_ref()
+        .filter(|r| is_newer(&r.version, current) && opts.ready_file_exists)
+        .map(|r| r.version.clone());
+
+    let (ui_state, new_version, error) = if let Some(ver) = installed_newer {
+        ("installed", Some(ver), None)
+    } else if opts.installing {
+        ("installing", ready_newer, None)
+    } else if opts.checking {
+        ("checking", ready_newer, None)
+    } else if let Some(err) = opts.error {
+        ("error", ready_newer, Some(err))
+    } else if let Some(ver) = ready_newer {
+        ("ready", Some(ver), None)
+    } else {
+        match (state.last_check, state.last_ok) {
+            (None, _) => ("idle", None, None),
+            (Some(check), Some(ok)) if ok >= check => ("up_to_date", None, None),
+            (Some(_), _) => ("error", None, Some("network")),
+        }
+    };
+
+    UpdateInfo {
+        enabled: true,
+        mode: "service",
+        auto: opts.auto,
+        reminders: opts.reminders,
+        current_version: current.to_string(),
+        state: ui_state,
+        new_version,
+        error,
+    }
+}
+
+pub(crate) fn url_enabled() -> bool {
+    UPDATE_URL
+        .and_then(|u| Updater::new(u, PathBuf::from("."), env!("CARGO_PKG_VERSION")))
+        .is_some()
+}
+
+fn hidden_cmd(mut cmd: Command) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+#[cfg(windows)]
+fn system_directory() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    }
+
+    let mut buf = vec![0u16; 260];
+    loop {
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len == 0 {
+            return None;
+        }
+        if len < buf.len() {
+            buf.truncate(len);
+            return Some(PathBuf::from(OsString::from_wide(&buf)));
+        }
+        buf.resize(len + 1, 0);
+    }
+}
+
+fn schtasks_exe() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        Some(system_directory()?.join("schtasks.exe"))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub(crate) fn run_service_task() -> Result<(), &'static str> {
+    let exe = schtasks_exe().ok_or("service")?;
+    let status = hidden_cmd(Command::new(exe))
+        .args(["/run", "/tn", SERVICE_TASK])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|_| "service")?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("service")
+    }
+}
+
+fn decode_windows_text(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.len() >= 4 && bytes[1] == 0 && bytes[3] == 0 {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn extract_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(&xml[start..end])
+}
+
+fn normalize_dir_key(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    s.trim_end_matches(['\\', '/']).to_ascii_lowercase()
+}
+
+fn probe_service_task(dirs: &MachineDirs) -> bool {
+    if !is_trusted_dir(dirs.root())
+        || !is_trusted_dir(&dirs.updates())
+        || !is_trusted_dir(&dirs.requests())
+    {
+        return false;
+    }
+    let Some(schtasks) = schtasks_exe() else {
+        return false;
+    };
+    let Ok(out) = hidden_cmd(Command::new(schtasks))
+        .args(["/query", "/tn", SERVICE_TASK, "/xml"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let xml = decode_windows_text(&out.stdout);
+    if let Some(settings) = extract_tag(&xml, "Settings") {
+        if settings.contains("<Enabled>false</Enabled>") {
+            return false;
+        }
+    }
+    if let Some(cmd_raw) = extract_tag(&xml, "Command") {
+        let cmd_clean = xml_unescape(cmd_raw.trim()).trim_matches('"').to_string();
+        if let (Some(task_dir), Ok(cur_exe)) = (Path::new(&cmd_clean).parent(), std::env::current_exe())
+        {
+            if let Some(cur_dir) = cur_exe.parent() {
+                let task_norm = std::fs::canonicalize(task_dir)
+                    .map(|p| normalize_dir_key(&p))
+                    .unwrap_or_else(|_| normalize_dir_key(task_dir));
+                let cur_norm = std::fs::canonicalize(cur_dir)
+                    .map(|p| normalize_dir_key(&p))
+                    .unwrap_or_else(|_| normalize_dir_key(cur_dir));
+                if task_norm != cur_norm {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+pub(crate) fn ready_file_present(dirs: &MachineDirs, state: &MachineState) -> bool {
+    state.ready.as_ref().is_some_and(|rel| {
+        let path = dirs.updates().join(&rel.file);
+        std::fs::symlink_metadata(&path).is_ok_and(|m| is_plain_file(&m))
+    })
+}
+
+fn download_in_progress(updates_dir: &Path) -> bool {
+    std::fs::read_dir(updates_dir).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".part"))
+    })
+}
+
+fn state_file_mtime(dirs: &MachineDirs) -> Option<SystemTime> {
+    std::fs::symlink_metadata(dirs.state_file())
+        .ok()
+        .and_then(|m| m.modified().ok())
+}
+
+fn wait_service_check(
+    dirs: &MachineDirs,
+    before_check: Option<i64>,
+    before_mtime: Option<SystemTime>,
+    check_timeout: Duration,
+    download_timeout: Duration,
+    poll: Duration,
+    rerun: impl Fn() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let started = Instant::now();
+    let mut seen_check = before_check;
+    let mut reran = false;
+    let mut last_part_seen: Option<Instant> = None;
+    loop {
+        let s = read_state(dirs);
+        let marker_still_set = has_marker(dirs, Marker::Check);
+        let check_advanced = s.last_check != seen_check;
+        let same_second_done = !marker_still_set && state_file_mtime(dirs) != before_mtime;
+        if check_advanced {
+            if marker_still_set && !reran {
+                // An in-flight turn finished without seeing our Check marker; trigger one more run.
+                seen_check = s.last_check;
+                reran = true;
+                if let Err(e) = rerun() {
+                    clear_marker(dirs, Marker::Check);
+                    return Err(e);
+                }
+            } else {
+                return Ok(());
+            }
+        } else if same_second_done {
+            return Ok(());
+        }
+        if download_in_progress(&dirs.updates()) {
+            last_part_seen = Some(Instant::now());
+        }
+        let waited = started.elapsed();
+        let part_grace_expired = last_part_seen.is_none_or(|t| t.elapsed() >= check_timeout);
+        if waited >= download_timeout || (waited >= check_timeout && part_grace_expired) {
+            clear_marker(dirs, Marker::Check);
+            return Err(if marker_still_set { "service" } else { "network" });
+        }
+        std::thread::sleep(poll);
+    }
+}
+
+pub(crate) fn wait_service_install(
+    dirs: &MachineDirs,
+    before: &MachineState,
+    current: &str,
+    timeout: Duration,
+    poll: Duration,
+    rerun: impl Fn() -> Result<(), &'static str>,
+) -> Result<String, &'static str> {
+    let started = Instant::now();
+    let mut seen_check = before.last_check;
+    loop {
+        let s = read_state(dirs);
+        if s.installed != before.installed {
+            clear_marker(dirs, Marker::Install);
+            return match s.installed {
+                Some(i) if i.ok && is_newer(&i.version, current) => Ok(i.version),
+                _ => Err("install"),
+            };
+        }
+        if s.last_check != seen_check {
+            if !has_marker(dirs, Marker::Install) {
+                return Err("install");
+            }
+            seen_check = s.last_check;
+            if let Err(e) = rerun() {
+                clear_marker(dirs, Marker::Install);
+                return Err(e);
+            }
+        }
+        if started.elapsed() >= timeout {
+            clear_marker(dirs, Marker::Install);
+            return Err("install");
+        }
+        std::thread::sleep(poll);
+    }
+}
+
+pub(crate) fn run_service_install_blocking(
+    dirs: &MachineDirs,
+    current: &str,
+) -> Result<String, &'static str> {
+    let before = read_state(dirs);
+    if let Some(inst) = before
+        .installed
+        .as_ref()
+        .filter(|i| i.ok && is_newer(&i.version, current))
+    {
+        return Ok(inst.version.clone());
+    }
+    let has_ready = before
+        .ready
+        .as_ref()
+        .is_some_and(|r| is_newer(&r.version, current))
+        && ready_file_present(dirs, &before);
+    if !has_ready {
+        return Err("install");
+    }
+    put_marker(dirs, Marker::Install).map_err(|_| "service")?;
+    if let Err(e) = run_service_task() {
+        clear_marker(dirs, Marker::Install);
+        return Err(e);
+    }
+    let result = wait_service_install(
+        dirs,
+        &before,
+        current,
+        SERVICE_INSTALL_TIMEOUT,
+        SERVICE_POLL_INTERVAL,
+        run_service_task,
+    );
+    if result.is_err() {
+        clear_marker(dirs, Marker::Install);
+    }
+    result
+}
+
+/// Removes legacy `%LOCALAPPDATA%\RustPDF\updates` left behind by 1.0.0 without following junctions.
+fn remove_legacy_local_updates() {
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let dir = PathBuf::from(base).join("RustPDF").join("updates");
+    let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+        return;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return;
+        }
+    }
+    if !meta.file_type().is_dir() {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if std::fs::symlink_metadata(&p).is_ok_and(|m| is_plain_file(&m)) {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(&dir);
+}
+
+fn make_self_updater() -> Option<Updater> {
+    let dir = std::env::var_os("LOCALAPPDATA")
+        .map(|base| PathBuf::from(base).join("RustPDF").join("updates"));
+    UPDATE_URL
+        .zip(dir)
+        .and_then(|(url, dir)| Updater::new(url, dir, env!("CARGO_PKG_VERSION")))
+}
+
+enum BackendMode {
+    Disabled,
+    SelfMode(Updater),
+    Service { dirs: MachineDirs, verified: bool },
+}
+
 pub struct UpdateService {
-    updater: Option<Updater>,
+    mode: Mutex<BackendMode>,
     checking: AtomicBool,
-    /// Last known release and the outcome of the last finished check.
+    installing: AtomicBool,
+    service_error: Mutex<Option<&'static str>>,
+    /// Self-mode only: last known release and the outcome of the last finished check.
     last: Mutex<(Option<Release>, Option<Result<(), &'static str>>)>,
 }
 
 impl UpdateService {
     pub fn new() -> Self {
-        let dir = std::env::var_os("LOCALAPPDATA")
-            .map(|base| PathBuf::from(base).join("RustPDF").join("updates"));
-        let updater = UPDATE_URL
-            .zip(dir)
-            .and_then(|(url, dir)| Updater::new(url, dir, env!("CARGO_PKG_VERSION")));
+        let mode = if !url_enabled() {
+            BackendMode::Disabled
+        } else if let Some(dirs) = MachineDirs::system().filter(|d| {
+            is_trusted_dir(d.root())
+                && is_trusted_dir(&d.updates())
+                && is_trusted_dir(&d.requests())
+        }) {
+            BackendMode::Service {
+                dirs,
+                verified: false,
+            }
+        } else if let Some(updater) = make_self_updater() {
+            BackendMode::SelfMode(updater)
+        } else {
+            BackendMode::Disabled
+        };
         Self {
-            updater,
+            mode: Mutex::new(mode),
             checking: AtomicBool::new(false),
+            installing: AtomicBool::new(false),
+            service_error: Mutex::new(None),
             last: Mutex::new((None, None)),
         }
     }
 
+    fn ensure_mode_verified(&self) {
+        let dirs_to_probe = {
+            let guard = self.mode.lock().unwrap_or_else(|p| p.into_inner());
+            match &*guard {
+                BackendMode::Service { dirs, verified: false } => Some(dirs.clone()),
+                _ => None,
+            }
+        };
+        let Some(dirs) = dirs_to_probe else {
+            return;
+        };
+        if probe_service_task(&dirs) {
+            remove_legacy_local_updates();
+            let mut guard = self.mode.lock().unwrap_or_else(|p| p.into_inner());
+            if let BackendMode::Service { verified, .. } = &mut *guard {
+                *verified = true;
+            }
+        } else {
+            let mut guard = self.mode.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = match make_self_updater() {
+                Some(updater) => BackendMode::SelfMode(updater),
+                None => BackendMode::Disabled,
+            };
+        }
+    }
+
+    pub(crate) fn service_dirs(&self) -> Option<MachineDirs> {
+        let guard = self.mode.lock().unwrap_or_else(|p| p.into_inner());
+        match &*guard {
+            BackendMode::Service { dirs, .. } => Some(dirs.clone()),
+            _ => None,
+        }
+    }
+
     pub fn info(&self) -> UpdateInfo {
+        let prefs = commands::load_user_preferences();
+        let service_dirs = self.service_dirs();
+        if let Some(dirs) = service_dirs {
+            let state = read_state(&dirs);
+            let auto = !has_marker(&dirs, Marker::AutoOff);
+            let error = *self.service_error.lock().unwrap_or_else(|p| p.into_inner());
+            let ready_ok = ready_file_present(&dirs, &state);
+            return info_from(
+                &state,
+                env!("CARGO_PKG_VERSION"),
+                ServiceInfoOpts {
+                    enabled: true,
+                    auto,
+                    reminders: prefs.update_reminders,
+                    checking: self.checking.load(Ordering::SeqCst),
+                    installing: self.installing.load(Ordering::SeqCst),
+                    error,
+                    ready_file_exists: ready_ok,
+                },
+            );
+        }
+
+        let enabled = !matches!(
+            *self.mode.lock().unwrap_or_else(|p| p.into_inner()),
+            BackendMode::Disabled
+        );
         let last = self.last.lock().unwrap_or_else(|p| p.into_inner());
         let (state, error) = if self.checking.load(Ordering::SeqCst) {
             ("checking", None)
@@ -400,8 +896,10 @@ impl UpdateService {
             }
         };
         UpdateInfo {
-            enabled: self.updater.is_some(),
-            auto: commands::load_user_preferences().auto_update,
+            enabled,
+            mode: "self",
+            auto: prefs.auto_update,
+            reminders: prefs.update_reminders,
             current_version: env!("CARGO_PKG_VERSION").to_string(),
             state,
             new_version: last.0.as_ref().map(|r| r.version.clone()),
@@ -410,8 +908,51 @@ impl UpdateService {
     }
 
     fn check(&self, app: &AppHandle) {
-        let Some(updater) = &self.updater else {
+        self.ensure_mode_verified();
+        if let Some(dirs) = self.service_dirs() {
+            if self.checking.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            *self.service_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            let _ = app.emit("update-info", self.info());
+
+            let before = read_state(&dirs);
+            let before_mtime = state_file_mtime(&dirs);
+            let err = match put_marker(&dirs, Marker::Check) {
+                Err(_) => Some("service"),
+                Ok(()) => match run_service_task() {
+                    Err(e) => {
+                        clear_marker(&dirs, Marker::Check);
+                        Some(e)
+                    }
+                    Ok(()) => wait_service_check(
+                        &dirs,
+                        before.last_check,
+                        before_mtime,
+                        SERVICE_CHECK_TIMEOUT,
+                        DOWNLOAD_TIMEOUT,
+                        SERVICE_POLL_INTERVAL,
+                        run_service_task,
+                    )
+                    .err(),
+                },
+            };
+            *self.service_error.lock().unwrap_or_else(|p| p.into_inner()) = err;
+            self.checking.store(false, Ordering::SeqCst);
+            let _ = app.emit("update-info", self.info());
             return;
+        }
+
+        let updater = {
+            let guard = self.mode.lock().unwrap_or_else(|p| p.into_inner());
+            match &*guard {
+                BackendMode::SelfMode(u) => Updater {
+                    base_url: u.base_url.clone(),
+                    dir: u.dir.clone(),
+                    current: u.current.clone(),
+                },
+                _ => return,
+            }
         };
         if self.checking.swap(true, Ordering::SeqCst) {
             return; // the check already running reports its result through the event
@@ -431,16 +972,56 @@ impl UpdateService {
         self.checking.store(false, Ordering::SeqCst);
         let _ = app.emit("update-info", self.info());
     }
+
+    pub(crate) fn start_service_install(&self, app: AppHandle, dirs: MachineDirs) {
+        if self.installing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        *self.service_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let _ = app.emit("update-info", self.info());
+
+        let _ = std::thread::Builder::new()
+            .name("update-install".into())
+            .spawn(move || {
+                let result = run_service_install_blocking(&dirs, env!("CARGO_PKG_VERSION"));
+                let service = app.state::<UpdateService>();
+                *service.service_error.lock().unwrap_or_else(|p| p.into_inner()) = result.err();
+                service.installing.store(false, Ordering::SeqCst);
+                let _ = app.emit("update-info", service.info());
+            });
+    }
 }
 
-/// Starts the background checks: shortly after launch, then every six hours while the app is open.
+/// Starts the background checks (self mode) or watches `update.json` for changes (service mode).
 pub fn start(app: AppHandle) {
     let _ = std::thread::Builder::new()
         .name("update-check".into())
         .spawn(move || {
             let service = app.state::<UpdateService>();
-            let Some(updater) = &service.updater else {
-                return;
+            service.ensure_mode_verified();
+            if service.service_dirs().is_some() {
+                let mut prev = service.info();
+                let _ = app.emit("update-info", prev.clone());
+                loop {
+                    std::thread::sleep(SERVICE_WATCH_INTERVAL);
+                    let cur = service.info();
+                    if cur != prev {
+                        let _ = app.emit("update-info", cur.clone());
+                        prev = cur;
+                    }
+                }
+            }
+
+            let updater = {
+                let guard = service.mode.lock().unwrap_or_else(|p| p.into_inner());
+                match &*guard {
+                    BackendMode::SelfMode(u) => Updater {
+                        base_url: u.base_url.clone(),
+                        dir: u.dir.clone(),
+                        current: u.current.clone(),
+                    },
+                    _ => return,
+                }
             };
             if let Some(release) = updater.pending() {
                 service.last.lock().unwrap_or_else(|p| p.into_inner()).0 = Some(release);
@@ -476,10 +1057,27 @@ pub async fn check_for_update(app: AppHandle) -> Result<UpdateInfo, String> {
     .map_err(|e| e.to_string())
 }
 
-/// Runs the verified installer and quits. Errors are codes the UI translates: `unsaved`,
-/// `other_windows`, `cancelled`, `not_ready`, `bad_data`, `failed`.
+/// In `service` mode: starts the silent install in the background and returns immediately;
+/// progress and result arrive through `update-info` events.
+/// In `self` mode: runs the verified installer and quits (1.0.0 path).
 #[tauri::command]
 pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let handle = app.clone();
+    let mode_dirs = tauri::async_runtime::spawn_blocking(move || {
+        let service = handle.state::<UpdateService>();
+        service.ensure_mode_verified();
+        service.service_dirs()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if let Some(dirs) = mode_dirs {
+        let service = app.state::<UpdateService>();
+        service.start_service_install(app.clone(), dirs);
+        return Ok(());
+    }
+
+    // 1.0.0 self-update path
     let (_, pdf_dirty) = state.manager.open_summary();
     let (_, md_dirty) = state.md_manager.open_summary();
     if pdf_dirty || md_dirty {
@@ -496,7 +1094,17 @@ pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Resul
             let last = service.last.lock().unwrap_or_else(|p| p.into_inner());
             last.0.clone().ok_or("not_ready")?
         };
-        let updater = service.updater.as_ref().ok_or("not_ready")?;
+        let updater = {
+            let guard = service.mode.lock().unwrap_or_else(|p| p.into_inner());
+            match &*guard {
+                BackendMode::SelfMode(u) => Updater {
+                    base_url: u.base_url.clone(),
+                    dir: u.dir.clone(),
+                    current: u.current.clone(),
+                },
+                _ => return Err("not_ready"),
+            }
+        };
         let (path, _held) = updater.open_verified(&release).map_err(|e| {
             eprintln!("installer rejected: {e:?}");
             service.last.lock().unwrap_or_else(|p| p.into_inner()).0 = None;
@@ -508,6 +1116,61 @@ pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Resul
     .map_err(|e| e.to_string())??;
     app.exit(0);
     Ok(())
+}
+
+#[tauri::command]
+pub async fn set_auto_update(app: AppHandle, on: bool) -> Result<UpdateInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let service = app.state::<UpdateService>();
+        service.ensure_mode_verified();
+        if let Some(dirs) = service.service_dirs() {
+            let res = if on {
+                clear_marker(&dirs, Marker::AutoOff);
+                if has_marker(&dirs, Marker::AutoOff) {
+                    Err("service".to_string())
+                } else {
+                    Ok(())
+                }
+            } else {
+                put_marker(&dirs, Marker::AutoOff).map_err(|_| "service".to_string())
+            };
+            if res.is_err() {
+                *service.service_error.lock().unwrap_or_else(|p| p.into_inner()) = Some("service");
+            }
+            let info = service.info();
+            let _ = app.emit("update-info", info.clone());
+            res?;
+            return Ok(info);
+        }
+
+        let mut prefs = commands::load_user_preferences();
+        prefs.auto_update = on;
+        if let Some(path) = commands::preferences_path() {
+            commands::save_user_preferences_to_path(&path, &prefs)?;
+        }
+        let info = service.info();
+        let _ = app.emit("update-info", info.clone());
+        Ok(info)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn set_update_reminders(app: AppHandle, on: bool) -> Result<UpdateInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut prefs = commands::load_user_preferences();
+        prefs.update_reminders = on;
+        if let Some(path) = commands::preferences_path() {
+            commands::save_user_preferences_to_path(&path, &prefs)?;
+        }
+        let service = app.state::<UpdateService>();
+        let info = service.info();
+        let _ = app.emit("update-info", info.clone());
+        Ok(info)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Tauri NSIS flags: `/P` progress window only, `/R` reopen the app afterwards, `/UPDATE` keep
@@ -842,5 +1505,340 @@ mod tests {
             assert_eq!(t.join().unwrap(), "0.3.0");
         }
         assert_eq!(site.hits().iter().filter(|p| p.ends_with(".exe")).count(), 1);
+    }
+
+    fn sample_release(ver: &str) -> Release {
+        Release {
+            version: ver.to_string(),
+            file: format!("RustPDF_{ver}_x64-setup.exe"),
+            sha256: "a".repeat(64),
+            size: 1024,
+        }
+    }
+
+    #[test]
+    fn info_from_reports_every_service_state() {
+        let base = ServiceInfoOpts {
+            enabled: true,
+            auto: true,
+            reminders: true,
+            checking: false,
+            installing: false,
+            error: None,
+            ready_file_exists: false,
+        };
+
+        // Disabled build
+        let disabled = info_from(
+            &MachineState::default(),
+            "1.0.0",
+            ServiceInfoOpts { enabled: false, ..base },
+        );
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.state, "idle");
+        assert_eq!(disabled.new_version, None);
+        assert_eq!(disabled.error, None);
+
+        // Idle (never checked yet)
+        let idle = info_from(&MachineState::default(), "1.0.0", base);
+        assert!(idle.enabled);
+        assert_eq!(idle.mode, "service");
+        assert!(idle.auto);
+        assert!(idle.reminders);
+        assert_eq!(idle.state, "idle");
+        assert_eq!(idle.new_version, None);
+        assert_eq!(idle.error, None);
+
+        // Checking
+        let checking = info_from(
+            &MachineState::default(),
+            "1.0.0",
+            ServiceInfoOpts { checking: true, ..base },
+        );
+        assert_eq!(checking.state, "checking");
+        assert_eq!(checking.error, None);
+
+        // Up to date
+        let up_to_date_state = MachineState {
+            last_check: Some(1_700_000_100),
+            last_ok: Some(1_700_000_100),
+            ready: None,
+            installed: None,
+        };
+        let up_to_date = info_from(&up_to_date_state, "1.0.0", base);
+        assert_eq!(up_to_date.state, "up_to_date");
+        assert_eq!(up_to_date.new_version, None);
+        assert_eq!(up_to_date.error, None);
+
+        // Ready (newer release downloaded on disk)
+        let ready_state = MachineState {
+            last_check: Some(1_700_000_100),
+            last_ok: Some(1_700_000_100),
+            ready: Some(sample_release("1.0.1")),
+            installed: None,
+        };
+        let ready = info_from(
+            &ready_state,
+            "1.0.0",
+            ServiceInfoOpts { ready_file_exists: true, auto: false, reminders: false, ..base },
+        );
+        assert_eq!(ready.state, "ready");
+        assert_eq!(ready.new_version.as_deref(), Some("1.0.1"));
+        assert_eq!(ready.error, None);
+        assert!(!ready.auto);
+        assert!(!ready.reminders);
+
+        // Installing
+        let installing = info_from(
+            &ready_state,
+            "1.0.0",
+            ServiceInfoOpts { installing: true, ready_file_exists: true, ..base },
+        );
+        assert_eq!(installing.state, "installing");
+        assert_eq!(installing.new_version.as_deref(), Some("1.0.1"));
+        assert_eq!(installing.error, None);
+
+        // Installed (newer version ok)
+        let installed_state = MachineState {
+            last_check: Some(1_700_000_100),
+            last_ok: Some(1_700_000_100),
+            ready: None,
+            installed: Some(crate::update_state::InstallOutcome {
+                at: 1_700_000_200,
+                version: "1.0.1".into(),
+                ok: true,
+            }),
+        };
+        let installed = info_from(&installed_state, "1.0.0", base);
+        assert_eq!(installed.state, "installed");
+        assert_eq!(installed.new_version.as_deref(), Some("1.0.1"));
+        assert_eq!(installed.error, None);
+
+        // Installed with same or older version is NOT "installed"
+        let already_on_new = info_from(&installed_state, "1.0.1", base);
+        assert_eq!(already_on_new.state, "up_to_date");
+        assert_eq!(already_on_new.new_version, None);
+
+        // Failed install outcome does NOT report "installed"
+        let mut failed_install_state = installed_state.clone();
+        failed_install_state.installed.as_mut().unwrap().ok = false;
+        let failed_no_override = info_from(&failed_install_state, "1.0.0", base);
+        assert_ne!(failed_no_override.state, "installed");
+
+        // Error overrides: service and install
+        let svc_err = info_from(
+            &ready_state,
+            "1.0.0",
+            ServiceInfoOpts { error: Some("service"), ready_file_exists: true, ..base },
+        );
+        assert_eq!(svc_err.state, "error");
+        assert_eq!(svc_err.error, Some("service"));
+
+        let inst_err = info_from(
+            &ready_state,
+            "1.0.0",
+            ServiceInfoOpts { error: Some("install"), ready_file_exists: true, ..base },
+        );
+        assert_eq!(inst_err.state, "error");
+        assert_eq!(inst_err.error, Some("install"));
+        assert_eq!(inst_err.new_version.as_deref(), Some("1.0.1"));
+    }
+
+    #[test]
+    fn info_from_offline_never_reports_up_to_date_and_keeps_ready_usable() {
+        let base = ServiceInfoOpts {
+            enabled: true,
+            auto: true,
+            reminders: true,
+            checking: false,
+            installing: false,
+            error: None,
+            ready_file_exists: false,
+        };
+
+        // First check happened while offline (last_ok is None)
+        let first_offline = MachineState {
+            last_check: Some(1_700_000_100),
+            last_ok: None,
+            ready: None,
+            installed: None,
+        };
+        let info1 = info_from(&first_offline, "1.0.0", base);
+        assert_eq!(info1.state, "error");
+        assert_eq!(info1.error, Some("network"));
+
+        // Previous check succeeded, latest check failed offline (last_ok < last_check)
+        let later_offline = MachineState {
+            last_check: Some(1_700_000_900),
+            last_ok: Some(1_700_000_100),
+            ready: None,
+            installed: None,
+        };
+        let info2 = info_from(&later_offline, "1.0.0", base);
+        assert_eq!(info2.state, "error");
+        assert_eq!(info2.error, Some("network"));
+
+        // Offline, but an installer was already downloaded before losing network -> still ready!
+        let offline_with_ready = MachineState {
+            last_check: Some(1_700_000_900),
+            last_ok: Some(1_700_000_100),
+            ready: Some(sample_release("1.0.1")),
+            installed: None,
+        };
+        let info3 = info_from(
+            &offline_with_ready,
+            "1.0.0",
+            ServiceInfoOpts { ready_file_exists: true, ..base },
+        );
+        assert_eq!(info3.state, "ready");
+        assert_eq!(info3.new_version.as_deref(), Some("1.0.1"));
+        assert_eq!(info3.error, None);
+
+        // Ready file disappeared from disk while offline -> network error, not up_to_date
+        let info4 = info_from(
+            &offline_with_ready,
+            "1.0.0",
+            ServiceInfoOpts { ready_file_exists: false, ..base },
+        );
+        assert_eq!(info4.state, "error");
+        assert_eq!(info4.error, Some("network"));
+    }
+
+    #[test]
+    fn wait_service_install_handles_success_failure_rerun_and_timeout() {
+        use crate::update_state::{has_marker, put_marker, write_state, InstallOutcome, MachineDirs, Marker};
+        use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
+
+        let dir = temp_dir("wait-install");
+        let dirs = MachineDirs::at(dir.clone());
+        std::fs::create_dir_all(dirs.requests()).unwrap();
+        std::fs::create_dir_all(dirs.updates()).unwrap();
+
+        let before = MachineState {
+            last_check: Some(100),
+            last_ok: Some(100),
+            ready: Some(sample_release("1.0.1")),
+            installed: None,
+        };
+        write_state(&dirs, &before).unwrap();
+
+        // Case 1: first turn misses the marker, rerun triggers install and succeeds
+        put_marker(&dirs, Marker::Install).unwrap();
+        let dirs_bg = dirs.clone();
+        let before_bg = before.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            // First turn finishes a check without removing Install marker
+            let mut s1 = before_bg.clone();
+            s1.last_check = Some(110);
+            write_state(&dirs_bg, &s1).unwrap();
+
+            std::thread::sleep(Duration::from_millis(120));
+            // Second turn removes Install marker and writes ok install outcome
+            crate::update_state::clear_marker(&dirs_bg, Marker::Install);
+            let s2 = MachineState {
+                last_check: Some(110),
+                last_ok: Some(100),
+                ready: None,
+                installed: Some(InstallOutcome {
+                    at: 120,
+                    version: "1.0.1".into(),
+                    ok: true,
+                }),
+            };
+            write_state(&dirs_bg, &s2).unwrap();
+        });
+
+        let reruns = AtomicUsize::new(0);
+        let res = wait_service_install(
+            &dirs,
+            &before,
+            "1.0.0",
+            Duration::from_secs(3),
+            Duration::from_millis(20),
+            || {
+                reruns.fetch_add(1, AOrd::SeqCst);
+                Ok(())
+            },
+        );
+        writer.join().unwrap();
+        assert_eq!(res, Ok("1.0.1".to_string()));
+        assert_eq!(reruns.load(AOrd::SeqCst), 1);
+
+        // Case 2: timeout clears marker and returns Err("install")
+        write_state(&dirs, &before).unwrap();
+        put_marker(&dirs, Marker::Install).unwrap();
+        let res_timeout = wait_service_install(
+            &dirs,
+            &before,
+            "1.0.0",
+            Duration::from_millis(80),
+            Duration::from_millis(20),
+            || Ok(()),
+        );
+        assert_eq!(res_timeout, Err("install"));
+        assert!(!has_marker(&dirs, Marker::Install));
+    }
+
+    #[test]
+    fn wait_service_check_respects_part_file_and_clears_marker_on_timeout() {
+        use crate::update_state::{has_marker, put_marker, write_state, MachineDirs, Marker};
+
+        let dir = temp_dir("wait-check");
+        let dirs = MachineDirs::at(dir.clone());
+        std::fs::create_dir_all(dirs.requests()).unwrap();
+        std::fs::create_dir_all(dirs.updates()).unwrap();
+
+        let before = MachineState {
+            last_check: Some(100),
+            last_ok: Some(100),
+            ready: None,
+            installed: None,
+        };
+        write_state(&dirs, &before).unwrap();
+
+        // While a .part file exists, wait extends past check_timeout until download finishes.
+        let part = dirs.updates().join("RustPDF_1.0.1_x64-setup.exe.part");
+        std::fs::write(&part, b"partial").unwrap();
+        put_marker(&dirs, Marker::Check).unwrap();
+        let dirs_bg = dirs.clone();
+        let part_bg = part.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            let _ = std::fs::remove_file(&part_bg);
+            crate::update_state::clear_marker(&dirs_bg, Marker::Check);
+            let done = MachineState {
+                last_check: Some(150),
+                last_ok: Some(150),
+                ready: Some(sample_release("1.0.1")),
+                installed: None,
+            };
+            write_state(&dirs_bg, &done).unwrap();
+        });
+        let res = wait_service_check(
+            &dirs,
+            before.last_check,
+            state_file_mtime(&dirs),
+            Duration::from_millis(50),
+            Duration::from_secs(3),
+            Duration::from_millis(20),
+            || Ok(()),
+        );
+        writer.join().unwrap();
+        assert_eq!(res, Ok(()));
+
+        // Without .part file, timeout clears Check marker and reports "service" if untouched.
+        put_marker(&dirs, Marker::Check).unwrap();
+        let timed_out = wait_service_check(
+            &dirs,
+            Some(150),
+            state_file_mtime(&dirs),
+            Duration::from_millis(50),
+            Duration::from_secs(3),
+            Duration::from_millis(20),
+            || Ok(()),
+        );
+        assert_eq!(timed_out, Err("service"));
+        assert!(!has_marker(&dirs, Marker::Check));
     }
 }

@@ -755,7 +755,11 @@ export const FileBackstage: React.FC<FileBackstageProps> = ({
               updates={updates}
               onInstall={() => {
                 onClose();
-                updates.setConfirming(true);
+                if (updates.info?.mode === "service") {
+                  void updates.install();
+                } else {
+                  updates.setConfirming(true);
+                }
               }}
             />
           )}

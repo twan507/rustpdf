@@ -80,10 +80,14 @@ export const pdfApi = {
       theme: prefs.theme ?? null,
       lang: prefs.lang ?? null,
       autoUpdate: prefs.auto_update ?? null,
+      updateReminders: prefs.update_reminders ?? null,
     }),
   getUpdateInfo: () => invoke<UpdateInfo>("get_update_info"),
   checkForUpdate: () => invoke<UpdateInfo>("check_for_update"),
   installUpdate: () => invoke<void>("install_update"),
+  setAutoUpdate: (on: boolean) => invoke<UpdateInfo>("set_auto_update", { on }),
+  setUpdateReminders: (on: boolean) => invoke<UpdateInfo>("set_update_reminders", { on }),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   openPdf: (path: string, password?: string) =>
     invoke<DocInfo>("open_pdf", { path, password: password ?? null }),
   createBlankPdf: (widthPt = 595.28, heightPt = 841.89) =>

@@ -199,6 +199,8 @@ pub fn run() {
             updater::get_update_info,
             updater::check_for_update,
             updater::install_update,
+            updater::set_auto_update,
+            updater::set_update_reminders,
             commands::open_pdf,
             commands::create_blank_pdf,
             commands::close_doc,
@@ -403,23 +405,27 @@ mod tests {
             theme: "DARK".to_string(),
             lang: "VI".to_string(),
             auto_update: false,
+            update_reminders: false,
         };
         commands::save_user_preferences_to_path(&path, &saved).expect("save prefs");
         let loaded = commands::load_user_preferences_from_path(&path).expect("reload prefs");
         assert_eq!(loaded.theme, "dark");
         assert_eq!(loaded.lang, "vi");
         assert!(!loaded.auto_update);
+        assert!(!loaded.update_reminders);
 
-        // Files written before auto-update existed keep it on
+        // Files written before auto-update and update-reminders existed keep both on
         std::fs::write(&path, r#"{"theme":"dark","lang":"vi"}"#).expect("write old prefs");
         let old = commands::load_user_preferences_from_path(&path).expect("reload old prefs");
         assert!(old.auto_update);
+        assert!(old.update_reminders);
 
         // Invalid values normalize safely back to defaults (light + en)
         let invalid = commands::UserPreferences {
             theme: "sepia".to_string(),
             lang: "fr".to_string(),
             auto_update: true,
+            update_reminders: true,
         };
         commands::save_user_preferences_to_path(&path, &invalid).expect("save invalid");
         let norm = commands::load_user_preferences_from_path(&path).expect("reload normalized");

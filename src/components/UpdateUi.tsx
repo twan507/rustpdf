@@ -1,29 +1,38 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Download, RefreshCw } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { pdfApi } from "../api/pdfApi";
 import { strings, type Lang } from "../i18n/vi";
 import type { UpdateInfo } from "../types";
 
+const DOWNLOAD_PAGE_URL = "https://rustpdf.twan.io.vn/";
+
 export interface UpdateController {
   info: UpdateInfo | null;
-  /** The confirmation dialog is open. */
+  /** The confirmation dialog is open (self mode only). */
   confirming: boolean;
   setConfirming: (open: boolean) => void;
   check: () => Promise<void>;
+  install: () => Promise<void>;
   setAuto: (on: boolean) => Promise<void>;
+  setReminders: (on: boolean) => Promise<void>;
 }
 
 /** Mirrors the update state kept by the backend, which checks in the background on its own. */
 export function useUpdateController(): UpdateController {
   const [info, setInfo] = useState<UpdateInfo | null>(null);
+  const infoRef = useRef<UpdateInfo | null>(null);
+  infoRef.current = info;
   const [confirming, setConfirming] = useState(false);
 
   useEffect(() => {
     let alive = true;
     let unlisten: (() => void) | undefined;
     const apply = (next: UpdateInfo) => {
-      if (alive) setInfo(next);
+      if (alive) {
+        infoRef.current = next;
+        setInfo(next);
+      }
     };
     void (async () => {
       try {
@@ -42,7 +51,7 @@ export function useUpdateController(): UpdateController {
   }, []);
 
   const check = useCallback(async () => {
-    setInfo((cur) => (cur ? { ...cur, state: "checking" } : cur));
+    setInfo((cur) => (cur ? { ...cur, state: "checking", error: null } : cur));
     try {
       setInfo(await pdfApi.checkForUpdate());
     } catch {
@@ -50,25 +59,78 @@ export function useUpdateController(): UpdateController {
     }
   }, []);
 
+  const install = useCallback(async () => {
+    if (infoRef.current?.mode !== "service") {
+      setConfirming(true);
+      return;
+    }
+    setInfo((cur) => (cur ? { ...cur, state: "installing", error: null } : cur));
+    try {
+      await pdfApi.installUpdate();
+    } catch (err) {
+      const code = String(err) === "service" ? "service" : "install";
+      setInfo((cur) => (cur ? { ...cur, state: "error", error: code } : cur));
+    }
+  }, []);
+
   const setAuto = useCallback(async (on: boolean) => {
+    if (infoRef.current?.mode === "service") {
+      try {
+        setInfo(await pdfApi.setAutoUpdate(on));
+      } catch {
+        setInfo((cur) => (cur ? { ...cur, state: "error", error: "service" } : cur));
+      }
+      return;
+    }
     const saved = await pdfApi.setUserPreferences({ auto_update: on });
     setInfo((cur) => (cur ? { ...cur, auto: saved.auto_update ?? on } : cur));
   }, []);
 
-  return { info, confirming, setConfirming, check, setAuto };
+  const setReminders = useCallback(async (on: boolean) => {
+    try {
+      setInfo(await pdfApi.setUpdateReminders(on));
+    } catch {
+      setInfo((cur) => (cur ? { ...cur, reminders: on } : cur));
+    }
+  }, []);
+
+  return { info, confirming, setConfirming, check, install, setAuto, setReminders };
 }
 
-/** Status-bar button that only exists while a verified installer is waiting. */
+/** Status-bar button/indicator for pending, installing, or installed updates. */
 export const UpdatePill: React.FC<{ lang: Lang; updates: UpdateController }> = ({ lang, updates }) => {
   const t = strings[lang];
   const { info } = updates;
-  if (info?.state !== "ready" || !info.new_version) return null;
+  if (!info?.new_version) return null;
+  if (info.state === "installing") {
+    return (
+      <span className="status-pill-btn active" data-tool="update-pill" data-state="installing" role="status">
+        <RefreshCw size={12} />
+        <span>{t.updateInstalling(info.new_version)}</span>
+      </span>
+    );
+  }
+  if (info.state === "installed") {
+    return (
+      <span className="status-pill-btn active" data-tool="update-pill" data-state="installed" role="status">
+        <Download size={12} />
+        <span>{t.updateInstalledReady(info.new_version)}</span>
+      </span>
+    );
+  }
+  if (info.state !== "ready") return null;
   return (
     <button
       type="button"
       className="status-pill-btn active"
       data-tool="update-pill"
-      onClick={() => updates.setConfirming(true)}
+      onClick={() => {
+        if (info.mode === "service") {
+          void updates.install();
+        } else {
+          updates.setConfirming(true);
+        }
+      }}
     >
       <Download size={12} />
       <span>{t.updatePill(info.new_version)}</span>
@@ -151,7 +213,7 @@ export const UpdateConfirmModal: React.FC<{ lang: Lang; updates: UpdateControlle
   );
 };
 
-/** File menu section: installed version, manual check, automatic checks on/off. */
+/** File menu section: installed version, manual check, automatic checks and reminders on/off. */
 export const UpdatePanel: React.FC<{ lang: Lang; updates: UpdateController; onInstall: () => void }> = ({
   lang,
   updates,
@@ -169,12 +231,28 @@ export const UpdatePanel: React.FC<{ lang: Lang; updates: UpdateController; onIn
         return t.updateUpToDate;
       case "ready":
         return t.updateReady(info.new_version ?? "");
+      case "installing":
+        return t.updateInstalling(info.new_version ?? "");
+      case "installed":
+        return t.updateInstalledReady(info.new_version ?? "");
       case "error":
-        return info.error === "network" ? t.updateErrorNetwork : t.updateErrorOther;
+        if (info.error === "network") return t.updateErrorNetwork;
+        if (info.error === "service") return t.updateErrorService;
+        if (info.error === "install") return t.updateErrorInstall;
+        return t.updateErrorOther;
       default:
         return null;
     }
   };
+
+  const showDownloadLink =
+    info.state === "error" && (info.error === "service" || info.error === "install");
+  const canInstall =
+    info.state === "ready" ||
+    (info.mode === "service" &&
+      info.state === "error" &&
+      info.error === "install" &&
+      Boolean(info.new_version));
 
   return (
     <>
@@ -184,10 +262,23 @@ export const UpdatePanel: React.FC<{ lang: Lang; updates: UpdateController; onIn
         <div className="backstage-browse-sub" role="status">
           {info.enabled ? status() : t.updateUnavailable}
         </div>
+        {info.enabled && showDownloadLink && (
+          <a
+            href={DOWNLOAD_PAGE_URL}
+            data-tool="update-download-link"
+            style={{ color: "var(--accent)", fontSize: 12, textDecoration: "underline", width: "fit-content" }}
+            onClick={(e) => {
+              e.preventDefault();
+              void pdfApi.openExternalUrl(DOWNLOAD_PAGE_URL).catch(() => {});
+            }}
+          >
+            {t.updateDownloadLink}
+          </a>
+        )}
         {info.enabled && (
           <>
             <div style={{ display: "flex", gap: 8 }}>
-              {info.state === "ready" && (
+              {canInstall && (
                 <button
                   type="button"
                   className="primary-btn"
@@ -202,7 +293,7 @@ export const UpdatePanel: React.FC<{ lang: Lang; updates: UpdateController; onIn
                 type="button"
                 className="secondary-btn"
                 data-tool="update-check"
-                disabled={info.state === "checking"}
+                disabled={info.state === "checking" || info.state === "installing"}
                 onClick={() => void updates.check()}
               >
                 <RefreshCw size={15} />
@@ -217,6 +308,15 @@ export const UpdatePanel: React.FC<{ lang: Lang; updates: UpdateController; onIn
                 onChange={(e) => void updates.setAuto(e.target.checked)}
               />
               {t.updateAutoLabel}
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                data-tool="update-reminders"
+                checked={info.reminders ?? true}
+                onChange={(e) => void updates.setReminders(e.target.checked)}
+              />
+              {t.updateRemindersLabel}
             </label>
             <div className="backstage-browse-sub">{t.updatePrivacy}</div>
           </>

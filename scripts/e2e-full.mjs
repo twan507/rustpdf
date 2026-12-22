@@ -225,7 +225,7 @@ async function main() {
         window.__E2E_EMIT__ = (event, payload) => {
           for (const l of [...listeners]) if (l.event === event) callbacks.get(l.handler)?.({ event, id: l.handler, payload });
         };
-        window.__E2E_UPDATE__ = { enabled: true, auto: true, current_version: "0.2.3", state: "up_to_date", new_version: null, error: null };
+        window.__E2E_UPDATE__ = { enabled: true, mode: "self", auto: true, reminders: true, current_version: "0.2.3", state: "up_to_date", new_version: null, error: null };
         window.__E2E_UPDATE_NEXT__ = {};
         window.__NEXT_PICK_PDF__ = "C:\\\\Temp\\\\Sample_A.pdf";
         let docCounter = 0;
@@ -340,6 +340,15 @@ async function main() {
               if (window.__E2E_INSTALL_ERROR__) throw window.__E2E_INSTALL_ERROR__;
               return null;
             }
+            if (cmd === "set_auto_update") {
+              window.__E2E_UPDATE__ = { ...window.__E2E_UPDATE__, auto: !!args.on };
+              return { ...window.__E2E_UPDATE__ };
+            }
+            if (cmd === "set_update_reminders") {
+              window.__E2E_UPDATE__ = { ...window.__E2E_UPDATE__, reminders: !!args.on };
+              return { ...window.__E2E_UPDATE__ };
+            }
+            if (cmd === "open_external_url") return null;
             if (cmd === "force_exit_app") return null;
             if (cmd === "plugin:window|is_maximized") return false;
             if (cmd === "plugin:window|is_fullscreen") return !!window.__MOCK_FULLSCREEN__;
@@ -3948,7 +3957,75 @@ async function main() {
     await sleep(100);
     assert(await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'set_user_preferences' && c.args.autoUpdate === false)`), "Suite 31: switching automatic checks off must be saved");
     assert(!(await evalJs(`new RegExp("${viRe}").test(document.querySelector('[data-tool="update-panel"]').innerText)`)), "Suite 31: VI leak in EN update panel");
-    console.log("SUITE 31 PASS: Automatic Updates (pill, confirmation, refusal reasons, manual check, on/off)");
+
+    // Service mode: status pill starts silent install directly (no confirm modal), installing progress,
+    // network/service errors with download link, and both toggles call dedicated commands.
+    await evalJs(`document.querySelector('[data-tool="backstage-back"]')?.click()`);
+    await sleep(100);
+    await evalJs(`window.__E2E_CALLS__ = []; window.__E2E_INSTALL_ERROR__ = null`);
+    await emitUpdate({ mode: "service", auto: true, reminders: true, state: "ready", new_version: "9.8.7", error: null });
+    await sleep(100);
+    assert((await evalJs(`${updPill}?.innerText || ""`)).includes("9.8.7"), "Suite 31 (service): pill must show ready version");
+    await evalJs(`${updPill}.click()`);
+    await sleep(100);
+    assert(!(await evalJs(`!!${updConfirm}`)), "Suite 31 (service): clicking pill must not open confirm dialog");
+    assert((await evalJs(installCalls)) === 1, "Suite 31 (service): clicking pill must call install_update directly");
+    assert(
+      (await evalJs(`${updPill}?.dataset?.state === "installing"`)) &&
+        (await evalJs(`${updPill}?.innerText || ""`)).includes("Updating to version 9.8.7"),
+      `Suite 31 (service): pill must show installing state, got: ${await evalJs(`${updPill}?.innerText`)}`
+    );
+
+    // Open File -> Updates panel in service mode
+    await evalJs(`document.querySelector('[data-tool="file-tab"]').click()`);
+    await sleep(120);
+    await evalJs(`document.querySelector('[data-tool="backstage-update"]').click()`);
+    await sleep(100);
+    assert(
+      (await evalJs(panelText)).includes("Updating to version 9.8.7") &&
+        (await evalJs(`!!document.querySelector('[data-tool="update-check"]')?.disabled`)),
+      "Suite 31 (service): panel must show installing status and disable check button"
+    );
+
+    // Network error in service mode must not claim up-to-date
+    await emitUpdate({ state: "error", new_version: null, error: "network" });
+    await sleep(80);
+    const svcNetText = await evalJs(panelText);
+    assert(
+      svcNetText.includes("Could not reach") && !svcNetText.includes("latest version"),
+      `Suite 31 (service): network error text mismatch: ${svcNetText}`
+    );
+
+    // Service error must show link to https://rustpdf.twan.io.vn/
+    await emitUpdate({ state: "error", new_version: null, error: "service" });
+    await sleep(80);
+    const svcLinkHref = await evalJs(`document.querySelector('[data-tool="update-download-link"]')?.getAttribute('href')`);
+    assert(svcLinkHref === "https://rustpdf.twan.io.vn/", `Suite 31 (service): missing download link, got: ${svcLinkHref}`);
+    await evalJs(`window.__E2E_CALLS__ = []; document.querySelector('[data-tool="update-download-link"]').click()`);
+    await sleep(80);
+    assert(
+      await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'open_external_url' && c.args.url === 'https://rustpdf.twan.io.vn/')`),
+      "Suite 31 (service): clicking download link must invoke open_external_url"
+    );
+
+    // Auto-update and reminder checkboxes invoke set_auto_update and set_update_reminders
+    await evalJs(`window.__E2E_CALLS__ = []; document.querySelector('[data-tool="update-auto"]').click()`);
+    await sleep(80);
+    assert(
+      await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'set_auto_update' && c.args.on === false)`),
+      "Suite 31 (service): auto checkbox must invoke set_auto_update"
+    );
+    await evalJs(`window.__E2E_CALLS__ = []; document.querySelector('[data-tool="update-reminders"]').click()`);
+    await sleep(80);
+    assert(
+      await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'set_update_reminders' && c.args.on === false)`),
+      "Suite 31 (service): reminders checkbox must invoke set_update_reminders"
+    );
+    assert(!(await evalJs(`new RegExp("${viRe}").test(document.querySelector('[data-tool="update-panel"]').innerText)`)), "Suite 31 (service): VI leak in EN update panel");
+    await evalJs(`document.querySelector('[data-tool="backstage-back"]')?.click()`);
+    await emitUpdate({ mode: "service", auto: true, reminders: true, state: "up_to_date", new_version: null, error: null });
+    await sleep(80);
+    console.log("SUITE 31 PASS: Automatic Updates (self + service modes: pill, confirmation, silent install, errors, toggles)");
     console.log("\nALL 31 E2E SUITES PASSED!");
     ws.close();
   } finally {
