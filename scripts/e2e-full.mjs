@@ -4529,8 +4529,8 @@ async function main() {
       theme: document.documentElement.getAttribute("data-theme")
     })`);
     assert(
-      viOffer.title === "Có bản mới 1.0.1" &&
-        viOffer.text === "Bạn đang dùng bản 1.0.0." &&
+      viOffer.title === "Có bản mới\u00A01.0.1" &&
+        viOffer.text === "Đang dùng bản\u00A01.0.0. Dữ liệu được giữ nguyên." &&
         viOffer.later === "Nhắc sau" &&
         viOffer.upd === "Cập nhật ngay" &&
         viOffer.theme === "dark",
@@ -4538,7 +4538,7 @@ async function main() {
     );
     await evalJs(`document.querySelector('[data-tool="prompt-update"]').click()`);
     assert(
-      await waitForCond(`(document.querySelector('[data-tool="prompt-title"]')?.innerText || "").includes("Đã cập nhật lên bản 1.0.1")`, 3000),
+      await waitForCond(`(document.querySelector('[data-tool="prompt-title"]')?.innerText || "").includes("Đã cập nhật lên bản\\u00A01.0.1")`, 3000),
       `Suite 33: VI done title mismatch: ${await evalJs(`document.querySelector('[data-tool="prompt-title"]')?.innerText`)}`
     );
     assert(

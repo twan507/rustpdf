@@ -176,7 +176,7 @@ const UpdatePromptApp: React.FC = () => {
     body =
       phase.code === "service"
         ? t.updateErrorService
-        : t.updateErrorInstall;
+        : t.promptFailedCurrentDesc(info.current);
     isError = true;
     showLink = true;
   }

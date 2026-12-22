@@ -112,7 +112,7 @@ export const ScanCleanModal: React.FC<ScanCleanModalProps> = ({
         const cur = pages.find((p) => p.page_index === currentPage);
         setPreviewIdx(cur ? cur.page_index : pages[0]?.page_index ?? null);
       })
-      .catch((e) => alive && setError(String(e)));
+      .catch((e) => alive && setError(t.errScanCleanDetect(String(e))));
     return () => {
       alive = false;
     };
@@ -202,7 +202,7 @@ export const ScanCleanModal: React.FC<ScanCleanModalProps> = ({
         } catch (e) {
           if (!alive) break;
           failed.add(page);
-          setError(String(e));
+          setError(t.errScanCleanPreview(String(e)));
         }
       }
       if (alive) setBusyPage(null);
@@ -274,8 +274,8 @@ export const ScanCleanModal: React.FC<ScanCleanModalProps> = ({
       );
       onClose();
     } catch (e) {
-      const msg = String(e);
       if (!cancelRequested.current) {
+        const msg = t.errScanClean(String(e));
         setError(msg);
         onNotify(msg);
       }

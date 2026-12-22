@@ -5098,7 +5098,7 @@ export const App: React.FC = () => {
 
       {passwordPrompt && (
         <div className="modal-backdrop" onClick={() => setPasswordPrompt(null)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-card confirm-dialog" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
               <span>{t.passwordTitle}</span>
               <button type="button" className="icon-btn" onClick={() => setPasswordPrompt(null)}>
@@ -5127,7 +5127,9 @@ export const App: React.FC = () => {
                 />
               </div>
               {passwordPrompt.error && (
-                <div style={{ color: "var(--danger)", fontSize: 12 }}>{passwordPrompt.error}</div>
+                <div className="confirm-dialog-message" style={{ color: "var(--danger)", fontSize: 12 }}>
+                  {passwordPrompt.error}
+                </div>
               )}
             </div>
             <div className="modal-foot">
@@ -5226,7 +5228,7 @@ export const App: React.FC = () => {
       {closePrompt && (
         <div className="modal-backdrop" onClick={() => setClosePrompt(null)}>
           <div
-            className="modal-card"
+            className="modal-card confirm-dialog"
             data-tool="close-confirm-modal"
             style={{ width: "min(470px, 94vw)" }}
             onClick={(e) => e.stopPropagation()}
@@ -5247,7 +5249,7 @@ export const App: React.FC = () => {
             <div className="modal-body" style={{ gap: 10 }}>
               {closePrompt.kind === "unsaved" ? (
                 <>
-                  <div style={{ fontSize: 13, lineHeight: 1.5 }}>
+                  <div className="confirm-dialog-message" style={{ fontSize: 13, lineHeight: 1.5 }}>
                     {closePrompt.dirtyNames.length === 1
                       ? t.unsavedSingleDesc(closePrompt.dirtyNames[0])
                       : t.unsavedMultiDesc(closePrompt.dirtyNames.length)}
@@ -5262,7 +5264,7 @@ export const App: React.FC = () => {
                 </>
               ) : (
                 <>
-                  <div style={{ fontSize: 13, lineHeight: 1.5 }}>
+                  <div className="confirm-dialog-message" style={{ fontSize: 13, lineHeight: 1.5 }}>
                     {closePrompt.isAppExit
                       ? t.multiCloseExitDesc(closePrompt.targetDocIds.length)
                       : t.multiCloseTabsDesc(closePrompt.targetDocIds.length)}
@@ -5341,7 +5343,7 @@ export const App: React.FC = () => {
       {dupOpenPrompt && (
         <div className="modal-backdrop" onClick={() => setDupOpenPrompt(null)}>
           <div
-            className="modal-card"
+            className="modal-card confirm-dialog"
             data-tool="dup-open-modal"
             style={{ width: "min(470px, 94vw)" }}
             onClick={(e) => e.stopPropagation()}
@@ -5360,7 +5362,7 @@ export const App: React.FC = () => {
               </button>
             </div>
             <div className="modal-body">
-              <div style={{ fontSize: 13, lineHeight: 1.5 }}>
+              <div className="confirm-dialog-message" style={{ fontSize: 13, lineHeight: 1.5 }}>
                 {t.dupOpenDesc(dupOpenPrompt.fileName)}
               </div>
             </div>

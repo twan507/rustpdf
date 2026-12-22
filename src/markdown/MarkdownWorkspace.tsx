@@ -601,7 +601,7 @@ export const MarkdownWorkspace: React.FC<MarkdownWorkspaceProps> = memo(
             try {
               await mdApi.openExternalUrl(href);
             } catch (err) {
-              onNotify(String(err));
+              onNotify(t.errGeneric(String(err)));
             }
             return;
           }
@@ -611,7 +611,7 @@ export const MarkdownWorkspace: React.FC<MarkdownWorkspaceProps> = memo(
               const absPath = await mdApi.resolveRelativeDocPath(docId, cleanRel);
               onOpenRelativePath(absPath);
             } catch (err) {
-              onNotify(String(err));
+              onNotify(t.errOpen(String(err)));
             }
           }
           return;

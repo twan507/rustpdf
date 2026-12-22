@@ -165,7 +165,7 @@ export const FileBackstage: React.FC<FileBackstageProps> = ({
     if (!doc || busy) return;
     if (saveVariant === "encrypted") {
       if (!encPassword) {
-        onNotify(t.securityNewPwLabel);
+        onNotify(t.securityPwEmpty);
         return;
       }
       if (encPassword !== encConfirm) {

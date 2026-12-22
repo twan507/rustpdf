@@ -223,7 +223,7 @@ export const UpdateConfirmModal: React.FC<{ lang: Lang; updates: UpdateControlle
   return (
     <div className="modal-backdrop" onClick={close}>
       <div
-        className="modal-card"
+        className="modal-card confirm-dialog"
         data-tool="update-confirm"
         style={{ width: "min(440px, 94vw)" }}
         onClick={(e) => e.stopPropagation()}
@@ -238,7 +238,7 @@ export const UpdateConfirmModal: React.FC<{ lang: Lang; updates: UpdateControlle
           </button>
         </div>
         <div className="modal-body" style={{ gap: 10, fontSize: 13, lineHeight: 1.5 }}>
-          <div>{t.updateConfirmDesc}</div>
+          <div className="confirm-dialog-message">{t.updateConfirmDesc}</div>
           {refused && (
             <div className="compress-warn-banner" role="alert">
               <span>{refused}</span>

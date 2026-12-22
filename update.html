@@ -53,21 +53,26 @@
         background: var(--bg);
       }
       .prompt-main {
+        position: relative;
         display: flex;
-        gap: 14px;
+        align-items: flex-start;
         flex: 1;
         min-height: 0;
+        padding: 0 54px;
       }
       .prompt-logo {
+        position: absolute;
+        left: 0;
+        top: 0;
         width: 44px;
         height: 44px;
-        flex-shrink: 0;
         object-fit: contain;
         pointer-events: none;
       }
       .prompt-body {
         flex: 1;
         min-width: 0;
+        text-align: center;
       }
       .prompt-title {
         margin: 1px 0 6px;
@@ -75,12 +80,14 @@
         font-weight: 700;
         color: var(--text);
         line-height: 1.25;
+        text-wrap: balance;
       }
       .prompt-text {
         margin: 0;
         font-size: 13px;
         line-height: 1.45;
         color: var(--text-muted);
+        text-wrap: balance;
       }
       .prompt-text.is-error {
         color: var(--danger);
