@@ -275,13 +275,19 @@ FunctionEnd
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
+  ClearErrors
+  ReadEnvStr $R1 "RUSTPDF_KEEP_RUNNING"
+  ClearErrors
+  ${If} $R1 != "1"
+    ; Prompt/close running RustPDF before renaming any DLL so clicking Cancel leaves the app intact.
+    Push $R1
+    !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+    Pop $R1
+  ${EndIf}
   !insertmacro RUSTPDF_MOVE_ASIDE "$INSTDIR\bin\pdfium.dll"
   !insertmacro RUSTPDF_MOVE_ASIDE "$INSTDIR\bin\rustpdf_shell_preview.dll"
   !insertmacro RUSTPDF_MOVE_ASIDE "$INSTDIR\bin\tesseract55.dll"
   !insertmacro RUSTPDF_MOVE_ASIDE "$INSTDIR\bin\leptonica-1.87.0.dll"
-  ClearErrors
-  ReadEnvStr $R1 "RUSTPDF_KEEP_RUNNING"
-  ClearErrors
   ${If} $R1 == "1"
     !insertmacro RUSTPDF_MOVE_ASIDE "$INSTDIR\${MAINBINARYNAME}.exe"
   ${EndIf}
