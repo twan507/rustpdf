@@ -856,9 +856,8 @@ fn estimate_paper_tone(norm: &RgbImage, nlum: &[u8], bg: &Background) -> Tone {
     let mut hist = [0usize; 256];
     let mut total_hi = 0usize;
     let mut flat_tiles = 0usize;
-    let mut tile_vals = [0u8; 64];
-
     let mut ty = margin_y;
+    let mut tile_vals = [0u8; 256];
     while ty + 16 <= hu.saturating_sub(margin_y) {
         let mut tx = margin_x;
         while tx + 16 <= wu.saturating_sub(margin_x) {
@@ -869,21 +868,21 @@ fn estimate_paper_tone(norm: &RgbImage, nlum: &[u8], bg: &Background) -> Tone {
                     || bg.is_content((tx + 15) as f32, (ty + 15) as f32)
                     || bg.is_content((tx + 8) as f32, (ty + 8) as f32))
             {
-                tx += 16;
+                tx += 32;
                 continue;
             }
-            let mut row_sum = [0u32; 8];
-            let mut col_sum = [0u32; 8];
-            let mut min_l = 255u8;
-            let mut low_cnt = 0usize;
+            let mut row_sum = [0u32; 16];
+            let mut col_sum = [0u32; 16];
+            let mut quad_sum = [0u32; 4];
             let mut reject = false;
             let mut k = 0usize;
-            'tile: for dy in 0..8usize {
-                let row = (ty + dy * 2) * wu;
-                for dx in 0..8usize {
-                    let idx = row + tx + dx * 2;
+            'tile: for dy in 0..16usize {
+                let row = (ty + dy) * wu;
+                let qy = (dy >> 3) << 1;
+                for dx in 0..16usize {
+                    let idx = row + tx + dx;
                     let l = nlum[idx];
-                    if l < 150 {
+                    if l < 125 {
                         reject = true;
                         break 'tile;
                     }
@@ -893,18 +892,10 @@ fn estimate_paper_tone(norm: &RgbImage, nlum: &[u8], bg: &Background) -> Tone {
                         reject = true;
                         break 'tile;
                     }
-                    if l < 175 {
-                        low_cnt += 1;
-                        if low_cnt > 1 {
-                            reject = true;
-                            break 'tile;
-                        }
-                    }
-                    if l < min_l {
-                        min_l = l;
-                    }
-                    row_sum[dy] += l as u32;
-                    col_sum[dx] += l as u32;
+                    let lu = l as u32;
+                    row_sum[dy] += lu;
+                    col_sum[dx] += lu;
+                    quad_sum[qy | (dx >> 3)] += lu;
                     tile_vals[k] = l;
                     k += 1;
                 }
@@ -912,27 +903,34 @@ fn estimate_paper_tone(norm: &RgbImage, nlum: &[u8], bg: &Background) -> Tone {
             if !reject {
                 let (mut rmin, mut rmax) = (255u32, 0u32);
                 let (mut cmin, mut cmax) = (255u32, 0u32);
-                for i in 0..8 {
-                    let rm = row_sum[i] / 8;
-                    let cm = col_sum[i] / 8;
+                for i in 0..16 {
+                    let rm = row_sum[i] / 16;
+                    let cm = col_sum[i] / 16;
                     rmin = rmin.min(rm);
                     rmax = rmax.max(rm);
                     cmin = cmin.min(cm);
                     cmax = cmax.max(cm);
                 }
+                let (mut qmin, mut qmax) = (255u32, 0u32);
+                for &qs in &quad_sum {
+                    let qm = qs / 64;
+                    qmin = qmin.min(qm);
+                    qmax = qmax.max(qm);
+                }
                 // Structured lines (ruled 5 mm grids, table rules, text AA edges) depress specific
-                // rows/columns across the tile, whereas flat grain noise averages out along 8 taps.
-                if rmax - rmin <= 14 && cmax - cmin <= 14 {
+                // 16-px rows/columns or quadrants, whereas isotropic scanner/photocopy paper grain
+                // averages out across 16-px rows/cols and 64-px quadrants.
+                if rmax - rmin <= 22 && cmax - cmin <= 22 && qmax - qmin <= 16 {
                     flat_tiles += 1;
                     for &v in &tile_vals {
                         hist[v as usize] += 1;
                     }
-                    total_hi += 64;
+                    total_hi += 256;
                 }
             }
-            tx += 16;
+            tx += 32;
         }
-        ty += 16;
+        ty += 32;
     }
 
     if flat_tiles < 10 || total_hi < 500 {
@@ -1749,29 +1747,25 @@ impl Background {
                 if max_vjump > 40.0 {
                     continue;
                 }
-                let mut dipped_cols = 0usize;
-                let mut valid_cols = 0usize;
+                let mut dipped_band_cols = 0usize;
+                let mut valid_band_cols = 0usize;
                 let mut dipped_left_margin = false;
                 let mut dipped_right_margin = false;
                 let margin_gx = (gw * 12 / 100).max(2);
                 let mut h_steps = Vec::new();
+                let gy_mid = (gy0 + gy1) / 2;
                 let mut dipped_x_list = Vec::new();
-                for yy in gy0..=gy1 {
-                    let base = yy * gw;
-                    for gx in 0..gw {
-                        let i = base + gx;
+                for gx in 0..gw {
+                    let mut col_valid_any = false;
+                    let mut col_dipped_any = false;
+                    for yy in gy0..=gy1 {
+                        let i = yy * gw + gx;
                         if is_paper[i] && is_plausible_paper(mh[i]) {
-                            valid_cols += 1;
+                            col_valid_any = true;
                             let lh = luma_f(mh[i]);
                             if surf_l[i] - lh >= 5.0 {
-                                dipped_cols += 1;
-                                if gx < margin_gx {
-                                    dipped_left_margin = true;
-                                }
-                                if gx + margin_gx >= gw {
-                                    dipped_right_margin = true;
-                                }
-                                if yy == gy0 {
+                                col_dipped_any = true;
+                                if yy == gy_mid {
                                     dipped_x_list.push(gx);
                                 }
                             }
@@ -1780,13 +1774,26 @@ impl Background {
                             }
                         }
                     }
+                    if col_valid_any {
+                        valid_band_cols += 1;
+                        if col_dipped_any {
+                            dipped_band_cols += 1;
+                            if gx < margin_gx {
+                                dipped_left_margin = true;
+                            }
+                            if gx + margin_gx >= gw {
+                                dipped_right_margin = true;
+                            }
+                        }
+                    }
                 }
                 let med_hstep = percentile(&mut h_steps, 50, 100);
                 // Điểm 9: A physical fold crease crosses the full sheet (including both outer
-                // margins) with gentle depth and soft pixel-level shoulders on BOTH sides on the
-                // raw image; sharp drawn grey divider bars have a steep 2-px cliff and are kept.
-                let soft_raw_profile = if valid_cols > 0
-                    && dipped_cols * 100 >= valid_cols * 75
+                // margins, even when slightly tilted) with gentle depth and soft pixel-level
+                // shoulders on BOTH sides on the raw image; sharp drawn grey divider bars have a
+                // steep 2-px cliff and are kept.
+                let soft_raw_profile = if valid_band_cols > 0
+                    && dipped_band_cols * 100 >= valid_band_cols * 75
                     && dipped_left_margin
                     && dipped_right_margin
                     && med_hstep <= 6.5
@@ -1812,25 +1819,31 @@ impl Background {
                         prof.push(if col_vals.is_empty() {
                             ref_l
                         } else {
-                            // 85th percentile ignores a narrow horizontal table rule lying on top
+                            // 80th percentile ignores a narrow horizontal table rule lying on top
                             // of the crease across the middle of the page while still capturing
                             // the full sharp step edge of a drawn grey divider bar.
-                            percentile(&mut col_vals, 85, 100)
+                            percentile(&mut col_vals, 80, 100)
                         });
                     }
                     if prof.len() >= 10 {
-                        let top_l = (prof[0] + prof[1] + prof[2] + prof[3]) * 0.25;
-                        let bot_l = (prof[prof.len() - 4]
-                            + prof[prof.len() - 3]
-                            + prof[prof.len() - 2]
-                            + prof[prof.len() - 1])
+                        // Light 3-tap [0.25, 0.5, 0.25] smoothing suppresses random ±16 paper
+                        // grain spikes while preserving 75% of any drawn divider bar's sharp step.
+                        let mut sm = prof.clone();
+                        for k in 1..prof.len() - 1 {
+                            sm[k] = 0.25 * prof[k - 1] + 0.50 * prof[k] + 0.25 * prof[k + 1];
+                        }
+                        let top_l = (sm[0] + sm[1] + sm[2] + sm[3]) * 0.25;
+                        let bot_l = (sm[sm.len() - 4]
+                            + sm[sm.len() - 3]
+                            + sm[sm.len() - 2]
+                            + sm[sm.len() - 1])
                             * 0.25;
                         let outer_l = top_l.max(bot_l);
-                        let min_l = prof.iter().copied().fold(f32::INFINITY, f32::min);
+                        let min_l = sm.iter().copied().fold(f32::INFINITY, f32::min);
                         let depth = (outer_l - min_l).max(1.0);
                         let mut max_step2 = 0.0f32;
-                        for k in 0..prof.len().saturating_sub(2) {
-                            max_step2 = max_step2.max((prof[k + 2] - prof[k]).abs());
+                        for k in 0..sm.len().saturating_sub(2) {
+                            max_step2 = max_step2.max((sm[k + 2] - sm[k]).abs());
                         }
                         min_l >= ref_l * 0.65
                             && max_step2 <= 16.0
@@ -1911,28 +1924,25 @@ impl Background {
                 if max_hjump > 40.0 {
                     continue;
                 }
-                let mut dipped_rows = 0usize;
-                let mut valid_rows = 0usize;
+                let mut dipped_band_rows = 0usize;
+                let mut valid_band_rows = 0usize;
                 let mut dipped_top_margin = false;
                 let mut dipped_bot_margin = false;
                 let margin_gy = (gh * 12 / 100).max(2);
                 let mut v_steps = Vec::new();
+                let gx_mid = (gx0 + gx1) / 2;
                 let mut dipped_y_list = Vec::new();
-                for xx in gx0..=gx1 {
-                    for gy in 0..gh {
+                for gy in 0..gh {
+                    let mut row_valid_any = false;
+                    let mut row_dipped_any = false;
+                    for xx in gx0..=gx1 {
                         let i = gy * gw + xx;
                         if is_paper[i] && is_plausible_paper(mv_g[i]) {
-                            valid_rows += 1;
+                            row_valid_any = true;
                             let lv = luma_f(mv_g[i]);
                             if surf_l[i] - lv >= 5.0 {
-                                dipped_rows += 1;
-                                if gy < margin_gy {
-                                    dipped_top_margin = true;
-                                }
-                                if gy + margin_gy >= gh {
-                                    dipped_bot_margin = true;
-                                }
-                                if xx == gx0 {
+                                row_dipped_any = true;
+                                if xx == gx_mid {
                                     dipped_y_list.push(gy);
                                 }
                             }
@@ -1941,10 +1951,22 @@ impl Background {
                             }
                         }
                     }
+                    if row_valid_any {
+                        valid_band_rows += 1;
+                        if row_dipped_any {
+                            dipped_band_rows += 1;
+                            if gy < margin_gy {
+                                dipped_top_margin = true;
+                            }
+                            if gy + margin_gy >= gh {
+                                dipped_bot_margin = true;
+                            }
+                        }
+                    }
                 }
                 let med_vstep = percentile(&mut v_steps, 50, 100);
-                let soft_raw_vprofile = if valid_rows > 0
-                    && dipped_rows * 100 >= valid_rows * 75
+                let soft_raw_vprofile = if valid_band_rows > 0
+                    && dipped_band_rows * 100 >= valid_band_rows * 75
                     && dipped_top_margin
                     && dipped_bot_margin
                     && med_vstep <= 6.5
@@ -1970,22 +1992,26 @@ impl Background {
                         prof.push(if row_vals.is_empty() {
                             ref_l
                         } else {
-                            percentile(&mut row_vals, 85, 100)
+                            percentile(&mut row_vals, 80, 100)
                         });
                     }
                     if prof.len() >= 10 {
-                        let left_l = (prof[0] + prof[1] + prof[2] + prof[3]) * 0.25;
-                        let right_l = (prof[prof.len() - 4]
-                            + prof[prof.len() - 3]
-                            + prof[prof.len() - 2]
-                            + prof[prof.len() - 1])
+                        let mut sm = prof.clone();
+                        for k in 1..prof.len() - 1 {
+                            sm[k] = 0.25 * prof[k - 1] + 0.50 * prof[k] + 0.25 * prof[k + 1];
+                        }
+                        let left_l = (sm[0] + sm[1] + sm[2] + sm[3]) * 0.25;
+                        let right_l = (sm[sm.len() - 4]
+                            + sm[sm.len() - 3]
+                            + sm[sm.len() - 2]
+                            + sm[sm.len() - 1])
                             * 0.25;
                         let outer_l = left_l.max(right_l);
-                        let min_l = prof.iter().copied().fold(f32::INFINITY, f32::min);
+                        let min_l = sm.iter().copied().fold(f32::INFINITY, f32::min);
                         let depth = (outer_l - min_l).max(1.0);
                         let mut max_step2 = 0.0f32;
-                        for k in 0..prof.len().saturating_sub(2) {
-                            max_step2 = max_step2.max((prof[k + 2] - prof[k]).abs());
+                        for k in 0..sm.len().saturating_sub(2) {
+                            max_step2 = max_step2.max((sm[k + 2] - sm[k]).abs());
                         }
                         min_l >= ref_l * 0.65
                             && max_step2 <= 16.0
@@ -3459,7 +3485,15 @@ fn strip_solid_edge_borders_mask(
 /// content regions, coloured ink, faint pencil strokes/diacritics, dotted fill lines, isolated
 /// checkboxes, and standalone long straight rules near edges. Edge bands are bounded in physical
 /// millimetres (matching A4) and pixel thresholds scale with effective working DPI (`eff_dpi`).
-fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool, eff_dpi: f32) -> usize {
+fn despeckle(
+    img: &mut RgbImage,
+    bg: &Background,
+    geo: &Geo,
+    keep_color: bool,
+    eff_dpi: f32,
+    mid_thr: u8,
+    noisy_paper: bool,
+) -> usize {
     let (w, h) = img.dimensions();
     let w_us = w as usize;
     let n = w_us * (h as usize);
@@ -3491,8 +3525,7 @@ fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool, e
             let (x, y) = ((i % w_us) as u32, (i / w_us) as u32);
             c.area += 1;
             c.dark += (lum[i] < 160) as u32;
-            // 212 matches `tone_px(thr_seed=205)` so 10-12 pt faint pencil strokes survive to `faint_mode`.
-            c.mid += (lum[i] < 212) as u32;
+            c.mid += (lum[i] < mid_thr) as u32;
             let p3 = i * 3;
             let sat = sat_of([raw[p3] as f32, raw[p3 + 1] as f32, raw[p3 + 2] as f32]);
             c.colored += (sat > 40.0) as u32;
@@ -3538,62 +3571,102 @@ fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool, e
     let min_rule_len = (55.0 * dpi_scale).round().max(24.0) as u32;
     let min_rule_dark = (45.0 * dpi_scale).round().max(18.0) as u32;
     let edge_junk_dark = (150.0 * area_scale).round().max(40.0) as u32;
-    let faint_min_len = (12.0 * dpi_scale).round().max(6.0) as u32;
-    let faint_min_area = (18.0 * area_scale).round().max(8.0) as u32;
-    let faint_min_mid = (6.0 * area_scale).round().max(3.0) as u32;
+    let faint_min_len = if noisy_paper {
+        (22.0 * dpi_scale).round().max(10.0) as u32
+    } else {
+        (12.0 * dpi_scale).round().max(6.0) as u32
+    };
+    let faint_min_area = if noisy_paper {
+        (36.0 * area_scale).round().max(16.0) as u32
+    } else {
+        (18.0 * area_scale).round().max(8.0) as u32
+    };
+    let faint_min_mid = if noisy_paper {
+        (16.0 * area_scale).round().max(6.0) as u32
+    } else {
+        (6.0 * area_scale).round().max(3.0) as u32
+    };
+    let faint_max_thick = if noisy_paper { 6u32 } else { 10u32 };
     let faint_diac_min_area = (8.0 * area_scale).round().max(4.0) as u32;
     let faint_diac_min_mid = (4.0 * area_scale).round().max(2.0) as u32;
     let cb_min = (8.0 * dpi_scale).round().max(5.0) as u32;
     let cb_max = (28.0 * dpi_scale).round().max(12.0) as u32;
     let cb_min_dark = (20.0 * area_scale).round().max(8.0) as u32;
     let dot_max = (10.0 * dpi_scale).round().max(5.0) as u32;
-    let dot_max_dx = (90.0 * dpi_scale).round().max(36.0) as u32;
-    let dot_max_dy = (4.0 * dpi_scale).round().max(2.0) as u32;
 
-    // Identify collinear horizontal dotted fill lines (e.g. ". . . .") so sparse form leader dots
-    // are not treated as isolated dust specks.
-    let mut dot_cands: Vec<(usize, u32, u32)> = Vec::new();
-    for (id, c) in comps.iter().enumerate().skip(1) {
-        let (bw, bh) = (c.x1 - c.x0 + 1, c.y1 - c.y0 + 1);
-        if c.dark >= min_dark && bw <= dot_max && bh <= dot_max && c.area < iso_area {
-            dot_cands.push((id, (c.x0 + c.x1) / 2, (c.y0 + c.y1) / 2));
-        }
-    }
+    // Identify regularly-spaced horizontal dotted fill lines (e.g. ". . . . .") on clean paper so
+    // sparse form leader dots are not treated as isolated dust specks, while random noise clouds
+    // on noisy photocopy paper are never misclassified as dotted lines.
     let mut is_dotted_line = vec![false; comps.len()];
-    if dot_cands.len() >= 3 {
-        dot_cands.sort_unstable_by_key(|&(_, cx, cy)| (cy, cx));
-        for a in 0..dot_cands.len() {
-            let (id_a, ax, ay) = dot_cands[a];
-            let mut peers = 0usize;
-            for b in (0..a).rev() {
-                let (_, bx, by) = dot_cands[b];
-                if ay.saturating_sub(by) > dot_max_dy {
-                    break;
-                }
-                let dx = ax.abs_diff(bx);
-                if dx > 0 && dx <= dot_max_dx {
-                    peers += 1;
-                    if peers >= 2 {
-                        break;
-                    }
-                }
+    if !noisy_paper {
+        let mut dot_cands: Vec<(usize, u32, u32)> = Vec::new();
+        for (id, c) in comps.iter().enumerate().skip(1) {
+            let (bw, bh) = (c.x1 - c.x0 + 1, c.y1 - c.y0 + 1);
+            if c.dark >= min_dark && bw <= dot_max && bh <= dot_max && c.area < iso_area {
+                dot_cands.push((id, (c.x0 + c.x1) / 2, (c.y0 + c.y1) / 2));
             }
-            if peers < 2 {
-                for &(_, bx, by) in dot_cands.iter().skip(a + 1) {
-                    if by.saturating_sub(ay) > dot_max_dy {
-                        break;
+        }
+        let max_step = (45.0 * dpi_scale).round().max(16.0) as u32;
+        let min_step = (6.0 * dpi_scale).round().max(3.0) as u32;
+        let step_tol = (4.0 * dpi_scale).round().max(2.0) as u32;
+        let row_tol = (2.0 * dpi_scale).round().max(1.0) as u32;
+        if dot_cands.len() >= 4 {
+            // Bucket into overlapping horizontal strips sorted by x to detect uniform-spacing chains.
+            dot_cands.sort_unstable_by_key(|&(_, cx, cy)| (cy, cx));
+            for a in 0..dot_cands.len() {
+                let (id_a, ax, ay) = dot_cands[a];
+                if is_dotted_line[id_a] {
+                    continue;
+                }
+                // Collect nearby collinear dots on the same horizontal row, sorted by x.
+                let mut row_dots: Vec<(usize, u32)> = Vec::new();
+                for &(id_b, bx, by) in &dot_cands {
+                    if by.abs_diff(ay) <= row_tol {
+                        row_dots.push((id_b, bx));
                     }
-                    let dx = ax.abs_diff(bx);
-                    if dx > 0 && dx <= dot_max_dx {
-                        peers += 1;
-                        if peers >= 2 {
+                }
+                if row_dots.len() < 4 {
+                    continue;
+                }
+                row_dots.sort_unstable_by_key(|&(_, bx)| bx);
+                let Some(pos) = row_dots.iter().position(|&(id_b, bx)| id_b == id_a && bx == ax) else {
+                    continue;
+                };
+                // Try finding a uniform step `d` starting from `pos` going right or left.
+                for &dir in &[1i32, -1i32] {
+                    let next_i = pos as i32 + dir;
+                    if next_i < 0 || next_i >= row_dots.len() as i32 {
+                        continue;
+                    }
+                    let step = row_dots[next_i as usize].1.abs_diff(ax);
+                    if step < min_step || step > max_step {
+                        continue;
+                    }
+                    let mut chain = vec![id_a, row_dots[next_i as usize].0];
+                    let mut cur_x = row_dots[next_i as usize].1;
+                    let mut k = next_i + dir;
+                    while k >= 0 && k < row_dots.len() as i32 {
+                        let (id_k, kx) = row_dots[k as usize];
+                        let d = kx.abs_diff(cur_x);
+                        if d + step_tol < step {
+                            k += dir;
+                            continue;
+                        }
+                        if d.abs_diff(step) <= step_tol {
+                            chain.push(id_k);
+                            cur_x = kx;
+                            k += dir;
+                        } else {
                             break;
                         }
                     }
+                    if chain.len() >= 4 {
+                        for id_c in chain {
+                            is_dotted_line[id_c] = true;
+                        }
+                        break;
+                    }
                 }
-            }
-            if peers >= 2 {
-                is_dotted_line[id_a] = true;
             }
         }
     }
@@ -3646,10 +3719,16 @@ fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool, e
             }
             let is_faint_primary = !in_band
                 && !isolated
-                && (long_side >= faint_min_len || c.area >= faint_min_area)
-                && c.area <= long_side * 10
-                && c.mid >= faint_min_mid
-                && c.mid * 3 >= c.area;
+                && if noisy_paper {
+                    long_side >= faint_min_len
+                        && c.area <= long_side * faint_max_thick
+                        && c.mid >= faint_min_mid
+                } else {
+                    (long_side >= faint_min_len || c.area >= faint_min_area)
+                        && c.area <= long_side * faint_max_thick
+                        && c.mid >= faint_min_mid
+                        && c.mid * 3 >= c.area
+                };
             if is_faint_primary {
                 is_faint_primary_vec[id] = true;
             }
@@ -3659,8 +3738,8 @@ fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool, e
         .collect();
 
     // Second lightweight pass: spare small faint diacritics / dots directly beside a surviving
-    // primary faint pencil stroke so `faint_mode`'s `small_faint_cands` can recover them.
-    if is_faint_primary_vec.iter().any(|&v| v) {
+    // primary faint pencil stroke (on non-noisy paper) so `faint_mode`'s `small_faint_cands` can recover them.
+    if !noisy_paper && is_faint_primary_vec.iter().any(|&v| v) {
         let fcell = (32.0 * dpi_scale).round().max(12.0) as u32;
         let fgw = w.div_ceil(fcell) as usize;
         let fgh = h.div_ceil(fcell) as usize;
@@ -4171,8 +4250,17 @@ pub(crate) fn clean_page_with_overlays(
     if opts.remove_borders {
         specks_removed += strip_solid_edge_borders(&mut clean, &norm, &bg, &geo);
     }
+    let thr = (150 + 15 * opts.text_weight.clamp(-2, 2)) as f32;
+    let thr_seed = (thr + 36.0).min(206.0).min(page_tone.white - 10.0).max(thr);
+    let noisy_paper = page_tone.white < TONE.white - 12.0;
+    let mid_thr = if noisy_paper {
+        186u8
+    } else {
+        let tt = ((thr_seed - page_tone.black) / (page_tone.white - page_tone.black)).clamp(0.0, 1.0);
+        (255.0 * tt.powf(page_tone.gamma) + 4.0).round().clamp(186.0, 212.0) as u8
+    };
     if opts.despeckle {
-        specks_removed += despeckle(&mut clean, &bg, &geo, opts.keep_color, eff_dpi);
+        specks_removed += despeckle(&mut clean, &bg, &geo, opts.keep_color, eff_dpi, mid_thr, noisy_paper);
     }
     let [bt, bb, bl, br] = border;
     if border != [0; 4] {
@@ -4215,8 +4303,6 @@ pub(crate) fn clean_page_with_overlays(
     //   mode 0 = normal printed text (exact `thr`, 0% thickening)
     //   mode 1 = light pencil strokes (seed < thr_seed, weak < thr_weak)
     //   mode 2 = small faded glyphs e.g. faint stamp lettering / small faded italic (seed < thr, weak < thr_faded_weak)
-    let thr = (150 + 15 * opts.text_weight.clamp(-2, 2)) as f32;
-    let thr_seed = (thr + 36.0).min(206.0).min(page_tone.white - 10.0).max(thr);
     let thr_weak = (thr + 52.0).min(218.0).min(page_tone.white - 2.0).max(thr_seed);
     let thr_faded_weak = (thr + 24.0).min(page_tone.white - 8.0).max(thr);
     let thr_vdark = (thr - 25.0).max(80.0);
@@ -9144,7 +9230,7 @@ mod tests {
             scale: 1.0,
             field: Field::flat(lw as f32 / 2.0),
         };
-        despeckle(&mut large, &dummy_bg, &dummy_geo, true, 200.0);
+        despeckle(&mut large, &dummy_bg, &dummy_geo, true, 200.0, 190, false);
         let axis_kept = (1000..1020u32)
             .flat_map(|y| (32..46u32).map(move |x| (x, y)))
             .filter(|&(x, y)| luma(large.get_pixel(x, y)) < 128)
@@ -9207,7 +9293,7 @@ mod tests {
             scale: 1.0,
             field: Field::flat(fw as f32 / 2.0),
         };
-        despeckle(&mut form, &dummy_bg, &form_geo, true, 300.0);
+        despeckle(&mut form, &dummy_bg, &form_geo, true, 300.0, 190, false);
         let dots_kept = (0..20u32)
             .filter(|&k| luma(form.get_pixel(200 + k * 28 + 1, 251)) < 128)
             .count();
@@ -9341,6 +9427,108 @@ mod tests {
         assert!(
             between_lines[0] >= 245.0 && between_lines[1] >= 245.0 && between_lines[2] >= 245.0,
             "paper inside C-shaped grey frame did not whiten (mean={between_lines:?})"
+        );
+    }
+
+    #[test]
+    fn dark_noisy_paper_with_tilted_vertical_crease_cleans_spotless() {
+        // Mirrors cong-van-3/p2: dark recycled paper (152,150,145) + heavy grain noise (±22)
+        // + vertical fold crease (16% darkening, decay=15 px) rotated +0.65°.
+        let (w, h) = (1800u32, 2400u32);
+        let paper = [152.0f32, 150.0, 145.0];
+        let mut base = RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
+        for line in 0..18u32 {
+            let y0 = 180 + line * 110;
+            for x in 180..(w - 180) {
+                if (x / 24) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..10 {
+                    base.put_pixel(x, y0 + dy, Rgb([26, 26, 28]));
+                }
+            }
+        }
+        // Multiply by paper + vertical fold crease at x = w/2
+        let cx = w as f32 * 0.5;
+        for y in 0..h {
+            for x in 0..w {
+                let p = base.get_pixel(x, y).0;
+                let crease = 1.0 - 0.16 * (-(x as f32 - cx).abs() / 15.0).exp();
+                let o = std::array::from_fn(|k| {
+                    ((p[k] as f32 / 255.0) * paper[k] * crease).clamp(0.0, 255.0) as u8
+                });
+                base.put_pixel(x, y, Rgb(o));
+            }
+        }
+        // Rotate +0.65° (so the vertical crease tilts across ~4 blocks top-to-bottom), then add heavy noise
+        let mut tilted = rotate_about_centre(&base, 0.65);
+        let mut rng = 0xCAFE_BABE_1234_5678u64;
+        for y in 0..h {
+            for x in 0..w {
+                // Clamp outer corner fill back to paper tone before adding noise
+                let mut p = tilted.get_pixel(x, y).0;
+                if p[0] > 220 && p[1] > 220 && p[2] > 220 {
+                    p = [152, 150, 145];
+                }
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                // Sum of 2 uniform vars approximates Gaussian std ~ 16
+                let u1 = ((rng >> 33) % 41) as i32 - 20;
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u2 = ((rng >> 33) % 41) as i32 - 20;
+                let n = (u1 + u2) * 3 / 4;
+                tilted.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        (p[0] as i32 + n).clamp(0, 255) as u8,
+                        (p[1] as i32 + n).clamp(0, 255) as u8,
+                        (p[2] as i32 + n).clamp(0, 255) as u8,
+                    ]),
+                );
+            }
+        }
+        // Mild 3x3 optical scanner blur (matching GaussianBlur(0.5) in real scans)
+        let mut blurred = tilted.clone();
+        for y in 1..(h - 1) {
+            for x in 1..(w - 1) {
+                let mut acc = [0u32; 3];
+                let weights = [(0i32, 0i32, 4u32), (-1, 0, 2), (1, 0, 2), (0, -1, 2), (0, 1, 2), (-1, -1, 1), (1, -1, 1), (-1, 1, 1), (1, 1, 1)];
+                for (dx, dy, wt) in weights {
+                    let p = tilted.get_pixel((x as i32 + dx) as u32, (y as i32 + dy) as u32).0;
+                    for k in 0..3 {
+                        acc[k] += p[k] as u32 * wt;
+                    }
+                }
+                blurred.put_pixel(x, y, Rgb([(acc[0] / 16) as u8, (acc[1] / 16) as u8, (acc[2] / 16) as u8]));
+            }
+        }
+        let page = clean_page(blurred, 300.0, 0, &ScanCleanOptions::default());
+        let comp = composite_for_display(&page, 0);
+        // Empty margin and inter-line bands (including across the vertical crease at x ~ w/2) must be spotless white
+        let mut dirty_margin = 0usize;
+        for y in 225..275 {
+            for x in 200..(w - 200) {
+                if luma(comp.get_pixel(x, y)) < 245 {
+                    dirty_margin += 1;
+                }
+            }
+        }
+        assert!(
+            dirty_margin <= 50,
+            "dark noisy paper + tilted vertical crease left {dirty_margin} dirty pixels in empty inter-line band"
+        );
+        // Crease strip in empty bottom margin (y=2180..2320, x=cx-80..cx+80) must be completely clean
+        let mut crease_dirty = 0usize;
+        for y in 2180..2320 {
+            for x in (w / 2 - 80)..(w / 2 + 80) {
+                if luma(comp.get_pixel(x, y)) < 245 {
+                    crease_dirty += 1;
+                }
+            }
+        }
+        assert!(
+            crease_dirty <= 25,
+            "tilted vertical fold crease on dark noisy paper survived in bottom margin ({crease_dirty} dirty px)"
         );
     }
 }
