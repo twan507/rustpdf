@@ -304,24 +304,172 @@ fn collect_drawn_xobjects(doc: &Document, id: ObjectId, out: &mut HashSet<Object
     }
 }
 
+/// Max pages decoded concurrently during `detect_scanned_pages` so peak RAM stays O(1) in page count.
+const DETECT_MAX_CONCURRENCY: usize = 2;
+
+#[cfg(test)]
+struct DecodeObserver {
+    calls: std::sync::atomic::AtomicUsize,
+    in_flight: std::sync::atomic::AtomicUsize,
+    peak_in_flight: std::sync::atomic::AtomicUsize,
+    delay_ms: u64,
+}
+
+#[cfg(test)]
+impl DecodeObserver {
+    fn new(delay_ms: u64) -> Self {
+        Self {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            peak_in_flight: std::sync::atomic::AtomicUsize::new(0),
+            delay_ms,
+        }
+    }
+
+    fn enter(&self) -> DecodeGuard<'_> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut peak = self.peak_in_flight.load(Ordering::SeqCst);
+        while cur > peak {
+            match self.peak_in_flight.compare_exchange_weak(peak, cur, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break,
+                Err(p) => peak = p,
+            }
+        }
+        if self.delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(self.delay_ms));
+        }
+        DecodeGuard(self)
+    }
+}
+
+#[cfg(test)]
+struct DecodeGuard<'a>(&'a DecodeObserver);
+
+#[cfg(test)]
+impl Drop for DecodeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub fn detect_scanned_pages(bytes: &[u8]) -> PdfResult<Vec<ScanPageInfo>> {
+    #[cfg(test)]
+    {
+        detect_scanned_pages_inner(bytes, None)
+    }
+    #[cfg(not(test))]
+    {
+        detect_scanned_pages_inner(bytes)
+    }
+}
+
+#[cfg(test)]
+fn detect_scanned_pages_inner(bytes: &[u8], obs: Option<&DecodeObserver>) -> PdfResult<Vec<ScanPageInfo>> {
+    detect_scanned_pages_bounded(bytes, obs)
+}
+
+#[cfg(not(test))]
+fn detect_scanned_pages_inner(bytes: &[u8]) -> PdfResult<Vec<ScanPageInfo>> {
+    detect_scanned_pages_bounded(bytes)
+}
+
+fn detect_scanned_pages_bounded(
+    bytes: &[u8],
+    #[cfg(test)] obs: Option<&DecodeObserver>,
+) -> PdfResult<Vec<ScanPageInfo>> {
     let doc = Document::load_mem(bytes).map_err(|e| PdfError::Other(format!("lopdf load failed: {e}")))?;
     let cands = find_scan_candidates(&doc);
-    let mut infos: Vec<ScanPageInfo> = cands
-        .par_iter()
-        .map(|c| {
-            let photo_like = decode_candidate(&doc, c).map(|img| is_photo_like(&img)).unwrap_or(false);
-            ScanPageInfo {
-                page_index: c.page_index,
-                width_px: c.width,
-                height_px: c.height,
-                dpi: c.dpi,
-                photo_like,
-            }
-        })
+    if cands.is_empty() {
+        return Ok(Vec::new());
+    }
+    let worker_count = DETECT_MAX_CONCURRENCY.min(cands.len()).max(1);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let mut results: Vec<Option<ScanPageInfo>> = vec![None; cands.len()];
+    let out_slots: Vec<std::sync::Mutex<Option<ScanPageInfo>>> =
+        results.drain(..).map(std::sync::Mutex::new).collect();
+
+    std::thread::scope(|s| {
+        for _ in 0..worker_count {
+            let doc_ref = &doc;
+            let cands_ref = &cands;
+            let next_ref = &next_idx;
+            let slots_ref = &out_slots;
+            s.spawn(move || {
+                // Reuse a single decode scratch buffer per worker thread so peak RAM stays O(1).
+                let mut scratch: Vec<u8> = Vec::new();
+                loop {
+                    let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if i >= cands_ref.len() {
+                        break;
+                    }
+                    let c = &cands_ref[i];
+                    #[cfg(test)]
+                    let _g = obs.map(|o| o.enter());
+                    let photo_like = is_photo_like_candidate(doc_ref, c, &mut scratch).unwrap_or(false);
+                    *slots_ref[i].lock().unwrap() = Some(ScanPageInfo {
+                        page_index: c.page_index,
+                        width_px: c.width,
+                        height_px: c.height,
+                        dpi: c.dpi,
+                        photo_like,
+                    });
+                }
+            });
+        }
+    });
+
+    let mut infos: Vec<ScanPageInfo> = out_slots
+        .into_iter()
+        .filter_map(|m| m.into_inner().unwrap())
         .collect();
     infos.sort_by_key(|p| p.page_index);
     Ok(infos)
+}
+
+/// Inspect `photo_like` directly from the PDF image stream using a reusable scratch buffer,
+/// avoiding `stream.content.clone()`, intermediate `DynamicImage` copies, and Gray->RGB expansion.
+fn is_photo_like_candidate(doc: &Document, c: &ScanCandidate, scratch: &mut Vec<u8>) -> PdfResult<bool> {
+    use image::ImageDecoder;
+    let Ok(Object::Stream(stream)) = doc.get_object(c.image_id) else {
+        return Err(PdfError::Other("scan image missing".into()));
+    };
+    let cs = resolve_colorspace(doc, &stream.dict)
+        .ok_or_else(|| PdfError::Other("unsupported colour space".into()))?;
+    let single_filter: Option<&[u8]> = match stream.dict.get(b"Filter").ok() {
+        None => Some(b""),
+        Some(Object::Name(n)) => Some(n.as_slice()),
+        Some(Object::Array(arr)) if arr.is_empty() => Some(b""),
+        Some(Object::Array(arr)) if arr.len() == 1 => arr[0].as_name().ok(),
+        _ => None,
+    };
+    let (w, h) = (c.width, c.height);
+    let px_count = (w as usize).checked_mul(h as usize).unwrap_or(0);
+    if single_filter == Some(b"DCTDecode") {
+        if let Ok(dec) = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(&stream.content)) {
+            let (dw, dh) = dec.dimensions();
+            let ct = dec.color_type();
+            let total = dec.total_bytes() as usize;
+            if dw == w && dh == h && matches!(ct, image::ColorType::Rgb8 | image::ColorType::L8) {
+                scratch.resize(total, 0);
+                if dec.read_image(scratch.as_mut_slice()).is_ok() {
+                    let channels = if ct == image::ColorType::L8 { 1 } else { 3 };
+                    return Ok(is_photo_like_raw(scratch, w, h, channels));
+                }
+            }
+        }
+    } else if single_filter == Some(b"") {
+        match cs {
+            crate::compress::ResolvedColorSpace::Rgb { .. } if stream.content.len() == px_count * 3 => {
+                return Ok(is_photo_like_raw(&stream.content, w, h, 3));
+            }
+            crate::compress::ResolvedColorSpace::Gray { .. } if stream.content.len() == px_count => {
+                return Ok(is_photo_like_raw(&stream.content, w, h, 1));
+            }
+            _ => {}
+        }
+    }
+    decode_candidate(doc, c).map(|img| is_photo_like(&img))
 }
 
 fn decode_candidate(doc: &Document, c: &ScanCandidate) -> PdfResult<RgbImage> {
@@ -407,9 +555,14 @@ fn chroma_diff(c: [f32; 3], paper_ref: [f32; 3]) -> f32 {
 /// Keeps a generous safety margin so a text page containing a half-page photo returns `false`.
 pub(crate) fn is_photo_like(img: &RgbImage) -> bool {
     let (w, h) = img.dimensions();
-    if w < 16 || h < 16 {
+    is_photo_like_raw(img.as_raw(), w, h, 3)
+}
+
+fn is_photo_like_raw(raw: &[u8], w: u32, h: u32, channels: usize) -> bool {
+    if w < 16 || h < 16 || (channels != 1 && channels != 3) {
         return false;
     }
+    let wu = w as usize;
     let x0 = w / 20;
     let x1 = (w - x0).max(x0 + 1);
     let y0 = h / 20;
@@ -423,11 +576,17 @@ pub(crate) fn is_photo_like(img: &RgbImage) -> bool {
     let mut photo_tone_px = 0usize;
     let total = sw * sh;
     for sy in 0..sh {
-        let y = y0 + ((sy as u32 * ch) / sh as u32).min(ch - 1);
+        let y = (y0 + ((sy as u32 * ch) / sh as u32).min(ch - 1)) as usize;
+        let row_off = y * wu * channels;
         for sx in 0..sw {
-            let x = x0 + ((sx as u32 * cw) / sw as u32).min(cw - 1);
-            let p = img.get_pixel(x, y).0;
-            let cf = [p[0] as f32, p[1] as f32, p[2] as f32];
+            let x = (x0 + ((sx as u32 * cw) / sw as u32).min(cw - 1)) as usize;
+            let off = row_off + x * channels;
+            let cf = if channels == 3 {
+                [raw[off] as f32, raw[off + 1] as f32, raw[off + 2] as f32]
+            } else {
+                let g = raw[off] as f32;
+                [g, g, g]
+            };
             let l = luma_f(cf);
             let is_p = looks_like_paper_rgb(cf, PAPER_MIN_LUMA);
             let is_bright_p = looks_like_paper_rgb(cf, 170.0);
@@ -664,12 +823,15 @@ struct Background {
     cells: Vec<[f32; 3]>,
     /// True for coarse blocks belonging to large continuous-tone fills/photos (not paper+text).
     content: Vec<bool>,
+    has_content: bool,
 }
 
 impl Background {
     fn estimate(img: &RgbImage, dpi: f32) -> Self {
         let block = (8.0 * dpi / WORK_DPI).round().max(4.0) as u32;
         let (w, h) = img.dimensions();
+        let wu = w as usize;
+        let raw = img.as_raw();
         let gw = w.div_ceil(block) as usize;
         let gh = h.div_ceil(block) as usize;
         let n = gw * gh;
@@ -678,12 +840,16 @@ impl Background {
             .map(|i| {
                 let (gx, gy) = ((i % gw) as u32, (i / gw) as u32);
                 let mut m = [0u8; 3];
-                for y in gy * block..((gy + 1) * block).min(h) {
-                    for x in gx * block..((gx + 1) * block).min(w) {
-                        let p = img.get_pixel(x, y).0;
-                        for c in 0..3 {
-                            m[c] = m[c].max(p[c]);
-                        }
+                let y1 = ((gy + 1) * block).min(h) as usize;
+                let x0 = (gx * block) as usize;
+                let x1 = ((gx + 1) * block).min(w) as usize;
+                for y in (gy * block) as usize..y1 {
+                    let row = y * wu * 3;
+                    for x in x0..x1 {
+                        let o = row + x * 3;
+                        m[0] = m[0].max(raw[o]);
+                        m[1] = m[1].max(raw[o + 1]);
+                        m[2] = m[2].max(raw[o + 2]);
                     }
                 }
                 [m[0] as f32, m[1] as f32, m[2] as f32]
@@ -755,6 +921,7 @@ impl Background {
                 block: block as f32,
                 cells: vec![[255.0; 3]; n],
                 content: vec![true; n],
+                has_content: true,
             };
         }
         paper_cands.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -815,6 +982,7 @@ impl Background {
                 block: block as f32,
                 cells: vec![[255.0; 3]; n],
                 content: vec![true; n],
+                has_content: true,
             };
         }
 
@@ -1189,7 +1357,8 @@ impl Background {
             }
         }
 
-        Self { gw, gh, block: block as f32, cells: surf, content }
+        let has_content = content.iter().any(|&c| c);
+        Self { gw, gh, block: block as f32, cells: surf, content, has_content }
     }
 
     fn at(&self, x: f32, y: f32) -> [f32; 3] {
@@ -1210,6 +1379,9 @@ impl Background {
 
     #[inline]
     fn is_content(&self, x: f32, y: f32) -> bool {
+        if !self.has_content {
+            return false;
+        }
         if x < -0.5
             || y < -0.5
             || x >= self.gw as f32 * self.block + 0.5
@@ -1223,9 +1395,8 @@ impl Background {
     }
 }
 
-/// Divide out paper colour and uneven illumination (in place), returning the estimated background.
-fn normalize(img: &mut RgbImage, dpi: f32) -> Background {
-    let bg = Background::estimate(img, dpi);
+/// Apply an already-estimated background illumination map to `img` in place.
+fn apply_normalize(img: &mut RgbImage, bg: &Background) {
     let w = img.width() as usize;
     img.par_chunks_mut(3 * w).enumerate().for_each(|(y, row)| {
         for x in 0..w {
@@ -1235,7 +1406,6 @@ fn normalize(img: &mut RgbImage, dpi: f32) -> Background {
             }
         }
     });
-    bg
 }
 
 fn cubic(t: f32) -> [f32; 4] {
@@ -1395,22 +1565,38 @@ impl Field {
         Self { centers: vec![], s0: vec![], s1: vec![], xc, maxd: 0.0 }
     }
 
-    fn d(&self, u: f32, v: f32) -> f32 {
+    #[inline]
+    fn row_coeffs(&self, v: f32) -> (f32, f32) {
         let n = self.centers.len();
         if n == 0 {
-            return 0.0;
+            return (0.0, 0.0);
         }
-        let (a0, a1) = if v <= self.centers[0] {
+        if v <= self.centers[0] {
             (self.s0[0], self.s1[0])
         } else if v >= self.centers[n - 1] {
             (self.s0[n - 1], self.s1[n - 1])
         } else {
             let i = self.centers.iter().position(|&c| c > v).unwrap_or(n - 1) - 1;
             let t = (v - self.centers[i]) / (self.centers[i + 1] - self.centers[i]);
-            (self.s0[i] * (1.0 - t) + self.s0[i + 1] * t, self.s1[i] * (1.0 - t) + self.s1[i + 1] * t)
-        };
+            (
+                self.s0[i] * (1.0 - t) + self.s0[i + 1] * t,
+                self.s1[i] * (1.0 - t) + self.s1[i + 1] * t,
+            )
+        }
+    }
+
+    #[inline]
+    fn d_with_coeffs(&self, u: f32, a0: f32, a1: f32) -> f32 {
+        if self.centers.is_empty() {
+            return 0.0;
+        }
         let dx = u - self.xc;
         (a0 * dx + 0.5 * a1 * dx * dx).clamp(-self.maxd, self.maxd)
+    }
+
+    fn d(&self, u: f32, v: f32) -> f32 {
+        let (a0, a1) = self.row_coeffs(v);
+        self.d_with_coeffs(u, a0, a1)
     }
 
     fn max_abs(&self, w: f32, h: f32) -> f32 {
@@ -1574,14 +1760,21 @@ struct Geo {
 }
 
 impl Geo {
-    fn map(&self, u: f32, v: f32) -> (f32, f32) {
-        let v1 = v + self.field.d(u, v);
+    #[inline]
+    fn map_row(&self, u: f32, v: f32, a0: f32, a1: f32) -> (f32, f32) {
+        let v1 = v + self.field.d_with_coeffs(u, a0, a1);
         let (cx, cy) = (self.ww / 2.0, self.wh / 2.0);
         let (du, dv) = (u - cx, v1 - cy);
         let x = du * self.cs - dv * self.sn + cx;
         let y = du * self.sn + dv * self.cs + cy;
         let (sx, sy) = if self.vertical { (y, self.small_h - 1.0 - x) } else { (x, y) };
         ((sx + 0.5) * self.scale - 0.5, (sy + 0.5) * self.scale - 0.5)
+    }
+
+    #[inline]
+    fn map(&self, u: f32, v: f32) -> (f32, f32) {
+        let (a0, a1) = self.field.row_coeffs(v);
+        self.map_row(u, v, a0, a1)
     }
 }
 
@@ -1919,15 +2112,22 @@ fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool) -
     let (w, h) = img.dimensions();
     let w_us = w as usize;
     let n = (w * h) as usize;
-    let lum: Vec<u8> = img.pixels().map(luma).collect();
+    let raw = img.as_raw();
+    let lum: Vec<u8> = raw
+        .par_chunks_exact(3)
+        .map(|p| ((299 * p[0] as u32 + 587 * p[1] as u32 + 114 * p[2] as u32) / 1000) as u8)
+        .collect();
     let mut lab = vec![0u32; n];
     let mut comps = vec![Comp { area: 0, dark: 0, colored: 0, x0: 0, y0: 0, x1: 0, y1: 0 }];
     let mut stack = Vec::new();
+    let has_content = bg.has_content;
     let is_content_px = |i: usize| -> bool {
+        if !has_content {
+            return false;
+        }
         let (x, y) = geo.map((i % w_us) as f32, (i / w_us) as f32);
         bg.is_content(x, y)
     };
-    let raw = img.as_raw();
     for start in 0..n {
         if lum[start] >= 235 || lab[start] != 0 || is_content_px(start) {
             continue;
@@ -2023,17 +2223,33 @@ fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool) -
 }
 
 /// Width of dark neutral scanner border on each side [top, bottom, left, right].
-/// Ignores content regions, colour/grey fills, and stops before adjacent text or drawing frames.
-fn paper_border(img: &RgbImage, bg: &Background, geo: &Geo) -> [u32; 4] {
-    let (w, h) = img.dimensions();
-    if w < 16 || h < 16 {
+/// Samples `raw_small` on demand through `geo` (zero full-frame copy/allocations), ignores content
+/// regions and colour/grey fills, and stops before adjacent text or drawing frames.
+fn paper_border(raw_small: &RgbImage, ww: u32, wh: u32, bg: &Background, geo: &Geo) -> [u32; 4] {
+    if ww < 16 || wh < 16 {
         return [0; 4];
     }
-    let lum: Vec<u8> = img.pixels().map(luma).collect();
-    let sat: Vec<u8> = img
-        .pixels()
-        .map(|p| p.0[0].max(p.0[1]).max(p.0[2]) - p.0[0].min(p.0[1]).min(p.0[2]))
-        .collect();
+    let (sw, sh) = raw_small.dimensions();
+    let sw_i = sw as i64;
+    let sh_i = sh as i64;
+    let sw_us = sw as usize;
+    let raw = raw_small.as_raw();
+    let inv_scale = 1.0 / geo.scale;
+    let sample = |u: u32, v: u32| -> (u8, u8, bool) {
+        let (gx, gy) = geo.map(u as f32, v as f32);
+        let is_c = bg.is_content(gx, gy);
+        let sx = (gx * inv_scale).round() as i64;
+        let sy = (gy * inv_scale).round() as i64;
+        if sx < 0 || sy < 0 || sx >= sw_i || sy >= sh_i {
+            return (255, 0, is_c);
+        }
+        let o = (sy as usize * sw_us + sx as usize) * 3;
+        let (r, g, b) = (raw[o], raw[o + 1], raw[o + 2]);
+        let l = ((299 * r as u32 + 587 * g as u32 + 114 * b as u32) / 1000) as u8;
+        let s = r.max(g).max(b) - r.min(g).min(b);
+        (l, s, is_c)
+    };
+
     let median = |mut v: Vec<u8>| -> u8 {
         if v.is_empty() {
             return 255;
@@ -2042,11 +2258,11 @@ fn paper_border(img: &RgbImage, bg: &Background, geo: &Geo) -> [u32; 4] {
         v[v.len() / 2]
     };
     let mut paper_samples = Vec::new();
-    for y in (h / 4..3 * h / 4).step_by(7) {
-        for x in (0..w).step_by(9) {
-            let (gx, gy) = geo.map(x as f32, y as f32);
-            if !bg.is_content(gx, gy) {
-                paper_samples.push(lum[(y * w + x) as usize]);
+    for y in (wh / 4..3 * wh / 4).step_by(7) {
+        for x in (0..ww).step_by(9) {
+            let (l, _, is_c) = sample(x, y);
+            if !is_c {
+                paper_samples.push(l);
             }
         }
     }
@@ -2059,45 +2275,42 @@ fn paper_border(img: &RgbImage, bg: &Background, geo: &Geo) -> [u32; 4] {
     let mm = WORK_DPI / 25.4;
 
     let row_stats = |y: u32| -> (u8, u8, bool) {
-        let mut ls = Vec::new();
-        let mut ss = Vec::new();
+        let mut ls = Vec::with_capacity((ww / 3) as usize + 1);
+        let mut ss = Vec::with_capacity((ww / 3) as usize + 1);
         let mut content_cnt = 0usize;
         let mut total = 0usize;
-        for x in (0..w).step_by(3) {
+        for x in (0..ww).step_by(3) {
             total += 1;
-            let (gx, gy) = geo.map(x as f32, y as f32);
-            if bg.is_content(gx, gy) {
+            let (l, s, is_c) = sample(x, y);
+            if is_c {
                 content_cnt += 1;
             }
-            let idx = (y * w + x) as usize;
-            ls.push(lum[idx]);
-            ss.push(sat[idx]);
+            ls.push(l);
+            ss.push(s);
         }
         (median(ls), median(ss), content_cnt * 2 >= total.max(1))
     };
     let col_stats = |x: u32| -> (u8, u8, bool) {
-        let mut ls = Vec::new();
-        let mut ss = Vec::new();
+        let mut ls = Vec::with_capacity((wh / 3) as usize + 1);
+        let mut ss = Vec::with_capacity((wh / 3) as usize + 1);
         let mut content_cnt = 0usize;
         let mut total = 0usize;
-        for y in (0..h).step_by(3) {
+        for y in (0..wh).step_by(3) {
             total += 1;
-            let (gx, gy) = geo.map(x as f32, y as f32);
-            if bg.is_content(gx, gy) {
+            let (l, s, is_c) = sample(x, y);
+            if is_c {
                 content_cnt += 1;
             }
-            let idx = (y * w + x) as usize;
-            ls.push(lum[idx]);
-            ss.push(sat[idx]);
+            ls.push(l);
+            ss.push(s);
         }
         (median(ls), median(ss), content_cnt * 2 >= total.max(1))
     };
     let row_has_ink = |y: u32| -> bool {
         let mut ink = 0usize;
-        for x in (0..w).step_by(2) {
-            let (gx, gy) = geo.map(x as f32, y as f32);
-            let idx = (y * w + x) as usize;
-            if bg.is_content(gx, gy) || (lum[idx] as i32) < ink_thr || sat[idx] > 28 {
+        for x in (0..ww).step_by(2) {
+            let (l, s, is_c) = sample(x, y);
+            if is_c || (l as i32) < ink_thr || s > 28 {
                 ink += 1;
                 if ink >= 4 {
                     return true;
@@ -2108,10 +2321,9 @@ fn paper_border(img: &RgbImage, bg: &Background, geo: &Geo) -> [u32; 4] {
     };
     let col_has_ink = |x: u32| -> bool {
         let mut ink = 0usize;
-        for y in (0..h).step_by(2) {
-            let (gx, gy) = geo.map(x as f32, y as f32);
-            let idx = (y * w + x) as usize;
-            if bg.is_content(gx, gy) || (lum[idx] as i32) < ink_thr || sat[idx] > 28 {
+        for y in (0..wh).step_by(2) {
+            let (l, s, is_c) = sample(x, y);
+            if is_c || (l as i32) < ink_thr || s > 28 {
                 ink += 1;
                 if ink >= 4 {
                     return true;
@@ -2161,10 +2373,10 @@ fn paper_border(img: &RgbImage, bg: &Background, geo: &Geo) -> [u32; 4] {
         pad_end
     };
     [
-        walk(h, &|k| row_stats(k), &|k| row_has_ink(k)),
-        walk(h, &|k| row_stats(h - 1 - k), &|k| row_has_ink(h - 1 - k)),
-        walk(w, &|k| col_stats(k), &|k| col_has_ink(k)),
-        walk(w, &|k| col_stats(w - 1 - k), &|k| col_has_ink(w - 1 - k)),
+        walk(wh, &|k| row_stats(k), &|k| row_has_ink(k)),
+        walk(wh, &|k| row_stats(wh - 1 - k), &|k| row_has_ink(wh - 1 - k)),
+        walk(ww, &|k| col_stats(k), &|k| col_has_ink(k)),
+        walk(ww, &|k| col_stats(ww - 1 - k), &|k| col_has_ink(ww - 1 - k)),
     ]
 }
 
@@ -2198,15 +2410,45 @@ pub(crate) fn clean_page_with_overlays(
     let straighten_skipped = opts.straighten && has_overlays;
     let do_straighten = opts.straighten && !has_overlays;
 
-    // measurement copy at 300 dpi (only needed for straightening or border detection)
-    let small = if do_straighten || opts.remove_borders {
-        Some(image::imageops::resize(&norm, sw, sh, image::imageops::FilterType::Triangle))
+    // Estimate background illumination ONCE on raw source pixels.
+    let bg = Background::estimate(&norm, src_dpi);
+
+    // Keep raw 300-dpi copy only when border detection needs raw pixels after normalization.
+    let raw_small = if opts.remove_borders && (do_straighten || sw != ow || sh != oh) {
+        Some(if sw == ow && sh == oh {
+            norm.clone()
+        } else {
+            image::imageops::resize(&norm, sw, sh, image::imageops::FilterType::Triangle)
+        })
     } else {
         None
     };
+
+    // Fast path: when not straightening and already at 300 dpi, measure raw borders before normalizing `norm` in place.
+    let pre_border = if opts.remove_borders && !do_straighten && sw == ow && sh == oh {
+        let id_geo = Geo {
+            vertical: false,
+            small_h: sh as f32,
+            ww: sw as f32,
+            wh: sh as f32,
+            sn: 0.0,
+            cs: 1.0,
+            scale: 1.0,
+            field: Field::flat(sw as f32 / 2.0),
+        };
+        Some(paper_border(&norm, sw, sh, &bg, &id_geo))
+    } else {
+        None
+    };
+
+    apply_normalize(&mut norm, &bg);
+
     let (vertical, angle, ww, wh, field) = if do_straighten {
-        let mut toned_s = small.as_ref().unwrap().clone();
-        normalize(&mut toned_s, WORK_DPI);
+        let mut toned_s = if sw == ow && sh == oh {
+            norm.clone()
+        } else {
+            image::imageops::resize(&norm, sw, sh, image::imageops::FilterType::Triangle)
+        };
         toned_s.par_chunks_mut(3).for_each(|p| {
             let o = tone_px([p[0] as f32, p[1] as f32, p[2] as f32], &TONE, opts.keep_color);
             p.copy_from_slice(&o);
@@ -2225,39 +2467,31 @@ pub(crate) fn clean_page_with_overlays(
     let (sn, cs) = angle.to_radians().sin_cos();
     let geo = Geo { vertical, small_h: sh as f32, ww: ww as f32, wh: wh as f32, sn, cs, scale: ow as f32 / sw as f32, field };
 
-    let bg = normalize(&mut norm, src_dpi);
-    let nlum: Vec<u8> = norm.pixels().map(luma).collect();
-
-    // scanner border on raw pixels (before normalization hides it)
-    let border = if opts.remove_borders {
-        let small_ref = small.as_ref().unwrap();
-        if !geo.vertical && angle == 0.0 && geo.field.centers.is_empty() && small_ref.dimensions() == (ww, wh) {
-            paper_border(small_ref, &bg, &geo)
-        } else {
-            let mut rawr = RgbImage::new(ww, wh);
-            rawr.par_chunks_mut(3 * ww as usize).enumerate().for_each(|(v, row)| {
-                for u in 0..ww as usize {
-                    let (x, y) = geo.map(u as f32, v as f32);
-                    let c = bilinear_rgb(small_ref, x / geo.scale, y / geo.scale);
-                    for kk in 0..3 {
-                        row[u * 3 + kk] = c[kk] as u8;
-                    }
-                }
-            });
-            paper_border(&rawr, &bg, &geo)
-        }
+    let border = if let Some(b) = pre_border {
+        b
+    } else if let Some(ref small_ref) = raw_small {
+        paper_border(small_ref, ww, wh, &bg, &geo)
     } else {
         [0; 4]
     };
-    drop(small);
+    drop(raw_small);
+
+    let nlum: Vec<u8> = norm
+        .as_raw()
+        .par_chunks_exact(3)
+        .map(|p| ((299 * p[0] as u32 + 587 * p[1] as u32 + 114 * p[2] as u32) / 1000) as u8)
+        .collect();
 
     // 300-dpi cleaned page in the corrected frame
     let mut clean = RgbImage::new(ww, wh);
+    let bg_has_content = bg.has_content;
     clean.par_chunks_mut(3 * ww as usize).enumerate().for_each(|(v, row)| {
+        let vf = v as f32;
+        let (a0, a1) = geo.field.row_coeffs(vf);
         for u in 0..ww as usize {
-            let (x, y) = geo.map(u as f32, v as f32);
+            let (x, y) = geo.map_row(u as f32, vf, a0, a1);
             let px = bicubic_rgb(&norm, x, y);
-            let out = if bg.is_content(x, y) {
+            let out = if bg_has_content && bg.is_content(x, y) {
                 content_tone_px(px, opts.keep_color)
             } else {
                 tone_px(px, &TONE, opts.keep_color)
@@ -2280,16 +2514,23 @@ pub(crate) fn clean_page_with_overlays(
             for u in 0..w_us {
                 let u32_ = u as u32;
                 if v32 < bt || v32 + bb >= wh || u32_ < bl || u32_ + br >= ww {
-                    let (x, y) = geo.map(u as f32, v as f32);
                     let cf = [row[u * 3] as f32, row[u * 3 + 1] as f32, row[u * 3 + 2] as f32];
-                    if !bg.is_content(x, y) && !(opts.keep_color && sat_of(cf) > 28.0) {
+                    let skip_content = bg_has_content && {
+                        let (x, y) = geo.map(u as f32, v as f32);
+                        bg.is_content(x, y)
+                    };
+                    if !skip_content && !(opts.keep_color && sat_of(cf) > 28.0) {
                         row[u * 3..u * 3 + 3].copy_from_slice(&[255, 255, 255]);
                     }
                 }
             }
         });
     }
-    let clean_l: Vec<u8> = clean.pixels().map(luma).collect();
+    let clean_l: Vec<u8> = clean
+        .as_raw()
+        .par_chunks_exact(3)
+        .map(|p| ((299 * p[0] as u32 + 587 * p[1] as u32 + 114 * p[2] as u32) / 1000) as u8)
+        .collect();
     let kept = |u: i64, v: i64| -> bool {
         for dv in -1..=1 {
             for du in -1..=1 {
@@ -2308,13 +2549,14 @@ pub(crate) fn clean_page_with_overlays(
     let mut mask = GrayImage::from_pixel(mw, mh, Luma([255]));
     mask.par_chunks_mut(mw as usize).enumerate().for_each(|(vv, row)| {
         let v = (vv as f32 + 0.5) / 2.0 - 0.5;
+        let (a0, a1) = geo.field.row_coeffs(v);
         for (uu, px) in row.iter_mut().enumerate() {
             if !kept((uu / 2) as i64, (vv / 2) as i64) {
                 continue;
             }
             let u = (uu as f32 + 0.5) / 2.0 - 0.5;
-            let (x, y) = geo.map(u, v);
-            if bg.is_content(x, y) {
+            let (x, y) = geo.map_row(u, v, a0, a1);
+            if bg_has_content && bg.is_content(x, y) {
                 continue; // large continuous-tone fills/photos stay in the background layer
             }
             if bicubic_lum(&nlum, ow, oh, x, y) >= thr {
@@ -2540,7 +2782,27 @@ pub fn clean_scanned_pages<F>(
     bytes: &[u8],
     opts: &ScanCleanOptions,
     cancel: &AtomicBool,
+    on_progress: F,
+) -> PdfResult<(Vec<u8>, Vec<ScanCleanPageReport>, Vec<usize>)>
+where
+    F: FnMut(usize, usize, usize),
+{
+    #[cfg(test)]
+    {
+        clean_scanned_pages_inner(bytes, opts, cancel, on_progress, None)
+    }
+    #[cfg(not(test))]
+    {
+        clean_scanned_pages_inner(bytes, opts, cancel, on_progress)
+    }
+}
+
+fn clean_scanned_pages_inner<F>(
+    bytes: &[u8],
+    opts: &ScanCleanOptions,
+    cancel: &AtomicBool,
     mut on_progress: F,
+    #[cfg(test)] obs: Option<&DecodeObserver>,
 ) -> PdfResult<(Vec<u8>, Vec<ScanCleanPageReport>, Vec<usize>)>
 where
     F: FnMut(usize, usize, usize),
@@ -2555,29 +2817,24 @@ where
     if cands.is_empty() {
         return Err(PdfError::Other("no scanned pages to clean".into()));
     }
-    // When cleaning "All scanned pages" (pages == None), skip full-page photo / cover pages.
-    if !explicit_selection {
-        cands.retain(|c| match decode_candidate(&doc, c) {
-            Ok(img) => !is_photo_like(&img),
-            Err(_) => true, // keep undecodable candidates so they are reported in `skipped`
-        });
-        if cands.is_empty() {
-            return Err(PdfError::Other("no scanned pages to clean".into()));
-        }
-    }
     let total = cands.len();
     let mut reports = Vec::with_capacity(total);
     let mut skipped = Vec::new();
-    // pages run one after another (each page is already parallel inside) to bound memory
+    // Decode each page at most once, running one page at a time (each page is parallel inside) to bound memory.
     for (i, c) in cands.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(PdfError::Other("cancelled".into()));
         }
         on_progress(i, total, c.page_index);
+        #[cfg(test)]
+        let _g = obs.map(|o| o.enter());
         let Ok(src) = decode_candidate(&doc, c) else {
             skipped.push(c.page_index);
             continue;
         };
+        if !explicit_selection && is_photo_like(&src) {
+            continue;
+        }
         let page = clean_page_with_overlays(src, c.dpi, c.page_index, opts, c.has_overlays);
         write_cleaned_page(&mut doc, c.image_id, &page)?;
         reports.push(page.report);
@@ -2586,7 +2843,10 @@ where
         return Err(PdfError::Other("cancelled".into()));
     }
     if reports.is_empty() {
-        return Err(PdfError::Other("the scan images use a format that cannot be decoded".into()));
+        if !skipped.is_empty() {
+            return Err(PdfError::Other("the scan images use a format that cannot be decoded".into()));
+        }
+        return Err(PdfError::Other("no scanned pages to clean".into()));
     }
     on_progress(total, total, cands.last().map(|c| c.page_index).unwrap_or(0));
     doc.prune_objects();
@@ -4061,5 +4321,250 @@ mod tests {
             (combo_bw[0] - combo_bw_orig[0]).abs() <= 25.0 && combo_bw[0] < 200.0,
             "combined page B&W photo bleached: got {combo_bw:?}, orig {combo_bw_orig:?}"
         );
+    }
+
+    #[test]
+    fn detect_scanned_pages_bounds_concurrent_decodes() {
+        let imgs: Vec<Stream> = (0..12).map(|_| jpeg_scan(0.0)).collect();
+        let pages: Vec<(usize, bool)> = (0..12).map(|i| (i, false)).collect();
+        let pdf = scan_pdf(imgs, &pages);
+        let obs = DecodeObserver::new(35);
+        let infos = detect_scanned_pages_inner(&pdf, Some(&obs)).unwrap();
+        assert_eq!(infos.len(), 12);
+        let peak = obs.peak_in_flight.load(Ordering::SeqCst);
+        assert!(
+            peak <= DETECT_MAX_CONCURRENCY,
+            "detect_scanned_pages decoded {peak} pages concurrently (limit={DETECT_MAX_CONCURRENCY})"
+        );
+    }
+
+    #[test]
+    fn clean_scanned_pages_all_scope_decodes_each_page_once() {
+        let cover = RgbImage::from_pixel(1200, 1200, Rgb([30, 60, 160]));
+        let text1 = synthetic_scan(1200, 1200, 0.0);
+        let text2 = synthetic_scan(1200, 1200, 0.0);
+        let text3 = synthetic_scan(1200, 1200, 0.0);
+        let pdf = scan_pdf(
+            vec![
+                jpeg_stream_from_rgb(&cover),
+                jpeg_stream_from_rgb(&text1),
+                jpeg_stream_from_rgb(&text2),
+                jpeg_stream_from_rgb(&text3),
+            ],
+            &[(0, false), (1, false), (2, false), (3, false)],
+        );
+        let obs = DecodeObserver::new(0);
+        let opts = ScanCleanOptions {
+            pages: None,
+            straighten: false,
+            ..Default::default()
+        };
+        let (_, reports, skipped) = clean_scanned_pages_inner(
+            &pdf,
+            &opts,
+            &AtomicBool::new(false),
+            |_, _, _| {},
+            Some(&obs),
+        )
+        .unwrap();
+        assert_eq!(reports.len(), 3, "should clean the 3 text scans and skip the 1 photo cover");
+        assert!(skipped.is_empty());
+        let calls = obs.calls.load(Ordering::SeqCst);
+        assert_eq!(
+            calls, 4,
+            "clean_scanned_pages(pages: None) decoded {calls} times for 4 candidate pages (expected 4)"
+        );
+    }
+
+    #[cfg(windows)]
+    fn process_peak_ram_mb() -> (f64, f64) {
+        #[repr(C)]
+        #[allow(non_snake_case)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            PageFaultCount: u32,
+            PeakWorkingSetSize: usize,
+            WorkingSetSize: usize,
+            QuotaPeakPagedPoolUsage: usize,
+            QuotaPagedPoolUsage: usize,
+            QuotaPeakNonPagedPoolUsage: usize,
+            QuotaNonPagedPoolUsage: usize,
+            PagefileUsage: usize,
+            PeakPagefileUsage: usize,
+        }
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn K32GetProcessMemoryInfo(
+                process: *mut std::ffi::c_void,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+        let mut pmc = std::mem::MaybeUninit::<ProcessMemoryCounters>::zeroed();
+        let cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+        unsafe {
+            (*pmc.as_mut_ptr()).cb = cb;
+            let ok = K32GetProcessMemoryInfo(GetCurrentProcess(), pmc.as_mut_ptr(), cb);
+            if ok != 0 {
+                let pmc = pmc.assume_init();
+                return (
+                    pmc.PeakWorkingSetSize as f64 / (1024.0 * 1024.0),
+                    pmc.PeakPagefileUsage as f64 / (1024.0 * 1024.0),
+                );
+            }
+        }
+        (0.0, 0.0)
+    }
+
+    /// Release benchmark helper for 40-page A4 300 dpi color synthetic scans.
+    /// Env: SCAN_BENCH_PDF=<path>, SCAN_BENCH_MODE=gen|detect|clean
+    #[test]
+    #[ignore]
+    fn bench_scan_clean_40p() {
+        let Ok(pdf_path) = std::env::var("SCAN_BENCH_PDF") else { return };
+        let mode = std::env::var("SCAN_BENCH_MODE").unwrap_or_else(|_| "detect".into());
+        if mode == "gen" {
+            // Build 40 distinct A4 color 300 dpi (2480 x 3508) scan pages in a single PDF.
+            let (w, h) = (2480u32, 3508u32);
+            let mut doc = Document::with_version("1.5");
+            let tree = doc.new_object_id();
+            let mut kids = Vec::with_capacity(40);
+            // Generate 4 page templates (normal skewed, skewed+stamp, skewed+gray box, skewed+border)
+            // and clone with slight per-page tint/offset so each XObject is unique (not shared).
+            let mut base_imgs = Vec::new();
+            for variant in 0..4u32 {
+                let mut img = RgbImage::from_pixel(w, h, Rgb([232 - variant as u8 * 2, 228, 220]));
+                let tilt = (0.7f32 + variant as f32 * 0.15).to_radians().tan();
+                for line in 0..38 {
+                    let y0 = 220.0 + line as f32 * 78.0;
+                    for x in 180..(w - 180) {
+                        if ((x + variant * 13) / 48) % 5 == 4 {
+                            continue;
+                        }
+                        let yc = y0 + (x as f32 - w as f32 / 2.0) * tilt;
+                        for dy in 0..16 {
+                            let y = (yc as i32 + dy) as u32;
+                            if y < h {
+                                img.put_pixel(x, y, Rgb([32, 32, 36]));
+                            }
+                        }
+                    }
+                }
+                // 18 px dark left scanner border
+                for y in 0..h {
+                    for x in 0..18 {
+                        img.put_pixel(x, y, Rgb([22, 22, 24]));
+                    }
+                }
+                if variant == 1 {
+                    // Red stamp
+                    for y in 2700..2940 {
+                        for x in 1650..1950 {
+                            let r = ((x as f32 - 1800.0).hypot(y as f32 - 2820.0) - 95.0).abs();
+                            if r <= 5.0 {
+                                img.put_pixel(x, y, Rgb([205, 32, 42]));
+                            }
+                        }
+                    }
+                } else if variant == 2 {
+                    // Gray-150 box
+                    for y in 2400..2680 {
+                        for x in 400..900 {
+                            img.put_pixel(x, y, Rgb([150, 150, 150]));
+                        }
+                    }
+                }
+                base_imgs.push(img);
+            }
+            let encoded: Vec<Vec<u8>> = base_imgs
+                .par_iter()
+                .map(|img| {
+                    let mut buf = Vec::new();
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 85)
+                        .encode_image(img)
+                        .unwrap();
+                    buf
+                })
+                .collect();
+            for p in 0..40usize {
+                let data = encoded[p % 4].clone();
+                let mut stream = Stream::new(
+                    dictionary! {
+                        "Type" => "XObject", "Subtype" => "Image",
+                        "Width" => w as i64, "Height" => h as i64,
+                        "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+                        "Filter" => "DCTDecode",
+                    },
+                    data,
+                );
+                stream.allows_compression = false;
+                let img_id = doc.add_object(stream);
+                let content = doc.add_object(Stream::new(
+                    Dictionary::new(),
+                    b"q 595.28 0 0 841.89 0 0 cm /Im0 Do Q".to_vec(),
+                ));
+                let page_id = doc.add_object(dictionary! {
+                    "Type" => "Page", "Parent" => tree, "Contents" => content,
+                    "MediaBox" => vec![0.into(), 0.into(), 595.28f32.into(), 841.89f32.into()],
+                    "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => img_id } },
+                });
+                kids.push(Object::Reference(page_id));
+            }
+            doc.objects.insert(
+                tree,
+                Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 40i64 }),
+            );
+            let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+            doc.trailer.set("Root", root);
+            let mut out = Vec::new();
+            doc.save_to(&mut out).unwrap();
+            if let Some(parent) = std::path::Path::new(&pdf_path).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&pdf_path, &out).unwrap();
+            println!("GENERATED 40p A4 300dpi PDF: {} KB at {pdf_path}", out.len() / 1024);
+            return;
+        }
+        let bytes = std::fs::read(&pdf_path).unwrap();
+        if mode == "detect" {
+            let t0 = std::time::Instant::now();
+            let pages = detect_scanned_pages(&bytes).unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            #[cfg(windows)]
+            let (peak_ws, peak_pf) = process_peak_ram_mb();
+            #[cfg(not(windows))]
+            let (peak_ws, peak_pf) = (0.0, 0.0);
+            println!(
+                "BENCH_DETECT pages={} elapsed_ms={:.1} peak_ws_mb={:.1} peak_commit_mb={:.1}",
+                pages.len(),
+                ms,
+                peak_ws,
+                peak_pf
+            );
+        } else if mode == "clean" {
+            let t0 = std::time::Instant::now();
+            let (out, reports, skipped) = clean_scanned_pages(
+                &bytes,
+                &ScanCleanOptions::default(),
+                &AtomicBool::new(false),
+                |_, _, _| {},
+            )
+            .unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            #[cfg(windows)]
+            let (peak_ws, peak_pf) = process_peak_ram_mb();
+            #[cfg(not(windows))]
+            let (peak_ws, peak_pf) = (0.0, 0.0);
+            println!(
+                "BENCH_CLEAN pages={} skipped={} total_ms={:.1} per_page_ms={:.1} out_kb={} peak_ws_mb={:.1} peak_commit_mb={:.1}",
+                reports.len(),
+                skipped.len(),
+                ms,
+                ms / reports.len().max(1) as f64,
+                out.len() / 1024,
+                peak_ws,
+                peak_pf
+            );
+        }
     }
 }
