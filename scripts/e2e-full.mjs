@@ -4747,6 +4747,62 @@ async function main() {
     );
     await evalJs(`document.querySelector('.app-shell').inert = false`);
     await mouseMove(5, 5);
+
+    // 9. Click replaces the clicked element with a fresh DOM node at the same rect:
+    // tooltip must stay suppressed until pointer leaves the clicked rect, then work again on re-entry.
+    const rerenderPt = await evalJs(`(() => {
+      const host = document.createElement('div');
+      host.setAttribute('data-tool', 'e2e-tooltip-rerender-host');
+      host.style.cssText = 'position:fixed;left:420px;top:180px;width:120px;height:32px;z-index:9000;';
+      const makeBtn = (label, next) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.setAttribute('data-tool', 'e2e-tooltip-rerender-btn');
+        b.title = label;
+        b.textContent = label;
+        b.style.cssText = 'width:100%;height:100%;';
+        if (next) {
+          b.addEventListener('click', () => {
+            b.remove();
+            host.appendChild(makeBtn(next, null));
+          });
+        }
+        return b;
+      };
+      host.appendChild(makeBtn('Action Before', 'Action After'));
+      document.body.appendChild(host);
+      const r = host.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()`);
+    try {
+      await mouseMove(rerenderPt.x, rerenderPt.y);
+      assert(await waitTipShown(1100), "Suite 34 (9): initial tooltip did not appear on rerender target");
+      assert((await getTip()).text === "Action Before", `Suite 34 (9): unexpected initial tooltip text: ${(await getTip()).text}`);
+      await mouseDown(rerenderPt.x, rerenderPt.y);
+      await mouseUp(rerenderPt.x, rerenderPt.y);
+      assert(
+        await evalJs(`document.querySelector('[data-tool="e2e-tooltip-rerender-btn"]')?.textContent === 'Action After'`),
+        "Suite 34 (9): clicked button was not replaced by a new element"
+      );
+      const tipRightAfterReplace = await getTip();
+      assert(!tipRightAfterReplace.visible && !tipRightAfterReplace.hasVisibleClass, "Suite 34 (9): tooltip did not hide on click+replace");
+      // Slight pointer jitter inside the same clicked rect triggers pointerover/pointermove on the replacement node
+      await mouseMove(rerenderPt.x + 2, rerenderPt.y);
+      await sleep(1050);
+      const tipAfterReplace1s = await getTip();
+      assert(
+        !tipAfterReplace1s.visible && !tipAfterReplace1s.hasVisibleClass,
+        `Suite 34 (9): tooltip re-appeared after click when element was replaced in place: ${JSON.stringify(tipAfterReplace1s)}`
+      );
+      // Leaving the clicked rect and returning must allow the replacement node's tooltip to appear
+      await mouseMove(5, 5);
+      await mouseMove(rerenderPt.x, rerenderPt.y);
+      assert(await waitTipShown(1100), "Suite 34 (9): tooltip did not appear on replacement node after leaving and returning");
+      assert((await getTip()).text === "Action After", `Suite 34 (9): replacement tooltip text mismatch: ${(await getTip()).text}`);
+    } finally {
+      await evalJs(`document.querySelector('[data-tool="e2e-tooltip-rerender-host"]')?.remove()`);
+      await mouseMove(5, 5);
+    }
     console.log(`SUITE 34 PASS: Unified Delayed Tooltips (${((Date.now() - s34Start) / 1000).toFixed(1)}s)`);
     console.log("\nALL 34 E2E SUITES PASSED!");
     ws.close();

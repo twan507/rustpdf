@@ -6,6 +6,23 @@ export const TOOLTIP_STILL_PX = 3;
 const TOOLTIP_GAP_PX = 6;
 const TOOLTIP_MARGIN_PX = 8;
 
+interface RectBox {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+function captureRect(el: Element): RectBox | null {
+  const r = el.getBoundingClientRect();
+  if (r.width === 0 && r.height === 0) return null;
+  return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+}
+
+function pointInRect(x: number, y: number, r: RectBox): boolean {
+  return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+
 function isInertElement(el: Element | null): boolean {
   let cur: Element | null = el;
   while (cur) {
@@ -53,6 +70,7 @@ export function initUnifiedTooltips(): () => void {
 
   let activeTarget: Element | null = null;
   let suppressedTarget: Element | null = null;
+  let suppressedRect: RectBox | null = null;
   let showTimer: number | null = null;
   let isVisible = false;
   let restX = 0;
@@ -176,7 +194,9 @@ export function initUnifiedTooltips(): () => void {
 
   const removalObserver = new MutationObserver(() => {
     if (activeTarget && !activeTarget.isConnected) {
+      const keepRect = suppressedTarget === activeTarget ? suppressedRect : null;
       resetAll();
+      suppressedRect = keepRect;
       return;
     }
     for (const [el, saved] of suppressedTitles) {
@@ -278,6 +298,7 @@ export function initUnifiedTooltips(): () => void {
     hideTooltipVisual();
     activeTarget = null;
     suppressedTarget = null;
+    suppressedRect = null;
     restoreAllTitles();
   };
 
@@ -391,13 +412,19 @@ export function initUnifiedTooltips(): () => void {
     isVisible = true;
   };
 
+  const isPointInSuppressedRect = (x: number, y: number): boolean =>
+    suppressedRect !== null && Number.isFinite(x) && Number.isFinite(y) && pointInRect(x, y, suppressedRect);
+
   const scheduleShow = (target: Element, x: number, y: number): void => {
     clearShowTimer();
     restX = x;
     restY = y;
     showTimer = window.setTimeout(() => {
       showTimer = null;
-      if (activeTarget === target && suppressedTarget !== target) {
+      const suppressed =
+        suppressedTarget === target ||
+        (suppressedTarget === null && isPointInSuppressedRect(lastClientX, lastClientY));
+      if (activeTarget === target && !suppressed) {
         positionAndShow(target);
       }
     }, TOOLTIP_DELAY_MS);
@@ -422,9 +449,21 @@ export function initUnifiedTooltips(): () => void {
     const hitEl = getHitElement(clientX, clientY, eventTarget);
     const { target: nextTarget, suppressMap, ancestors } = resolveHover(hitEl);
 
-    if (suppressedTarget && nextTarget !== suppressedTarget) {
+    if (suppressedTarget && suppressedTarget.isConnected) {
+      if (nextTarget !== suppressedTarget) {
+        suppressedTarget = null;
+        suppressedRect = null;
+      }
+    } else {
       suppressedTarget = null;
+      if (suppressedRect && !pointInRect(clientX, clientY, suppressedRect)) {
+        suppressedRect = null;
+      }
     }
+
+    const isSuppressed =
+      (suppressedTarget !== null && nextTarget === suppressedTarget) ||
+      (suppressedTarget === null && isPointInSuppressedRect(clientX, clientY));
 
     if (!nextTarget) {
       hideTooltipVisual();
@@ -436,7 +475,7 @@ export function initUnifiedTooltips(): () => void {
 
     if (nextTarget === activeTarget) {
       applySuppressedChain(suppressMap, ancestors);
-      if (suppressedTarget === activeTarget || isVisible) {
+      if (isSuppressed || isVisible) {
         return;
       }
       if (showTimer !== null) {
@@ -454,7 +493,7 @@ export function initUnifiedTooltips(): () => void {
     clearShowTimer();
     activeTarget = nextTarget;
     applySuppressedChain(suppressMap, ancestors);
-    if (suppressedTarget === activeTarget) {
+    if (isSuppressed) {
       return;
     }
     scheduleShow(activeTarget, clientX, clientY);
@@ -497,10 +536,12 @@ export function initUnifiedTooltips(): () => void {
     if (target) {
       activeTarget = target;
       suppressedTarget = target;
+      suppressedRect = captureRect(target);
       applySuppressedChain(suppressMap, ancestors);
     } else {
       activeTarget = null;
       suppressedTarget = null;
+      suppressedRect = null;
       applySuppressedChain(suppressMap, ancestors);
     }
   };
@@ -510,6 +551,7 @@ export function initUnifiedTooltips(): () => void {
     clearShowTimer();
     if (activeTarget) {
       suppressedTarget = activeTarget;
+      suppressedRect = captureRect(activeTarget);
     }
   };
 
