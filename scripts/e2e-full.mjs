@@ -5187,29 +5187,34 @@ async function main() {
         await evalJs(`document.querySelector('[data-tool="insert-ellipse"]').click()`);
       });
       await fireToast("toastDuplicated", exp.toastDuplicated, async () => {
+        assert(await waitForCond(`document.querySelectorAll('.obj-box.selected').length >= 1`, 1500, 25), `Suite 35 [${lang} ${vp}]: inserted shape not selected before Ctrl+D`);
         await keyPress("d", "KeyD", 2);
       });
       await fireToast("toastObjectDeleted", exp.toastObjectDeleted, async () => {
+        assert(await waitForCond(`document.querySelectorAll('.obj-box.selected').length >= 1`, 1500, 25), `Suite 35 [${lang} ${vp}]: duplicated shape not selected before delete`);
         await evalJs(`document.querySelector('[data-tool="delete-obj"]').click()`);
       });
       await fireToast("toastImageReplaced", exp.toastImageReplaced, async () => {
+        assert(await waitForCond(`!!document.querySelector('.obj-box.type-image')`, 1500, 25), `Suite 35 [${lang} ${vp}]: missing image obj-box`);
         await evalJs(`document.querySelector('.obj-box.type-image')?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))`);
         await evalJs(`document.querySelector('.obj-box.type-image')?.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }))`);
-        await sleep(60);
+        assert(await waitForCond(`!!document.querySelector('[data-tool="replace-image-btn"]')`, 1500, 25), `Suite 35 [${lang} ${vp}]: missing replace-image-btn`);
         await evalJs(`document.querySelector('[data-tool="replace-image-btn"]')?.click()`);
       });
       await fireToast("toastFormUngrouped", exp.toastFormUngrouped, async () => {
+        assert(await waitForCond(`!!document.querySelector('.obj-box.type-form')`, 1500, 25), `Suite 35 [${lang} ${vp}]: missing form obj-box`);
         await evalJs(`document.querySelector('.obj-box.type-form')?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))`);
         await evalJs(`document.querySelector('.obj-box.type-form')?.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }))`);
-        await sleep(60);
+        assert(await waitForCond(`!!document.querySelector('[data-tool="ungroup-form-btn"]')`, 1500, 25), `Suite 35 [${lang} ${vp}]: missing ungroup-form-btn`);
         await evalJs(`document.querySelector('[data-tool="ungroup-form-btn"]')?.click()`);
       });
       await fireToast("toastShapeTextUpdated", exp.toastShapeTextUpdated, async () => {
+        assert(await waitForCond(`!!document.querySelector('.obj-box.type-path')`, 1500, 25), `Suite 35 [${lang} ${vp}]: missing path obj-box`);
         await evalJs(`document.querySelector('.obj-box.type-path')?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))`);
         await evalJs(`document.querySelector('.obj-box.type-path')?.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }))`);
-        await sleep(60);
+        assert(await waitForCond(`!!document.querySelector('[data-tool="shape-text-input"]')`, 1500, 25), `Suite 35 [${lang} ${vp}]: missing shape-text-input`);
         await s35SetInput('[data-tool="shape-text-input"]', "Box Label");
-        await sleep(40);
+        await sleep(30);
         await evalJs(`document.querySelector('[data-tool="shape-text-apply"]')?.click()`);
       });
       await fireToast("toastTextReplaced", exp.toastTextReplaced, async () => {
@@ -5476,10 +5481,10 @@ async function main() {
       });
       await fireToast("errDeleteObj", exp.errDeleteObj, async () => {
         await evalJs(`document.querySelector('[data-tool="edit-object"]').click()`);
-        await sleep(60);
+        assert(await waitForCond(`!!document.querySelector('.obj-box.type-path')`, 1500, 25), `Suite 35 [${lang} ${vp}]: missing path obj-box for errDeleteObj`);
         await evalJs(`document.querySelector('.obj-box.type-path')?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))`);
         await evalJs(`document.querySelector('.obj-box.type-path')?.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }))`);
-        await sleep(60);
+        assert(await waitForCond(`document.querySelectorAll('.obj-box.selected').length >= 1`, 1500, 25), `Suite 35 [${lang} ${vp}]: path not selected for errDeleteObj`);
         await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'delete_object', error: 'Sim' }`);
         await evalJs(`document.querySelector('[data-tool="delete-obj"]')?.click()`);
       });
@@ -5568,24 +5573,25 @@ async function main() {
         await evalJs(`window.__E2E_FAIL_ONCE__ = { cmd: 'clean_scanned_pages', error: 'Sim' }`);
         await evalJs(`document.querySelector('[data-tool="scanclean-apply"]')?.click()`);
       });
-      await keyPress("Escape", "Escape");
-      await sleep(70);
+      assert(await waitForCond(`!document.querySelector('[data-tool="scanclean-apply"]')?.disabled`, 1500, 25), `Suite 35 [${lang} ${vp}]: scanclean-apply stayed disabled after errScanClean`);
+      await evalJs(`document.querySelector('.scanclean-card .modal-head .icon-btn')?.click()`);
+      assert(await waitForCond(`!document.querySelector('.scanclean-card')`, 1500, 25), `Suite 35 [${lang} ${vp}]: ScanCleanModal did not close after errScanClean`);
 
       await evalJs(`window.__E2E_FAIL_ALWAYS__ = { cmd: 'detect_scanned_pages', error: 'Sim' }`);
       await evalJs(`document.querySelector('[data-tool="open-scan-clean"]').click()`);
-      assert(await waitForCond(`!!document.querySelector('.scanclean-error')`, 1500, 40), `Suite 35 [${lang} ${vp}]: errScanCleanDetect did not render`);
+      assert(await waitForCond(`!!document.querySelector('.scanclean-error')`, 1500, 25), `Suite 35 [${lang} ${vp}]: errScanCleanDetect did not render`);
       s35AssertNotice("errScanCleanDetect", lang, vp, await s35MeasureEl('.scanclean-error'), exp.errScanCleanDetect, { requireCenter: false });
       await evalJs(`window.__E2E_FAIL_ALWAYS__ = null`);
-      await keyPress("Escape", "Escape");
-      await sleep(70);
+      await evalJs(`document.querySelector('.scanclean-card .modal-head .icon-btn')?.click()`);
+      assert(await waitForCond(`!document.querySelector('.scanclean-card')`, 1500, 25), `Suite 35 [${lang} ${vp}]: ScanCleanModal did not close after errScanCleanDetect`);
 
       await evalJs(`window.__E2E_FAIL_ALWAYS__ = { cmd: 'preview_scan_clean', error: 'Sim' }`);
       await evalJs(`document.querySelector('[data-tool="open-scan-clean"]').click()`);
-      assert(await waitForCond(`!!document.querySelector('.scanclean-error')`, 2500, 40), `Suite 35 [${lang} ${vp}]: errScanCleanPreview did not render`);
+      assert(await waitForCond(`!!document.querySelector('.scanclean-error')`, 2500, 25), `Suite 35 [${lang} ${vp}]: errScanCleanPreview did not render`);
       s35AssertNotice("errScanCleanPreview", lang, vp, await s35MeasureEl('.scanclean-error'), exp.errScanCleanPreview, { requireCenter: false });
       await evalJs(`window.__E2E_FAIL_ALWAYS__ = null`);
-      await keyPress("Escape", "Escape");
-      await sleep(70);
+      await evalJs(`document.querySelector('.scanclean-card .modal-head .icon-btn')?.click()`);
+      assert(await waitForCond(`!document.querySelector('.scanclean-card')`, 1500, 25), `Suite 35 [${lang} ${vp}]: ScanCleanModal did not close after errScanCleanPreview`);
 
       // Close this pass's temporary test tab cleanly
       await evalJs(`document.querySelectorAll('.doc-tab-close')[document.querySelectorAll('.doc-tab-close').length - 1]?.click()`);
