@@ -155,19 +155,23 @@ Mã thoát: 0 xong, 1 lỗi (in lý do)
 1. `Root` là liên kết (thuộc tính ReparsePoint) thì gỡ chính liên kết đó bằng `[IO.Directory]::Delete($Root, $false)`, không đụng đích. Làm tương tự với `updates` và `requests`.
 2. Tạo ba thư mục. Đặt chủ sở hữu Administrators cho cả cây (`icacls /setowner *S-1-5-32-544 /T /C`), `icacls /reset /T /C`, rồi trên `Root`: `/inheritance:r /grant:r` SYSTEM và Administrators toàn quyền, Users chỉ đọc (`(OI)(CI)RX`).
 3. Trên riêng `requests`: thêm cho Users `(RX,WD,DC)`, tức là tạo và xoá được tệp, không tạo được thư mục con.
-4. Xoá mọi tệp có sẵn trong `updates` và `requests`, trừ `requests\auto-off`. Khi có `-KeepExisting` thì không xoá.
+4. Đã khoá quyền thư mục gốc rồi thì đặt chủ sở hữu và `/reset` lại hai thư mục con, vì trong lúc chưa khoá người khác có thể kịp tạo.
+   Thư mục có sẵn chỉ được giữ nội dung khi **đã tin được từ trước**: chủ sở hữu và mọi quyền ghi của gốc, `updates` và từng tệp trong đó đều thuộc SYSTEM hoặc Administrators. Không thì xoá hết nội dung, gồm cả `update.json` (kẻ khác tự khai được cả tên tệp lẫn SHA-256), chỉ giữ dấu hiệu `requests\auto-off`. `-KeepExisting` không bỏ qua bước này. Tệp đang bị giữ (bộ cài đang chạy) thì đặt lại chủ sở hữu và quyền.
+   Cuối cùng đọc lại chủ sở hữu và quyền của cả ba thư mục. Còn ai khác ghi được thì thoát mã 1 và không đăng ký tác vụ.
 5. Đăng ký hai tác vụ bằng `schtasks /create /xml /f`. Có `-KeepExisting` và tác vụ đã tồn tại thì để nguyên (nó có thể đang chạy chính lần cài này).
 6. Nối ACE `(A;;0x1200a9;;;AU)` vào SDDL của tác vụ `RustPDF Update` rồi đọc lại để kiểm. Không dùng `CommonSecurityDescriptor`: DACL của tác vụ không theo thứ tự chuẩn nên lệnh đó ném lỗi.
 
 XML tác vụ `Update`: `S-1-5-18`, `HighestAvailable`; `BootTrigger`; `TimeTrigger` lặp `PT6H` từ `2000-01-01T00:00:00`; `IgnoreNew`; chạy cả khi dùng pin; `StartWhenAvailable`; `ExecutionTimeLimit` `PT1H`; lệnh `"<InstallDir>\rustpdf.exe"`, tham số `update-service`.
 XML tác vụ `Update Reminder`: `GroupId` `S-1-5-32-545`, `LeastPrivilege`; `LogonTrigger` trễ `PT3M`; cho chạy theo yêu cầu; `IgnoreNew`; `ExecutionTimeLimit` `PT12H`; tham số `update-prompt`. Tên người dùng thấy trong mô tả: `Checks for new versions of RustPDF and installs them when you ask.` và `Tells you when a new version of RustPDF is ready.`
 
-`Remove`: xoá hai tác vụ và `Root` (là liên kết thì chỉ gỡ liên kết).
+`Remove`: xoá hai tác vụ và `Root` (là liên kết thì chỉ gỡ liên kết). Xoá cây thư mục bằng `cmd /d /c rd /s /q`, không dùng `Remove-Item -Recurse` hay `RMDir /r` của NSIS: hai lệnh này đi xuyên qua junction và xoá luôn nơi nó trỏ tới.
 
 `scripts/test-setup-update.ps1` (chạy trên thư mục tạm và `-TaskPrefix` ngẫu nhiên, luôn dọn trong `finally`):
 - [ ] Không cần quyền quản trị: `EmitXml` ra hai XML đọc được, đúng principal, trigger, tham số; `InstallDir` có dấu cách và ký tự `&` vẫn đúng.
 - [ ] Cần quyền quản trị (không có thì in `SKIP` và thoát 0; CI có quyền): người dùng thường đã tạo sẵn `Root` với quyền toàn quyền cho Everyone và một tệp lạ trong `updates` -> sau `Install` chủ sở hữu là Administrators, không còn ACE Everyone, tệp lạ bị xoá.
 - [ ] Cần quyền quản trị: `Root` là junction tới thư mục khác có tệp -> sau `Install` `Root` là thư mục thật, tệp ở đích còn nguyên; `Remove` cũng không đụng đích.
+- [ ] Cần quyền quản trị: `Root` có sẵn quyền riêng cho một tài khoản khác và một `update.json` giả -> sau `Install`, và sau `Install -KeepExisting`, quyền chỉ còn SYSTEM, Administrators, Users (chỉ đọc), `update.json` giả đã mất.
+- [ ] Cần quyền quản trị: `requests` chứa một junction tới thư mục có tệp -> `Remove` xoá `Root`, tệp ở đích còn nguyên.
 - [ ] Cần quyền quản trị: tác vụ `Update` có đúng một ACE `(A;;0x1200a9;;;AU)` sau khi chạy `Install` hai lần, bằng PowerShell 64-bit và 32-bit.
 - [ ] Commit `feat(installer): update folders and scheduled tasks`.
 
@@ -179,6 +183,7 @@ XML tác vụ `Update Reminder`: `GroupId` `S-1-5-32-545`, `LeastPrivilege`; `Lo
 - [ ] Trong `NSIS_HOOK_PREINSTALL`: chỉ khi biến môi trường `RUSTPDF_KEEP_RUNNING` bằng `1` thì đổi tên cả `rustpdf.exe` theo cùng quy tắc. Khuôn của Tauri tìm tiến trình qua Restart Manager theo đường dẫn `$INSTDIR\rustpdf.exe`, nên khi tệp đã đổi tên thì app không bị tắt. Cài bằng tay thì giữ nguyên hành vi cũ.
 - [ ] Trong `NSIS_HOOK_POSTINSTALL`: chỉ khi bản dựng có địa chỉ cập nhật, giải `setup-update.ps1` ra `$PLUGINSDIR` rồi chạy `-Action Install` bằng `$SYSDIR\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass`; thêm `-KeepExisting` khi `${Silent}`. Biết bản dựng có địa chỉ hay không qua `!define` lấy từ biến môi trường `RUSTPDF_UPDATE_URL` lúc dựng (`!if "$%RUSTPDF_UPDATE_URL%" != ...`). Lỗi thì ghi `DetailPrint`, không làm hỏng việc cài.
 - [ ] Trong `NSIS_HOOK_POSTUNINSTALL` (không phải `$UpdateMode`): chạy `-Action Remove`, xoá `$INSTDIR\rustpdf.exe.old*`, `$INSTDIR\bin\*.dll.old*`.
+- [ ] Trong cùng hook, thay `RMDir /r "$LOCALAPPDATA\RustPDF\updates"` (1.0.0 đã phát với lệnh này) bằng `nsExec::ExecToLog '"$SYSDIR\cmd.exe" /d /c rd /s /q "$LOCALAPPDATA\RustPDF\updates"'`. Lý do như ở `Remove`: người dùng thường ghi được vào `%LOCALAPPDATA%`, còn bộ gỡ chạy quyền quản trị.
 - [ ] Kiểm: `pnpm tauri build` thành công với và không có `RUSTPDF_UPDATE_URL`; `installer.nsi` sinh ra có đúng các lệnh trên. Không cài thử lên máy: bước đó do phiên quản lý làm.
 - [ ] Commit `feat(installer): replace files while RustPDF keeps running`.
 
