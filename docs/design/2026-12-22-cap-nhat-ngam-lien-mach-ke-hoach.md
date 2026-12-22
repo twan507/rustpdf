@@ -112,7 +112,7 @@ Thứ tự trong `run_once`:
 
 1. `root`, `updates`, `requests` đều phải `is_trusted_dir`, nếu không trả `UntrustedDir` và không ghi gì. Test cần thư mục tạm thì truyền hàm kiểm vào `ServiceOpts` (`trusted: fn(&Path) -> bool`), bản thật dùng `is_trusted_dir`.
 2. `clean_replaced(install_dir, 10 phút)`: xoá `rustpdf.exe.old*` và `bin\*.dll.old*` khi `rustpdf.exe` đã nằm yên ít nhất chừng đó. Xoá không được thì bỏ qua.
-3. `ready = updater.pending()`.
+3. `ready = updater.pending()`. Dấu hiệu `Install` có giờ sửa tệp lệch quá 10 phút so với `now` (cũ hơn hay ở tương lai) là sót lại của lần hỏng trước: xoá, coi như không có, để không tự cài bất ngờ.
 4. Có dấu hiệu `Install` và có `ready`: bỏ qua mạng, sang bước 6.
 5. Kiểm mạng khi không có `AutoOff`, hoặc có `Check`. Xoá `Check`. `Ok` thì ghi `last_ok = now` và thay `ready`; `Err` thì giữ `ready` cũ. Luôn ghi `last_check = now` rồi `write_state`.
 6. Có dấu hiệu `Install` (xem lại sau bước 5, vì người dùng có thể bấm trong lúc đang tải): xoá dấu hiệu. Có `ready` thì `open_verified`, giữ handle mở suốt lúc `installer.install`, ghi `installed`. Cài được thì `ready = None` và xoá bộ cài; hỏng thì gọi `restore_missing` và giữ `ready`.
@@ -129,6 +129,7 @@ Test (`update_service::tests`, dùng máy chủ HTTP giả đã có trong `updat
 - [ ] `downloads_and_asks_to_remind`: bản mới -> `ready` có, `last_ok == last_check == now`, `remind == true`, trình cài giả không bị gọi.
 - [ ] `installs_only_on_request_without_network`: đã có `ready`, tắt máy chủ, đặt `Install` -> trình cài được gọi đúng một lần, `installed.ok == true`, `ready == None`, thư mục `updates` không còn `.exe`, dấu hiệu đã xoá, `remind == false`.
 - [ ] `failed_install_keeps_app_and_installer`: trình cài giả đổi tên `rustpdf.exe` thành `rustpdf.exe.old1` rồi trả `false` -> `rustpdf.exe` có lại đúng nội dung cũ, `installed.ok == false`, `ready` còn.
+- [ ] `stale_install_request_is_dropped`: dấu hiệu `Install` đặt giờ lùi 11 phút -> trình cài không bị gọi, dấu hiệu bị xoá, `remind == true`.
 - [ ] `install_request_without_download_does_nothing`: không có `ready` -> trình cài không bị gọi, dấu hiệu bị xoá.
 - [ ] `offline_keeps_ready_and_last_ok`: `last_ok` không đổi, `last_check == now`, `ready` còn.
 - [ ] `auto_off_skips_network_unless_asked`: có `AutoOff` thì máy chủ giả không nhận yêu cầu nào; thêm `Check` thì có, và `Check` bị xoá.
@@ -243,7 +244,7 @@ pub fn wait_taken(file: &Path, child: &mut Child, timeout: Duration) -> bool;
 Lệnh Tauri: `switch_to_new_version(tabs, active) -> Result<(), String>`, `get_resume_tabs() -> Option<{tabs, active}>`.
 
 - Đường dẫn exe nhớ ngay lúc mở app: sau khi bộ cài đổi tên tệp, `current_exe()` trỏ tới bản cũ.
-- Bản mới (`--resume <tệp>`): `take_resume` (dấu hiệu cho bản cũ thoát), chờ `old_pid` thoát tối đa 10 giây, rồi mới giành vai cửa sổ chính (mutex và pipe trong `single_instance.rs`). Không giành được thì chạy như cửa sổ phụ, không chuyển tệp cho cửa sổ khác. Cửa sổ tạo ẩn, đặt vị trí, hiện khi giao diện nạp xong các tab hoặc sau 5 giây.
+- Bản mới (`--resume <tệp>`): `take_resume` (dấu hiệu cho bản cũ thoát), chờ `old_pid` thoát tối đa 10 giây, rồi mới giành vai cửa sổ chính (mutex và pipe trong `single_instance.rs`). Không giành được thì chạy như cửa sổ phụ, không chuyển tệp cho cửa sổ khác. Cửa sổ tạo ẩn, đặt vị trí, hiện khi **tab đang xem** nạp xong hoặc sau 3 giây; các tab khác nạp lần lượt sau đó. Mọi việc nền lúc khởi động (kiểm chữ ký, mục lục, liệt kê phông, cửa sổ nhắc) hoãn tới khi cửa sổ đã hiện: cqdt-qn từng bị màn chuyển kéo dài 8 giây vì việc này.
 - Bản cũ: `wait_taken` 60 giây. Không được nhận thì tắt tiến trình con, xoá tệp resume, giữ cửa sổ, trả lỗi.
 - Giao diện chỉ gọi khi: `state === "installed"`, không tab nào `dirty`, mọi tab có đường dẫn, không hộp thoại nào mở, không đang gõ, `isBusy()` là `false`, và đã 2 giây không có thao tác chuột hay phím. Chưa đủ thì thanh dưới ghi «Đã cài bản x.y.z, sẽ chuyển sau khi bạn lưu tệp».
 - `busy.ts`: `invokeTracked(cmd, args)` đếm lệnh đang chạy, trừ các lệnh vẽ và đọc nền (`render_*`, `get_*`, `list_*`, `check_markdown_disk_changed`, `probe_tab_drop_target`, `extract_page_text`, `get_page_text_map`). `pdfApi` và `mdApi` gọi qua hàm này.
@@ -252,7 +253,7 @@ Lệnh Tauri: `switch_to_new_version(tabs, active) -> Result<(), String>`, `get_
 Test:
 - [ ] Rust: ghi/đọc một lần, quá hạn, tệp hỏng; `wait_taken` trả `false` ngay khi tiến trình con chết và khi hết giờ; `check_new_exe` từ chối bản không mới hơn.
 - [ ] Rust: `parse_cli_args` hiểu `--resume <tệp>`.
-- [ ] E2E suite 32: có tab chưa lưu thì không gọi `switch_to_new_version`, lưu xong thì gọi đúng một lần với đủ đường dẫn, trang, mức phóng, thứ tự; đang mở hộp thoại hay đang có lệnh chạy dài thì chờ; lệnh trả lỗi thì tab còn nguyên và có thông báo; mở với `get_resume_tabs` thì đủ tab, đúng tab đang chọn.
+- [ ] E2E suite 32: có tab chưa lưu thì không gọi `switch_to_new_version`, lưu xong thì gọi đúng một lần với đủ đường dẫn, trang, mức phóng, thứ tự; đang mở hộp thoại hay đang có lệnh chạy dài thì chờ; lệnh trả lỗi thì tab còn nguyên và có thông báo; mở với `get_resume_tabs` thì tab đang xem được mở trước, rồi đủ các tab còn lại đúng thứ tự.
 - [ ] Commit `feat(update): switch windows to the new version in place`.
 
 ## Việc 7: Cửa sổ nhắc
