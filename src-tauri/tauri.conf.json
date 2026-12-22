@@ -14,6 +14,7 @@
       {
         "title": "RustPDF",
         "theme": "Light",
+        "visible": false,
         "decorations": false,
         "shadow": true,
         "width": 1360,

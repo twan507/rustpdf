@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invokeTracked as invoke, trackPromise } from "../utils/busy";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   DocInfo,
@@ -56,26 +56,32 @@ export const mdApi = {
     }),
 
   pickOpenDocuments: (multiple = true) =>
-    open({
-      multiple,
-      filters: [
-        { name: "PDF & Markdown", extensions: ["pdf", "md", "markdown"] },
-        { name: "PDF Documents", extensions: ["pdf"] },
-        { name: "Markdown Documents", extensions: ["md", "markdown"] },
-      ],
-    }),
+    trackPromise(
+      open({
+        multiple,
+        filters: [
+          { name: "PDF & Markdown", extensions: ["pdf", "md", "markdown"] },
+          { name: "PDF Documents", extensions: ["pdf"] },
+          { name: "Markdown Documents", extensions: ["md", "markdown"] },
+        ],
+      })
+    ),
 
   pickSaveMd: (defaultName = "document.md") =>
-    save({
-      defaultPath: defaultName,
-      filters: [{ name: "Markdown Document", extensions: ["md", "markdown"] }],
-    }),
+    trackPromise(
+      save({
+        defaultPath: defaultName,
+        filters: [{ name: "Markdown Document", extensions: ["md", "markdown"] }],
+      })
+    ),
 
   pickSaveHtml: (defaultName = "document.html") =>
-    save({
-      defaultPath: defaultName,
-      filters: [{ name: "HTML Document", extensions: ["html", "htm"] }],
-    }),
+    trackPromise(
+      save({
+        defaultPath: defaultName,
+        filters: [{ name: "HTML Document", extensions: ["html", "htm"] }],
+      })
+    ),
 };
 
 type boolish = boolean;

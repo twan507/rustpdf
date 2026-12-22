@@ -206,7 +206,12 @@ pub struct AppState {
     pub detached_manifest: Mutex<Option<String>>,
     pub compress_cancel: Arc<AtomicBool>,
     pub scan_clean_cancel: Arc<AtomicBool>,
-    pub _instance_guard: Option<InstanceMutexGuard>,
+    pub instance_guard: Mutex<Option<InstanceMutexGuard>>,
+    pub handoff_in_progress: AtomicBool,
+    pub resume_tabs: Mutex<Option<crate::handoff::ResumeTabsPayload>>,
+    pub resume_place: Mutex<Option<crate::handoff::WindowPlace>>,
+    pub resume_shown: AtomicBool,
+    pub deferred_startup_done: AtomicBool,
 }
 
 #[tauri::command]

@@ -610,6 +610,33 @@ export interface UpdateInfo {
   error: "network" | "service" | "install" | "bad_data" | "disk" | null;
 }
 
+export interface ResumeTab {
+  path: string;
+  password: string | null;
+  page: number;
+  zoom: number;
+}
+
+export interface ResumeTabsPayload {
+  tabs: ResumeTab[];
+  active: number;
+}
+
+export interface SwitchTabInput {
+  doc_id?: string;
+  path: string;
+  password?: string | null;
+  page: number;
+  zoom: number;
+}
+
+export type HandoffStatus =
+  | "idle"
+  | "waiting_unsaved"
+  | "waiting_busy"
+  | "switching"
+  | "failed";
+
 export type RulerUnit = "mm" | "cm" | "in" | "pt";
 
 export interface PageGuide {

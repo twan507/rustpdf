@@ -326,6 +326,14 @@ async function main() {
           invoke: async (cmd, args = {}) => {
             window.__E2E_CALLS__.push({ cmd, args });
 
+            if (window.__E2E_HOLD_CMD__ && window.__E2E_HOLD_CMD__ === cmd) {
+              window.__E2E_HOLD_CMD__ = null;
+              await new Promise((resolve) => {
+                window.__E2E_RELEASE_CMD__ = resolve;
+              });
+              window.__E2E_RELEASE_CMD__ = null;
+            }
+
             if (cmd === "plugin:event|listen") {
               listeners.push({ event: args.event, handler: args.handler });
               return args.handler;
@@ -349,6 +357,21 @@ async function main() {
               return { ...window.__E2E_UPDATE__ };
             }
             if (cmd === "open_external_url") return null;
+            if (cmd === "get_resume_tabs") {
+              try {
+                const raw = localStorage.getItem("__e2e_resume_tabs__");
+                if (raw) {
+                  localStorage.removeItem("__e2e_resume_tabs__");
+                  return JSON.parse(raw);
+                }
+              } catch {}
+              return null;
+            }
+            if (cmd === "resume_window_ready") return null;
+            if (cmd === "switch_to_new_version") {
+              if (window.__E2E_SWITCH_ERROR__) throw window.__E2E_SWITCH_ERROR__;
+              return null;
+            }
             if (cmd === "force_exit_app") return null;
             if (cmd === "plugin:window|is_maximized") return false;
             if (cmd === "plugin:window|is_fullscreen") return !!window.__MOCK_FULLSCREEN__;
@@ -401,6 +424,9 @@ async function main() {
               return toDocInfo(st);
             }
             if (cmd === "open_pdf") {
+              if (String(args.path).includes("missing-after-update")) {
+                throw new Error("File not found");
+              }
               if (String(args.path).includes("locked") && args.password !== "secret123") {
                 throw new Error("Invalid password (code 4)");
               }
@@ -4026,7 +4052,183 @@ async function main() {
     await emitUpdate({ mode: "service", auto: true, reminders: true, state: "up_to_date", new_version: null, error: null });
     await sleep(80);
     console.log("SUITE 31 PASS: Automatic Updates (self + service modes: pill, confirmation, silent install, errors, toggles)");
-    console.log("\nALL 31 E2E SUITES PASSED!");
+
+    // =========================================================================
+    // SUITE 32: Seamless Version Handoff (unsaved guard, modal/busy guard, error keeps tabs, --resume order)
+    // =========================================================================
+    const waitForCond = async (expr, timeoutMs = 6000, stepMs = 80) => {
+      const end = Date.now() + timeoutMs;
+      while (Date.now() < end) {
+        if (await evalJs(expr)) return true;
+        await sleep(stepMs);
+      }
+      return false;
+    };
+
+    // Start from a clean page in EN mode
+    await evalJs(`localStorage.setItem("rustpdf_lang", "en"); localStorage.setItem("rustpdf_theme", "light"); localStorage.removeItem("__e2e_resume_tabs__");`);
+    await send("Page.reload", { ignoreCache: true });
+    assert(await waitForCond(`!!document.querySelector('[data-tool="file-tab"]')`), "Suite 32: app did not mount after reload");
+
+    // Open two saved PDFs with distinct page and zoom
+    await evalJs(`window.dispatchEvent(new CustomEvent("rustpdf:open-external-files", { detail: ["C:\\\\Docs\\\\First.pdf"] }))`);
+    assert(await waitForCond(`document.querySelectorAll('.doc-tab').length === 1`), "Suite 32: First.pdf did not open");
+    // Move First.pdf to page 3 (0-indexed 2) and zoom 115%
+    await evalJs(`(() => {
+      const inp = document.querySelector('.status-page-input');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(inp, '3');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      inp.blur();
+    })()`);
+    await evalJs(`document.querySelector('.status-zoom-btn[title*="Zoom In"]')?.click()`);
+    await sleep(120);
+
+    await evalJs(`window.dispatchEvent(new CustomEvent("rustpdf:open-external-files", { detail: ["C:\\\\Docs\\\\Second.pdf"] }))`);
+    assert(await waitForCond(`document.querySelectorAll('.doc-tab').length === 2`), "Suite 32: Second.pdf did not open");
+    // Move Second.pdf to page 2 (0-indexed 1)
+    await evalJs(`(() => {
+      const inp = document.querySelector('.status-page-input');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(inp, '2');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      inp.blur();
+    })()`);
+    await sleep(120);
+
+    // Make Second.pdf dirty (rotate page)
+    await evalJs(`document.querySelector('[data-tool="rotate-right"]')?.click()`);
+    assert(await waitForCond(`document.querySelectorAll('.doc-tab')[1]?.innerText.includes('*')`), "Suite 32: Second.pdf should become dirty");
+
+    // 1. Installed update MUST NOT switch while a tab is dirty
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await emitUpdate({ mode: "service", state: "installed", new_version: "9.8.7", error: null });
+    assert(
+      await waitForCond(`(document.querySelector('[data-tool="update-pill"]')?.innerText || "").includes("save")`),
+      `Suite 32: waiting-for-save pill missing, got: ${await evalJs(`document.querySelector('[data-tool="update-pill"]')?.innerText`)}`
+    );
+    await sleep(2300);
+    assert(
+      (await evalJs(`window.__E2E_CALLS__.filter(c => c.cmd === 'switch_to_new_version').length`)) === 0,
+      "Suite 32: switch_to_new_version must NOT be called while a tab has unsaved edits"
+    );
+
+    // 2. Save Second.pdf, then immediately open a modal -> must STILL wait while modal is open
+    await evalJs(`document.querySelector('[data-tool="qat-save"]')?.click()`);
+    assert(await waitForCond(`!document.querySelectorAll('.doc-tab')[1]?.innerText.includes('*')`), "Suite 32: Second.pdf should become clean after save");
+    await evalJs(`document.querySelector('[data-tool="file-tab"]')?.click()`);
+    assert(await waitForCond(`!!document.querySelector('.file-backstage')`), "Suite 32: backstage modal did not open");
+    await sleep(2300);
+    assert(
+      (await evalJs(`window.__E2E_CALLS__.filter(c => c.cmd === 'switch_to_new_version').length`)) === 0,
+      "Suite 32: switch_to_new_version must NOT be called while a dialog/backstage is open"
+    );
+
+    // 3. Close modal and start a long tracked command (search_smart held open) -> must wait while busy
+    await evalJs(`window.__E2E_HOLD_CMD__ = "search_smart"; document.querySelector('[data-tool="backstage-back"]')?.click(); (() => {
+      const inp = document.querySelector('.qat-search input');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(inp, 'hello');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      inp.blur();
+    })()`);
+    assert(await waitForCond(`typeof window.__E2E_RELEASE_CMD__ === 'function'`), "Suite 32: held tracked command did not start");
+    await sleep(2300);
+    assert(
+      (await evalJs(`window.__E2E_CALLS__.filter(c => c.cmd === 'switch_to_new_version').length`)) === 0,
+      "Suite 32: switch_to_new_version must NOT be called while a long tracked command is running"
+    );
+
+    // 4. Release tracked command with switch_to_new_version returning error -> tabs stay intact + toast shown
+    await evalJs(`window.__E2E_SWITCH_ERROR__ = "takeover_failed"; window.__E2E_RELEASE_CMD__?.();`);
+    assert(
+      await waitForCond(`window.__E2E_CALLS__.filter(c => c.cmd === 'switch_to_new_version').length === 1`, 5000),
+      "Suite 32: switch_to_new_version should fire once after busy command completes"
+    );
+    assert(
+      await waitForCond(`document.querySelectorAll('.doc-tab').length === 2 && !!(document.querySelector('.toast')?.innerText || '').includes('9.8.7')`, 2000),
+      "Suite 32: failed handoff must keep both tabs and show error toast"
+    );
+    await sleep(2300);
+    assert(
+      (await evalJs(`window.__E2E_CALLS__.filter(c => c.cmd === 'switch_to_new_version').length`)) === 1,
+      "Suite 32: failed handoff must not auto-retry in a loop"
+    );
+
+    // 5. Retry succeeds ONCE with exact paths, pages, zooms, and tab order
+    await evalJs(`window.__E2E_SWITCH_ERROR__ = null; window.__E2E_CALLS__ = []; document.querySelector('[data-tool="update-pill"]')?.click()`);
+    assert(
+      await waitForCond(`window.__E2E_CALLS__.filter(c => c.cmd === 'switch_to_new_version').length === 1`, 5000),
+      "Suite 32: retry did not invoke switch_to_new_version"
+    );
+    await sleep(700);
+    const switchCalls = await evalJs(`window.__E2E_CALLS__.filter(c => c.cmd === 'switch_to_new_version')`);
+    assert(switchCalls.length === 1, `Suite 32: switch_to_new_version must be called exactly once, got ${switchCalls.length}`);
+    const sw = switchCalls[0].args;
+    assert(
+      sw.active === 1 &&
+        sw.tabs.length === 2 &&
+        sw.tabs[0].path === "C:\\Docs\\First.pdf" &&
+        sw.tabs[0].page === 2 &&
+        Math.abs(sw.tabs[0].zoom - 1.15) < 0.02 &&
+        sw.tabs[1].path === "C:\\Docs\\Second.pdf" &&
+        // search_smart jumped Second.pdf to its first match on page 4 (index 3); verifies fresh ref state
+        sw.tabs[1].page === 3 &&
+        Math.abs(sw.tabs[1].zoom - 1.0) < 0.02,
+      `Suite 32: switch_to_new_version payload mismatch: ${JSON.stringify(sw)}`
+    );
+    assert(!(await evalJs(`new RegExp("${viRe}").test(document.body.innerText)`)), "Suite 32: VI leak in EN handoff UI");
+
+    // 6. Launch with get_resume_tabs: active tab opens FIRST, resume_window_ready precedes others,
+    // remaining tabs preserve exact order, missing file shows toast without dropping other tabs.
+    const resumeSpec = {
+      active: 1,
+      tabs: [
+        { path: "C:\\Docs\\Alpha.pdf", password: null, page: 0, zoom: 1.0 },
+        { path: "C:\\Docs\\Beta.pdf", password: null, page: 4, zoom: 1.3 },
+        { path: "C:\\Docs\\missing-after-update.pdf", password: null, page: 0, zoom: 1.0 },
+        { path: "C:\\Docs\\Gamma.pdf", password: null, page: 2, zoom: 0.9 },
+      ],
+    };
+    await evalJs(`localStorage.setItem("__e2e_resume_tabs__", ${JSON.stringify(JSON.stringify(resumeSpec))})`);
+    await send("Page.reload", { ignoreCache: true });
+    assert(
+      await waitForCond(`document.querySelectorAll('.doc-tab').length === 3 && window.__E2E_CALLS__.some(c => c.cmd === 'resume_window_ready')`, 6000),
+      "Suite 32: resumed tabs did not finish loading"
+    );
+    const resumeCheck = await evalJs(`(() => {
+      const calls = window.__E2E_CALLS__;
+      const openCalls = calls.filter(c => c.cmd === 'open_pdf').map(c => c.args.path);
+      const readyIdx = calls.findIndex(c => c.cmd === 'resume_window_ready');
+      const betaIdx = calls.findIndex(c => c.cmd === 'open_pdf' && c.args.path === 'C:\\\\Docs\\\\Beta.pdf');
+      const alphaIdx = calls.findIndex(c => c.cmd === 'open_pdf' && c.args.path === 'C:\\\\Docs\\\\Alpha.pdf');
+      const fontsIdx = calls.findIndex(c => c.cmd === 'list_system_fonts');
+      const tabNames = Array.from(document.querySelectorAll('.doc-tab .doc-tab-title')).map(el => el.innerText.trim());
+      const activeName = document.querySelector('.doc-tab.active')?.innerText || '';
+      const pageVal = document.querySelector('.status-page-input')?.value || '';
+      const zoomText = document.querySelector('.status-zoom-pct')?.innerText || '';
+      const toastText = document.querySelector('.toast')?.innerText || '';
+      return { openCalls, readyIdx, betaIdx, alphaIdx, fontsIdx, tabNames, activeName, pageVal, zoomText, toastText };
+    })()`);
+    assert(
+      resumeCheck.openCalls[0] === "C:\\Docs\\Beta.pdf" &&
+        resumeCheck.betaIdx >= 0 &&
+        resumeCheck.readyIdx > resumeCheck.betaIdx &&
+        resumeCheck.alphaIdx > resumeCheck.readyIdx &&
+        resumeCheck.fontsIdx > resumeCheck.readyIdx &&
+        resumeCheck.tabNames.join(",") === "Alpha.pdf,Beta.pdf,Gamma.pdf" &&
+        resumeCheck.activeName.includes("Beta.pdf") &&
+        resumeCheck.pageVal === "5" &&
+        resumeCheck.zoomText === "130%" &&
+        resumeCheck.toastText.includes("missing-after-update.pdf"),
+      `Suite 32: resume startup check failed: ${JSON.stringify(resumeCheck)}`
+    );
+    assert(!(await evalJs(`new RegExp("${viRe}").test(document.body.innerText)`)), "Suite 32: VI leak in EN resumed app");
+    console.log("SUITE 32 PASS: Seamless Version Handoff (unsaved/modal/busy guards, failed handoff keeps tabs, active-first resume order)");
+    console.log("\nALL 32 E2E SUITES PASSED!");
     ws.close();
   } finally {
     try { await closeBrowser(); } catch {}

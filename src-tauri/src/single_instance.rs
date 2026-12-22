@@ -11,6 +11,7 @@ pub struct CliLaunchArgs {
     pub window_pos: Option<(i32, i32)>,
     pub files: Vec<String>,
     pub detach_manifest: Option<String>,
+    pub resume_file: Option<String>,
 }
 
 pub struct ForwardState {
@@ -100,6 +101,17 @@ pub fn parse_cli_args(args: &[String]) -> CliLaunchArgs {
             if !val.is_empty() {
                 parsed.detach_manifest = Some(val.to_string());
             }
+        } else if arg == "--resume" {
+            if let Some(val) = args.get(i + 1) {
+                if !val.is_empty() {
+                    parsed.resume_file = Some(val.clone());
+                }
+                i += 1;
+            }
+        } else if let Some(val) = arg.strip_prefix("--resume=") {
+            if !val.is_empty() {
+                parsed.resume_file = Some(val.to_string());
+            }
         } else if !arg.starts_with("--") && is_supported_file(arg) {
             parsed.files.push(arg.clone());
         }
@@ -183,6 +195,35 @@ pub fn acquire_or_forward(
     }
 
     SingleInstanceOutcome::Primary(None)
+}
+
+/// Attempts to claim the primary-window mutex and named pipe without forwarding or exiting if
+/// another primary window already holds them. Used by `--resume` processes after their predecessor exits.
+#[cfg(windows)]
+pub fn acquire_primary_no_forward(
+    forward_state: Arc<Mutex<ForwardState>>,
+) -> Option<InstanceMutexGuard> {
+    let mutex_name = win32::wide(SINGLE_INSTANCE_MUTEX);
+    let handle = unsafe { win32::CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+    let last_err = unsafe { win32::GetLastError() };
+    if handle == 0 || handle == win32::INVALID_HANDLE_VALUE {
+        return None;
+    }
+    if last_err == win32::ERROR_ALREADY_EXISTS {
+        unsafe {
+            win32::CloseHandle(handle);
+        }
+        return None;
+    }
+    win32::start_pipe_server(SINGLE_INSTANCE_PIPE.to_string(), forward_state);
+    Some(InstanceMutexGuard { handle })
+}
+
+#[cfg(not(windows))]
+pub fn acquire_primary_no_forward(
+    _forward_state: Arc<Mutex<ForwardState>>,
+) -> Option<InstanceMutexGuard> {
+    None
 }
 
 #[cfg(not(windows))]

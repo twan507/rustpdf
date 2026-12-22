@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invokeTracked as invoke, trackPromise } from "../utils/busy";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AnnotationInfo,
@@ -33,6 +33,7 @@ import type {
   PrinterInfo,
   RecentFileEntry,
   ReplaceParagraphReq,
+  ResumeTabsPayload,
   ScanCleanOptions,
   ScanCleanPageReport,
   ScanCleanResult,
@@ -43,6 +44,7 @@ import type {
   SignPdfReq,
   SigningCertInfo,
   SmartSearchResponse,
+  SwitchTabInput,
   TransferTabInput,
   UpdateInfo,
   UserPreferences,
@@ -88,6 +90,10 @@ export const pdfApi = {
   setAutoUpdate: (on: boolean) => invoke<UpdateInfo>("set_auto_update", { on }),
   setUpdateReminders: (on: boolean) => invoke<UpdateInfo>("set_update_reminders", { on }),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
+  switchToNewVersion: (tabs: SwitchTabInput[], active: number) =>
+    invoke<void>("switch_to_new_version", { tabs, active }),
+  getResumeTabs: () => invoke<ResumeTabsPayload | null>("get_resume_tabs"),
+  resumeWindowReady: () => invoke<void>("resume_window_ready"),
   openPdf: (path: string, password?: string) =>
     invoke<DocInfo>("open_pdf", { path, password: password ?? null }),
   createBlankPdf: (widthPt = 595.28, heightPt = 841.89) =>
@@ -593,81 +599,93 @@ export const pdfApi = {
   forceExitApp: () => invoke<void>("force_exit_app"),
 
   pickPdfFiles: (multiple = false) =>
-    open({
-      multiple,
-      filters: [{ name: "PDF Documents", extensions: ["pdf"] }],
-    }),
+    trackPromise(
+      open({
+        multiple,
+        filters: [{ name: "PDF Documents", extensions: ["pdf"] }],
+      })
+    ),
   pickPdfOrImageFiles: () =>
-    open({
-      multiple: true,
-      filters: [
-        {
-          name: "PDF & Images",
-          extensions: [
-            "pdf",
-            "png",
-            "jpg",
-            "jpeg",
-            "jfif",
-            "webp",
-            "avif",
-            "bmp",
-            "gif",
-            "tif",
-            "tiff",
-            "ico",
-            "heic",
-            "heif",
-            "tga",
-            "qoi",
-          ],
-        },
-        { name: "All Files", extensions: ["*"] },
-      ],
-    }),
+    trackPromise(
+      open({
+        multiple: true,
+        filters: [
+          {
+            name: "PDF & Images",
+            extensions: [
+              "pdf",
+              "png",
+              "jpg",
+              "jpeg",
+              "jfif",
+              "webp",
+              "avif",
+              "bmp",
+              "gif",
+              "tif",
+              "tiff",
+              "ico",
+              "heic",
+              "heif",
+              "tga",
+              "qoi",
+            ],
+          },
+          { name: "All Files", extensions: ["*"] },
+        ],
+      })
+    ),
   pickImageFile: () =>
-    open({
-      multiple: false,
-      filters: [
-        {
-          name: "Images",
-          extensions: [
-            "png",
-            "jpg",
-            "jpeg",
-            "jfif",
-            "webp",
-            "avif",
-            "bmp",
-            "gif",
-            "tif",
-            "tiff",
-            "ico",
-            "heic",
-            "heif",
-            "tga",
-            "qoi",
-          ],
-        },
-        { name: "All Files", extensions: ["*"] },
-      ],
-    }),
+    trackPromise(
+      open({
+        multiple: false,
+        filters: [
+          {
+            name: "Images",
+            extensions: [
+              "png",
+              "jpg",
+              "jpeg",
+              "jfif",
+              "webp",
+              "avif",
+              "bmp",
+              "gif",
+              "tif",
+              "tiff",
+              "ico",
+              "heic",
+              "heif",
+              "tga",
+              "qoi",
+            ],
+          },
+          { name: "All Files", extensions: ["*"] },
+        ],
+      })
+    ),
   pickSavePdf: (defaultName = "output.pdf") =>
-    save({
-      defaultPath: defaultName,
-      filters: [{ name: "PDF Document", extensions: ["pdf"] }],
-    }),
+    trackPromise(
+      save({
+        defaultPath: defaultName,
+        filters: [{ name: "PDF Document", extensions: ["pdf"] }],
+      })
+    ),
   pickSaveTxt: (defaultName = "output.txt") =>
-    save({
-      defaultPath: defaultName,
-      filters: [{ name: "Text File", extensions: ["txt"] }],
-    }),
-  pickFolder: () => open({ directory: true, multiple: false }),
+    trackPromise(
+      save({
+        defaultPath: defaultName,
+        filters: [{ name: "Text File", extensions: ["txt"] }],
+      })
+    ),
+  pickFolder: () => trackPromise(open({ directory: true, multiple: false })),
   pickPfxFile: async (): Promise<string | null> => {
-    const res = await open({
-      multiple: false,
-      filters: [{ name: "Certificate", extensions: ["pfx", "p12"] }],
-    });
+    const res = await trackPromise(
+      open({
+        multiple: false,
+        filters: [{ name: "Certificate", extensions: ["pfx", "p12"] }],
+      })
+    );
     return typeof res === "string" ? res : null;
   },
 };

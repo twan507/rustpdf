@@ -1,4 +1,5 @@
 mod commands;
+mod handoff;
 mod markdown;
 mod md_export;
 mod single_instance;
@@ -54,6 +55,7 @@ fn build_mdlocal_response(status: u16, content_type: &str, body: Vec<u8>) -> htt
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    handoff::remember_startup_exe();
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(first) = raw_args.first().map(String::as_str) {
         if first == "--version" && raw_args.len() == 1 {
@@ -76,10 +78,27 @@ pub fn run() {
     let startup_files = Arc::new(Mutex::new(cli.files.clone()));
     let forward_state = Arc::new(Mutex::new(ForwardState::new(Arc::clone(&startup_files))));
 
-    let instance_guard = match single_instance::acquire_or_forward(&cli, Arc::clone(&forward_state))
-    {
-        SingleInstanceOutcome::Forwarded => return,
-        SingleInstanceOutcome::Primary(guard) => guard,
+    let (instance_guard, resumed) = if let Some(ref resume_path) = cli.resume_file {
+        let taken = handoff::take_over(std::path::Path::new(resume_path));
+        let guard = single_instance::acquire_primary_no_forward(Arc::clone(&forward_state));
+        (guard, taken)
+    } else {
+        match single_instance::acquire_or_forward(&cli, Arc::clone(&forward_state)) {
+            SingleInstanceOutcome::Forwarded => return,
+            SingleInstanceOutcome::Primary(guard) => (guard, None),
+        }
+    };
+
+    let is_resuming = resumed.is_some();
+    let (resume_place, resume_tabs) = match resumed {
+        Some(r) => (
+            r.window,
+            Some(handoff::ResumeTabsPayload {
+                tabs: r.tabs,
+                active: r.active,
+            }),
+        ),
+        None => (None, None),
     };
 
     let window_pos = cli.window_pos;
@@ -101,7 +120,12 @@ pub fn run() {
         detached_manifest: Mutex::new(cli.detach_manifest),
         compress_cancel: Arc::new(AtomicBool::new(false)),
         scan_clean_cancel: Arc::new(AtomicBool::new(false)),
-        _instance_guard: instance_guard,
+        instance_guard: Mutex::new(instance_guard),
+        handoff_in_progress: AtomicBool::new(false),
+        resume_tabs: Mutex::new(resume_tabs),
+        resume_place: Mutex::new(resume_place),
+        resume_shown: AtomicBool::new(!is_resuming),
+        deferred_startup_done: AtomicBool::new(false),
     };
 
     let app = tauri::Builder::default()
@@ -151,20 +175,39 @@ pub fn run() {
             if let Some(win) = app.get_webview_window("main") {
                 let prefs = commands::load_user_preferences();
                 commands::apply_win32_titlebar_theme(&win, prefs.theme == "dark");
-                if let Some((x, y)) = window_pos {
-                    let _ = win.set_position(tauri::LogicalPosition::new(
-                        (x - 160).max(20) as f64,
-                        (y - 30).max(20) as f64,
-                    ));
+                if is_resuming {
+                    if let Some(place) = app.state::<AppState>().resume_place.lock().unwrap().clone() {
+                        handoff::apply_window_place(&win, &place);
+                    }
+                    let fallback_handle = app.handle().clone();
+                    let _ = std::thread::Builder::new()
+                        .name("resume-show-fallback".into())
+                        .spawn(move || {
+                            std::thread::sleep(handoff::RESUME_SHOW_FALLBACK);
+                            handoff::finish_resume_show(&fallback_handle);
+                        });
+                } else {
+                    if let Some((x, y)) = window_pos {
+                        let _ = win.set_position(tauri::LogicalPosition::new(
+                            (x - 160).max(20) as f64,
+                            (y - 30).max(20) as f64,
+                        ));
+                    }
+                    let _ = win.show();
+                    window_ipc::register_window_and_start_server(
+                        app.handle().clone(),
+                        &win,
+                        Arc::clone(&window_ipc_for_setup),
+                        Arc::clone(&manager_for_setup),
+                    );
                 }
-                window_ipc::register_window_and_start_server(
-                    app.handle().clone(),
-                    &win,
-                    Arc::clone(&window_ipc_for_setup),
-                    Arc::clone(&manager_for_setup),
-                );
             }
-            updater::start(app.handle().clone());
+            if !is_resuming {
+                app.state::<AppState>()
+                    .deferred_startup_done
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                updater::start(app.handle().clone());
+            }
             Ok(())
         })
         .on_window_event(|window, event| match event {
@@ -201,6 +244,9 @@ pub fn run() {
             updater::install_update,
             updater::set_auto_update,
             updater::set_update_reminders,
+            handoff::switch_to_new_version,
+            handoff::get_resume_tabs,
+            handoff::resume_window_ready,
             commands::open_pdf,
             commands::create_blank_pdf,
             commands::close_doc,
@@ -498,7 +544,18 @@ mod tests {
         assert!(detached.new_window);
         assert_eq!(detached.window_pos, Some((120, 80)));
         assert_eq!(detached.detach_manifest, Some(manifest_path));
+        assert_eq!(detached.resume_file, None);
         assert!(detached.files.is_empty());
+
+        // --resume <path> and --resume=<path>
+        let resume_path = dir.join("resume-1.json").to_string_lossy().to_string();
+        let resumed_space = parse_cli_args(&["--resume".to_string(), resume_path.clone()]);
+        assert_eq!(resumed_space.resume_file, Some(resume_path.clone()));
+        assert!(resumed_space.files.is_empty());
+
+        let resumed_eq = parse_cli_args(&[format!("--resume={resume_path}")]);
+        assert_eq!(resumed_eq.resume_file, Some(resume_path));
+        assert!(resumed_eq.files.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

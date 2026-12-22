@@ -47,6 +47,7 @@ import { computeGroupBounds } from "./utils/editorGeometry";
 import { paragraphToRuns, runsToPlainText } from "./utils/richTextRuns";
 import { FileBackstage } from "./components/FileBackstage";
 import { UpdateConfirmModal, UpdatePill, useUpdateController } from "./components/UpdateUi";
+import { useHandoff, type HandoffSnapshot } from "./components/useHandoff";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { OrganizeStudio } from "./components/OrganizeStudio";
 import { PageCanvas } from "./components/PageCanvas";
@@ -95,6 +96,7 @@ import type {
   PeerWindowTarget,
   RecentFileEntry,
   ReplaceParagraphReq,
+  ResumeTab,
   RibbonTab,
   RulerUnit,
   ScrollMode,
@@ -797,6 +799,43 @@ export const App: React.FC = () => {
   }, []);
 
   const updates = useUpdateController();
+  const handoffStateRef = useRef<HandoffSnapshot>({
+    updateInfo: null,
+    tabs: [],
+    activeDocId: null,
+    hasOpenDialog: false,
+    isDraggingTab: false,
+  });
+  handoffStateRef.current = {
+    updateInfo: updates.info,
+    tabs: tabsRef.current.map((tb) => ({
+      docId: tb.doc.doc_id,
+      filePath: tb.doc.file_path,
+      dirty: tb.doc.dirty,
+      currentPage: tb.currentPage,
+      zoom: tb.zoom,
+    })),
+    activeDocId,
+    hasOpenDialog: Boolean(
+      modal ||
+        fileMenuOpen ||
+        passwordPrompt ||
+        closePrompt ||
+        dupOpenPrompt ||
+        tabContextMenu ||
+        updates.confirming
+    ),
+    isDraggingTab: Boolean(tabDrag),
+  };
+  const getHandoffSnapshot = useCallback((): HandoffSnapshot => handoffStateRef.current, []);
+  const handleHandoffFailed = useCallback(
+    (version: string) => {
+      notify(tRef.current.updateSwitchFailed(version));
+    },
+    [notify]
+  );
+  const handoff = useHandoff(getHandoffSnapshot, handleHandoffFailed);
+  const startupRanRef = useRef(false);
 
   const handleToggleLang = useCallback(() => {
     userTouchedPrefsRef.current.lang = true;
@@ -1397,60 +1436,184 @@ export const App: React.FC = () => {
   );
 
   useEffect(() => {
-    pdfApi.listSystemFonts().then(setFonts).catch(() => {});
-    pdfApi
-      .getRecentFiles()
-      .then((list) => {
-        if (list.length > 0) {
-          setRecentFiles(list);
-          try {
-            localStorage.setItem("rustpdf_recent_files", JSON.stringify(list));
-          } catch {}
-        }
-      })
-      .catch(() => {});
-    pdfApi
-      .getStartupFiles()
-      .then((files) => {
-        void (async () => {
-          for (const f of files) {
-            await openPath(f);
+    if (startupRanRef.current) return;
+    startupRanRef.current = true;
+
+    const runDeferredStartup = () => {
+      pdfApi.listSystemFonts().then(setFonts).catch(() => {});
+      pdfApi
+        .getRecentFiles()
+        .then((list) => {
+          if (list.length > 0) {
+            setRecentFiles(list);
+            try {
+              localStorage.setItem("rustpdf_recent_files", JSON.stringify(list));
+            } catch {}
           }
-        })();
-      })
-      .catch(() => {});
-    pdfApi
-      .getDetachedStartupDoc()
-      .then(async (info) => {
-        if (!info) return;
-        const bookmarks = await pdfApi.getBookmarks(info.doc_id).catch(() => []);
-        setTabs((prev) => {
-          if (prev.some((tb) => tb.doc.doc_id === info.doc_id)) return prev;
-          return [
-            ...prev,
-            {
-              kind: "pdf",
-              doc: info,
-              currentPage: 0,
-              zoom: 1.0,
-              bookmarks,
-              signatures: [],
-              pageRevisions: {},
-              globalRenderRev: 1,
-              searchQuery: "",
-              searchMatches: [],
-            },
-          ];
-        });
-        setActiveDocId(info.doc_id);
-        refreshTabSignatures(info.doc_id);
-      })
-      .catch(() => {});
-    pdfApi
-      .getDefaultPdfStatus()
-      .then((st) => setDefaultPdfStatus(st))
-      .catch(() => {});
-  }, [openPath, refreshTabSignatures]);
+        })
+        .catch(() => {});
+      pdfApi
+        .getDefaultPdfStatus()
+        .then((st) => setDefaultPdfStatus(st))
+        .catch(() => {});
+    };
+
+    const openResumeTab = async (item: ResumeTab): Promise<TabState | null> => {
+      try {
+        if (isMarkdownPath(item.path)) {
+          const mdInfo = await mdApi.openMarkdown(item.path);
+          const shim = mdInfoToDocShim(mdInfo);
+          const safeZoom = Number.isFinite(item.zoom) && item.zoom >= 0.6 ? item.zoom : 1.0;
+          return {
+            kind: "markdown",
+            doc: shim,
+            currentPage: 0,
+            zoom: safeZoom,
+            bookmarks: [],
+            signatures: [],
+            pageRevisions: {},
+            globalRenderRev: 1,
+            searchQuery: "",
+            searchMatches: [],
+            md: mdInfo,
+            mdViewMode: "reader",
+            mdHeadings: [],
+            mdDiskChanged: false,
+            mdActiveHeadingId: null,
+          };
+        }
+        const info = await pdfApi.openPdf(item.path, item.password ?? undefined);
+        const safePage = Math.max(0, Math.min(info.page_count - 1, item.page || 0));
+        const safeZoom = Number.isFinite(item.zoom) && item.zoom >= 0.25 ? item.zoom : 1.0;
+        return {
+          kind: "pdf",
+          doc: info,
+          currentPage: safePage,
+          zoom: safeZoom,
+          bookmarks: [],
+          signatures: [],
+          pageRevisions: {},
+          globalRenderRev: 1,
+          searchQuery: "",
+          searchMatches: [],
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    void (async () => {
+      const resume = await pdfApi.getResumeTabs().catch(() => null);
+      if (resume && Array.isArray(resume.tabs)) {
+        const failedNames: string[] = [];
+        const baseName = (p: string) => p.split(/[\\/]/).pop() || p;
+        const openedPdfIds: string[] = [];
+        const total = resume.tabs.length;
+
+        if (total === 0) {
+          await pdfApi.resumeWindowReady().catch(() => {});
+          runDeferredStartup();
+          return;
+        }
+
+        const activeIdx = Math.max(0, Math.min(total - 1, resume.active || 0));
+        const slots: (TabState | null)[] = new Array(total).fill(null);
+
+        // Open the active tab first so the window can reveal immediately without waiting for other tabs.
+        const activeSpec = resume.tabs[activeIdx];
+        const activeOpened = await openResumeTab(activeSpec);
+        if (activeOpened) {
+          slots[activeIdx] = activeOpened;
+          if (activeOpened.kind === "pdf") openedPdfIds.push(activeOpened.doc.doc_id);
+          setTabs([activeOpened]);
+          setActiveDocId(activeOpened.doc.doc_id);
+          if (activeOpened.currentPage > 0) {
+            setScrollRequest({ page: activeOpened.currentPage, seq: ++scrollSeqRef.current });
+          }
+        } else {
+          failedNames.push(baseName(activeSpec.path));
+        }
+
+        await new Promise<void>((r) => requestAnimationFrame(() => r()));
+        await pdfApi.resumeWindowReady().catch(() => {});
+
+        // Load remaining tabs sequentially while preserving the exact original tab order.
+        for (let i = 0; i < total; i++) {
+          if (i === activeIdx) continue;
+          const spec = resume.tabs[i];
+          const opened = await openResumeTab(spec);
+          if (opened) {
+            slots[i] = opened;
+            if (opened.kind === "pdf") openedPdfIds.push(opened.doc.doc_id);
+            const ordered = slots.filter((s): s is TabState => s !== null);
+            setTabs(ordered);
+            if (!activeOpened) {
+              setActiveDocId((cur) => cur ?? opened.doc.doc_id);
+            }
+          } else {
+            failedNames.push(baseName(spec.path));
+          }
+        }
+
+        if (failedNames.length > 0) {
+          notify(tRef.current.updateResumeReopenFailed(failedNames.join(", ")));
+        }
+
+        runDeferredStartup();
+        for (const docId of openedPdfIds) {
+          pdfApi
+            .getBookmarks(docId)
+            .then((bm) => {
+              setTabs((prev) =>
+                prev.map((tb) => (tb.doc.doc_id === docId ? { ...tb, bookmarks: bm } : tb))
+              );
+            })
+            .catch(() => {});
+          refreshTabSignatures(docId);
+        }
+        return;
+      }
+
+      runDeferredStartup();
+      pdfApi
+        .getStartupFiles()
+        .then((files) => {
+          void (async () => {
+            for (const f of files) {
+              await openPath(f);
+            }
+          })();
+        })
+        .catch(() => {});
+      pdfApi
+        .getDetachedStartupDoc()
+        .then(async (info) => {
+          if (!info) return;
+          const bookmarks = await pdfApi.getBookmarks(info.doc_id).catch(() => []);
+          setTabs((prev) => {
+            if (prev.some((tb) => tb.doc.doc_id === info.doc_id)) return prev;
+            return [
+              ...prev,
+              {
+                kind: "pdf",
+                doc: info,
+                currentPage: 0,
+                zoom: 1.0,
+                bookmarks,
+                signatures: [],
+                pageRevisions: {},
+                globalRenderRev: 1,
+                searchQuery: "",
+                searchMatches: [],
+              },
+            ];
+          });
+          setActiveDocId(info.doc_id);
+          refreshTabSignatures(info.doc_id);
+        })
+        .catch(() => {});
+    })();
+  }, [openPath, refreshTabSignatures, notify]);
 
   useEffect(() => {
     const openExternalBatch = async (paths: string[]) => {
@@ -4582,7 +4745,7 @@ export const App: React.FC = () => {
           )}
         </div>
         <div className="status-bar-group">
-          <UpdatePill lang={lang} updates={updates} />
+          <UpdatePill lang={lang} updates={updates} handoff={handoff} />
           {activeTab && (
             <>
               {activeTab.kind === "pdf" && (

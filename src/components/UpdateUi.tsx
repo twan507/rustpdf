@@ -3,7 +3,8 @@ import { Download, RefreshCw } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { pdfApi } from "../api/pdfApi";
 import { strings, type Lang } from "../i18n/vi";
-import type { UpdateInfo } from "../types";
+import type { HandoffStatus, UpdateInfo } from "../types";
+import type { HandoffController } from "./useHandoff";
 
 const DOWNLOAD_PAGE_URL = "https://rustpdf.twan.io.vn/";
 
@@ -98,7 +99,11 @@ export function useUpdateController(): UpdateController {
 }
 
 /** Status-bar button/indicator for pending, installing, or installed updates. */
-export const UpdatePill: React.FC<{ lang: Lang; updates: UpdateController }> = ({ lang, updates }) => {
+export const UpdatePill: React.FC<{
+  lang: Lang;
+  updates: UpdateController;
+  handoff?: HandoffController;
+}> = ({ lang, updates, handoff }) => {
   const t = strings[lang];
   const { info } = updates;
   if (!info?.new_version) return null;
@@ -111,10 +116,36 @@ export const UpdatePill: React.FC<{ lang: Lang; updates: UpdateController }> = (
     );
   }
   if (info.state === "installed") {
+    const hs: HandoffStatus = handoff?.status ?? "waiting_unsaved";
+    if (hs === "failed") {
+      return (
+        <button
+          type="button"
+          className="status-pill-btn active"
+          data-tool="update-pill"
+          data-state="switch-failed"
+          onClick={() => handoff?.retry()}
+        >
+          <RefreshCw size={12} />
+          <span>{t.updateSwitchFailedPill(info.new_version)}</span>
+        </button>
+      );
+    }
+    const label =
+      hs === "switching"
+        ? t.updateSwitching(info.new_version)
+        : hs === "waiting_busy"
+        ? t.updateWaitBusy(info.new_version)
+        : t.updateWaitUnsaved(info.new_version);
     return (
-      <span className="status-pill-btn active" data-tool="update-pill" data-state="installed" role="status">
+      <span
+        className="status-pill-btn active"
+        data-tool="update-pill"
+        data-state={hs === "switching" ? "switching" : "installed"}
+        role="status"
+      >
         <Download size={12} />
-        <span>{t.updateInstalledReady(info.new_version)}</span>
+        <span>{label}</span>
       </span>
     );
   }

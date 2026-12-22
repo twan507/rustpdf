@@ -320,6 +320,11 @@ impl DocumentManager {
         })
     }
 
+    pub fn get_doc_password(&self, doc_id: &str) -> Option<String> {
+        let guard = self.sessions.lock().unwrap();
+        guard.get(doc_id).and_then(|s| s.password.clone())
+    }
+
     pub fn open_detached_bytes(
         &self,
         bytes: Vec<u8>,
