@@ -1329,11 +1329,47 @@ pub fn reconstruct_flowing_text(map: &PageTextMap, aspect: f32) -> String {
     finalize_output_text(fallback.trim())
 }
 
+/// Returns true if an OCR word consists purely of baseline leader/rule characters
+/// (dots, underscores, dashes, ellipsis) whose bounding boxes sit flat on the baseline
+/// rather than spanning full character height.
+pub(crate) fn is_ocr_leader_word(text: &str) -> bool {
+    let mut has_non_ws = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        has_non_ws = true;
+        if !matches!(ch, '.' | '_' | '-' | '…' | '·' | '–' | '—') {
+            return false;
+        }
+    }
+    has_non_ws
+}
+
+/// Filter out leader-only words and abnormally flat boxes (`h < 0.55 * line_med_h`) before
+/// fitting OCR line skew so dot/underscore fill lines never tilt straight administrative forms.
+pub(crate) fn filter_ocr_slope_words(words: &[OcrWordBox], idxs: &[usize]) -> Vec<usize> {
+    let mut hs: Vec<f32> = idxs
+        .iter()
+        .filter(|&&wi| !is_ocr_leader_word(&words[wi].text))
+        .map(|&wi| words[wi].norm_rect.h)
+        .collect();
+    if hs.is_empty() {
+        return Vec::new();
+    }
+    let med_h = median_f32(&mut hs);
+    let min_h = med_h * 0.55;
+    idxs.iter()
+        .copied()
+        .filter(|&wi| {
+            !is_ocr_leader_word(&words[wi].text) && words[wi].norm_rect.h >= min_h
+        })
+        .collect()
+}
+
 /// Fit robust Theil-Sen normalized slope `dy_norm / dx_norm` for a set of word boxes.
-/// Returns `(slope, single_seg_reliable)` where `single_seg_reliable` holds when the slope clears
-/// ascender/descender noise and >= 75% of pairwise slopes agree closely in sign and magnitude.
-fn fit_ocr_segment_slope_norm(words: &[OcrWordBox], idxs: &[usize], outer_span: f32) -> Option<(f32, bool)> {
-    if idxs.len() < 2 {
+fn fit_ocr_segment_slope_norm(words: &[OcrWordBox], idxs: &[usize]) -> Option<f32> {
+    if idxs.len() < 4 {
         return None;
     }
     let pts: Vec<(f32, f32)> = idxs
@@ -1362,16 +1398,7 @@ fn fit_ocr_segment_slope_norm(words: &[OcrWordBox], idxs: &[usize], outer_span: 
     if slopes.is_empty() {
         return None;
     }
-    let slope = median_f32(&mut slopes).clamp(-0.20, 0.20);
-    let tol = slope.abs() * 0.45 + 0.004;
-    let agreeing = slopes
-        .iter()
-        .filter(|&&s| s * slope > 0.0 && (s - slope).abs() <= tol)
-        .count();
-    let reliable = slope.abs() >= 0.010
-        && (slope * outer_span).abs() >= 0.0045
-        && agreeing * 4 >= slopes.len() * 3;
-    Some((slope, reliable))
+    Some(median_f32(&mut slopes).clamp(-0.20, 0.20))
 }
 
 /// Group OCR word boxes into reading-order visual lines (returning indices into `words`).
@@ -1472,30 +1499,59 @@ pub fn group_ocr_words_into_lines(words: &[OcrWordBox]) -> Vec<Vec<usize>> {
     }
 
     // Estimate page-wide normalized skew slope `dy_norm / dx_norm` strictly from trustworthy
-    // long segments (>= 4 words, span >= 0.22 of page width). Require at least 2 long segments
-    // leaning in the same direction (unless the page only contains a single split line).
+    // long segments (>= 4 non-leader full-height words, span >= 0.22 of page width). Require at
+    // least 2 long segments leaning in the same direction, unless every segment on the page
+    // belongs to a single left-to-right advancing line.
     let mut long_slopes = Vec::new();
-    let mut long_reliable = Vec::new();
     for seg in &segs {
-        if seg.len() < 4 {
+        let slope_idxs = filter_ocr_slope_words(words, seg);
+        if slope_idxs.len() < 4 {
             continue;
         }
-        let x_min = seg
+        let x_min = slope_idxs
             .iter()
             .map(|&wi| words[wi].norm_rect.x)
             .fold(f32::INFINITY, f32::min);
-        let x_max = seg
+        let x_max = slope_idxs
             .iter()
             .map(|&wi| words[wi].norm_rect.x + words[wi].norm_rect.w)
             .fold(f32::NEG_INFINITY, f32::max);
         let span = x_max - x_min;
         if span >= 0.22 {
-            if let Some((s, rel)) = fit_ocr_segment_slope_norm(words, seg, span) {
+            if let Some(s) = fit_ocr_segment_slope_norm(words, &slope_idxs) {
                 long_slopes.push(s);
-                long_reliable.push(rel);
             }
         }
     }
+
+    let is_single_line_page = if segs.len() <= 1 {
+        true
+    } else {
+        let seg_bounds: Vec<(f32, f32, f32, f32)> = segs
+            .iter()
+            .map(|seg| {
+                let mut left = f32::INFINITY;
+                let mut right = f32::NEG_INFINITY;
+                let mut cys = Vec::with_capacity(seg.len());
+                let mut hs = Vec::with_capacity(seg.len());
+                for &wi in seg {
+                    let r = words[wi].norm_rect;
+                    left = left.min(r.x);
+                    right = right.max(r.x + r.w);
+                    cys.push(r.y + r.h * 0.5);
+                    hs.push(r.h.max(0.004));
+                }
+                (left, right, median_f32(&mut cys), median_f32(&mut hs))
+            })
+            .collect();
+        seg_bounds.windows(2).all(|w| {
+            let (l0, r0, cy0, h0) = w[0];
+            let (l1, _r1, cy1, h1) = w[1];
+            let max_h = h0.max(h1);
+            let dx = (l1 - l0).max(0.0);
+            l1 >= r0 - max_h * 0.5 && (cy1 - cy0).abs() <= dx * 0.20 + max_h * 1.5
+        })
+    };
 
     let min_slope = 0.004f32;
     let page_slope_norm = if long_slopes.len() >= 2 {
@@ -1509,9 +1565,7 @@ pub fn group_ocr_words_into_lines(words: &[OcrWordBox]) -> Vec<Vec<usize>> {
         } else {
             0.0
         }
-    } else if long_slopes.len() == 1 && (segs.len() <= 2 || long_reliable[0]) {
-        // Single-line page (split across 2 or more wide gaps) or tilted cover page with 1
-        // clearly skewed long segment + short segments.
+    } else if long_slopes.len() == 1 && is_single_line_page {
         if long_slopes[0].abs() >= min_slope {
             long_slopes[0]
         } else {
@@ -2280,5 +2334,41 @@ mod tests {
             down.rects.push([0.20, 0.30 + i as f32 * 0.015, 0.020, 0.014]);
         }
         assert_eq!(reconstruct_flowing_text(&down, aspect), "MWMW");
+    }
+
+    #[test]
+    fn straight_form_with_dot_leaders_does_not_infer_fake_slope_or_merge_rows() {
+        let page_w = 595.28f32;
+        let page_h = 841.89f32;
+        let mk = |txt: &str, x_pt: f32, y_pt: f32, w_pt: f32, h_pt: f32| OcrWordBox {
+            text: txt.into(),
+            norm_rect: crate::types::NormRect {
+                x: x_pt / page_w,
+                y: y_pt / page_h,
+                w: w_pt / page_w,
+                h: h_pt / page_h,
+            },
+        };
+        // Straight 0° form where Row 1 ends with a low-box dot leader (`h=3 pt` at baseline)
+        // and Row 2 starts further right (`x=360`, slightly lower `y=152`). Fake positive slope
+        // from the dot leader would wrongly pull Row 2 onto Row 1.
+        let words = vec![
+            mk("Họ", 50.0, 140.0, 24.0, 12.0),
+            mk("và", 78.0, 140.0, 20.0, 12.0),
+            mk("tên:", 102.0, 140.0, 26.0, 12.0),
+            mk("..........", 132.0, 149.0, 110.0, 3.0),
+            mk("Năm", 360.0, 152.0, 30.0, 12.0),
+            mk("sinh:", 394.0, 152.0, 30.0, 12.0),
+            mk("Đơn", 50.0, 168.0, 24.0, 12.0),
+            mk("vị:", 78.0, 168.0, 20.0, 12.0),
+            mk("số", 102.0, 168.0, 20.0, 12.0),
+            mk("..........", 126.0, 177.0, 116.0, 3.0),
+        ];
+        let groups = group_ocr_words_into_lines(&words);
+        assert_eq!(
+            groups.len(),
+            3,
+            "straight dot-leader form wrongly merged separate row via fake slope: {groups:?}"
+        );
     }
 }

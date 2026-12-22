@@ -653,18 +653,16 @@ const LONG_OCR_LINE_MIN_WORDS: usize = 4;
 const LONG_OCR_LINE_MIN_SPAN_PT: f32 = 160.0;
 
 /// Fit a robust Theil-Sen slope `dy / dx` (in top-down visual pt) for word centers on a long OCR line.
-/// Returns `(slope, single_line_reliable)` where `single_line_reliable` is true only when the
-/// tilt is large enough to clear ascender/descender height variation (>= 3.8 pt total vertical drop)
-/// and >= 75% of pairwise slopes agree closely in sign and magnitude. Flat lines return `(0.0, false)`.
-fn fit_robust_slope(pts: &[(f32, f32)], outer_span_x: f32, min_span_pt: f32) -> (f32, bool) {
+/// Flat lines return `0.0`.
+fn fit_robust_slope(pts: &[(f32, f32)], outer_span_x: f32, min_span_pt: f32) -> f32 {
     if pts.len() < LONG_OCR_LINE_MIN_WORDS || outer_span_x < min_span_pt {
-        return (0.0, false);
+        return 0.0;
     }
     let x_min = pts.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
     let x_max = pts.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
     let center_span = x_max - x_min;
     if center_span < 24.0 {
-        return (0.0, false);
+        return 0.0;
     }
     let min_dx = (center_span * 0.15).max(16.0);
     let mut slopes = Vec::new();
@@ -677,7 +675,7 @@ fn fit_robust_slope(pts: &[(f32, f32)], outer_span_x: f32, min_span_pt: f32) -> 
         }
     }
     if slopes.is_empty() {
-        return (0.0, false);
+        return 0.0;
     }
     slopes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let max_slope = 8.0f32.to_radians().tan();
@@ -689,17 +687,9 @@ fn fit_robust_slope(pts: &[(f32, f32)], outer_span_x: f32, min_span_pt: f32) -> 
     };
     let slope = med.clamp(-max_slope, max_slope);
     if slope.atan().to_degrees().abs() < 0.25 || (slope * outer_span_x).abs() < 1.2 {
-        return (0.0, false);
+        return 0.0;
     }
-    let tol = slope.abs() * 0.45 + 0.004;
-    let agreeing = slopes
-        .iter()
-        .filter(|&&s| s * slope > 0.0 && (s - slope).abs() <= tol)
-        .count();
-    let reliable = slope.abs() >= 0.014
-        && (slope * outer_span_x).abs() >= 3.8
-        && agreeing * 4 >= slopes.len() * 3;
-    (slope, reliable)
+    slope
 }
 
 /// Recover true rotated rectangle `(w_true, h_true)` from an axis-aligned OCR word bounding box
@@ -768,17 +758,28 @@ pub(crate) fn embed_ocr_words_layer(
 
     let min_span_pt = (disp_w * 0.22).min(LONG_OCR_LINE_MIN_SPAN_PT);
     let mut long_slopes: Vec<f32> = Vec::new();
-    let mut long_reliable: Vec<bool> = Vec::new();
     let mut is_long_line: Vec<bool> = Vec::with_capacity(ocr_lines.len());
     let mut line_own_slope: Vec<f32> = Vec::with_capacity(ocr_lines.len());
-    for (li, centers) in line_centers.iter().enumerate() {
-        let line_idxs = &ocr_lines[li];
-        let outer_span_x = if line_idxs.len() >= 2 {
-            let x_min = line_idxs
+    for line_idxs in &ocr_lines {
+        // Ignore baseline leader words (`....`, `____`) and abnormally flat boxes (`h < 0.55 * med_h`)
+        // when estimating skew so dot-leader forms at 0° never get tilted.
+        let slope_idxs = crate::text_flow::filter_ocr_slope_words(words, line_idxs);
+        let slope_centers: Vec<(f32, f32)> = slope_idxs
+            .iter()
+            .map(|&wi| {
+                let nr = words[wi].norm_rect;
+                (
+                    (nr.x + nr.w * 0.5) * disp_w,
+                    (nr.y + nr.h * 0.5) * disp_h,
+                )
+            })
+            .collect();
+        let outer_span_x = if slope_idxs.len() >= 2 {
+            let x_min = slope_idxs
                 .iter()
                 .map(|&wi| words[wi].norm_rect.x * disp_w)
                 .fold(f32::INFINITY, f32::min);
-            let x_max = line_idxs
+            let x_max = slope_idxs
                 .iter()
                 .map(|&wi| (words[wi].norm_rect.x + words[wi].norm_rect.w) * disp_w)
                 .fold(f32::NEG_INFINITY, f32::max);
@@ -786,17 +787,16 @@ pub(crate) fn embed_ocr_words_layer(
         } else {
             0.0
         };
-        let long = centers.len() >= LONG_OCR_LINE_MIN_WORDS && outer_span_x >= min_span_pt;
+        let long = slope_centers.len() >= LONG_OCR_LINE_MIN_WORDS && outer_span_x >= min_span_pt;
         is_long_line.push(long);
-        let (s, reliable) = if long {
-            fit_robust_slope(centers, outer_span_x, min_span_pt)
+        let s = if long {
+            fit_robust_slope(&slope_centers, outer_span_x, min_span_pt)
         } else {
-            (0.0, false)
+            0.0
         };
         line_own_slope.push(s);
         if long {
             long_slopes.push(s);
-            long_reliable.push(reliable);
         }
     }
     let page_slope = {
@@ -818,7 +818,7 @@ pub(crate) fn embed_ocr_words_layer(
             } else {
                 0.0
             }
-        } else if long_slopes.len() == 1 && (ocr_lines.len() == 1 || long_reliable[0]) {
+        } else if long_slopes.len() == 1 && ocr_lines.len() == 1 {
             if long_slopes[0].abs() >= min_skew_slope {
                 long_slopes[0]
             } else {
@@ -1330,8 +1330,8 @@ mod tests {
             );
         }
 
-        // (ii) Cover/invitation page tilted 2.5°: 1 trustworthy long line (5 words, 290 pt)
-        //      + 4 short 1-2 word lines -> ALL short lines must inherit ~-2.5°!
+        // (ii) Multi-line page with ONLY ONE long line + short lines must NOT infer page_slope
+        //      (only a single-line page with `ocr_lines.len() == 1` may infer from 1 long line).
         let mut cover_words = Vec::new();
         for (k, txt) in ["QUYET", "DINH", "PHE", "DUYET", "DUAN"].iter().enumerate() {
             cover_words.push(mk_skew(txt, 80.0 + k as f32 * 60.0, 220.0, 50.0, 14.0));
@@ -1345,8 +1345,65 @@ mod tests {
         assert_eq!(objs_cover.len(), 10);
         for (i, o) in objs_cover.iter().enumerate() {
             assert!(
-                (o.rotation_deg - (-2.5)).abs() <= 0.4,
-                "cover page word {i} did not inherit single trustworthy long line skew: got {:.2}°",
+                o.rotation_deg.abs() < 0.05,
+                "multi-line page with only 1 long line must NOT infer page_slope (word {i} got {:.2}°)",
+                o.rotation_deg
+            );
+        }
+
+        // (iii) Straight 0° Vietnamese administrative forms with dot/underscore leaders (Điểm 3):
+        //       Sample A (3 narrow 2-col lines with low-box dot leader h=3 pt at baseline)
+        let mk_box = |txt: &str, x_pt: f32, y_pt: f32, w_pt: f32, h_pt: f32| OcrWordBox {
+            text: txt.into(),
+            norm_rect: NormRect {
+                x: x_pt / page_w,
+                y: y_pt / page_h,
+                w: w_pt / page_w,
+                h: h_pt / page_h,
+            },
+        };
+        let mut form_a = Vec::new();
+        for (row, labels) in [
+            ["Họ", "và", "tên:"],
+            ["Đơn", "vị:", "số"],
+            ["Ghi", "chú", "thêm:"],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let y0 = 140.0 + row as f32 * 24.0;
+            form_a.push(mk_box(labels[0], 50.0, y0, 24.0, 12.0));
+            form_a.push(mk_box(labels[1], 78.0, y0, 20.0, 12.0));
+            form_a.push(mk_box(labels[2], 102.0, y0, 26.0, 12.0));
+            // Dot leader sitting on baseline: y = y0 + 9, h = 3 pt (cy = y0 + 10.5 vs text cy = y0 + 6.0)
+            form_a.push(mk_box("..........", 132.0, y0 + 9.0, 78.0, 3.0));
+        }
+        let (objs_fa, _) = embed_and_inspect_text_objects(page_w, page_h, &form_a);
+        for (i, o) in objs_fa.iter().enumerate() {
+            assert!(
+                o.rotation_deg.abs() < 0.05,
+                "straight 0° form Sample A with dot leaders got fake tilt {:.2}° on word {i}",
+                o.rotation_deg
+            );
+        }
+
+        //       Sample B (1 wide dot-leader line + short title & signature)
+        let form_b = vec![
+            mk_box("PHIẾU", 210.0, 100.0, 50.0, 16.0),
+            mk_box("ĐỀ", 268.0, 100.0, 28.0, 16.0),
+            mk_box("NGHỊ", 304.0, 100.0, 44.0, 16.0),
+            mk_box("Họ", 50.0, 160.0, 24.0, 12.0),
+            mk_box("và", 78.0, 160.0, 20.0, 12.0),
+            mk_box("tên:", 102.0, 160.0, 26.0, 12.0),
+            mk_box("....................................................", 132.0, 169.0, 354.0, 3.0),
+            mk_box("Người", 380.0, 260.0, 40.0, 12.0),
+            mk_box("ký", 426.0, 260.0, 18.0, 12.0),
+        ];
+        let (objs_fb, _) = embed_and_inspect_text_objects(page_w, page_h, &form_b);
+        for (i, o) in objs_fb.iter().enumerate() {
+            assert!(
+                o.rotation_deg.abs() < 0.05,
+                "straight 0° form Sample B with wide dot leader got fake tilt {:.2}° on word {i}",
                 o.rotation_deg
             );
         }
