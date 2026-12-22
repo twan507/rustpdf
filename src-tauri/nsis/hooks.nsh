@@ -400,9 +400,11 @@ FunctionEnd
     RMDir "$INSTDIR"
     SetRebootFlag false
 
-    ; Installers downloaded by the automatic updater
+    ; Installers downloaded by the automatic updater (never use RMDir /r on user-writable paths,
+    ; as it follows junctions under elevated uninstall; cmd rd /s /q removes junctions safely)
     SetShellVarContext current
-    RMDir /r "$LOCALAPPDATA\RustPDF\updates"
+    nsExec::ExecToLog '"$SYSDIR\cmd.exe" /d /c rd /s /q "$LOCALAPPDATA\RustPDF\updates"'
+    Pop $R0
     RMDir "$LOCALAPPDATA\RustPDF"
     !if "${INSTALLMODE}" == "perMachine"
       SetShellVarContext all

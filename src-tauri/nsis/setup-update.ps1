@@ -79,7 +79,7 @@ function Remove-IfLinkOrFile {
     }
 }
 
-function Remove-TreeSafe {
+function Remove-PathWithRd {
     param([string]$Path)
     $attrs = Get-RawAttributes -Path $Path
     if ($null -eq $attrs) { return }
@@ -103,13 +103,21 @@ function Remove-TreeSafe {
         [IO.File]::Delete($Path)
         return
     }
-    foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($Path)) {
-        Remove-TreeSafe -Path $entry
+    if ($Path.Contains('"')) {
+        throw "Path must not contain quotes: $Path"
     }
-    if (($attrs -band [IO.FileAttributes]::ReadOnly) -ne 0) {
-        [IO.File]::SetAttributes($Path, ($attrs -band (-bnot [IO.FileAttributes]::ReadOnly)))
+    # Use cmd /d /c rd /s /q rather than Remove-Item -Recurse so nested junctions are unlinked
+    # without traversing into or deleting their targets.
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = (Join-Path $env:SystemRoot 'System32\cmd.exe')
+    $psi.Arguments = "/d /c rd /s /q `"$Path`""
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $proc = [Diagnostics.Process]::Start($psi)
+    $proc.WaitForExit()
+    if ($null -ne (Get-RawAttributes -Path $Path)) {
+        throw "rd /s /q failed to remove '$Path' (exit $($proc.ExitCode))"
     }
-    [IO.Directory]::Delete($Path, $false)
 }
 
 function Invoke-Native {
@@ -137,6 +145,135 @@ function Invoke-Icacls {
     $res = Invoke-Native -Exe $icacls -Arguments $Arguments
     if ($res.ExitCode -ne 0) {
         throw "icacls failed (exit $($res.ExitCode)): $($res.Output)"
+    }
+}
+
+function Test-PathAclTrusted {
+    param(
+        [string]$Path,
+        [bool]$AllowUsersRequestMarkers = $false
+    )
+    $attrs = Get-RawAttributes -Path $Path
+    if ($null -eq $attrs) { return $false }
+    if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+    try {
+        $acl = Get-Acl -LiteralPath $Path
+    } catch {
+        return $false
+    }
+    $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($ownerSid -ne 'S-1-5-18' -and $ownerSid -ne 'S-1-5-32-544') {
+        return $false
+    }
+    # Write/delete/ACL/ownership bits:
+    # WD(0x2) | AD(0x4) | WEA(0x10) | DC(0x40) | WA(0x100) | DE(0x10000) |
+    # WDAC(0x40000) | WO(0x80000) | GenericAll(0x10000000) | GenericWrite(0x40000000)
+    $writeMask = [int64]0x500D0156
+    $reqUsersAllowedWrite = [int64]0x00000042  # WD (CreateFiles) | DC (DeleteChild)
+    foreach ($rule in $acl.Access) {
+        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) {
+            continue
+        }
+        $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+        if ($sid -eq 'S-1-5-18' -or $sid -eq 'S-1-5-32-544') {
+            continue
+        }
+        $rights = ([int64]([int]$rule.FileSystemRights)) -band [int64]0xFFFFFFFF
+        if ($AllowUsersRequestMarkers -and $sid -eq 'S-1-5-32-545') {
+            if ($rule.InheritanceFlags -eq [Security.AccessControl.InheritanceFlags]::None) {
+                $forbidden = $writeMask -band (-bnot $reqUsersAllowedWrite)
+                if (($rights -band $forbidden) -ne 0) { return $false }
+            } else {
+                if (($rights -band $writeMask) -ne 0) { return $false }
+            }
+        } else {
+            if (($rights -band $writeMask) -ne 0) { return $false }
+        }
+    }
+    return $true
+}
+
+function Test-PreExistingTreeTrusted {
+    param(
+        [string]$RootPath,
+        [string]$UpdatesPath,
+        [string]$RequestsPath
+    )
+    $rootAttrs = Get-RawAttributes -Path $RootPath
+    if ($null -eq $rootAttrs) { return $false }
+    if (($rootAttrs -band [IO.FileAttributes]::Directory) -eq 0) { return $false }
+    if (($rootAttrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+
+    if (-not (Test-PathAclTrusted -Path $RootPath -AllowUsersRequestMarkers:$false)) {
+        return $false
+    }
+
+    try {
+        foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($RootPath)) {
+            $name = [IO.Path]::GetFileName($entry)
+            $ea = Get-RawAttributes -Path $entry
+            if ($null -eq $ea -or (($ea -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                return $false
+            }
+            if (($ea -band [IO.FileAttributes]::Directory) -ne 0) {
+                if ($name -ine 'updates' -and $name -ine 'requests') {
+                    return $false
+                }
+            } else {
+                if (-not (Test-PathAclTrusted -Path $entry -AllowUsersRequestMarkers:$false)) {
+                    return $false
+                }
+            }
+        }
+    } catch {
+        return $false
+    }
+
+    if ($null -ne (Get-RawAttributes -Path $UpdatesPath)) {
+        $ua = Get-RawAttributes -Path $UpdatesPath
+        if (($ua -band [IO.FileAttributes]::Directory) -eq 0) { return $false }
+        if (-not (Test-PathAclTrusted -Path $UpdatesPath -AllowUsersRequestMarkers:$false)) {
+            return $false
+        }
+        try {
+            foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($UpdatesPath)) {
+                $ea = Get-RawAttributes -Path $entry
+                if ($null -eq $ea -or (($ea -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                    return $false
+                }
+                if (($ea -band [IO.FileAttributes]::Directory) -ne 0) {
+                    return $false
+                }
+                if (-not (Test-PathAclTrusted -Path $entry -AllowUsersRequestMarkers:$false)) {
+                    return $false
+                }
+            }
+        } catch {
+            return $false
+        }
+    }
+
+    if ($null -ne (Get-RawAttributes -Path $RequestsPath)) {
+        $ra = Get-RawAttributes -Path $RequestsPath
+        if (($ra -band [IO.FileAttributes]::Directory) -eq 0) { return $false }
+        if (-not (Test-PathAclTrusted -Path $RequestsPath -AllowUsersRequestMarkers:$true)) {
+            return $false
+        }
+    }
+
+    return $true
+}
+
+function Remove-OrRelockEntry {
+    param([string]$Path)
+    try {
+        Remove-PathWithRd -Path $Path
+    } catch {
+        # Locked files (e.g. the currently executing installer) stay on disk; ensure their owner
+        # and ACL are reset to Administrators / inherited from the locked parent directory.
+        $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+        [void](Invoke-Native -Exe $icacls -Arguments @($Path, '/setowner', '*S-1-5-32-544', '/L', '/Q'))
+        [void](Invoke-Native -Exe $icacls -Arguments @($Path, '/reset', '/L', '/Q'))
     }
 }
 
@@ -340,7 +477,7 @@ try {
                 }
             }
         }
-        Remove-TreeSafe -Path $Root
+        Remove-PathWithRd -Path $Root
         exit 0
     }
 
@@ -355,8 +492,11 @@ try {
         $updates = Join-Path $Root 'updates'
         $requests = Join-Path $Root 'requests'
 
+        # Check before altering ACLs whether an existing tree was already trusted.
+        $wasTrustedBefore = Test-PreExistingTreeTrusted -RootPath $Root -UpdatesPath $updates -RequestsPath $requests
+
         # 1. Remove any junction/symlink (or stray file) at Root without touching targets,
-        #    then immediately lock Root before inspecting or creating subdirectories.
+        #    then immediately lock Root before touching subdirectories.
         Remove-IfLinkOrFile -Path $Root
         [IO.Directory]::CreateDirectory($Root) | Out-Null
         Invoke-Icacls @($Root, '/setowner', '*S-1-5-32-544', '/L', '/Q')
@@ -372,7 +512,7 @@ try {
         }
 
         # 2. Create updates and requests, strip any direct reparse points inside them,
-        #    then enforce Administrators ownership and clean ACLs across the entire tree.
+        #    and enforce Administrators ownership and clean ACLs across the entire tree.
         [IO.Directory]::CreateDirectory($updates) | Out-Null
         [IO.Directory]::CreateDirectory($requests) | Out-Null
         foreach ($sub in @($updates, $requests)) {
@@ -388,13 +528,35 @@ try {
         Invoke-Icacls @($Root, '/reset', '/T', '/C', '/L', '/Q')
         Invoke-Icacls @($Root, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX', '/L', '/Q')
 
+        # 4a. Now that Root is locked, re-apply owner and /reset to both subdirectories so
+        #     nothing created during the pre-lock window retains foreign owner/ACEs.
+        Invoke-Icacls @($updates, '/setowner', '*S-1-5-32-544', '/T', '/C', '/L', '/Q')
+        Invoke-Icacls @($updates, '/reset', '/T', '/C', '/L', '/Q')
+        Invoke-Icacls @($requests, '/setowner', '*S-1-5-32-544', '/T', '/C', '/L', '/Q')
+        Invoke-Icacls @($requests, '/reset', '/T', '/C', '/L', '/Q')
+
         # 3. Allow Users on requests itself to create/delete marker files, not subdirectories.
         Invoke-Icacls @($requests, '/grant', '*S-1-5-32-545:(RX,WD,DC)', '/L', '/Q')
 
-        # 4. Clean pre-existing files in updates and requests (except plain file requests\auto-off).
-        if (-not $KeepExisting) {
+        # 4b. Pre-existing content may be kept ONLY when the directory tree was already trusted.
+        #     Untrusted trees are purged (including update.json) even when -KeepExisting is set,
+        #     preserving only a plain requests\auto-off marker file.
+        $purgeRootFiles = (-not $wasTrustedBefore)
+        $purgeSubdirs = ((-not $wasTrustedBefore) -or (-not $KeepExisting))
+
+        if ($purgeRootFiles) {
+            foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($Root)) {
+                $name = [IO.Path]::GetFileName($entry)
+                if ($name -ieq 'updates' -or $name -ieq 'requests') {
+                    continue
+                }
+                Remove-OrRelockEntry -Path $entry
+            }
+        }
+
+        if ($purgeSubdirs) {
             foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($updates)) {
-                Remove-TreeSafe -Path $entry
+                Remove-OrRelockEntry -Path $entry
             }
             foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($requests)) {
                 $name = [IO.Path]::GetFileName($entry)
@@ -403,9 +565,20 @@ try {
                     -and (($ea -band [IO.FileAttributes]::Directory) -eq 0) `
                     -and (($ea -band [IO.FileAttributes]::ReparsePoint) -eq 0)
                 if (-not $isPlainAutoOff) {
-                    Remove-TreeSafe -Path $entry
+                    Remove-OrRelockEntry -Path $entry
                 }
             }
+        }
+
+        # 4c. Read back owner and ACL of all three directories before registering any task.
+        if (-not (Test-PathAclTrusted -Path $Root -AllowUsersRequestMarkers:$false)) {
+            throw "Final owner/ACL check failed for '$Root'"
+        }
+        if (-not (Test-PathAclTrusted -Path $updates -AllowUsersRequestMarkers:$false)) {
+            throw "Final owner/ACL check failed for '$updates'"
+        }
+        if (-not (Test-PathAclTrusted -Path $requests -AllowUsersRequestMarkers:$true)) {
+            throw "Final owner/ACL check failed for '$requests'"
         }
 
         # 5. Register both scheduled tasks (leave existing intact when -KeepExisting).

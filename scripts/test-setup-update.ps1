@@ -245,6 +245,53 @@ try {
     Assert-True (-not $root3Exists) "Remove deletes junction root"
     Assert-True ((Test-Path -LiteralPath $victimFile) -and ([IO.File]::ReadAllText($victimFile) -eq 'do-not-delete')) "Junction target file untouched by Remove"
 
+    # --- Admin test 2b: Untrusted Root with foreign account ACE + fake update.json ---
+    # Both Install and Install -KeepExisting must strip foreign ACEs and delete fake update.json.
+    foreach ($mode in @('Install', 'KeepExisting')) {
+        $rootFake = Join-Path $tempBase ("root-fake-" + $mode)
+        [IO.Directory]::CreateDirectory($rootFake) | Out-Null
+        $fakeState = Join-Path $rootFake 'update.json'
+        [IO.File]::WriteAllText($fakeState, '{"ready":{"version":"9.9.9","file":"evil.exe","sha256":"' + ('a' * 64) + '","size":4}}')
+        & "$env:SystemRoot\System32\icacls.exe" $rootFake /grant "*S-1-5-11:(OI)(CI)F" /T /Q *> $null
+        if ($LASTEXITCODE -ne 0) { throw "icacls seed foreign ACE failed" }
+
+        $argsList = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $setupScript,
+            '-Action', 'Install', '-InstallDir', $installDir, '-Root', $rootFake, '-TaskPrefix', $taskPrefix)
+        if ($mode -eq 'KeepExisting') { $argsList += '-KeepExisting' }
+        $out = & $shells[0].Exe @argsList 2>&1
+        Assert-True ($LASTEXITCODE -eq 0) ("Untrusted root ($mode) exits 0 (" + ($out -join '; ') + ")")
+        Assert-True (-not (Test-Path -LiteralPath $fakeState)) ("Untrusted root ($mode) deletes fake update.json")
+
+        $aclFake = Get-Acl -LiteralPath $rootFake
+        $allowedSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-32-545')
+        $onlyExpected = $true
+        $usersWrite = $false
+        $writeMask = [int64]0x500D0156
+        foreach ($rule in $aclFake.Access) {
+            $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+            if ($allowedSids -notcontains $sid) { $onlyExpected = $false }
+            if ($sid -eq 'S-1-5-32-545') {
+                $r = ([int64]([int]$rule.FileSystemRights)) -band [int64]0xFFFFFFFF
+                if (($r -band $writeMask) -ne 0) { $usersWrite = $true }
+            }
+        }
+        Assert-True ($onlyExpected -and (-not $usersWrite)) ("Untrusted root ($mode) leaves only SYSTEM, Administrators, and read-only Users")
+    }
+
+    # --- Admin test 2c: requests contains a junction to victim folder -> Remove leaves victim intact ---
+    $rootNested = Join-Path $tempBase 'root-nested-junction'
+    $reqNested = Join-Path $rootNested 'requests'
+    [IO.Directory]::CreateDirectory($reqNested) | Out-Null
+    $nestedLink = Join-Path $reqNested 'evil-link'
+    & cmd.exe /c mklink /J "$nestedLink" "$victim" *> $null
+    if ($LASTEXITCODE -ne 0) { throw "mklink /J failed for nestedLink" }
+
+    $out = & $shells[0].Exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $setupScript `
+        -Action Remove -InstallDir $installDir -Root $rootNested -TaskPrefix $taskPrefix 2>&1
+    Assert-True ($LASTEXITCODE -eq 0) ("Remove with nested junction in requests exits 0 (" + ($out -join '; ') + ")")
+    Assert-True (-not (Test-Path -LiteralPath $rootNested)) "Remove deletes Root containing nested junction"
+    Assert-True ((Test-Path -LiteralPath $victimFile) -and ([IO.File]::ReadAllText($victimFile) -eq 'do-not-delete')) "Nested junction target file untouched by Remove"
+
     # --- Admin test 3: Task SDDL has exactly one AU ACE across 64-bit and 32-bit PowerShell ---
     foreach ($sh in $shells) {
         if (-not (Test-Path -LiteralPath $sh.Exe)) {
