@@ -2042,6 +2042,9 @@ impl Background {
         // Stage 2: classify darkened / tinted regions (`shadow_cand`) into real illumination
         // shadows (gentle page-wide lighting or steep 1D book-spine shadows) and soft, low-contrast
         // paper stains vs bounded grey fills, greyscale gradients, and B&W photographs.
+        let block_mm = block as f32 * 25.4 / dpi.max(1.0);
+        let dpi_step_scale = (block_mm / 0.68).clamp(1.0, 1.5);
+        let stain_l_floor = if using_dark_paper { 60.0 } else { 140.0 };
         let min_stain_l = (ref_l * 0.62).max(if using_dark_paper { 60.0 } else { 130.0 });
         let shadow_cand: Vec<bool> = (0..n)
             .map(|i| {
@@ -2050,7 +2053,7 @@ impl Background {
                 }
                 let cd = chroma_diff(surf[i], paper_ref);
                 let is_neutral_shadow = surf_l[i] >= min_shadow_l && cd <= 26.0;
-                let is_soft_stain_cand = surf_l[i] >= min_stain_l && cd <= 58.0 && sat_of(surf[i]) <= 85.0;
+                let is_soft_stain_cand = surf_l[i] >= min_stain_l && cd <= 70.0 && sat_of(surf[i]) <= 85.0;
                 is_neutral_shadow || is_soft_stain_cand
             })
             .collect();
@@ -2242,18 +2245,19 @@ impl Background {
                     || (touches_bottom && span_x * 100 >= gw * 55));
             let mut b_rgb_sorted = all_b_rgb.clone();
             let p50_b_rgb = percentile(&mut b_rgb_sorted, 50, 100);
-            let p95_b_rgb = percentile(&mut b_rgb_sorted, 95, 100);
-            let max_b_rgb = b_rgb_sorted.last().copied().unwrap_or(0.0);
+            let p90_b_rgb = percentile(&mut b_rgb_sorted, 90, 100);
             let mut in_rgb_sorted = all_in_rgb.clone();
             let p50_in_rgb = percentile(&mut in_rgb_sorted, 50, 100);
             let p90_in_rgb = percentile(&mut in_rgb_sorted, 90, 100);
+            let mut comp_rgb_drops: Vec<f32> = cells.iter().map(|&u| rgb_step(surf[u], paper_ref)).collect();
+            let total_rgb_drop = percentile(&mut comp_rgb_drops, 90, 100).max(1.0);
             let is_soft_stain = !may_be_full_edge_shadow
-                && p10_l >= (ref_l * 0.68).max(145.0)
-                && p90_cd <= 55.0
-                && p50_b_rgb <= 10.0
-                && p95_b_rgb <= 20.0
-                && max_b_rgb <= 28.0
-                && (all_in_rgb.is_empty() || (p50_in_rgb <= 5.0 && p90_in_rgb <= 11.0));
+                && p10_l >= (ref_l * 0.68).max(stain_l_floor)
+                && p90_cd <= 68.0
+                && p50_b_rgb <= (16.0 * dpi_step_scale).min((total_rgb_drop * 0.48).max(8.0))
+                && p90_b_rgb <= (26.0 * dpi_step_scale).min((total_rgb_drop * 0.65).max(14.0))
+                && (all_in_rgb.is_empty()
+                    || (p50_in_rgb <= 7.5 * dpi_step_scale && p90_in_rgb <= 16.0 * dpi_step_scale));
 
             if is_soft_stain {
                 for &u in &cells {
@@ -2504,6 +2508,123 @@ impl Background {
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // Stage 2a: rescue soft paper stains that were rejected above only because they touched
+        // a sharp pastel box or chart bar inside the same `shadow_cand` component. Split remaining
+        // `!is_paper && shadow_cand` cells along sharp colour cliffs (`rgb_step > 16 * dpi_step_scale`)
+        // and apply the same contrast-relative softness test to smooth sub-components bordering paper.
+        {
+            let smooth_link_max = 16.0 * dpi_step_scale;
+            let mut s_vis = vec![false; n];
+            let mut s_in_comp = vec![0u32; n];
+            let mut comp_id = 0u32;
+            let mut s_stack = Vec::new();
+            let mut s_cells = Vec::new();
+            for start in 0..n {
+                if !shadow_cand[start] || is_paper[start] || s_vis[start] {
+                    continue;
+                }
+                comp_id += 1;
+                s_vis[start] = true;
+                s_in_comp[start] = comp_id;
+                s_stack.clear();
+                s_cells.clear();
+                s_stack.push(start);
+                let (mut min_gx, mut max_gx, mut min_gy, mut max_gy) = (gw, 0usize, gh, 0usize);
+                while let Some(u) = s_stack.pop() {
+                    let (ux, uy) = (u % gw, u / gw);
+                    min_gx = min_gx.min(ux);
+                    max_gx = max_gx.max(ux);
+                    min_gy = min_gy.min(uy);
+                    max_gy = max_gy.max(uy);
+                    s_cells.push(u);
+                    let cu = surf[u];
+                    let nbrs = [
+                        (ux > 0).then(|| u - 1),
+                        (ux + 1 < gw).then(|| u + 1),
+                        (uy > 0).then(|| u - gw),
+                        (uy + 1 < gh).then(|| u + gw),
+                    ];
+                    for v in nbrs.into_iter().flatten() {
+                        if shadow_cand[v]
+                            && !is_paper[v]
+                            && !s_vis[v]
+                            && rgb_step(cu, surf[v]) <= smooth_link_max
+                        {
+                            s_vis[v] = true;
+                            s_in_comp[v] = comp_id;
+                            s_stack.push(v);
+                        }
+                    }
+                }
+                let mut sb_rgb = Vec::new();
+                let mut sin_rgb = Vec::new();
+                let mut paper_b_edges = 0usize;
+                let mut total_b_edges = 0usize;
+                let mut s_lumas = Vec::with_capacity(s_cells.len());
+                let mut s_cdiffs = Vec::with_capacity(s_cells.len());
+                let mut s_drops = Vec::with_capacity(s_cells.len());
+                for &u in &s_cells {
+                    let (ux, uy) = (u % gw, u / gw);
+                    let cu = surf[u];
+                    s_lumas.push(surf_l[u]);
+                    s_cdiffs.push(chroma_diff(cu, paper_ref));
+                    s_drops.push(rgb_step(cu, paper_ref));
+                    let nbrs = [
+                        (ux > 0).then(|| u - 1),
+                        (ux + 1 < gw).then(|| u + 1),
+                        (uy > 0).then(|| u - gw),
+                        (uy + 1 < gh).then(|| u + gw),
+                    ];
+                    for v in nbrs.into_iter().flatten() {
+                        if is_paper[v] {
+                            paper_b_edges += 1;
+                            total_b_edges += 1;
+                            sb_rgb.push(rgb_step(surf[v], cu));
+                        } else if s_in_comp[v] == comp_id {
+                            if v > u {
+                                sin_rgb.push(rgb_step(surf[v], cu));
+                            }
+                        } else {
+                            total_b_edges += 1;
+                        }
+                    }
+                }
+                if sb_rgb.is_empty() || paper_b_edges * 100 < total_b_edges * 40 {
+                    continue;
+                }
+                let p10_l = percentile(&mut s_lumas, 10, 100);
+                let p90_cd = percentile(&mut s_cdiffs, 90, 100);
+                let total_rgb_drop = percentile(&mut s_drops, 90, 100).max(1.0);
+                let p50_b_rgb = percentile(&mut sb_rgb, 50, 100);
+                let p90_b_rgb = percentile(&mut sb_rgb, 90, 100);
+                let p50_in_rgb = percentile(&mut sin_rgb, 50, 100);
+                let p90_in_rgb = percentile(&mut sin_rgb, 90, 100);
+                let touches_l = min_gx <= edge_tol_x;
+                let touches_r = max_gx + edge_tol_x + 1 >= gw;
+                let touches_t = min_gy <= edge_tol_y;
+                let touches_b = max_gy + edge_tol_y + 1 >= gh;
+                let span_y = max_gy - min_gy + 1;
+                let span_x = max_gx - min_gx + 1;
+                let may_be_spine = p90_cd <= 26.0
+                    && ((touches_l && span_y * 100 >= gh * 55)
+                        || (touches_r && span_y * 100 >= gh * 55)
+                        || (touches_t && span_x * 100 >= gw * 55)
+                        || (touches_b && span_x * 100 >= gw * 55));
+                if !may_be_spine
+                    && p10_l >= (ref_l * 0.68).max(stain_l_floor)
+                    && p90_cd <= 68.0
+                    && p50_b_rgb <= (16.0 * dpi_step_scale).min((total_rgb_drop * 0.48).max(8.0))
+                    && p90_b_rgb <= (26.0 * dpi_step_scale).min((total_rgb_drop * 0.65).max(14.0))
+                    && (sin_rgb.is_empty()
+                        || (p50_in_rgb <= 7.5 * dpi_step_scale && p90_in_rgb <= 16.0 * dpi_step_scale))
+                {
+                    for &u in &s_cells {
+                        is_paper[u] = true;
                     }
                 }
             }
@@ -11941,5 +12062,125 @@ mod tests {
             .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 80)
             .count();
         assert!(shadow_ink >= 4000, "text inside noisy deep shadow was lost (ink={shadow_ink})");
+    }
+
+    #[test]
+    fn soft_stains_whiten_on_low_dpi_blue_and_dark_paper_while_keeping_pastel_boxes() {
+        // Case 1: Low-DPI (130 dpi) blue-tinted paper [220,236,246] with a soft yellow circular
+        // stain touching a sharp pastel lavender box [200,175,205] and a sharp #D9D9D9 grey box.
+        let (w, h) = (1080u32, 1520u32);
+        let mut blue = RgbImage::from_pixel(w, h, Rgb([220, 236, 246]));
+        // Draw sharp pastel lavender box (must survive!)
+        for y in 420..560 {
+            for x in 580..860 {
+                blue.put_pixel(x, y, Rgb([195, 172, 200]));
+            }
+        }
+        // Draw sharp #D9D9D9-on-blue grey box (must survive!)
+        for y in 980..1120 {
+            for x in 180..520 {
+                blue.put_pixel(x, y, Rgb([186, 200, 209]));
+            }
+        }
+        // Multiply two soft Gaussian-feathered yellow stains (one standalone, one touching the pastel box)
+        let stains: &[(f32, f32, f32)] = &[(280.0, 520.0, 95.0), (540.0, 490.0, 95.0)];
+        for y in 0..h {
+            for x in 0..w {
+                let mut mul = [1.0f32; 3];
+                for &(cx, cy, rad) in stains {
+                    let dist = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+                    // Smooth Gaussian-blurred circle falloff (matching GaussianBlur(40) at 300 dpi -> sigma~17 px at 130 dpi)
+                    let t = 1.0 - smoothstep(rad - 34.0, rad + 34.0, dist);
+                    mul[0] *= 1.0 - t * (1.0 - 236.0 / 255.0);
+                    mul[1] *= 1.0 - t * (1.0 - 222.0 / 255.0);
+                    mul[2] *= 1.0 - t * (1.0 - 190.0 / 255.0);
+                }
+                let p = blue.get_pixel(x, y).0;
+                blue.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        (p[0] as f32 * mul[0]).round().clamp(0.0, 255.0) as u8,
+                        (p[1] as f32 * mul[1]).round().clamp(0.0, 255.0) as u8,
+                        (p[2] as f32 * mul[2]).round().clamp(0.0, 255.0) as u8,
+                    ]),
+                );
+            }
+        }
+        // Add text lines below so page is a real document
+        for row in 0..6u32 {
+            let y0 = 1200 + row * 36;
+            for x in 160..920 {
+                if (x / 10) % 6 == 5 {
+                    continue;
+                }
+                for dy in 0..7 {
+                    blue.put_pixel(x, y0 + dy, Rgb([28, 30, 34]));
+                }
+            }
+        }
+        let bpage = clean_page(blue, 130.0, 0, &ScanCleanOptions::default());
+        let bcomp = composite_for_display(&bpage, 0);
+        let (bw, bh) = bcomp.dimensions();
+        // Standalone stain center (280, 520) and stain beside lavender box (480, 490) must be white
+        let stain1 = bcomp.get_pixel(280 * bw / w, 520 * bh / h).0;
+        let stain2 = bcomp.get_pixel(480 * bw / w, 490 * bh / h).0;
+        assert!(
+            stain1[0] >= 248 && stain1[1] >= 248 && stain1[2] >= 248,
+            "standalone soft yellow stain on 130-dpi blue paper did not whiten: {stain1:?}"
+        );
+        assert!(
+            stain2[0] >= 248 && stain2[1] >= 248 && stain2[2] >= 248,
+            "soft stain touching pastel box did not whiten: {stain2:?}"
+        );
+        // Sharp pastel lavender box (720, 490) and #D9D9D9 grey box (350, 1050) must stay shaded!
+        let lav = bcomp.get_pixel(720 * bw / w, 490 * bh / h).0;
+        let gry = bcomp.get_pixel(350 * bw / w, 1050 * bh / h).0;
+        assert!(
+            luma_f([lav[0] as f32, lav[1] as f32, lav[2] as f32]) <= 228.0,
+            "sharp pastel lavender box was erased by stain cleaner: {lav:?}"
+        );
+        assert!(
+            luma_f([gry[0] as f32, gry[1] as f32, gry[2] as f32]) <= 228.0,
+            "sharp #D9D9D9 grey box was erased by stain cleaner: {gry:?}"
+        );
+
+        // Case 2: Dark photocopy paper [129,129,126] at 135 dpi with soft stain + black text.
+        let mut dark = RgbImage::from_pixel(w, h, Rgb([129, 129, 126]));
+        for y in 0..h {
+            for x in 0..w {
+                let dist = ((x as f32 - 540.0).powi(2) + (y as f32 - 520.0).powi(2)).sqrt();
+                let t = 1.0 - smoothstep(60.0, 130.0, dist);
+                let p = dark.get_pixel(x, y).0;
+                dark.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        (p[0] as f32 * (1.0 - t * 0.14)).round() as u8,
+                        (p[1] as f32 * (1.0 - t * 0.16)).round() as u8,
+                        (p[2] as f32 * (1.0 - t * 0.24)).round() as u8,
+                    ]),
+                );
+            }
+        }
+        for row in 0..8u32 {
+            let y0 = 860 + row * 48;
+            for x in 140..940 {
+                if (x / 10) % 6 == 5 {
+                    continue;
+                }
+                for dy in 0..8 {
+                    dark.put_pixel(x, y0 + dy, Rgb([20, 20, 22]));
+                }
+            }
+        }
+        let dpage = clean_page(dark, 135.0, 0, &ScanCleanOptions::default());
+        let dcomp = composite_for_display(&dpage, 0);
+        let (dw, dh) = dcomp.dimensions();
+        let dstain = dcomp.get_pixel(540 * dw / w, 520 * dh / h).0;
+        assert!(
+            dstain[0] >= 245 && dstain[1] >= 245 && dstain[2] >= 245,
+            "soft stain on dark photocopy paper (luma 129) did not whiten: {dstain:?}"
+        );
     }
 }
