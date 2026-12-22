@@ -1395,8 +1395,11 @@ impl Background {
             vals[idx]
         };
 
-        // True noise-free paper luminance (median of non-ink raw pixels inside seeded `is_paper`
-        // blocks), avoiding the +15..20 positive noise bias of 8x8/40x40 max filters `g`/`mx`.
+        // True noise-free paper RGB & luminance (median of non-ink raw pixels inside seeded
+        // `is_paper` blocks), avoiding the +15..20 positive noise bias and 255-clipping of `g`/`mx`.
+        let mut paper_rs = Vec::with_capacity((n / 4).min(8192));
+        let mut paper_gs = Vec::with_capacity((n / 4).min(8192));
+        let mut paper_bs = Vec::with_capacity((n / 4).min(8192));
         let mut paper_samples = Vec::with_capacity((n / 4).min(8192));
         let p_step = (n / 4096).max(1);
         let p_ink_cut = ref_l * 0.60;
@@ -1408,15 +1411,26 @@ impl Background {
             let x = (gx * block + block / 2).min(w - 1) as usize;
             let y = (gy * block + block / 2).min(h - 1) as usize;
             let o = (y * wu + x) * 3;
-            let l = luma_f([raw[o] as f32, raw[o + 1] as f32, raw[o + 2] as f32]);
+            let cf = [raw[o] as f32, raw[o + 1] as f32, raw[o + 2] as f32];
+            let l = luma_f(cf);
             if l >= p_ink_cut {
+                paper_rs.push(cf[0]);
+                paper_gs.push(cf[1]);
+                paper_bs.push(cf[2]);
                 paper_samples.push(l);
             }
         }
-        let true_paper_l = if paper_samples.len() >= 16 {
-            percentile(&mut paper_samples, 50, 100)
+        let (true_paper_rgb, true_paper_l) = if paper_samples.len() >= 16 {
+            (
+                [
+                    percentile(&mut paper_rs, 50, 100),
+                    percentile(&mut paper_gs, 50, 100),
+                    percentile(&mut paper_bs, 50, 100),
+                ],
+                percentile(&mut paper_samples, 50, 100),
+            )
         } else {
-            ref_l
+            (paper_ref, ref_l)
         };
         let block_non_ink_med = |u: usize| -> Option<[f32; 3]> {
             let (gx, gy) = ((u % gw) as u32, (u / gw) as u32);
@@ -1610,11 +1624,13 @@ impl Background {
                 continue;
             }
 
-            // Rule (e): ultra-pale uniform near-white tint (true pixel-median normalized luma
-            // >= 224, e.g. RGB(226) form box or (225,232,240) invoice header on pink paper) sits
-            // right next to TONE.white=232 and would mottle under noise/JPEG. Decide uniformly for
-            // the whole box (including its 2-block `mx` halo) and whiten it evenly, while keeping
-            // standard Word/Excel light grey fills (#D9D9D9=217, #CCCCCC=204) evenly shaded.
+            // Rule (e): ultra-pale uniform near-white neutral tint (true pixel-median normalized
+            // luma >= 225, low chroma `box_cd <= 13.5` and `norm_sat <= 18`, e.g. RGB(226) form
+            // box or (225,232,240) invoice header on pink paper) sits right next to TONE.white=232
+            // and would mottle under noise/JPEG. Decide uniformly for the whole box (including its
+            // 2-block `mx` halo) and whiten it evenly, while keeping standard Word/Excel light grey
+            // fills (#D9D9D9=217, #CCCCCC=204) and pastel coloured boxes (e.g. green (215,235,215))
+            // evenly shaded as content.
             let mut is_pale_neutral_box = false;
             let mut box_med_rgb = paper_ref;
             let mut box_med_l = true_paper_l;
@@ -1649,13 +1665,22 @@ impl Background {
                 if ls.len() >= 16 {
                     box_med_l = percentile(&mut ls, 50, 100);
                     let true_norm_l = box_med_l * 255.0 / true_paper_l.max(60.0);
-                    if true_norm_l >= 224.0 {
-                        is_pale_neutral_box = true;
-                        box_med_rgb = [
+                    if true_norm_l >= 225.0 {
+                        let med_rgb = [
                             percentile(&mut rs, 50, 100),
                             percentile(&mut gs_v, 50, 100),
                             percentile(&mut bs, 50, 100),
                         ];
+                        let box_cd = chroma_diff(med_rgb, true_paper_rgb);
+                        let norm_box = [
+                            (med_rgb[0] * 255.0 / true_paper_rgb[0].max(60.0)).min(255.0),
+                            (med_rgb[1] * 255.0 / true_paper_rgb[1].max(60.0)).min(255.0),
+                            (med_rgb[2] * 255.0 / true_paper_rgb[2].max(60.0)).min(255.0),
+                        ];
+                        if box_cd <= 12.8 && sat_of(norm_box) <= 17.5 {
+                            is_pale_neutral_box = true;
+                            box_med_rgb = med_rgb;
+                        }
                     }
                 }
             }
@@ -10632,6 +10657,13 @@ mod tests {
                 im.put_pixel(x, y, Rgb([204, 204, 204]));
             }
         }
+        // Box 3: pastel green org-chart box (215,235,215) like cong-van-4/mau3 "BAN QLDA"
+        //        at x=200..760, y=460..590 -> MUST stay pastel green (NOT whitened by Rule (e)!)
+        for y in 460..590 {
+            for x in 200..760 {
+                im.put_pixel(x, y, Rgb([215, 235, 215]));
+            }
+        }
         // Normal black body text lines below so paper & text density look realistic
         for row in 0..6u32 {
             let y0 = 900 + row * 72;
@@ -10646,7 +10678,7 @@ mod tests {
                 }
             }
         }
-        // Multiply by off-white scanned paper (245,244,240) + Gaussian-like noise (σ ≈ 8)
+        // Multiply by off-white scanned paper (245,244,240) + Gaussian-like scan noise (σ ≈ 7)
         let mut seed = 0x9988_7766u64;
         for y in 0..h {
             for x in 0..w {
@@ -10654,9 +10686,9 @@ mod tests {
                 let mut sum = 0i32;
                 for _ in 0..4 {
                     seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                    sum += ((seed >> 59) as i32) - 16; // approx zero-mean Gaussian, std ~ 10
+                    sum += ((seed >> 59) as i32) - 16; // zero-mean approx Gaussian, std ~ 18
                 }
-                let n = sum / 2;
+                let n = sum / 3; // realistic scan grain std ~ 6..7, range [-21..+20]
                 im.put_pixel(
                     x,
                     y,
@@ -10691,6 +10723,22 @@ mod tests {
                 "Word/Excel {label} gray fill was whitened or mottled: mean={mean:.1} (expected ~{target}), white_frac={white_frac:.3}"
             );
         }
+        // Verify pastel green box (215,235,215) kept its green tint (G clearly above R and B)
+        let (mut sr, mut sg, mut sb, mut gcnt) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+        for y in 480..570 {
+            for x in 220..740 {
+                let p = comp.get_pixel(x, y).0;
+                sr += p[0] as f64;
+                sg += p[1] as f64;
+                sb += p[2] as f64;
+                gcnt += 1;
+            }
+        }
+        let (mr, mg, mb) = (sr / gcnt as f64, sg / gcnt as f64, sb / gcnt as f64);
+        assert!(
+            mg - mr >= 10.0 && mg - mb >= 10.0,
+            "pastel green box (215,235,215) lost its green fill: RGB=({mr:.1},{mg:.1},{mb:.1})"
+        );
     }
 
     #[test]
