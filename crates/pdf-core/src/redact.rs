@@ -417,6 +417,125 @@ fn pick_unique_xobj_name(existing: &Dictionary, counter: &mut usize) -> Vec<u8> 
 /// - Isolates each overlapping `Do` invocation into its own cloned Form + `Fg` + `Bg` + Form
 ///   `/Resources` so other pages and other draws of the same Form are never affected.
 /// - Wraps each scrubbed `Do` invocation with a per-call random Marked Content nonce tag so the
+fn content_operand_preserved(orig: &Object, redec: &Object) -> bool {
+    match (orig, redec) {
+        (Object::Null, Object::Null) => true,
+        (Object::Boolean(a), Object::Boolean(b)) => a == b,
+        (Object::Integer(a), Object::Integer(b)) => a == b,
+        (Object::Real(a), Object::Real(b)) => {
+            (a.is_nan() && b.is_nan()) || (a - b).abs() <= 1e-4 * a.abs().max(1.0)
+        }
+        (Object::Integer(a), Object::Real(b)) => ((*a as f32) - b).abs() <= 1e-4 * (*a as f32).abs().max(1.0),
+        (Object::Real(a), Object::Integer(b)) => (a - (*b as f32)).abs() <= 1e-4 * a.abs().max(1.0),
+        (Object::Name(a), Object::Name(b)) => a == b,
+        (Object::String(a, _), Object::String(b, _)) => a == b,
+        (Object::Array(a), Object::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| content_operand_preserved(x, y))
+        }
+        (Object::Dictionary(a), Object::Dictionary(b)) => {
+            let a_keys: usize = a.iter().filter(|(k, _)| k.as_slice() != b"Length").count();
+            let b_keys: usize = b.iter().filter(|(k, _)| k.as_slice() != b"Length").count();
+            a_keys == b_keys
+                && a.iter()
+                    .filter(|(k, _)| k.as_slice() != b"Length")
+                    .all(|(k, v)| b.get(k).ok().is_some_and(|bv| content_operand_preserved(v, bv)))
+        }
+        (Object::Stream(a), Object::Stream(b)) => {
+            a.content == b.content
+                && content_operand_preserved(
+                    &Object::Dictionary(a.dict.clone()),
+                    &Object::Dictionary(b.dict.clone()),
+                )
+        }
+        (Object::Reference(a), Object::Reference(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Checks that `orig_ops` contains no inline image (`BI`) that `lopdf` silently dropped into an
+/// empty operation during lenient parsing.
+fn ensure_no_dropped_inline_images(ops: &[Operation]) -> PdfResult<()> {
+    for op in ops {
+        if op.operator == "BI" {
+            let valid = op.operands.len() == 1
+                && matches!(&op.operands[0], Object::Stream(s) if !s.content.is_empty());
+            if !valid {
+                return Err(PdfError::Other(
+                    "Cannot safely rewrite page content containing an unparseable inline image"
+                        .into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Re-decodes `encoded_content` and verifies that every non-replaced operation—especially inline
+/// images (`BI/ID/EI`) and binary strings—round-tripped byte-for-byte intact.
+fn verify_rewritten_content_integrity(
+    orig_ops: &[Operation],
+    encoded_content: &[u8],
+    replacements: &HashMap<usize, Vec<u8>>,
+    nonce_tag: &str,
+) -> PdfResult<()> {
+    let redecoded = Content::decode(encoded_content).map_err(|e| {
+        PdfError::Other(format!(
+            "Rewritten page content failed round-trip decode: {e}"
+        ))
+    })?;
+    let mut j = 0usize;
+    for (i, orig_op) in orig_ops.iter().enumerate() {
+        if let Some(new_name) = replacements.get(&i) {
+            let bmc_ok = redecoded.operations.get(j).is_some_and(|op| {
+                op.operator == "BMC"
+                    && op.operands.first().and_then(|o| o.as_name().ok())
+                        == Some(nonce_tag.as_bytes())
+            });
+            let do_ok = redecoded.operations.get(j + 1).is_some_and(|op| {
+                op.operator == "Do"
+                    && op.operands.first().and_then(|o| o.as_name().ok())
+                        == Some(new_name.as_slice())
+            });
+            let emc_ok = redecoded
+                .operations
+                .get(j + 2)
+                .is_some_and(|op| op.operator == "EMC" && op.operands.is_empty());
+            if !(bmc_ok && do_ok && emc_ok) {
+                return Err(PdfError::Other(
+                    "Rewritten page content lost scrubbed Form marker sequence".into(),
+                ));
+            }
+            j += 3;
+        } else {
+            let Some(new_op) = redecoded.operations.get(j) else {
+                return Err(PdfError::Other(
+                    "Rewritten page content truncated original operations".into(),
+                ));
+            };
+            if orig_op.operator != new_op.operator
+                || orig_op.operands.len() != new_op.operands.len()
+                || !orig_op
+                    .operands
+                    .iter()
+                    .zip(new_op.operands.iter())
+                    .all(|(a, b)| content_operand_preserved(a, b))
+            {
+                return Err(PdfError::Other(format!(
+                    "Rewritten page content altered operator '{}' (inline image or binary string mismatch)",
+                    orig_op.operator
+                )));
+            }
+            j += 1;
+        }
+    }
+    if j != redecoded.operations.len() {
+        return Err(PdfError::Other(
+            "Rewritten page content has unexpected trailing operations".into(),
+        ));
+    }
+    Ok(())
+}
+
 ///   PDFium pass identifies scrubbed forms strictly by identity (never by approximate CTM).
 /// - Prunes orphaned unreferenced copies of scrubbed streams before serializing.
 pub(crate) fn scrub_scan_clean_forms_in_bytes(
@@ -425,21 +544,56 @@ pub(crate) fn scrub_scan_clean_forms_in_bytes(
     pdf_boxes: &[[f32; 4]],
     fill_rgba: [u8; 4],
 ) -> PdfResult<(Option<Vec<u8>>, Option<String>)> {
-    let mut doc = Document::load_mem(pdf_bytes)
-        .map_err(|e| PdfError::Other(format!("Failed to parse PDF for redaction: {e}")))?;
+    // Graceful skip on lopdf parse failures: if this page has no Scan Clean Form, PDFium redacts
+    // normally; if it does contain an unscrubbed Form, PDFium rejects it with REDACT_NESTED.
+    let Ok(mut doc) = Document::load_mem(pdf_bytes) else {
+        return Ok((None, None));
+    };
     let pages = doc.get_pages();
     let Some(&page_id) = pages.get(&((page_index + 1) as u32)) else {
-        return Err(PdfError::PageOutOfRange(page_index, pages.len()));
+        return Ok((None, None));
     };
     let xobjs = collect_page_xobjects(&doc, page_id);
     if xobjs.is_empty() {
         return Ok((None, None));
     }
-    let content_bytes = doc
-        .get_page_content_with_limit(page_id, MAX_DECOMPRESS_BYTES)
-        .map_err(|e| PdfError::Other(format!("Failed to read page content stream: {e}")))?;
-    let ops = Content::decode(&content_bytes)
-        .map_err(|e| PdfError::Other(format!("Failed to decode page content stream: {e}")))?;
+
+    // Only decode the page content stream if the page actually declares at least one RustPDF
+    // Scan Clean Form XObject in its resources.
+    let mut scan_clean_xobjs: HashMap<Vec<u8>, (ObjectId, ObjectId, Option<ObjectId>, [f32; 6])> =
+        HashMap::new();
+    for (name, form_id) in &xobjs {
+        let Ok(Object::Stream(form_stream)) = doc.get_object(*form_id) else {
+            continue;
+        };
+        let Some((fg_id, bg_id)) = identify_scan_clean_form(&doc, &form_stream.dict) else {
+            continue;
+        };
+        let form_mat = form_stream
+            .dict
+            .get(b"Matrix")
+            .ok()
+            .and_then(|o| match o {
+                Object::Reference(r) => doc.get_object(*r).ok(),
+                other => Some(other),
+            })
+            .and_then(|o| o.as_array().ok())
+            .map(|a| a.iter().filter_map(lopdf_num).collect::<Vec<f32>>())
+            .filter(|v| v.len() == 6)
+            .map(|v| [v[0], v[1], v[2], v[3], v[4], v[5]])
+            .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        scan_clean_xobjs.insert(name.clone(), (*form_id, fg_id, bg_id, form_mat));
+    }
+    if scan_clean_xobjs.is_empty() {
+        return Ok((None, None));
+    }
+
+    let Ok(content_bytes) = doc.get_page_content_with_limit(page_id, MAX_DECOMPRESS_BYTES) else {
+        return Ok((None, None));
+    };
+    let Ok(ops) = Content::decode(&content_bytes) else {
+        return Ok((None, None));
+    };
 
     // Walk page content stream to find every RustPDF Scan Clean Form draw that overlaps `pdf_boxes`.
     let mut ctm = [1f32, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -468,28 +622,9 @@ pub(crate) fn scrub_scan_clean_forms_in_bytes(
                 let Some(name) = op.operands.first().and_then(|o| o.as_name().ok()) else {
                     continue;
                 };
-                let Some(&form_id) = xobjs.get(name) else {
+                let Some(&(form_id, fg_id, bg_id, form_mat)) = scan_clean_xobjs.get(name) else {
                     continue;
                 };
-                let Ok(Object::Stream(form_stream)) = doc.get_object(form_id) else {
-                    continue;
-                };
-                let Some((fg_id, bg_id)) = identify_scan_clean_form(&doc, &form_stream.dict) else {
-                    continue;
-                };
-                let form_mat = form_stream
-                    .dict
-                    .get(b"Matrix")
-                    .ok()
-                    .and_then(|o| match o {
-                        Object::Reference(r) => doc.get_object(*r).ok(),
-                        other => Some(other),
-                    })
-                    .and_then(|o| o.as_array().ok())
-                    .map(|a| a.iter().filter_map(lopdf_num).collect::<Vec<f32>>())
-                    .filter(|v| v.len() == 6)
-                    .map(|v| [v[0], v[1], v[2], v[3], v[4], v[5]])
-                    .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
                 let total_m = mat_mul_6(form_mat, ctm);
                 let inv_m = invert_ctm(total_m)
                     .ok_or_else(|| PdfError::Other("Singular Scan Clean Form matrix".into()))?;
@@ -514,6 +649,9 @@ pub(crate) fn scrub_scan_clean_forms_in_bytes(
     if hits.is_empty() {
         return Ok((None, None));
     }
+
+    // Refuse to rewrite the content stream if lopdf silently dropped an unparseable inline image.
+    ensure_no_dropped_inline_images(&ops.operations)?;
 
     // Ensure `page_id` owns its own direct /Resources and /XObject dictionaries before any edits.
     ensure_owned_page_resources(&mut doc, page_id)?;
@@ -673,14 +811,14 @@ pub(crate) fn scrub_scan_clean_forms_in_bytes(
     // Rewrite page content stream: wrap each scrubbed `Do` with `/<nonce_tag> BMC ... EMC`.
     let mut new_ops: Vec<Operation> = Vec::with_capacity(ops.operations.len() + replacements.len() * 2);
     let mut still_used_names: HashSet<Vec<u8>> = HashSet::new();
-    for (idx, op) in ops.operations.into_iter().enumerate() {
-        if let Some(new_name) = replacements.remove(&idx) {
+    for (idx, op) in ops.operations.iter().enumerate() {
+        if let Some(new_name) = replacements.get(&idx) {
             still_used_names.insert(new_name.clone());
             new_ops.push(Operation::new(
                 "BMC",
                 vec![Object::Name(nonce_tag.as_bytes().to_vec())],
             ));
-            new_ops.push(Operation::new("Do", vec![Object::Name(new_name)]));
+            new_ops.push(Operation::new("Do", vec![Object::Name(new_name.clone())]));
             new_ops.push(Operation::new("EMC", vec![]));
         } else {
             if op.operator == "Do" {
@@ -688,13 +826,15 @@ pub(crate) fn scrub_scan_clean_forms_in_bytes(
                     still_used_names.insert(n.to_vec());
                 }
             }
-            new_ops.push(op);
+            new_ops.push(op.clone());
         }
     }
 
     let encoded_content = Content { operations: new_ops }
         .encode()
         .map_err(|e| PdfError::Other(format!("Failed to encode updated page content: {e}")))?;
+    // Verify inline images (BI/ID/EI) and binary strings survived round-trip encoding intact.
+    verify_rewritten_content_integrity(&ops.operations, &encoded_content, &replacements, &nonce_tag)?;
     let new_content_id = doc.add_object(Stream::new(Dictionary::new(), encoded_content));
 
     // Remove original XObject entries from this page's owned /XObject dictionary when no remaining

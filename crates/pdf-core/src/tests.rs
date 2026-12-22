@@ -7993,3 +7993,231 @@ fn test_l3_1_atomic_save_share_rw_without_delete_and_symlink() {
 
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+#[test]
+fn test_l3_2_redaction_no_false_rejects_and_preserves_inline_images_and_binary_strings() {
+    use lopdf::{Dictionary, Document, Object, Stream};
+
+    // 1. PDF with malformed xref / invalid header offset that lopdf::Document::load_mem rejects
+    //    but PDFium repairs and opens fine -> redaction on plain text must SUCCEED (not false-reject!).
+    {
+        let mgr = DocumentManager::new();
+        let info = mgr.create_blank_pdf(595.28, 841.89).unwrap();
+        mgr.add_text_object(
+            &info.doc_id, 0, "SECRET_REPAIRABLE", 0.10, 0.15, "Arial", false, false, 14.0, [0, 0, 0, 255],
+        )
+        .unwrap();
+        mgr.add_text_object(
+            &info.doc_id, 0, "KEEP_ME", 0.10, 0.35, "Arial", false, false, 14.0, [0, 0, 0, 255],
+        )
+        .unwrap();
+        let raw = mgr.get_raw_bytes(&info.doc_id).unwrap();
+
+        // 1a. Slightly broken xref (corrupted xref keyword + startxref) that PDFium repairs
+        //     must still redact cleanly instead of failing in lopdf.
+        let mut broken = raw.clone();
+        if let Some(pos) = broken.windows(9).rposition(|w| w == b"startxref") {
+            broken.truncate(pos);
+            broken.extend_from_slice(b"startxref\n999999999\n%%EOF\n");
+        }
+        if let Some(pos) = broken.windows(5).rposition(|w| w == b"\nxref") {
+            broken[pos + 1..pos + 5].copy_from_slice(b"xXXX");
+        }
+        {
+            let m_brk = DocumentManager::new();
+            let i_brk = m_brk.open_bytes("broken_xref.pdf", broken).unwrap();
+            m_brk
+                .apply_redactions(
+                    &i_brk.doc_id,
+                    0,
+                    &[NormRect { x: 0.08, y: 0.12, w: 0.35, h: 0.08 }],
+                    [0, 0, 0, 255],
+                )
+                .expect("redaction on PDFium-repairable broken-xref PDF must succeed");
+            let txt = m_brk.extract_page_text(&i_brk.doc_id, 0).unwrap();
+            assert!(!txt.contains("SECRET_REPAIRABLE"));
+            assert!(txt.contains("KEEP_ME"));
+        }
+        // Force Content::decode failure on a non-ScanClean page that has an ordinary Image XObject:
+        // PDFium renders & redacts it fine, while lopdf Content::decode fails on broken inline image!
+        let mut doc_bi = Document::load_mem(&raw).unwrap();
+        let page_id = *doc_bi.get_pages().get(&1).unwrap();
+        // Attach an ordinary (non-ScanClean) 2x2 Image XObject so `xobjs` is non-empty!
+        let mut img_d = Dictionary::new();
+        img_d.set("Type", "XObject");
+        img_d.set("Subtype", "Image");
+        img_d.set("Width", 2i64);
+        img_d.set("Height", 2i64);
+        img_d.set("ColorSpace", "DeviceGray");
+        img_d.set("BitsPerComponent", 8i64);
+        let img_id = doc_bi.add_object(Object::Stream(Stream::new(img_d, vec![200u8; 4])));
+        let res_obj = doc_bi
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"Resources")
+            .unwrap()
+            .clone();
+        match res_obj {
+            Object::Reference(rid) => {
+                let mut xd = Dictionary::new();
+                xd.set("NormalImg", Object::Reference(img_id));
+                doc_bi.get_dictionary_mut(rid).unwrap().set("XObject", Object::Dictionary(xd));
+            }
+            Object::Dictionary(mut rd) => {
+                let mut xd = Dictionary::new();
+                xd.set("NormalImg", Object::Reference(img_id));
+                rd.set("XObject", Object::Dictionary(xd));
+                doc_bi.get_dictionary_mut(page_id).unwrap().set("Resources", Object::Dictionary(rd));
+            }
+            _ => panic!("unexpected /Resources"),
+        }
+        // Append an inline image with compressed/unusual BI syntax that breaks lopdf::Content::decode
+        // (no whitespace before EI or truncated BI) while PDFium still handles the page text!
+        let mut content = doc_bi.get_page_content(page_id);
+        content.extend_from_slice(
+            b"\nq 10 0 0 10 400 400 cm BI /W 2 /H 1 /CS /G /BPC 8 /F /Fl ID \x78\x9c\x63\x60\x00\x00\x00\x03\x00\x01EI Q\n",
+        );
+        // Verify lopdf::content::Content::decode actually fails on this content stream!
+        assert!(
+            lopdf::content::Content::decode(&content).is_err(),
+            "fixture must trigger lopdf Content::decode failure"
+        );
+        let cid = doc_bi.add_object(Object::Stream(Stream::new(Dictionary::new(), content)));
+        doc_bi.get_dictionary_mut(page_id).unwrap().set("Contents", Object::Reference(cid));
+        let mut pdf_with_bi = Vec::new();
+        doc_bi.save_to(&mut pdf_with_bi).unwrap();
+
+        let mgr2 = DocumentManager::new();
+        let info2 = mgr2.open_bytes("bi_page.pdf", pdf_with_bi).unwrap();
+        mgr2.apply_redactions(
+            &info2.doc_id,
+            0,
+            &[NormRect { x: 0.08, y: 0.12, w: 0.25, h: 0.08 }],
+            [0, 0, 0, 255],
+        )
+        .expect("redaction on non-ScanClean page with BI/ID/EI must NOT be rejected!");
+        let txt = mgr2.extract_page_text(&info2.doc_id, 0).unwrap();
+        assert!(!txt.contains("SECRET_REPAIRABLE"), "secret text survived: {txt:?}");
+        assert!(txt.contains("KEEP_ME"), "safe text lost: {txt:?}");
+
+        // Also test direct scrub_scan_clean_forms_in_bytes on garbage bytes (Document::load_mem fails):
+        // must return Ok((None, None)), NOT Err!
+        let res_bad = crate::redact::scrub_scan_clean_forms_in_bytes(
+            b"not a valid pdf for lopdf",
+            0,
+            &[[0.0, 0.0, 100.0, 100.0]],
+            [0, 0, 0, 255],
+        );
+        assert!(
+            matches!(res_bad, Ok((None, None))),
+            "Document::load_mem failure must return Ok((None, None)), got {:?}",
+            res_bad
+        );
+    }
+
+    // 2. Page WITH a Scan Clean Form + valid inline image (BI/ID/EI) + binary string payload:
+    //    scrubbing the Scan Clean Form must preserve BOTH the inline image bytes and binary string bytes!
+    {
+        let single = build_two_corner_scan_clean_pdf();
+        let mut doc = Document::load_mem(&single).unwrap();
+        let page_id = *doc.get_pages().get(&1).unwrap();
+        let mut content = doc.get_page_content(page_id);
+        let inline_pixels: [u8; 6] = [0x10, 0x20, 0x30, 0x80, 0xFE, 0x05];
+        let bin_str: [u8; 9] = [0x00, 0x01, 0x0D, 0x0A, b'(', b')', b'\\', 0x80, 0xFF];
+        content.extend_from_slice(b"\nq 20 0 0 20 260 20 cm BI /W 2 /H 1 /CS /RGB /BPC 8 ID ");
+        content.extend_from_slice(&inline_pixels);
+        content.extend_from_slice(b"\nEI Q\n");
+        // Embed binary strings (both hex AND literal with \0, \r, \n, parens, backslash, 0xFF)
+        content.extend_from_slice(
+            b"/BinTag <</Payload <00010D0A28295C80FF> /LitPayload (\\000\\001\\r\\n\\(\\)\\\\\\200\\377)>> BDC EMC\n",
+        );
+        let cid = doc.add_object(Object::Stream(Stream::new(Dictionary::new(), content)));
+        doc.get_dictionary_mut(page_id).unwrap().set("Contents", Object::Reference(cid));
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+
+        let (scrubbed_opt, tag_opt) = crate::redact::scrub_scan_clean_forms_in_bytes(
+            &bytes,
+            0,
+            &[[36.0, 234.0, 126.0, 324.0]], // top-left corner of 360x360 Scan Clean page
+            [0, 0, 0, 255],
+        )
+        .expect("scrubbing Scan Clean Form with valid BI and binary string must succeed");
+        assert!(tag_opt.is_some());
+        let scrubbed_bytes = scrubbed_opt.expect("scrubbed PDF bytes");
+
+        let out_doc = Document::load_mem(&scrubbed_bytes).unwrap();
+        let out_pid = *out_doc.get_pages().get(&1).unwrap();
+        let out_content = out_doc.get_page_content(out_pid);
+        let out_ops = lopdf::content::Content::decode(&out_content).unwrap();
+
+        let bi_stream = out_ops
+            .operations
+            .iter()
+            .find(|op| op.operator == "BI")
+            .and_then(|op| op.operands.first())
+            .and_then(|o| o.as_stream().ok())
+            .expect("inline image BI must survive content stream rewrite intact");
+        assert_eq!(
+            bi_stream.content.as_slice(),
+            &inline_pixels,
+            "inline image pixel bytes were corrupted!"
+        );
+
+        let bdc_dict = out_ops
+            .operations
+            .iter()
+            .find(|op| op.operator == "BDC")
+            .and_then(|op| op.operands.get(1))
+            .and_then(|o| o.as_dict().ok())
+            .expect("BDC properties dict must survive");
+        assert_eq!(
+            bdc_dict.get(b"Payload").unwrap().as_str().unwrap(),
+            &bin_str,
+            "hex binary string bytes were corrupted!"
+        );
+        assert_eq!(
+            bdc_dict.get(b"LitPayload").unwrap().as_str().unwrap(),
+            &bin_str,
+            "literal binary string bytes were corrupted!"
+        );
+    }
+
+    // 3. Page WITH a Scan Clean Form under the redaction box AND an unparseable inline image
+    //    (which lopdf silently turns into an empty `BI` op with no stream):
+    //    scrubbing MUST detect that the inline image cannot be preserved and return Err!
+    {
+        let single = build_two_corner_scan_clean_pdf();
+        let mut doc = Document::load_mem(&single).unwrap();
+        let page_id = *doc.get_pages().get(&1).unwrap();
+        let mut content = doc.get_page_content(page_id);
+        // Compressed inline image `/F /Fl` with space before `EI` -> lopdf's `image_data_stream`
+        // rejects it and silently replaces it with `Operation { operator: "BI", operands: [] }`!
+        content.extend_from_slice(
+            b"\nq 20 0 0 20 260 20 cm BI /W 2 /H 1 /CS /G /BPC 8 /F /Fl ID \x78\x9c\x63\x60\x00\x00\x00\x03\x00\x01 EI Q\n",
+        );
+        let decoded_check = lopdf::content::Content::decode(&content).unwrap();
+        assert!(
+            decoded_check
+                .operations
+                .iter()
+                .any(|op| op.operator == "BI" && op.operands.is_empty()),
+            "fixture must trigger lopdf silent inline-image drop"
+        );
+        let cid = doc.add_object(Object::Stream(Stream::new(Dictionary::new(), content)));
+        doc.get_dictionary_mut(page_id).unwrap().set("Contents", Object::Reference(cid));
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+
+        let res = crate::redact::scrub_scan_clean_forms_in_bytes(
+            &bytes,
+            0,
+            &[[36.0, 234.0, 126.0, 324.0]],
+            [0, 0, 0, 255],
+        );
+        assert!(
+            res.is_err(),
+            "must refuse to rewrite page content when lopdf dropped an unparseable inline image!"
+        );
+    }
+}
