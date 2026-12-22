@@ -12,6 +12,19 @@
 !define MUI_TEXTCOLOR "1C1917"
 !define MUI_ABORTWARNING
 
+; Detect at compile time whether RUSTPDF_UPDATE_URL is set and non-empty.
+; NSIS leaves an unset $%VAR% unexpanded as literal "$%VAR%", so compare against both empty and
+; a two-part concatenation that cannot itself expand as an environment variable.
+!define _RUSTPDF_ENV_PREFIX "X$"
+!define _RUSTPDF_ENV_SUFFIX "%RUSTPDF_UPDATE_URL%"
+!if "X$%RUSTPDF_UPDATE_URL%" != "X"
+  !if "X$%RUSTPDF_UPDATE_URL%" != "${_RUSTPDF_ENV_PREFIX}${_RUSTPDF_ENV_SUFFIX}"
+    !define RUSTPDF_HAS_UPDATE_URL
+  !endif
+!endif
+!undef _RUSTPDF_ENV_PREFIX
+!undef _RUSTPDF_ENV_SUFFIX
+
 Var RustPdfSidebarBmp
 
 ; Resample a DIB with Win32 GDI HALFTONE (+ optional aspect-preserving center crop)
@@ -239,25 +252,39 @@ FunctionEnd
   !define MUI_FINISHPAGE_LINK_COLOR "D94A27"
 !macroend
 
-; Explorer keeps the preview DLL and its pdfium.dll loaded. Windows refuses to overwrite a loaded DLL
-; but lets it be renamed, so move it aside and have Windows delete it at the next restart.
-!macro RUSTPDF_MOVE_ASIDE NAME
-  ${If} ${FileExists} "$INSTDIR\bin\${NAME}"
-    ClearErrors
-    Delete "$INSTDIR\bin\${NAME}"
-    ${If} ${Errors}
-      GetTempFileName $R0 "$INSTDIR\bin"
-      Delete $R0
-      Rename "$INSTDIR\bin\${NAME}" $R0
-      Delete /REBOOTOK $R0
-      SetRebootFlag false
-    ${EndIf}
+; Always rename (never delete) an existing binary or DLL to the first free `<path>.old1`..`.old99`.
+; Running RustPDF / Explorer processes keep executing from the renamed file, and a failed update
+; can restore the missing file from its newest `.old*` backup.
+!macro RUSTPDF_MOVE_ASIDE FULLPATH
+  ${If} ${FileExists} "${FULLPATH}"
+    StrCpy $R0 1
+    ${Do}
+      ${If} $R0 > 99
+        ${Break}
+      ${EndIf}
+      ${IfNot} ${FileExists} "${FULLPATH}.old$R0"
+        ClearErrors
+        Rename "${FULLPATH}" "${FULLPATH}.old$R0"
+        ${IfNot} ${Errors}
+          ${Break}
+        ${EndIf}
+      ${EndIf}
+      IntOp $R0 $R0 + 1
+    ${Loop}
   ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
-  !insertmacro RUSTPDF_MOVE_ASIDE "rustpdf_shell_preview.dll"
-  !insertmacro RUSTPDF_MOVE_ASIDE "pdfium.dll"
+  !insertmacro RUSTPDF_MOVE_ASIDE "$INSTDIR\bin\pdfium.dll"
+  !insertmacro RUSTPDF_MOVE_ASIDE "$INSTDIR\bin\rustpdf_shell_preview.dll"
+  !insertmacro RUSTPDF_MOVE_ASIDE "$INSTDIR\bin\tesseract55.dll"
+  !insertmacro RUSTPDF_MOVE_ASIDE "$INSTDIR\bin\leptonica-1.87.0.dll"
+  ClearErrors
+  ReadEnvStr $R1 "RUSTPDF_KEEP_RUNNING"
+  ClearErrors
+  ${If} $R1 == "1"
+    !insertmacro RUSTPDF_MOVE_ASIDE "$INSTDIR\${MAINBINARYNAME}.exe"
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
@@ -319,6 +346,21 @@ FunctionEnd
   ; 6. Broadcast shell association change so Explorer refreshes .pdf icons immediately
   System::Call "shell32::SHChangeNotify(i 0x08000000, i 0x1000, p 0, p 0)"
 
+  ; 6b. Configure machine-wide update folders and scheduled tasks for builds with an update URL
+  !ifdef RUSTPDF_HAS_UPDATE_URL
+    InitPluginsDir
+    File "/oname=$PLUGINSDIR\setup-update.ps1" "${TAURIDIR}\nsis\setup-update.ps1"
+    ${If} ${Silent}
+      nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\setup-update.ps1" -Action Install -InstallDir "$INSTDIR" -KeepExisting'
+    ${Else}
+      nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\setup-update.ps1" -Action Install -InstallDir "$INSTDIR"'
+    ${EndIf}
+    Pop $R0
+    ${If} $R0 != 0
+      DetailPrint "Failed to configure automatic update service (exit $R0)."
+    ${EndIf}
+  !endif
+
   ; 7. On Windows 10/11, if UserChoice already locks .pdf to another app (e.g., MSEdgePDF),
   ;    open Windows Default Apps directly to RustPDF for 1-click confirmation (skip in silent/passive/update/opt-out modes)
   ${IfNot} ${Silent}
@@ -342,6 +384,22 @@ FunctionEnd
 
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $UpdateMode <> 1
+    ; Remove machine-wide update scheduled tasks and %ProgramData%\RustPDF
+    InitPluginsDir
+    File "/oname=$PLUGINSDIR\setup-update.ps1" "${TAURIDIR}\nsis\setup-update.ps1"
+    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\setup-update.ps1" -Action Remove -InstallDir "$INSTDIR"'
+    Pop $R0
+    ${If} $R0 != 0
+      DetailPrint "Failed to remove automatic update service (exit $R0)."
+    ${EndIf}
+
+    ; Clean up renamed binaries/DLLs left behind by in-place updates
+    Delete /REBOOTOK "$INSTDIR\${MAINBINARYNAME}.exe.old*"
+    Delete /REBOOTOK "$INSTDIR\bin\*.dll.old*"
+    RMDir /REBOOTOK "$INSTDIR\bin"
+    RMDir "$INSTDIR"
+    SetRebootFlag false
+
     ; Installers downloaded by the automatic updater
     SetShellVarContext current
     RMDir /r "$LOCALAPPDATA\RustPDF\updates"

@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **System Update Service (`src-tauri/src/update_state.rs`, `src-tauri/src/update_service.rs`, `src-tauri/nsis/setup-update.ps1`):** Added the machine-wide `rustpdf.exe update-service` mode, `--version` CLI flag, trusted `%ProgramData%\RustPDF` state and marker handling, and Windows scheduled tasks (`RustPDF Update` running as SYSTEM and `RustPDF Update Reminder`) with hardened ownership, ACL, and junction/reparse-point protections.
+
+### Changed
+- **In-Place NSIS File Replacement (`src-tauri/nsis/hooks.nsh`):** The installer now renames existing binaries and DLLs (`pdfium.dll`, `rustpdf_shell_preview.dll`, `tesseract55.dll`, `leptonica-1.87.0.dll`, and `rustpdf.exe` when `RUSTPDF_KEEP_RUNNING=1`) to `.old1`–`.old99` instead of deleting them, allowing silent updates while RustPDF keeps running and enabling rollback if an update fails mid-way.
+
 ---
 
 ## [1.0.0] - 2026-12-22
