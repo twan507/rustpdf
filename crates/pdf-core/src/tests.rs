@@ -8221,3 +8221,332 @@ fn test_l3_2_redaction_no_false_rejects_and_preserves_inline_images_and_binary_s
         );
     }
 }
+
+/// Checks whether `needle` (ASCII, UTF-16BE, or hex-encoded inside a content stream) appears
+/// anywhere in `pdf_bytes` or inside any indirect object / decompressed stream of `pdf_bytes`.
+fn pdf_contains_secret_string(pdf_bytes: &[u8], needle: &str) -> bool {
+    let ascii = needle.as_bytes();
+    let mut utf16be = Vec::with_capacity(needle.len() * 2);
+    for u in needle.encode_utf16() {
+        utf16be.extend_from_slice(&u.to_be_bytes());
+    }
+    let hex_upper: String = ascii.iter().map(|b| format!("{b:02X}")).collect();
+    let hex_lower: String = ascii.iter().map(|b| format!("{b:02x}")).collect();
+    let has_bytes = |hay: &[u8]| {
+        hay.windows(ascii.len()).any(|w| w == ascii)
+            || hay.windows(utf16be.len()).any(|w| w == utf16be.as_slice())
+            || hay.windows(hex_upper.len()).any(|w| w == hex_upper.as_bytes())
+            || hay.windows(hex_lower.len()).any(|w| w == hex_lower.as_bytes())
+    };
+    if has_bytes(pdf_bytes) {
+        return true;
+    }
+    if let Ok(doc) = lopdf::Document::load_mem(pdf_bytes) {
+        fn obj_has(obj: &lopdf::Object, check: &dyn Fn(&[u8]) -> bool) -> bool {
+            match obj {
+                lopdf::Object::String(b, _) | lopdf::Object::Name(b) => check(b),
+                lopdf::Object::Array(arr) => arr.iter().any(|o| obj_has(o, check)),
+                lopdf::Object::Dictionary(d) => d.iter().any(|(_, v)| obj_has(v, check)),
+                lopdf::Object::Stream(s) => {
+                    if s.dict.iter().any(|(_, v)| obj_has(v, check)) || check(&s.content) {
+                        return true;
+                    }
+                    if let Ok(raw) = s.decompressed_content() {
+                        if check(&raw) {
+                            return true;
+                        }
+                        if let Ok(content) = lopdf::content::Content::decode(&raw) {
+                            for op in &content.operations {
+                                if op.operands.iter().any(|o| obj_has(o, check)) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    false
+                }
+                _ => false,
+            }
+        }
+        for obj in doc.objects.values() {
+            if obj_has(obj, &has_bytes) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn test_l3_3_redaction_strips_thumb_and_actualtext_alt() {
+    use lopdf::{Dictionary, Document, Object, Stream, StringFormat};
+
+    // 1. Page /Thumb: redacting page 0 must remove page 0's /Thumb and purge its stream,
+    //    while keeping page 1's /Thumb intact!
+    {
+        let plain_2p = build_multi_page_plain_pdf(2);
+        let mut doc = Document::load_mem(&plain_2p).unwrap();
+        let pages = doc.get_pages();
+        let p0 = *pages.get(&1).unwrap();
+        let p1 = *pages.get(&2).unwrap();
+
+        // Unique markers inside the thumbnail image streams so we can prove p0's thumb stream is
+        // completely purged (not even orphaned) while p1's thumb survives.
+        let make_thumb = |doc: &mut Document, tag: &[u8]| -> lopdf::ObjectId {
+            let mut d = Dictionary::new();
+            d.set("Type", "XObject");
+            d.set("Subtype", "Image");
+            d.set("Width", 8i64);
+            d.set("Height", 8i64);
+            d.set("ColorSpace", "DeviceGray");
+            d.set("BitsPerComponent", 8i64);
+            let mut pixels = vec![128u8; 64];
+            pixels[..tag.len()].copy_from_slice(tag);
+            doc.add_object(Object::Stream(Stream::new(d, pixels)))
+        };
+        let t0_id = make_thumb(&mut doc, b"THUMB_SECRET_P0!");
+        let t1_id = make_thumb(&mut doc, b"THUMB_SAFE_P1!!!");
+        doc.get_dictionary_mut(p0).unwrap().set("Thumb", Object::Reference(t0_id));
+        doc.get_dictionary_mut(p1).unwrap().set("Thumb", Object::Reference(t1_id));
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        assert!(pdf_contains_secret_string(&bytes, "THUMB_SECRET_P0!"));
+        assert!(pdf_contains_secret_string(&bytes, "THUMB_SAFE_P1!!!"));
+
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("thumbs.pdf", bytes).unwrap();
+        mgr.apply_redactions(
+            &info.doc_id,
+            0,
+            &[NormRect { x: 0.08, y: 0.12, w: 0.40, h: 0.10 }],
+            [0, 0, 0, 255],
+        )
+        .unwrap();
+        let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        let out_doc = Document::load_mem(&out).unwrap();
+        let out_pages = out_doc.get_pages();
+        let out_p0 = out_doc.get_dictionary(*out_pages.get(&1).unwrap()).unwrap();
+        let out_p1 = out_doc.get_dictionary(*out_pages.get(&2).unwrap()).unwrap();
+        assert!(
+            out_p0.get(b"Thumb").is_err(),
+            "page 0 /Thumb must be removed after redaction!"
+        );
+        assert!(
+            !pdf_contains_secret_string(&out, "THUMB_SECRET_P0!"),
+            "page 0 /Thumb image stream bytes still survived in saved PDF!"
+        );
+        assert!(
+            out_p1.get(b"Thumb").is_ok() && pdf_contains_secret_string(&out, "THUMB_SAFE_P1!!!"),
+            "untouched page 1 /Thumb was unexpectedly lost!"
+        );
+    }
+
+    // 2. Inline /ActualText + /Alt (direct BDC dict & indirect /Resources /Properties) AND
+    //    Tagged PDF /StructTreeRoot /StructElem (/ActualText + /Alt on removed text, scrubbed
+    //    image, shared MCID, and untouched safe element).
+    {
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+
+        let mut font_d = Dictionary::new();
+        font_d.set("Type", "Font");
+        font_d.set("Subtype", "Type1");
+        font_d.set("BaseFont", "Helvetica");
+        let font_id = doc.add_object(font_d);
+
+        // 20x20 red RGB image (placed at y=400..460, x=72..132)
+        let mut img_d = Dictionary::new();
+        img_d.set("Type", "XObject");
+        img_d.set("Subtype", "Image");
+        img_d.set("Width", 20i64);
+        img_d.set("Height", 20i64);
+        img_d.set("ColorSpace", "DeviceRGB");
+        img_d.set("BitsPerComponent", 8i64);
+        let mut img_rgb = Vec::with_capacity(20 * 20 * 3);
+        for _ in 0..(20 * 20) {
+            img_rgb.extend_from_slice(&[220, 20, 20]);
+        }
+        let img_id = doc.add_object(Object::Stream(Stream::new(img_d, img_rgb)));
+
+        // Indirect /Properties entry /MCProp0 with /ActualText and /Alt
+        let mut prop_secret = Dictionary::new();
+        prop_secret.set(
+            "ActualText",
+            Object::String(b"SECRET_PROP_ACTUAL".to_vec(), StringFormat::Literal),
+        );
+        prop_secret.set(
+            "Alt",
+            Object::String(b"SECRET_PROP_ALT".to_vec(), StringFormat::Literal),
+        );
+        let prop_secret_id = doc.add_object(prop_secret);
+
+        let mut props = Dictionary::new();
+        props.set("MCProp0", Object::Reference(prop_secret_id));
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", Object::Reference(font_id));
+        let mut xobjs = Dictionary::new();
+        xobjs.set("Im0", Object::Reference(img_id));
+        let mut resources = Dictionary::new();
+        resources.set("Font", Object::Dictionary(fonts));
+        resources.set("XObject", Object::Dictionary(xobjs));
+        resources.set("Properties", Object::Dictionary(props));
+
+        // Page 600x800 (UI top y=0 maps to PDF y=800):
+        // - PDF y=700 (UI norm y=0.125): inline BDC ActualText/Alt around redacted text
+        // - PDF y=650 (UI norm y=0.1875): indirect /MCProp0 around redacted text
+        // - PDF y=600 (UI norm y=0.25): /P <</MCID 0>> BDC around redacted text
+        // - PDF y=400..460 (UI norm y=0.425..0.50): /Figure <</MCID 1>> BDC around scrubbed image
+        // - PDF y=550 (redacted) & y=250 (safe) BOTH inside /P <</MCID 2>> (shared MCID!)
+        // - PDF y=150 (UI norm y=0.8125): safe inline BDC + /P <</MCID 3>> safe text
+        let content_str = concat!(
+            "/Span <</ActualText (SECRET_INLINE_ACTUAL) /Alt (SECRET_INLINE_ALT)>> BDC\n",
+            "BT /F1 14 Tf 72 700 Td (SECRET_VIS_1) Tj ET\n",
+            "EMC\n",
+            "/Span /MCProp0 BDC\n",
+            "BT /F1 14 Tf 72 650 Td (SECRET_VIS_2) Tj ET\n",
+            "EMC\n",
+            "/P <</MCID 0>> BDC\n",
+            "BT /F1 14 Tf 72 600 Td (SECRET_STRUCT_VIS) Tj ET\n",
+            "EMC\n",
+            "/Figure <</MCID 1>> BDC\n",
+            "q 60 0 0 60 72 400 cm /Im0 Do Q\n",
+            "EMC\n",
+            "/P <</MCID 2>> BDC\n",
+            "BT /F1 14 Tf 72 550 Td (SECRET_SHARED_PART) Tj ET\n",
+            "BT /F1 14 Tf 72 250 Td (SAFE_SHARED_PART) Tj ET\n",
+            "EMC\n",
+            "/Span <</ActualText (SAFE_INLINE_ACTUAL) /Alt (SAFE_INLINE_ALT)>> BDC\n",
+            "BT /F1 14 Tf 72 180 Td (SAFE_VIS_1) Tj ET\n",
+            "EMC\n",
+            "/P <</MCID 3>> BDC\n",
+            "BT /F1 14 Tf 72 120 Td (SAFE_STRUCT_VIS) Tj ET\n",
+            "EMC\n",
+        );
+        let content_id = doc.add_object(Object::Stream(Stream::new(
+            Dictionary::new(),
+            content_str.as_bytes().to_vec(),
+        )));
+
+        let mut page_d = Dictionary::new();
+        page_d.set("Type", "Page");
+        page_d.set("Parent", Object::Reference(pages_id));
+        page_d.set("MediaBox", vec![0.into(), 0.into(), 600.into(), 800.into()]);
+        page_d.set("Resources", Object::Dictionary(resources));
+        page_d.set("Contents", Object::Reference(content_id));
+        let page_id = doc.add_object(page_d);
+
+        let mut pages_d = Dictionary::new();
+        pages_d.set("Type", "Pages");
+        pages_d.set("Kids", vec![Object::Reference(page_id)]);
+        pages_d.set("Count", 1i64);
+        doc.objects.insert(pages_id, Object::Dictionary(pages_d));
+
+        // Build /StructTreeRoot with StructElem entries for MCID 0, 1, 2, 3
+        let struct_root_id = doc.new_object_id();
+        let make_elem = |doc: &mut Document, mcid: i64, actual: &str, alt: &str| {
+            let mut d = Dictionary::new();
+            d.set("Type", "StructElem");
+            d.set("S", "P");
+            d.set("P", Object::Reference(struct_root_id));
+            d.set("Pg", Object::Reference(page_id));
+            d.set("K", mcid);
+            d.set(
+                "ActualText",
+                Object::String(actual.as_bytes().to_vec(), StringFormat::Literal),
+            );
+            d.set(
+                "Alt",
+                Object::String(alt.as_bytes().to_vec(), StringFormat::Literal),
+            );
+            doc.add_object(d)
+        };
+        let e0 = make_elem(&mut doc, 0, "SECRET_STRUCT_ACTUAL", "SECRET_STRUCT_ALT");
+        let e1 = make_elem(&mut doc, 1, "SECRET_IMG_ACTUAL", "SECRET_IMG_ALT");
+        let e2 = make_elem(&mut doc, 2, "SECRET_SHARED_ACTUAL", "SECRET_SHARED_ALT");
+        let e3 = make_elem(&mut doc, 3, "SAFE_STRUCT_ACTUAL", "SAFE_STRUCT_ALT");
+
+        let mut sr = Dictionary::new();
+        sr.set("Type", "StructTreeRoot");
+        sr.set(
+            "K",
+            Object::Array(vec![
+                Object::Reference(e0),
+                Object::Reference(e1),
+                Object::Reference(e2),
+                Object::Reference(e3),
+            ]),
+        );
+        doc.objects.insert(struct_root_id, Object::Dictionary(sr));
+
+        let mut catalog = Dictionary::new();
+        catalog.set("Type", "Catalog");
+        catalog.set("Pages", Object::Reference(pages_id));
+        catalog.set("StructTreeRoot", Object::Reference(struct_root_id));
+        let catalog_id = doc.add_object(catalog);
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("tagged_secrets.pdf", bytes).unwrap();
+        // Redact the upper half (UI norm y=0.05..0.55 => PDF y=360..760): covers inline BDC,
+        // /MCProp0, MCID 0, image MCID 1, and secret part of MCID 2, leaving y=120..250 untouched!
+        mgr.apply_redactions(
+            &info.doc_id,
+            0,
+            &[NormRect { x: 0.08, y: 0.05, w: 0.60, h: 0.50 }],
+            [0, 0, 0, 255],
+        )
+        .unwrap();
+        let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
+
+        for secret in [
+            "SECRET_INLINE_ACTUAL",
+            "SECRET_INLINE_ALT",
+            "SECRET_PROP_ACTUAL",
+            "SECRET_PROP_ALT",
+            "SECRET_STRUCT_ACTUAL",
+            "SECRET_STRUCT_ALT",
+            "SECRET_IMG_ACTUAL",
+            "SECRET_IMG_ALT",
+            "SECRET_SHARED_ACTUAL",
+            "SECRET_SHARED_ALT",
+            "SECRET_VIS_1",
+            "SECRET_VIS_2",
+            "SECRET_STRUCT_VIS",
+            "SECRET_SHARED_PART",
+        ] {
+            assert!(
+                !pdf_contains_secret_string(&out, secret),
+                "LEAK: redacted string {secret:?} still survived in saved PDF!"
+            );
+        }
+
+        // Untouched safe elements on the same page must remain intact!
+        // Untouched safe elements on the same page must remain intact!
+        for safe in [
+            "SAFE_INLINE_ACTUAL",
+            "SAFE_INLINE_ALT",
+            "SAFE_STRUCT_ACTUAL",
+            "SAFE_STRUCT_ALT",
+            "SAFE_VIS_1",
+            "SAFE_STRUCT_VIS",
+            "SAFE_SHARED_PART",
+        ] {
+            assert!(
+                pdf_contains_secret_string(&out, safe),
+                "safe string {safe:?} on untouched area was unexpectedly stripped!"
+            );
+        }
+
+        // Also verify extracted page text has zero secret text and keeps all safe visible text!
+        let extracted = mgr.extract_page_text(&info.doc_id, 0).unwrap();
+        for vis_secret in ["SECRET_VIS_1", "SECRET_VIS_2", "SECRET_STRUCT_VIS", "SECRET_SHARED_PART"] {
+            assert!(!extracted.contains(vis_secret), "extracted text leaked {vis_secret}: {extracted:?}");
+        }
+        for vis_safe in ["SAFE_INLINE_ACTUAL", "SAFE_STRUCT_VIS", "SAFE_SHARED_PART"] {
+            assert!(extracted.contains(vis_safe), "extracted text lost {vis_safe}: {extracted:?}");
+        }
+    }
+}

@@ -1258,7 +1258,122 @@ pub fn apply_redactions(
     rects: &[NormRect],
     fill_rgba: [u8; 4],
 ) -> PdfResult<()> {
-    apply_redactions_with_scrubbed_forms(api, doc, page_index, rects, fill_rgba, None)
+    apply_redactions_with_scrubbed_forms(api, doc, page_index, rects, fill_rgba, None).map(|_| ())
+}
+
+fn read_mark_param_string(
+    api: &PdfiumApi,
+    mark: crate::pdfium_ffi::FpdfPageObjectMark,
+    key: &[u8],
+) -> Option<String> {
+    let mut out_len: c_ulong = 0;
+    if unsafe {
+        (api.fpdf_page_obj_mark_get_param_string_value)(
+            mark,
+            key.as_ptr() as *const std::ffi::c_char,
+            std::ptr::null_mut(),
+            0,
+            &mut out_len,
+        )
+    } == 0
+        || out_len < 2
+    {
+        return None;
+    }
+    let mut buf = vec![0u16; (out_len as usize).div_ceil(2)];
+    let mut got: c_ulong = 0;
+    if unsafe {
+        (api.fpdf_page_obj_mark_get_param_string_value)(
+            mark,
+            key.as_ptr() as *const std::ffi::c_char,
+            buf.as_mut_ptr() as *mut c_void,
+            (buf.len() * 2) as c_ulong,
+            &mut got,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+fn collect_obj_mark_metadata(
+    api: &PdfiumApi,
+    obj: FpdfPageObject,
+    mcids: &mut HashSet<i32>,
+    inline_texts: &mut HashSet<String>,
+) {
+    let mark_count = unsafe { (api.fpdf_page_obj_count_marks)(obj) };
+    if mark_count <= 0 {
+        return;
+    }
+    for mi in 0..mark_count as c_ulong {
+        let mark = unsafe { (api.fpdf_page_obj_get_mark)(obj, mi) };
+        if mark.is_null() {
+            continue;
+        }
+        if let Some(get_int) = api.fpdf_page_obj_mark_get_param_int_value {
+            let mut val: c_int = 0;
+            if unsafe { get_int(mark, b"MCID\0".as_ptr() as *const std::ffi::c_char, &mut val) } != 0
+            {
+                mcids.insert(val);
+            }
+        }
+        for key in [b"ActualText\0".as_slice(), b"Alt\0".as_slice(), b"E\0".as_slice()] {
+            if let Some(s) = read_mark_param_string(api, mark, key) {
+                if !s.is_empty() {
+                    inline_texts.insert(s);
+                }
+            }
+        }
+    }
+}
+
+fn strip_alt_actual_from_obj_marks(
+    api: &PdfiumApi,
+    obj: FpdfPageObject,
+    only_matching: Option<(&HashSet<i32>, &HashSet<String>)>,
+) {
+    let Some(remove_param) = api.fpdf_page_obj_mark_remove_param else {
+        return;
+    };
+    let mark_count = unsafe { (api.fpdf_page_obj_count_marks)(obj) };
+    if mark_count <= 0 {
+        return;
+    }
+    for mi in 0..mark_count as c_ulong {
+        let mark = unsafe { (api.fpdf_page_obj_get_mark)(obj, mi) };
+        if mark.is_null() {
+            continue;
+        }
+        let should_strip = match only_matching {
+            None => true,
+            Some((mcids, texts)) => {
+                let mcid_hit = api.fpdf_page_obj_mark_get_param_int_value.is_some_and(|get_int| {
+                    let mut val: c_int = 0;
+                    let ok = unsafe {
+                        get_int(mark, b"MCID\0".as_ptr() as *const std::ffi::c_char, &mut val) != 0
+                    };
+                    ok && mcids.contains(&val)
+                });
+                let text_hit = [b"ActualText\0".as_slice(), b"Alt\0".as_slice(), b"E\0".as_slice()]
+                    .iter()
+                    .any(|key| {
+                        read_mark_param_string(api, mark, key)
+                            .is_some_and(|s| texts.contains(&s))
+                    });
+                mcid_hit || text_hit
+            }
+        };
+        if should_strip {
+            for key in [b"ActualText\0".as_slice(), b"Alt\0".as_slice(), b"E\0".as_slice()] {
+                unsafe {
+                    remove_param(obj, mark, key.as_ptr() as *const std::ffi::c_char);
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn apply_redactions_with_scrubbed_forms(
@@ -1268,7 +1383,7 @@ pub(crate) fn apply_redactions_with_scrubbed_forms(
     rects: &[NormRect],
     fill_rgba: [u8; 4],
     scrubbed_mark_tag: Option<&str>,
-) -> PdfResult<()> {
+) -> PdfResult<HashSet<i32>> {
     if rects.is_empty() {
         return Err(PdfError::Other("Redaction rects cannot be empty".into()));
     }
@@ -1288,6 +1403,7 @@ pub(crate) fn apply_redactions_with_scrubbed_forms(
     }
     let mut to_remove: Vec<FpdfPageObject> = Vec::new();
     let mut images_to_scrub: Vec<FpdfPageObject> = Vec::new();
+    let mut scrubbed_forms: Vec<FpdfPageObject> = Vec::new();
 
     for oi in 0..count as usize {
         let obj = unsafe { (api.fpdf_page_get_object)(page.page, oi as c_int) };
@@ -1364,6 +1480,7 @@ pub(crate) fn apply_redactions_with_scrubbed_forms(
         } else if otype == FPDF_PAGEOBJ_FORM {
             if let Some(tag) = scrubbed_mark_tag {
                 if consume_scrubbed_form_mark(api, obj, tag) {
+                    scrubbed_forms.push(obj);
                     continue;
                 }
             }
@@ -1382,6 +1499,22 @@ pub(crate) fn apply_redactions_with_scrubbed_forms(
         }
     }
 
+    // Collect MCIDs and inline ActualText/Alt from every redacted object (removed, pixel-scrubbed
+    // top-level images, and scrubbed Scan Clean Forms) BEFORE removing objects.
+    let mut touched_mcids: HashSet<i32> = HashSet::new();
+    let mut touched_inline_texts: HashSet<String> = HashSet::new();
+    for &obj in &to_remove {
+        collect_obj_mark_metadata(api, obj, &mut touched_mcids, &mut touched_inline_texts);
+    }
+    for &img_obj in &images_to_scrub {
+        collect_obj_mark_metadata(api, img_obj, &mut touched_mcids, &mut touched_inline_texts);
+        strip_alt_actual_from_obj_marks(api, img_obj, None);
+    }
+    for &form_obj in &scrubbed_forms {
+        collect_obj_mark_metadata(api, form_obj, &mut touched_mcids, &mut touched_inline_texts);
+        strip_alt_actual_from_obj_marks(api, form_obj, None);
+    }
+
     for img_obj in images_to_scrub {
         scrub_image_object(api, doc.doc, page.page, img_obj, &pdf_boxes, fill_rgba)?;
     }
@@ -1394,6 +1527,22 @@ pub(crate) fn apply_redactions_with_scrubbed_forms(
                 ));
             }
             (api.fpdf_page_obj_destroy)(obj);
+        }
+    }
+
+    // Strip ActualText/Alt/E from any surviving object on this page that shared a mark (MCID or
+    // inline BDC ActualText/Alt) with a removed object.
+    if !touched_mcids.is_empty() || !touched_inline_texts.is_empty() {
+        let rem_count = unsafe { (api.fpdf_page_count_objects)(page.page) };
+        for oi in 0..rem_count.max(0) as usize {
+            let obj = unsafe { (api.fpdf_page_get_object)(page.page, oi as c_int) };
+            if !obj.is_null() {
+                strip_alt_actual_from_obj_marks(
+                    api,
+                    obj,
+                    Some((&touched_mcids, &touched_inline_texts)),
+                );
+            }
         }
     }
 
@@ -1426,5 +1575,349 @@ pub(crate) fn apply_redactions_with_scrubbed_forms(
             ));
         }
     }
-    Ok(())
+    Ok(touched_mcids)
+}
+
+/// Scans `page_id`'s post-redaction content stream for all referenced `/Properties` names (from
+/// `BDC`/`DP` operators) and all surviving `MCID` integers (both inline dicts and `/Properties`).
+fn collect_surviving_marks_in_page(
+    doc: &Document,
+    page_id: ObjectId,
+) -> (HashSet<Vec<u8>>, HashSet<i32>) {
+    let mut used_props: HashSet<Vec<u8>> = HashSet::new();
+    let mut surviving_mcids: HashSet<i32> = HashSet::new();
+
+    let props_map: HashMap<Vec<u8>, Dictionary> = doc
+        .get_page_resources(page_id)
+        .ok()
+        .and_then(|(res_opt, _)| res_opt)
+        .and_then(|res| res.get(b"Properties").ok())
+        .and_then(|p| match p {
+            Object::Reference(id) => doc.get_dictionary(*id).ok(),
+            Object::Dictionary(d) => Some(d),
+            _ => None,
+        })
+        .map(|pd| {
+            let mut m = HashMap::new();
+            for (k, v) in pd.iter() {
+                let d_opt = match v {
+                    Object::Reference(id) => doc.get_dictionary(*id).ok(),
+                    Object::Dictionary(d) => Some(d),
+                    _ => None,
+                };
+                if let Some(d) = d_opt {
+                    m.insert(k.clone(), d.clone());
+                }
+            }
+            m
+        })
+        .unwrap_or_default();
+
+    let Ok(raw) = doc.get_page_content_with_limit(page_id, MAX_DECOMPRESS_BYTES) else {
+        return (used_props, surviving_mcids);
+    };
+    let Ok(ops) = Content::decode(&raw) else {
+        return (used_props, surviving_mcids);
+    };
+
+    for op in &ops.operations {
+        if op.operator == "BDC" || op.operator == "DP" {
+            match op.operands.get(1) {
+                Some(Object::Name(prop_name)) => {
+                    used_props.insert(prop_name.clone());
+                    if let Some(d) = props_map.get(prop_name) {
+                        if let Ok(m) = d.get(b"MCID").and_then(|o| o.as_i64()) {
+                            surviving_mcids.insert(m as i32);
+                        }
+                    }
+                }
+                Some(Object::Dictionary(d)) => {
+                    if let Ok(m) = d.get(b"MCID").and_then(|o| o.as_i64()) {
+                        surviving_mcids.insert(m as i32);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    (used_props, surviving_mcids)
+}
+
+fn mcr_hits_page_mcid(
+    mcr: &Dictionary,
+    eff_pg: Option<ObjectId>,
+    page_id: ObjectId,
+    touched_mcids: &HashSet<i32>,
+    surviving_mcids: &HashSet<i32>,
+) -> bool {
+    let is_mcr = mcr
+        .get(b"Type")
+        .ok()
+        .and_then(|o| o.as_name().ok())
+        .map(|n| n == b"MCR")
+        .unwrap_or(false)
+        || mcr.has(b"MCID");
+    if !is_mcr {
+        return false;
+    }
+    let pg = mcr
+        .get(b"Pg")
+        .ok()
+        .and_then(|o| o.as_reference().ok())
+        .or(eff_pg);
+    if pg != Some(page_id) {
+        return false;
+    }
+    let Ok(mcid) = mcr.get(b"MCID").and_then(|o| o.as_i64()) else {
+        return false;
+    };
+    let m = mcid as i32;
+    touched_mcids.contains(&m) || !surviving_mcids.contains(&m)
+}
+
+/// Recursively walks `/StructTreeRoot` collecting every `/StructElem` `ObjectId` that references
+/// a redacted or disappeared MCID on `page_id` (plus its ancestors whose `/ActualText`/`/Alt`
+/// would cover that redacted child).
+fn find_affected_struct_elems(
+    doc: &Document,
+    node_id: ObjectId,
+    inherited_pg: Option<ObjectId>,
+    page_id: ObjectId,
+    touched_mcids: &HashSet<i32>,
+    surviving_mcids: &HashSet<i32>,
+    visited: &mut HashSet<ObjectId>,
+    out_affected: &mut Vec<ObjectId>,
+) -> bool {
+    if !visited.insert(node_id) {
+        return false;
+    }
+    let Ok(dict) = doc.get_dictionary(node_id) else {
+        return false;
+    };
+    let eff_pg = dict
+        .get(b"Pg")
+        .ok()
+        .and_then(|o| o.as_reference().ok())
+        .or(inherited_pg);
+
+    let mut hit = false;
+    if let Ok(k_obj) = dict.get(b"K") {
+        let mut stack: Vec<&Object> = vec![k_obj];
+        while let Some(item) = stack.pop() {
+            match item {
+                Object::Integer(m) => {
+                    if eff_pg == Some(page_id) {
+                        let mi = *m as i32;
+                        if touched_mcids.contains(&mi) || !surviving_mcids.contains(&mi) {
+                            hit = true;
+                        }
+                    }
+                }
+                Object::Dictionary(d) => {
+                    if mcr_hits_page_mcid(d, eff_pg, page_id, touched_mcids, surviving_mcids) {
+                        hit = true;
+                    }
+                }
+                Object::Array(arr) => {
+                    for sub in arr {
+                        stack.push(sub);
+                    }
+                }
+                Object::Reference(child_id) => match doc.get_object(*child_id) {
+                    Ok(Object::Array(arr)) => {
+                        for sub in arr {
+                            stack.push(sub);
+                        }
+                    }
+                    Ok(Object::Dictionary(cd)) => {
+                        let is_mcr = cd
+                            .get(b"Type")
+                            .ok()
+                            .and_then(|o| o.as_name().ok())
+                            .map(|n| n == b"MCR")
+                            .unwrap_or(false)
+                            || (!cd.has(b"S") && cd.has(b"MCID"));
+                        if is_mcr {
+                            if mcr_hits_page_mcid(
+                                cd,
+                                eff_pg,
+                                page_id,
+                                touched_mcids,
+                                surviving_mcids,
+                            ) {
+                                hit = true;
+                            }
+                        } else if find_affected_struct_elems(
+                            doc,
+                            *child_id,
+                            eff_pg,
+                            page_id,
+                            touched_mcids,
+                            surviving_mcids,
+                            visited,
+                            out_affected,
+                        ) {
+                            hit = true;
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+
+    if hit {
+        out_affected.push(node_id);
+    }
+    hit
+}
+
+/// Post-redaction cleanup on the freshly saved PDF bytes for `page_index`:
+/// 1. Removes the page's `/Thumb` entry (and prunes the thumbnail image stream so no miniature
+///    snapshot of pre-redaction content survives in the file).
+/// 2. Prunes unreferenced `/Resources /Properties` entries on `page_id` and strips `/ActualText`,
+///    `/Alt`, `/E` from any `/Properties` dict carrying a touched MCID.
+/// 3. Strips `/ActualText`, `/Alt`, `/E` from any `/StructTreeRoot` `/StructElem` node (and its
+///    ancestors) referencing a redacted or removed MCID on `page_id`.
+pub(crate) fn strip_post_redaction_artifacts(
+    pdf_bytes: &[u8],
+    page_index: usize,
+    touched_mcids: &HashSet<i32>,
+) -> PdfResult<Vec<u8>> {
+    let Ok(mut doc) = Document::load_mem(pdf_bytes) else {
+        return Ok(pdf_bytes.to_vec());
+    };
+    let pages = doc.get_pages();
+    let Some(&page_id) = pages.get(&((page_index + 1) as u32)) else {
+        return Ok(pdf_bytes.to_vec());
+    };
+
+    let mut modified = false;
+
+    // 1. Remove /Thumb from the redacted page dictionary (leaving other pages' /Thumb intact).
+    if let Ok(page_dict) = doc.get_dictionary_mut(page_id) {
+        if page_dict.remove(b"Thumb").is_some() {
+            modified = true;
+        }
+    }
+
+    // 2. Check /Resources /Properties and /StructTreeRoot only when present.
+    let has_props = doc
+        .get_page_resources(page_id)
+        .ok()
+        .and_then(|(r, _)| r)
+        .is_some_and(|r| r.has(b"Properties"));
+    let struct_root_id = doc
+        .trailer
+        .get(b"Root")
+        .ok()
+        .and_then(|o| o.as_reference().ok())
+        .and_then(|cat_id| doc.get_dictionary(cat_id).ok())
+        .and_then(|cat| cat.get(b"StructTreeRoot").ok())
+        .and_then(|o| o.as_reference().ok());
+
+    if has_props || struct_root_id.is_some() {
+        let (used_props, surviving_mcids) = collect_surviving_marks_in_page(&doc, page_id);
+
+        if has_props {
+            let direct_props: Option<Dictionary> = doc
+                .get_page_resources(page_id)
+                .ok()
+                .and_then(|(r, _)| r)
+                .and_then(|r| r.get(b"Properties").ok())
+                .and_then(|p| match p {
+                    Object::Reference(id) => doc.get_dictionary(*id).ok(),
+                    Object::Dictionary(d) => Some(d),
+                    _ => None,
+                })
+                .cloned();
+
+            if let Some(props_dict) = direct_props {
+                let mut new_props = Dictionary::new();
+                let mut props_changed = false;
+                for (k, v) in props_dict.iter() {
+                    if !used_props.contains(k) {
+                        props_changed = true;
+                        continue;
+                    }
+                    let mut entry_dict_opt = match v {
+                        Object::Reference(id) => doc.get_dictionary(*id).ok().cloned(),
+                        Object::Dictionary(d) => Some(d.clone()),
+                        _ => None,
+                    };
+                    if let Some(ref mut ed) = entry_dict_opt {
+                        let mcid_touched = ed
+                            .get(b"MCID")
+                            .ok()
+                            .and_then(|o| o.as_i64().ok())
+                            .is_some_and(|m| touched_mcids.contains(&(m as i32)));
+                        if mcid_touched
+                            && (ed.has(b"ActualText") || ed.has(b"Alt") || ed.has(b"E"))
+                        {
+                            ed.remove(b"ActualText");
+                            ed.remove(b"Alt");
+                            ed.remove(b"E");
+                            props_changed = true;
+                            new_props.set(k.clone(), Object::Dictionary(ed.clone()));
+                            continue;
+                        }
+                    }
+                    new_props.set(k.clone(), v.clone());
+                }
+                if props_changed {
+                    ensure_owned_page_resources(&mut doc, page_id)?;
+                    if let Ok(page_dict) = doc.get_dictionary_mut(page_id) {
+                        if let Ok(Object::Dictionary(ref mut res_dict)) =
+                            page_dict.get_mut(b"Resources")
+                        {
+                            if new_props.is_empty() {
+                                res_dict.remove(b"Properties");
+                            } else {
+                                res_dict.set("Properties", Object::Dictionary(new_props));
+                            }
+                            modified = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(sr_id) = struct_root_id {
+            let mut visited = HashSet::new();
+            let mut affected = Vec::new();
+            find_affected_struct_elems(
+                &doc,
+                sr_id,
+                None,
+                page_id,
+                touched_mcids,
+                &surviving_mcids,
+                &mut visited,
+                &mut affected,
+            );
+            for elem_id in affected {
+                if let Ok(d) = doc.get_dictionary_mut(elem_id) {
+                    if d.remove(b"ActualText").is_some() {
+                        modified = true;
+                    }
+                    if d.remove(b"Alt").is_some() {
+                        modified = true;
+                    }
+                    if d.remove(b"E").is_some() {
+                        modified = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if !modified {
+        return Ok(pdf_bytes.to_vec());
+    }
+
+    // Purge unreferenced /Thumb image streams, removed /Properties dicts, and indirect strings.
+    doc.prune_objects();
+    serialize_lopdf_doc(&mut doc)
 }

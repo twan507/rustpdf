@@ -2185,7 +2185,7 @@ impl DocumentManager {
                 Some(b) => OwnedDoc::from_bytes(api, b, None)?,
                 None => OwnedDoc::from_arc_bytes(api, Arc::clone(&work_bytes), None)?,
             };
-            redact::apply_redactions_with_scrubbed_forms(
+            let touched_mcids = redact::apply_redactions_with_scrubbed_forms(
                 api,
                 &doc,
                 page_index,
@@ -2193,7 +2193,8 @@ impl DocumentManager {
                 fill_rgba,
                 scrubbed_mark_tag.as_deref(),
             )?;
-            doc.save_to_bytes_full()
+            let saved = doc.save_to_bytes_full()?;
+            redact::strip_post_redaction_artifacts(&saved, page_index, &touched_mcids)
         })?;
         let new_bytes = security::maybe_reapply_protection(new_plain, prot.as_ref())?;
 

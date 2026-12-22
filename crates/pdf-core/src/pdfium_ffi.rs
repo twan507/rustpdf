@@ -342,6 +342,11 @@ pub struct PdfiumApi {
         c_ulong,
         *mut c_ulong,
     ) -> FpdfBool,
+    pub fpdf_page_obj_mark_get_param_int_value:
+        Option<unsafe extern "C" fn(FpdfPageObjectMark, *const c_char, *mut c_int) -> FpdfBool>,
+    pub fpdf_page_obj_mark_remove_param: Option<
+        unsafe extern "C" fn(FpdfPageObject, FpdfPageObjectMark, *const c_char) -> FpdfBool,
+    >,
 
     pub fpdf_text_load_page: unsafe extern "C" fn(FpdfPage) -> FpdfTextPage,
     pub fpdf_text_close_page: unsafe extern "C" fn(FpdfTextPage),
@@ -848,6 +853,14 @@ impl PdfiumApi {
                     lib,
                     b"FPDFPageObjMark_GetParamStringValue\0"
                 ),
+                fpdf_page_obj_mark_get_param_int_value: lib
+                    .get(b"FPDFPageObjMark_GetParamIntValue\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_page_obj_mark_remove_param: lib
+                    .get(b"FPDFPageObjMark_RemoveParam\0")
+                    .ok()
+                    .map(|s| *s),
                 fpdf_doc_init_form_fill_environment: load_sym!(
                     lib,
                     b"FPDFDOC_InitFormFillEnvironment\0"
