@@ -197,15 +197,47 @@ Unlike editors that paint white masking rectangles over existing text, RustPDF e
 
 ## 13. Automatic Updates
 
-`src-tauri/src/updater.rs` replaces the "download the new installer yourself" step. It uses the same file format as the other apps on the download server instead of the Tauri updater plugin, so one publishing workflow serves them all.
+RustPDF uses a custom updater (`updater.rs`, `update_state.rs`, `update_service.rs`, `handoff.rs`, `update_prompt.rs`) using the same `status.json` format shared across the download server instead of the Tauri updater plugin:
 
 ```json
 { "active": true, "app": { "version": "1.0.0", "file": "RustPDF_1.0.0_x64-setup.exe", "sha256": "<64 hex>", "size": 19306447 } }
 ```
 
-- **Address:** `RUSTPDF_UPDATE_URL` is embedded at build time (`build-release.ps1` and CI set `https://rustpdf.twan.io.vn/`). Builds without it, such as `pnpm tauri dev`, never contact the network. Only `https://` folders are accepted, plus `http://127.0.0.1:<port>/` for tests, and redirects are never followed.
-- **Schedule:** five seconds after launch, every six hours while the app is open, and on **File → Updates → Check for updates**. `auto_update: false` in `preferences.json` (the checkbox on that page) leaves only the manual check.
-- **Download:** into `%LOCALAPPDATA%\RustPDF\updates`, verified by size and SHA-256 before it is offered. At most one installer is kept; it is deleted once that version is running or withdrawn from the server. A lock file keeps several windows from downloading at the same time.
-- **Install:** only after the user confirms, and only when nothing is unsaved and no other RustPDF window is open, because the installer closes every running copy. The file is verified again and held open without write sharing until the installer has started, so it cannot be swapped before Windows asks for administrator permission. The installer runs with `/P /R /UPDATE` and reopens the app.
-- **No remote control:** the app ignores `active`. RustPDF is open source and has no remote switch; the field exists only for the shared publishing tools.
+- **Build-time address:** `RUSTPDF_UPDATE_URL` is embedded at build time (`https://rustpdf.twan.io.vn/` in release builds). Builds without it, such as `pnpm tauri dev`, never contact the network, do not create scheduled tasks, and display *"This build has no automatic updates."* Only `https://` folders (plus `http://127.0.0.1:<port>/` in tests) are accepted, and HTTP redirects are never followed.
+- **No remote control:** RustPDF ignores `active`. There is no remote kill switch, time lock, or telemetry; only `status.json` and the installer binary are fetched.
 - **Publishing order:** upload the installer first, then replace `status.json`.
+
+### SYSTEM Scheduled Task (`RustPDF Update`)
+
+When RustPDF is installed inside `Program Files`, the NSIS installer (`setup-update.ps1`) creates two Windows scheduled tasks and `%ProgramData%\RustPDF`:
+
+1. **`RustPDF Update` (runs as `SYSTEM`, `HighestAvailable`):** invokes `rustpdf.exe update-service` at boot, every 6 hours, and on demand (`schtasks /run`, granted read/execute `(A;;0x1200a9;;;AU)` to authenticated users).
+   - Cleans leftover `rustpdf.exe.old*` and `bin\*.dll.old*` backups once unused.
+   - Fetches `status.json`, downloads newer installers to `%ProgramData%\RustPDF\updates`, verifies exact size and SHA-256, and atomically writes `%ProgramData%\RustPDF\update.json`.
+   - Installs **only** when the empty marker file `%ProgramData%\RustPDF\requests\install` is present (and no older/skewed than 10 minutes). It re-verifies SHA-256, holds the installer open without write sharing, runs `<setup> /S /UPDATE` with `RUSTPDF_KEEP_RUNNING=1`, and checks `rustpdf.exe --version`. If the install fails or the new executable does not work, it rolls back from `.old*` backups and preserves the verified installer.
+   - Never accepts extra CLI arguments, never reads marker file contents, and rejects any directory or file that is a junction, symlink, or reparse point, or not owned by `SYSTEM` / `Administrators`.
+   - `%ProgramData%\RustPDF` and `updates\` are owned by `Administrators` with protected ACLs (`D:PAI`: full control for `SYSTEM`/`Administrators`, read-only for `Users`); `requests\` grants `Users` only file create/delete (`RX,WD,DC`) so standard users can create/clear the empty `check`, `install`, and `auto-off` markers.
+
+2. **`RustPDF Update Reminder` (runs in the logged-in user session, `S-1-5-32-545`, `LeastPrivilege`):** invokes `rustpdf.exe update-prompt` 3 minutes after logon and whenever `update-service` downloads a new version.
+   - Exits immediately with code `0` when no verified newer installer is ready, `%APPDATA%\RustPDF` does not exist (account has never used RustPDF), reminders are disabled, the 24-hour snooze in `%APPDATA%\RustPDF\update_remind.json` is active for the same version, or any RustPDF window is already open (in which case the primary window polls `update.json` every 3 seconds after a 20-second startup delay and opens the same `update.html` reminder window).
+   - Defers display via `SHQueryUserNotificationState` while the desktop is locked, presenting, or running fullscreen.
+   - Displays a 440 × 190 frameless always-on-top window (`focused(false)`) honoring the user's saved theme and language.
+
+### Seamless In-Place Handoff
+
+- During a silent update (`RUSTPDF_KEEP_RUNNING=1`), `hooks.nsh` renames `rustpdf.exe` and the four runtime DLLs in `bin\` to `.old1`–`.old99` before writing the new files, so open RustPDF processes keep running undisturbed.
+- Each open RustPDF window switches independently once `update.json` reports the newer version installed (`handoff.rs`, `useHandoff.ts`, `busy.ts`):
+  - Waits while any tab has unsaved edits or no backing file path, any dialog/backstage is open, the user is typing/dragging, any tracked non-background IPC command or OS file dialog is running, or less than 2 seconds have elapsed since the last mouse/keyboard input. While waiting, the status bar displays a non-intrusive notice.
+  - Verifies `<startup_exe> --version` is newer, writes open tabs (path, page, zoom, and any PDF password) and window placement to `%LOCALAPPDATA%\RustPDF\resume\<uuid>.json`, and launches `<startup_exe> --resume <file>`.
+  - The new process reads and deletes the resume file (signaling the old process to exit), waits up to 10 seconds for the old PID to exit, re-claims the single-instance mutex and named pipe if free (otherwise runs as a secondary window without forwarding), opens the active tab first while hidden, reveals at the previous placement (with a 3-second fallback), then loads remaining tabs in order and starts deferred background tasks.
+  - If the new process fails to start or does not consume the resume file within 60 seconds, the old window kills the child, removes the resume file, keeps every open tab intact, and notifies the user.
+
+### Fallback Mode (`self`)
+
+When RustPDF is installed outside `Program Files` (where standard users can modify the binary, so no `SYSTEM` task is created), or if the scheduled task is deleted or blocked by policy, the app automatically uses the 1.0.0 in-app flow (`mode: "self"`): downloads into `%LOCALAPPDATA%\RustPDF\updates`, asks for confirmation before closing, checks for unsaved files and other windows, runs the installer with `/P /R /UPDATE` (UAC prompt), and shows reminders only while the app is open.
+
+### Disabling and Uninstalling
+
+- **In the app:** open **File → Updates** to toggle **Check for and download new versions automatically** (creates/removes `%ProgramData%\RustPDF\requests\auto-off` machine-wide in `service` mode, or sets `auto_update` in `preferences.json` in `self` mode) and **Remind me when a new version is available** (per-user `update_reminders` in `%APPDATA%\RustPDF\preferences.json`).
+- **Manually / by administrator:** disable or delete `RustPDF Update` and `RustPDF Update Reminder` in Windows Task Scheduler; RustPDF then falls back to `self` mode (or manual downloads from `https://rustpdf.twan.io.vn/`).
+- **Uninstalling:** the NSIS uninstaller removes both scheduled tasks, `%ProgramData%\RustPDF`, `%LOCALAPPDATA%\RustPDF\updates`, and any `.old*` backups while leaving user documents, `recent_files.json`, and `preferences.json` untouched.

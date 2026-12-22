@@ -17,7 +17,17 @@ RustPDF processes untrusted PDF documents, images, digital certificates, and loc
 - Cryptographic or validation flaws in PKI digital signing/verification (`PKCS#7`, `ETSI.CAdES`, `RFC3161`, CA chain verification)
 - AES-128 password encryption/decryption or permanent redaction bypasses (e.g., residual text/pixel leakage)
 - Named Pipe IPC (`window_ipc.rs` / `single_instance.rs`) or Tauri capability escalation
-- Windows NSIS installer or Explorer Shell Extension (`HKLM` / `HKCU`) privilege issues
+- Windows NSIS installer, `RustPDF Update` SYSTEM scheduled task, or Explorer Shell Extension (`HKLM` / `HKCU`) privilege issues
+
+## Automatic Update Tasks
+
+When RustPDF is installed inside `Program Files`, the installer registers a `SYSTEM` scheduled task (`RustPDF Update`, running `rustpdf.exe update-service`) and a standard-user reminder task (`RustPDF Update Reminder`, running `rustpdf.exe update-prompt`). To prevent local privilege escalation:
+
+- **Program Files only:** Neither task is created when installing outside `Program Files`, where non-administrators may be able to modify `rustpdf.exe`. Those installations fall back to user-confirmed UAC updates inside the app.
+- **Hardened state directory:** `%ProgramData%\RustPDF` and `updates\` are owned by `Administrators` with protected ACLs (`D:PAI`: read-only for `Users`). Pre-existing directories not already owned and exclusively writable by `SYSTEM`/`Administrators` are wiped before trust is granted. Standard users can only create/delete empty marker files (`check`, `install`, `auto-off`) in `requests\`.
+- **Strict input and link boundaries:** `update-service` rejects extra CLI arguments, never reads marker file contents, never accepts user-supplied paths, versions, or URLs, and rejects any directory or file that is a junction, symlink, or reparse point.
+- **Verified execution:** Installers are downloaded strictly over HTTPS from the build-time `RUSTPDF_UPDATE_URL` with redirects disabled, re-verified by exact size and SHA-256, and held open without write sharing while executing.
+- **Control & removal:** Automatic checks can be turned off in **File → Updates** (or by disabling/deleting the tasks in Task Scheduler), and uninstalling RustPDF removes both tasks and `%ProgramData%\RustPDF`.
 
 ## Reporting a Vulnerability
 
