@@ -1754,6 +1754,16 @@ pub fn sign_pdf_bytes(
     clean_pdf_bytes: &[u8],
     req: &SignPdfReq,
 ) -> PdfResult<Vec<u8>> {
+    sign_pdf_bytes_with_protection(api, clean_pdf_bytes, req, None, None)
+}
+
+pub fn sign_pdf_bytes_with_protection(
+    api: &PdfiumApi,
+    clean_pdf_bytes: &[u8],
+    req: &SignPdfReq,
+    protection: Option<&crate::security::PdfProtection>,
+    verify_password: Option<&str>,
+) -> PdfResult<Vec<u8>> {
     let cert = win_crypto::acquire_signing_cert(&req.source)?;
     let cert_cn = cert.subject_cn();
     let signer_label = if req.signer_label.trim().is_empty() {
@@ -1934,6 +1944,22 @@ pub fn sign_pdf_bytes(
         }
     }
 
+    // Re-apply original encryption before saving and signing: lopdf keeps `/Contents` of
+    // `/Type /Sig` unencrypted per ISO 32000-1 §7.6.2 while encrypting all other strings/streams.
+    if let Some(prot) = protection {
+        if let Some(ref id) = prot.file_id {
+            lo_doc.trailer.set(b"ID", id.clone());
+        }
+        if crate::security::parse_pdf_version(&prot.pdf_version)
+            > crate::security::parse_pdf_version(&lo_doc.version)
+        {
+            lo_doc.version = prot.pdf_version.clone();
+        }
+        lo_doc
+            .encrypt(&prot.state)
+            .map_err(|e| PdfError::Other(format!("Failed to preserve encryption while signing: {e}")))?;
+    }
+
     let mut pdf_bytes = Vec::with_capacity(stamped_bytes.len() + SIG_CONTENTS_BYTES * 2 + 4096);
     lo_doc
         .save_to(&mut pdf_bytes)
@@ -1991,7 +2017,12 @@ pub fn sign_pdf_bytes(
     }
 
     // 6. Sanity check that PDFium can load the signed PDF
-    let _verify_open = OwnedDoc::from_bytes(api, pdf_bytes.clone(), None)?;
+    let open_pw = if protection.is_some() {
+        verify_password
+    } else {
+        None
+    };
+    let _verify_open = OwnedDoc::from_bytes(api, pdf_bytes.clone(), open_pw)?;
     Ok(pdf_bytes)
 }
 
@@ -2263,8 +2294,19 @@ fn extract_lopdf_cert_der(doc: &Document, dict: &Dictionary) -> Option<Vec<u8>> 
     }
 }
 
-fn collect_lopdf_sig_metas(pdf_bytes: &[u8]) -> Vec<LopdfSigMeta> {
-    let Ok(lo_doc) = Document::load_mem(pdf_bytes) else {
+fn load_lopdf_for_verify(pdf_bytes: &[u8], password: Option<&str>) -> Option<Document> {
+    if let Some(pw) = password {
+        if let Ok(doc) =
+            Document::load_mem_with_options(pdf_bytes, lopdf::LoadOptions::with_password(pw))
+        {
+            return Some(doc);
+        }
+    }
+    Document::load_mem(pdf_bytes).ok()
+}
+
+fn collect_lopdf_sig_metas(pdf_bytes: &[u8], password: Option<&str>) -> Vec<LopdfSigMeta> {
+    let Some(lo_doc) = load_lopdf_for_verify(pdf_bytes, password) else {
         return Vec::new();
     };
     let mut field_names: HashMap<(u32, u16), String> = HashMap::new();
@@ -2495,8 +2537,17 @@ pub fn verify_pdf_signatures_with_doc(
     doc: &OwnedDoc,
     pdf_bytes: &[u8],
 ) -> PdfResult<Vec<PdfSignatureStatus>> {
+    verify_pdf_signatures_with_doc_pw(api, doc, pdf_bytes, None)
+}
+
+pub fn verify_pdf_signatures_with_doc_pw(
+    api: &PdfiumApi,
+    doc: &OwnedDoc,
+    pdf_bytes: &[u8],
+    password: Option<&str>,
+) -> PdfResult<Vec<PdfSignatureStatus>> {
     let widgets = collect_signature_widgets(api, doc);
-    let mut lopdf_metas = collect_lopdf_sig_metas(pdf_bytes);
+    let mut lopdf_metas = collect_lopdf_sig_metas(pdf_bytes, password);
     let mut entries = collect_pdfium_signatures(api, doc);
 
     // Enrich PDFium entries with lopdf metadata (/T, /Name, /Location, /Cert)
@@ -2794,9 +2845,9 @@ pub fn verify_pdf_signatures_with_doc(
         });
 
     if let Some((_, last_valid_end, last_covers_whole_doc)) = last_valid {
-        let full_doc = Document::load_mem(pdf_bytes).ok();
+        let full_doc = load_lopdf_for_verify(pdf_bytes, password);
         let last_sig_doc = if !last_covers_whole_doc && last_valid_end <= pdf_bytes.len() {
-            Document::load_mem(&pdf_bytes[..last_valid_end]).ok()
+            load_lopdf_for_verify(&pdf_bytes[..last_valid_end], password)
         } else {
             None
         };
@@ -2824,6 +2875,7 @@ pub fn verify_pdf_signatures_with_doc(
                     &pdf_bytes[..end_i],
                     target_doc,
                     entry.status.doc_mdp_permission,
+                    password,
                 ) {
                     DiffVerdict::PermittedForSigning => {
                         entry.status.subsequent_changes = "subsequent_signatures".to_string();
@@ -2844,6 +2896,7 @@ pub fn verify_pdf_signatures_with_doc(
                     &pdf_bytes[..end_i],
                     target_doc,
                     entry.status.doc_mdp_permission,
+                    password,
                 ) {
                     DiffVerdict::ContentModified => {
                         entry.status.subsequent_changes = "content_modified".to_string();
@@ -3126,8 +3179,9 @@ fn classify_incremental_diff(
     rev_a_bytes: &[u8],
     rev_b_doc: &Document,
     mdp_perm: u32,
+    password: Option<&str>,
 ) -> DiffVerdict {
-    let Ok(rev_a) = Document::load_mem(rev_a_bytes) else {
+    let Some(rev_a) = load_lopdf_for_verify(rev_a_bytes, password) else {
         return DiffVerdict::NonContentUpdate;
     };
     let pages_a = rev_a.get_pages();

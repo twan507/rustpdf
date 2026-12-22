@@ -1,13 +1,150 @@
-use crate::pdfium_ffi::{OwnedDoc, PdfiumApi};
+use crate::pdfium_ffi::{with_pdfium, OwnedDoc, PdfiumApi};
 use crate::render;
 use crate::search;
 use crate::types::{PdfError, PdfMetadataInfo, PdfMetadataUpdate, PdfResult};
 use lopdf::encryption::crypt_filters::{Aes128CryptFilter, CryptFilter};
-use lopdf::{Dictionary, Document, EncryptionState, EncryptionVersion, Object, ObjectId, Permissions, StringFormat};
+use lopdf::{
+    Dictionary, Document, EncryptionState, EncryptionVersion, LoadOptions, Object, ObjectId,
+    Permissions, StringFormat,
+};
 use rand::RngExt as _;
 use std::collections::BTreeMap;
 use std::ffi::{c_ulong, c_void, CString};
 use std::sync::Arc;
+
+/// Original encryption state and file `/ID` captured from an encrypted (or permission-locked) PDF
+/// so edits can re-apply the exact user password, owner password, permissions, and cipher.
+#[derive(Clone)]
+pub struct PdfProtection {
+    pub state: EncryptionState,
+    pub file_id: Option<Object>,
+    pub pdf_version: String,
+}
+
+fn has_encrypt_marker(bytes: &[u8]) -> bool {
+    bytes.windows(8).any(|w| w == b"/Encrypt")
+}
+
+pub(crate) fn parse_pdf_version(v: &str) -> (u32, u32) {
+    let mut parts = v.split('.');
+    let maj = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+    let min = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(4);
+    (maj, min)
+}
+
+/// Returns true if the raw PDF bytes carry PDF encryption (either an open password or
+/// owner-only permission lock).
+pub fn is_pdf_encrypted(bytes: &[u8]) -> bool {
+    if !has_encrypt_marker(bytes) {
+        return false;
+    }
+    match Document::load_mem(bytes) {
+        Ok(doc) => doc.was_encrypted() || doc.is_encrypted(),
+        Err(lopdf::Error::Decryption(_)) => true,
+        Err(_) => {
+            // If lopdf failed to parse while `/Encrypt` appears in the trailer area, treat as encrypted.
+            let tail_start = bytes.len().saturating_sub(4096);
+            has_encrypt_marker(&bytes[tail_start..])
+        }
+    }
+}
+
+/// Decrypts a PDF for editing while preserving its full `PdfProtection` (user password, owner
+/// password, permissions, cipher version, and original `/ID`).
+///
+/// For unprotected PDFs, returns the original bytes untouched with `None`.
+/// If the PDF is encrypted or permission-locked and lopdf cannot extract its encryption state,
+/// returns an error rather than silently stripping security.
+pub fn decrypt_for_edit(
+    bytes: &[u8],
+    password: Option<&str>,
+) -> PdfResult<(Vec<u8>, Option<PdfProtection>)> {
+    if password.is_none() && !has_encrypt_marker(bytes) {
+        return Ok((bytes.to_vec(), None));
+    }
+
+    let pw_str = password.unwrap_or("");
+    match Document::load_mem_with_options(bytes, LoadOptions::with_password(pw_str)) {
+        Ok(mut doc) => {
+            if let Some(state) = doc.encryption_state.take() {
+                let file_id = doc.trailer.get(b"ID").ok().cloned();
+                let pdf_version = doc.version.clone();
+                let mut plain = Vec::with_capacity(bytes.len());
+                doc.save_to(&mut plain)
+                    .map_err(|e| PdfError::Other(format!("Failed to serialize decrypted PDF: {e}")))?;
+                Ok((
+                    plain,
+                    Some(PdfProtection {
+                        state,
+                        file_id,
+                        pdf_version,
+                    }),
+                ))
+            } else if password.is_some() {
+                Err(PdfError::Other(
+                    "Cannot preserve original PDF encryption state for this file".into(),
+                ))
+            } else {
+                Ok((bytes.to_vec(), None))
+            }
+        }
+        Err(e) => {
+            if password.is_some() || is_pdf_encrypted(bytes) {
+                Err(PdfError::Other(format!(
+                    "Cannot preserve original PDF encryption or permissions: {e}"
+                )))
+            } else {
+                Ok((bytes.to_vec(), None))
+            }
+        }
+    }
+}
+
+/// Decrypts a PDF for read-only inspection (e.g. scan detection, preview, space audit, or
+/// intentional password removal/replacement). Falls back to PDFium `FPDF_REMOVE_SECURITY` when
+/// lopdf cannot decrypt an exotic encryption scheme.
+pub fn decrypt_for_read(bytes: &[u8], password: Option<&str>) -> PdfResult<(Vec<u8>, bool)> {
+    if password.is_none() && !has_encrypt_marker(bytes) {
+        return Ok((bytes.to_vec(), false));
+    }
+    if let Ok((plain, prot)) = decrypt_for_edit(bytes, password) {
+        return Ok((plain, prot.is_some()));
+    }
+    let plain = with_pdfium(|api| {
+        let doc = OwnedDoc::from_bytes(api, bytes.to_vec(), password)?;
+        doc.save_to_bytes_decrypted()
+    })?;
+    Ok((plain, true))
+}
+
+/// Re-applies the captured `PdfProtection` (exact `/Encrypt` state, original `/ID`, and version)
+/// onto decrypted PDF bytes.
+pub fn reapply_protection(plain_pdf_bytes: &[u8], prot: &PdfProtection) -> PdfResult<Vec<u8>> {
+    let mut doc = Document::load_mem(plain_pdf_bytes)
+        .map_err(|e| PdfError::Other(format!("lopdf load_mem failed while re-encrypting: {e}")))?;
+    if let Some(ref id) = prot.file_id {
+        doc.trailer.set(b"ID", id.clone());
+    }
+    if parse_pdf_version(&prot.pdf_version) > parse_pdf_version(&doc.version) {
+        doc.version = prot.pdf_version.clone();
+    }
+    doc.encrypt(&prot.state)
+        .map_err(|e| PdfError::Other(format!("Failed to re-apply original PDF protection: {e}")))?;
+    let mut out = Vec::with_capacity(plain_pdf_bytes.len() + 1024);
+    doc.save_to(&mut out)
+        .map_err(|e| PdfError::Other(format!("lopdf save_to failed while re-encrypting: {e}")))?;
+    Ok(out)
+}
+
+pub fn maybe_reapply_protection(
+    plain_pdf_bytes: Vec<u8>,
+    prot: Option<&PdfProtection>,
+) -> PdfResult<Vec<u8>> {
+    match prot {
+        Some(p) => reapply_protection(&plain_pdf_bytes, p),
+        None => Ok(plain_pdf_bytes),
+    }
+}
 
 fn read_meta_field(api: &PdfiumApi, doc: &OwnedDoc, tag: &str) -> String {
     let c_tag = match CString::new(tag) {

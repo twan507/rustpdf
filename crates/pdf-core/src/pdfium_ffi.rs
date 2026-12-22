@@ -62,6 +62,7 @@ pub const FPDF_FILLMODE_WINDING: c_int = 2;
 pub const FLAT_NORMALDISPLAY: c_int = 0;
 pub const FPDF_INCREMENTAL: c_ulong = 1;
 pub const FPDF_NO_INCREMENTAL: c_ulong = 2;
+pub const FPDF_REMOVE_SECURITY: c_ulong = 3;
 
 pub const FPDF_ANNOT_TEXT: c_int = 1;
 pub const FPDF_ANNOT_SQUARE: c_int = 5;
@@ -1144,6 +1145,11 @@ impl<'a> OwnedDoc<'a> {
 
     pub fn save_to_bytes_full(&self) -> PdfResult<Vec<u8>> {
         self.save_to_bytes_with_flags(FPDF_NO_INCREMENTAL)
+    }
+
+    /// Saves a fully decrypted copy via `FPDF_REMOVE_SECURITY` (flag 3).
+    pub fn save_to_bytes_decrypted(&self) -> PdfResult<Vec<u8>> {
+        self.save_to_bytes_with_flags(FPDF_REMOVE_SECURITY)
     }
 
     /// Saves the document; uses `FPDF_INCREMENTAL` automatically when digital signatures are

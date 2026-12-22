@@ -4797,3 +4797,471 @@ fn test_ocr_layer_straight_line_stays_level_and_continuous() {
     let dy_pt = ((first_r[1] + first_r[3] * 0.5) - (last_r[1] + last_r[3] * 0.5)).abs() * page_h;
     assert!(dy_pt <= 0.5, "straight OCR line was unexpectedly tilted: dy={dy_pt:.2} pt");
 }
+
+#[derive(Clone, Copy, Debug)]
+enum ProtKind {
+    Aes128User,
+    Aes256User,
+    OwnerLockedOnly,
+}
+
+impl ProtKind {
+    const ALL: [ProtKind; 3] = [ProtKind::Aes128User, ProtKind::Aes256User, ProtKind::OwnerLockedOnly];
+
+    fn user_pw(self) -> Option<&'static str> {
+        match self {
+            ProtKind::Aes128User => Some("UserOpen128"),
+            ProtKind::Aes256User => Some("UserOpen256"),
+            ProtKind::OwnerLockedOnly => None,
+        }
+    }
+
+    fn owner_pw(self) -> &'static str {
+        match self {
+            ProtKind::Aes128User => "OwnerMaster128",
+            ProtKind::Aes256User => "OwnerMaster256",
+            ProtKind::OwnerLockedOnly => "OwnerOnlySecret",
+        }
+    }
+
+    fn expected_perms(self) -> lopdf::Permissions {
+        match self {
+            ProtKind::Aes128User | ProtKind::Aes256User => {
+                lopdf::Permissions::PRINTABLE | lopdf::Permissions::COPYABLE
+            }
+            ProtKind::OwnerLockedOnly => lopdf::Permissions::PRINTABLE,
+        }
+    }
+
+    fn expected_version(self) -> i64 {
+        match self {
+            ProtKind::Aes256User => 5,
+            ProtKind::Aes128User | ProtKind::OwnerLockedOnly => 4,
+        }
+    }
+}
+
+fn encrypt_for_test(plain: &[u8], kind: ProtKind) -> Vec<u8> {
+    use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
+    use lopdf::{Document, EncryptionState, EncryptionVersion, Object, StringFormat};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let mut doc = Document::load_mem(plain).expect("load plain pdf");
+    if doc.trailer.get(b"ID").is_err() {
+        let id_bytes = vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01];
+        doc.trailer.set(
+            b"ID",
+            Object::Array(vec![
+                Object::String(id_bytes.clone(), StringFormat::Hexadecimal),
+                Object::String(id_bytes, StringFormat::Hexadecimal),
+            ]),
+        );
+    }
+    let user = kind.user_pw().unwrap_or("");
+    let owner = kind.owner_pw();
+    let perms = kind.expected_perms();
+
+    let state = match kind {
+        ProtKind::Aes256User => {
+            doc.version = "2.0".to_string();
+            let cf: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
+            let file_key = [0x42u8; 32];
+            EncryptionState::try_from(EncryptionVersion::V5 {
+                encrypt_metadata: true,
+                crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), cf)]),
+                file_encryption_key: &file_key,
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password: owner,
+                user_password: user,
+                permissions: perms,
+            })
+            .expect("V5 EncryptionState")
+        }
+        ProtKind::Aes128User | ProtKind::OwnerLockedOnly => {
+            let cf: Arc<dyn CryptFilter> = Arc::new(Aes128CryptFilter);
+            EncryptionState::try_from(EncryptionVersion::V4 {
+                document: &doc,
+                encrypt_metadata: true,
+                crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), cf)]),
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password: owner,
+                user_password: user,
+                permissions: perms,
+            })
+            .expect("V4 EncryptionState")
+        }
+    };
+    doc.encrypt(&state).expect("encrypt test pdf");
+    let mut out = Vec::new();
+    doc.save_to(&mut out).expect("save encrypted test pdf");
+    out
+}
+
+fn assert_protection_preserved(bytes: &[u8], kind: ProtKind, op_name: &str) {
+    // 1. Inspect raw /Encrypt dictionary without decrypting (or via owner authentication)
+    let raw_doc = lopdf::Document::load_mem_with_options(
+        bytes,
+        lopdf::LoadOptions {
+            password: None,
+            ..Default::default()
+        },
+    );
+    // Load encrypted doc without decrypting isn't skipped by default for empty user pw;
+    // instead check encryption state via load_mem_with_options(user_pw) AND authenticate owner.
+    let decrypted = lopdf::Document::load_mem_with_options(
+        bytes,
+        lopdf::LoadOptions::with_password(kind.user_pw().unwrap_or("")),
+    )
+    .unwrap_or_else(|e| panic!("{op_name} ({kind:?}): lopdf failed to open with original password: {e}"));
+    let state = decrypted
+        .encryption_state
+        .as_ref()
+        .unwrap_or_else(|| panic!("{op_name} ({kind:?}): encryption was silently stripped!"));
+
+    // Verify /Encrypt dict version, permissions, and owner password by re-checking raw or state
+    let enc_dict = state.encode().expect("encode encryption state");
+    let v = enc_dict.get(b"V").and_then(|o| o.as_i64()).unwrap_or(0);
+    assert_eq!(
+        v,
+        kind.expected_version(),
+        "{op_name} ({kind:?}): encryption version changed from {} to {v}",
+        kind.expected_version()
+    );
+    let actual_p = enc_dict.get(b"P").and_then(|o| o.as_i64()).unwrap_or(0) as u64;
+    let expected_mask = lopdf::Permissions::all().bits();
+    assert_eq!(
+        actual_p & expected_mask,
+        kind.expected_perms().bits(),
+        "{op_name} ({kind:?}): permissions changed! actual_p={:#x}, expected={:#x}",
+        actual_p & expected_mask,
+        kind.expected_perms().bits()
+    );
+
+    // Owner password must still authenticate on the saved bytes (and wrong owner must fail)
+    let owner_ok = lopdf::Document::load_mem_with_options(
+        bytes,
+        lopdf::LoadOptions::with_password(kind.owner_pw()),
+    );
+    assert!(
+        owner_ok.is_ok(),
+        "{op_name} ({kind:?}): original owner password no longer opens file: {:?}",
+        owner_ok.err()
+    );
+    if kind.user_pw().is_some() {
+        // Without a password, lopdf leaves the document encrypted (does not decrypt); passing
+        // empty password explicitly must fail authentication.
+        let still_locked = match raw_doc {
+            Err(_) => true,
+            Ok(ref d) => d.is_encrypted(),
+        };
+        assert!(
+            still_locked,
+            "{op_name} ({kind:?}): file with user password decrypted without password in lopdf!"
+        );
+        let empty_lopdf = lopdf::Document::load_mem_with_options(
+            bytes,
+            lopdf::LoadOptions::with_password(""),
+        );
+        assert!(
+            empty_lopdf.is_err(),
+            "{op_name} ({kind:?}): empty password opened user-password PDF!"
+        );
+        let wrong_lopdf = lopdf::Document::load_mem_with_options(
+            bytes,
+            lopdf::LoadOptions::with_password("WrongPassword999"),
+        );
+        assert!(
+            wrong_lopdf.is_err(),
+            "{op_name} ({kind:?}): wrong password opened encrypted PDF!"
+        );
+    } else {
+        // Owner-locked-only: verify owner password matches /O via lopdf authenticate_owner_password
+        let mut check_doc = decrypted.clone();
+        check_doc.encrypt(state).unwrap();
+        assert!(
+            check_doc.authenticate_owner_password(kind.owner_pw()).is_ok(),
+            "{op_name} ({kind:?}): original owner password failed authenticate_owner_password!"
+        );
+        assert!(
+            check_doc.authenticate_owner_password("WrongOwner999").is_err(),
+            "{op_name} ({kind:?}): wrong owner password accepted!"
+        );
+    }
+
+    // 2. Verify PDFium behaviour matches original password requirements
+    crate::pdfium_ffi::with_pdfium(|api| {
+        if let Some(upw) = kind.user_pw() {
+            assert!(
+                crate::pdfium_ffi::OwnedDoc::from_bytes(api, bytes.to_vec(), None).is_err(),
+                "{op_name} ({kind:?}): PDFium opened user-password file without password"
+            );
+            assert!(
+                crate::pdfium_ffi::OwnedDoc::from_bytes(api, bytes.to_vec(), Some("WrongPw")).is_err(),
+                "{op_name} ({kind:?}): PDFium opened user-password file with wrong password"
+            );
+            let ok = crate::pdfium_ffi::OwnedDoc::from_bytes(api, bytes.to_vec(), Some(upw))?;
+            assert!(ok.page_count() >= 1);
+        } else {
+            let ok = crate::pdfium_ffi::OwnedDoc::from_bytes(api, bytes.to_vec(), None)?;
+            assert!(ok.page_count() >= 1);
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|e| panic!("{op_name} ({kind:?}): PDFium open verification failed: {e}"));
+}
+
+fn build_plain_text_and_image_pdf() -> Vec<u8> {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).unwrap();
+    mgr.add_text_object(
+        &info.doc_id, 0, "SECRET_TEXT KEEP_TEXT", 0.10, 0.15, "Arial", false, false, 14.0, [0, 0, 0, 255],
+    )
+    .unwrap();
+    // Add an annotation so flatten can be tested on it
+    mgr.add_page_annotation(
+        &info.doc_id,
+        0,
+        &crate::CreateAnnotationReq::Note {
+            x: 0.5,
+            y: 0.5,
+            contents: "Test note".to_string(),
+            color_rgba: [255, 220, 0, 255],
+        },
+    )
+    .unwrap();
+    // Insert a large compressible image so compress actually shrinks the file
+    let mut img = image::RgbImage::from_pixel(600, 600, image::Rgb([220, 225, 235]));
+    for y in 100..500 {
+        for x in 100..500 {
+            img.put_pixel(x, y, image::Rgb([(x % 256) as u8, (y % 256) as u8, 120]));
+        }
+    }
+    let tmp_png = std::env::temp_dir().join("rustpdf_prot_test_img.png");
+    img.save(&tmp_png).unwrap();
+    mgr.insert_image_object(
+        &info.doc_id,
+        0,
+        tmp_png.to_str().unwrap(),
+        NormRect { x: 0.1, y: 0.4, w: 0.4, h: 0.3 },
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(&tmp_png);
+    mgr.get_raw_bytes(&info.doc_id).unwrap()
+}
+
+fn build_plain_scan_pdf_for_prot() -> Vec<u8> {
+    let mut img = image::RgbImage::from_pixel(1200, 1200, image::Rgb([238, 236, 230]));
+    for line in 0..8 {
+        let y0 = 150 + line * 90;
+        for x in 120..1080 {
+            if (x / 30) % 4 == 3 {
+                continue;
+            }
+            for dy in 0..14 {
+                img.put_pixel(x, y0 + dy, image::Rgb([30, 30, 35]));
+            }
+        }
+    }
+    build_scan_pdf_for_redact(&img, 360.0, 360.0, 0, [360.0, 0.0, 0.0, 360.0, 0.0, 0.0])
+}
+
+#[test]
+fn test_protected_pdfs_all_operations_preserve_encryption_and_permissions() {
+    let plain_doc = build_plain_text_and_image_pdf();
+    let plain_scan = build_plain_scan_pdf_for_prot();
+
+    for kind in ProtKind::ALL {
+        let mgr = DocumentManager::new();
+        let enc_doc = encrypt_for_test(&plain_doc, kind);
+        let enc_scan = encrypt_for_test(&plain_scan, kind);
+
+        let open_temp = |tag: &str, data: &[u8]| -> (String, std::path::PathBuf) {
+            let p = std::env::temp_dir().join(format!("rustpdf_v7_{kind:?}_{tag}.pdf"));
+            std::fs::write(&p, data).unwrap();
+            let info = mgr
+                .open_pdf(p.to_str().unwrap(), kind.user_pw().map(str::to_string))
+                .unwrap_or_else(|e| panic!("open {tag} ({kind:?}): {e}"));
+            (info.doc_id, p)
+        };
+
+        // 1. Scan Clean (detect + preview + clean)
+        {
+            let (id, p) = open_temp("scan", &enc_scan);
+            let detected = mgr.detect_scanned_pages(&id).unwrap_or_else(|e| panic!("detect ({kind:?}): {e}"));
+            assert_eq!(detected.len(), 1, "detect_scanned_pages failed on {kind:?}");
+            let _ = mgr
+                .preview_scan_clean(&id, 0, &crate::ScanCleanOptions { straighten: false, ..Default::default() })
+                .unwrap_or_else(|e| panic!("preview ({kind:?}): {e}"));
+            let res = mgr
+                .clean_scanned_pages(
+                    &id,
+                    &crate::ScanCleanOptions { straighten: false, ..Default::default() },
+                    &std::sync::atomic::AtomicBool::new(false),
+                    |_| {},
+                )
+                .unwrap_or_else(|e| panic!("clean_scanned_pages ({kind:?}): {e}"));
+            assert_eq!(res.pages.len(), 1);
+            let out_bytes = mgr.get_raw_bytes(&id).unwrap();
+            assert_protection_preserved(&out_bytes, kind, "scan_clean");
+            let _ = std::fs::remove_file(&p);
+        }
+
+        // 2. Set Metadata
+        {
+            let (id, p) = open_temp("meta", &enc_doc);
+            let meta0 = mgr.get_doc_metadata(&id).unwrap();
+            assert!(meta0.is_encrypted, "get_doc_metadata must report is_encrypted=true for {kind:?}");
+            mgr.set_doc_metadata(
+                &id,
+                &crate::PdfMetadataUpdate {
+                    title: "Protected Title".into(),
+                    author: "Protected Author".into(),
+                    subject: "Subj".into(),
+                    keywords: "kw".into(),
+                },
+            )
+            .unwrap_or_else(|e| panic!("set_doc_metadata ({kind:?}): {e}"));
+            let meta1 = mgr.get_doc_metadata(&id).unwrap();
+            assert_eq!(meta1.title, "Protected Title");
+            assert_eq!(meta1.author, "Protected Author");
+            let out_bytes = mgr.get_raw_bytes(&id).unwrap();
+            assert_protection_preserved(&out_bytes, kind, "set_doc_metadata");
+            let _ = std::fs::remove_file(&p);
+        }
+
+        // 3. Space Audit & Compress
+        {
+            let (id, p) = open_temp("compress", &enc_doc);
+            let audit = mgr.audit_pdf_space(&id).unwrap_or_else(|e| panic!("audit ({kind:?}): {e}"));
+            assert!(audit.is_encrypted, "audit_pdf_space must report is_encrypted=true for {kind:?}");
+            assert!(audit.image_count >= 1, "audit_pdf_space missed images on {kind:?}");
+            let cres = mgr
+                .compress_pdf(&id, crate::CompressPreset::Strong)
+                .unwrap_or_else(|e| panic!("compress_pdf ({kind:?}): {e}"));
+            assert!(cres.compressed_bytes <= cres.original_bytes);
+            let out_bytes = mgr.get_raw_bytes(&id).unwrap();
+            assert_protection_preserved(&out_bytes, kind, "compress_pdf");
+            let _ = std::fs::remove_file(&p);
+        }
+
+        // 4. Save Doc Variant (standard, flattened, compressed — without overriding password)
+        {
+            let (id, p) = open_temp("variant", &enc_doc);
+            let v_out = std::env::temp_dir().join(format!("rustpdf_v7_{kind:?}_variant_out.pdf"));
+            mgr.save_doc_variant(
+                &id,
+                v_out.to_str().unwrap(),
+                true,
+                Some(crate::CompressPreset::Balanced),
+                None,
+            )
+            .unwrap_or_else(|e| panic!("save_doc_variant ({kind:?}): {e}"));
+            let out_bytes = std::fs::read(&v_out).unwrap();
+            assert_protection_preserved(&out_bytes, kind, "save_doc_variant");
+            let _ = std::fs::remove_file(&p);
+            let _ = std::fs::remove_file(&v_out);
+        }
+
+        // 5. Flatten Annotations
+        {
+            let (id, p) = open_temp("flatten", &enc_doc);
+            mgr.flatten_page_annotations(&id, &[0])
+                .unwrap_or_else(|e| panic!("flatten ({kind:?}): {e}"));
+            let annots = mgr.list_page_annotations(&id, 0).unwrap();
+            assert_eq!(annots.len(), 0, "annotations not flattened on {kind:?}");
+            let out_bytes = mgr.get_raw_bytes(&id).unwrap();
+            assert_protection_preserved(&out_bytes, kind, "flatten_page_annotations");
+            let _ = std::fs::remove_file(&p);
+        }
+
+        // 6. Apply Redactions
+        {
+            let (id, p) = open_temp("redact", &enc_doc);
+            mgr.apply_redactions(
+                &id,
+                0,
+                &[NormRect { x: 0.08, y: 0.12, w: 0.40, h: 0.08 }],
+                [0, 0, 0, 255],
+            )
+            .unwrap_or_else(|e| panic!("apply_redactions ({kind:?}): {e}"));
+            let txt = mgr.extract_page_text(&id, 0).unwrap();
+            assert!(!txt.contains("SECRET_TEXT"), "redaction did not remove text on {kind:?}: {txt:?}");
+            let out_bytes = mgr.get_raw_bytes(&id).unwrap();
+            assert_protection_preserved(&out_bytes, kind, "apply_redactions");
+            let _ = std::fs::remove_file(&p);
+        }
+
+        // 7. Rotate page and save
+        {
+            let (id, p) = open_temp("rotate", &enc_doc);
+            let saved_path = std::env::temp_dir().join(format!("rustpdf_v7_{kind:?}_rotated.pdf"));
+            mgr.rotate_pages(&id, &[0], 1)
+                .unwrap_or_else(|e| panic!("rotate_pages ({kind:?}): {e}"));
+            mgr.save_doc(&id, Some(saved_path.to_str().unwrap())).unwrap();
+            let out_bytes = std::fs::read(&saved_path).unwrap();
+            assert_protection_preserved(&out_bytes, kind, "rotate_and_save");
+            let reopened = mgr
+                .open_pdf(saved_path.to_str().unwrap(), kind.user_pw().map(str::to_string))
+                .unwrap();
+            assert_eq!(reopened.pages[0].rotation, 1, "rotation lost on {kind:?}");
+            let meta = mgr.get_doc_metadata(&reopened.doc_id).unwrap();
+            assert!(meta.is_encrypted, "get_doc_metadata did not report is_encrypted on {kind:?}");
+            let _ = std::fs::remove_file(&p);
+            let _ = std::fs::remove_file(&saved_path);
+        }
+    }
+}
+
+#[test]
+fn test_protected_refuses_silently_stripping_unpreserved_encryption() {
+    let plain = build_plain_text_and_image_pdf();
+    let enc = encrypt_for_test(&plain, ProtKind::Aes128User);
+    // Wrong password must fail cleanly instead of returning decrypted/unprotected bytes
+    let err = crate::security::decrypt_for_edit(&enc, Some("WrongPw"));
+    assert!(err.is_err(), "decrypt_for_edit must error when password cannot preserve encryption");
+    // Missing password on an encrypted PDF with user password must also error
+    let err_none = crate::security::decrypt_for_edit(&enc, None);
+    assert!(
+        err_none.is_err(),
+        "decrypt_for_edit must error rather than silently strip encryption"
+    );
+}
+
+#[test]
+fn test_protected_sign_pdf_preserves_protection_and_valid_signature() {
+    let plain_doc = build_plain_text_and_image_pdf();
+    for kind in ProtKind::ALL {
+        let enc_doc = encrypt_for_test(&plain_doc, kind);
+        let p = std::env::temp_dir().join(format!("rustpdf_v7_{kind:?}_sign.pdf"));
+        std::fs::write(&p, &enc_doc).unwrap();
+        let mgr = DocumentManager::new();
+        let info = mgr
+            .open_pdf(p.to_str().unwrap(), kind.user_pw().map(str::to_string))
+            .unwrap();
+        mgr.sign_pdf(
+            &info.doc_id,
+            &crate::SignPdfReq {
+                source: crate::types::SignCertSource::SelfSigned {
+                    common_name: "Test Protected Signer".into(),
+                },
+                page_index: 0,
+                rect: NormRect { x: 0.6, y: 0.75, w: 0.3, h: 0.12 },
+                signer_label: "Test Protected Signer".into(),
+                reason: "Approval".into(),
+                location: "VN".into(),
+                stamp_png_bytes: None,
+            },
+        )
+        .unwrap_or_else(|e| panic!("sign_pdf ({kind:?}): {e}"));
+        let sigs = mgr.verify_pdf_signatures(&info.doc_id).unwrap();
+        assert_eq!(sigs.len(), 1, "signature missing on {kind:?}");
+        assert!(sigs[0].byte_range_valid, "byte_range_valid=false on {kind:?}: {:?}", sigs[0]);
+        assert!(sigs[0].crypto_valid, "crypto_valid=false on {kind:?}: {:?}", sigs[0]);
+        let out_bytes = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        assert_protection_preserved(&out_bytes, kind, "sign_pdf");
+        let _ = std::fs::remove_file(&p);
+    }
+}
