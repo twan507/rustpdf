@@ -81,6 +81,31 @@ $tempBase = Join-Path ([IO.Path]::GetTempPath()) ("rustpdf-setup-test-" + $runId
 $taskPrefix = "RustPDF-Test-$runId "
 $serviceTask = $taskPrefix + 'Update'
 $reminderTask = $taskPrefix + 'Update Reminder'
+$outTaskPrefix = "RustPDF-Out-$runId "
+$outServiceTask = $outTaskPrefix + 'Update'
+$outReminderTask = $outTaskPrefix + 'Update Reminder'
+
+function Get-MachineProgramFiles64 {
+    $hklm64 = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+        [Microsoft.Win32.RegistryHive]::LocalMachine,
+        [Microsoft.Win32.RegistryView]::Registry64
+    )
+    try {
+        $sub = $hklm64.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion')
+        try {
+            return ([string]$sub.GetValue('ProgramFilesDir')).TrimEnd('\')
+        } finally {
+            $sub.Dispose()
+        }
+    } finally {
+        $hklm64.Dispose()
+    }
+}
+
+$pf64 = Get-MachineProgramFiles64
+$pf86 = ([Environment]::GetFolderPath('ProgramFilesX86')).TrimEnd('\')
+$pfDrive = $pf64.Substring(0, 1).ToUpperInvariant()
+$otherDrive = if ($pfDrive -eq 'D') { 'E' } else { 'D' }
 
 $shells = @(
     @{ Label = 'PowerShell 64-bit'; Exe = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" },
@@ -153,6 +178,38 @@ try {
     Assert-True (-not ($scriptText -imatch '/reset')) "setup-update.ps1 source does not contain /reset"
     Assert-True (-not ($scriptText -imatch '\$env:(ProgramData|SystemRoot|WINDIR)\b')) "setup-update.ps1 resolves ProgramData and SystemDirectory via .NET APIs, not env vars"
 
+    # --- Non-admin tests: CheckDir on 64-bit and 32-bit PowerShell ---
+    $checkCases = @(
+        @{ Dir = (Join-Path $pf64 'RustPDF'); Expected = 0; Label = 'PF64\RustPDF' },
+        @{ Dir = ((Join-Path $pf64 'RustPDF').ToLowerInvariant() + '\'); Expected = 0; Label = 'lowercase PF64\rustpdf\' },
+        @{ Dir = $pf64; Expected = 3; Label = 'PF64 itself' },
+        @{ Dir = ($pf64 + 'X\RustPDF'); Expected = 3; Label = 'PF64X\RustPDF prefix trap' },
+        @{ Dir = ($pf64 + '\..\RustPDF'); Expected = 3; Label = 'PF64\..\RustPDF traversal' },
+        @{ Dir = ($otherDrive + ':\RustPDF'); Expected = 3; Label = 'other drive root' },
+        @{ Dir = 'RustPDF'; Expected = 3; Label = 'relative path' }
+    )
+    if (-not [string]::IsNullOrWhiteSpace($pf86)) {
+        $checkCases = @(
+            $checkCases[0],
+            @{ Dir = (Join-Path $pf86 'RustPDF'); Expected = 0; Label = 'PF86\RustPDF' }
+        ) + $checkCases[1..($checkCases.Length - 1)]
+    }
+    foreach ($sh in $shells) {
+        if (-not (Test-Path -LiteralPath $sh.Exe)) {
+            continue
+        }
+        $escapedScript = $setupScript.Replace("'", "''")
+        foreach ($c in $checkCases) {
+            # Use -Command with single-quoted literal so PowerShell 5.1 does not mangle a trailing
+            # backslash inside a quoted argument ("...\" -> literal quote).
+            $escapedDir = $c.Dir.Replace("'", "''")
+            $cmdLine = "& '$escapedScript' -Action CheckDir -InstallDir '$escapedDir'; exit `$LASTEXITCODE"
+            & $sh.Exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $cmdLine *> $null
+            $code = $LASTEXITCODE
+            Assert-True ($code -eq $c.Expected) ("CheckDir $($c.Label) under $($sh.Label): expected $($c.Expected), got $code")
+        }
+    }
+
     if (-not $isAdmin) {
         Write-Host "SKIP: admin tests require Administrator privileges (pre-created root ACL reset, junction replacement, task SDDL ACE)."
         if ($script:failures -gt 0) {
@@ -163,8 +220,8 @@ try {
         exit 0
     }
 
-    $installDir = Join-Path $tempBase 'app'
-    [IO.Directory]::CreateDirectory($installDir) | Out-Null
+    # Use a path inside Program Files (need not exist on disk) so Install creates tasks.
+    $installDir = Join-Path $pf64 ("RustPDF-Test-" + $runId)
 
     # --- Admin test 1: pre-created Root with Everyone:F and stray files ---
     $root1 = Join-Path $tempBase 'root-precreated'
@@ -336,6 +393,29 @@ try {
     Assert-True (-not (Test-TaskExists -TaskName $serviceTask)) "Update task removed"
     Assert-True (-not (Test-TaskExists -TaskName $reminderTask)) "Update Reminder task removed"
     Assert-True (-not (Test-Path -LiteralPath $root1)) "Real root removed"
+
+    # --- Admin test 4: Install outside Program Files creates no tasks and removes existing ones ---
+    $outsideDir = Join-Path $tempBase 'outside-app'
+    $rootOut = Join-Path $tempBase 'root-outside'
+    $out = & $shells[0].Exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $setupScript `
+        -Action Install -InstallDir $outsideDir -Root $rootOut -TaskPrefix $outTaskPrefix 2>&1
+    $outText = ($out | ForEach-Object { $_.ToString() }) -join ' '
+    Assert-True ($LASTEXITCODE -eq 0 -and $outText.Contains('outside Program Files: no update tasks')) "Install outside Program Files exits 0 with notice ($outText)"
+    Assert-True (-not (Test-TaskExists -TaskName $outServiceTask)) "Install outside Program Files creates no Update task"
+    Assert-True (-not (Test-TaskExists -TaskName $outReminderTask)) "Install outside Program Files creates no Update Reminder task"
+    Assert-True (-not (Test-Path -LiteralPath $rootOut)) "Install outside Program Files creates no Root folder"
+
+    # Pre-create tasks & Root via Program Files install, then re-install outside Program Files with -KeepExisting.
+    & $shells[0].Exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $setupScript `
+        -Action Install -InstallDir $installDir -Root $rootOut -TaskPrefix $outTaskPrefix *> $null
+    Assert-True ((Test-TaskExists -TaskName $outServiceTask) -and (Test-TaskExists -TaskName $outReminderTask)) "Pre-seeded tasks exist before outside-PF install"
+    $out2 = & $shells[0].Exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $setupScript `
+        -Action Install -InstallDir $outsideDir -Root $rootOut -TaskPrefix $outTaskPrefix -KeepExisting 2>&1
+    $outText2 = ($out2 | ForEach-Object { $_.ToString() }) -join ' '
+    Assert-True ($LASTEXITCODE -eq 0 -and $outText2.Contains('outside Program Files: no update tasks')) "Install -KeepExisting outside Program Files exits 0 with notice ($outText2)"
+    Assert-True (-not (Test-TaskExists -TaskName $outServiceTask)) "Install -KeepExisting outside Program Files removes existing Update task"
+    Assert-True (-not (Test-TaskExists -TaskName $outReminderTask)) "Install -KeepExisting outside Program Files removes existing Update Reminder task"
+    Assert-True (-not (Test-Path -LiteralPath $rootOut)) "Install -KeepExisting outside Program Files removes existing Root"
 } finally {
     if ($isAdmin) {
         $prev = $ErrorActionPreference
@@ -343,6 +423,8 @@ try {
         try {
             & "$env:SystemRoot\System32\schtasks.exe" /delete /tn $serviceTask /f *> $null
             & "$env:SystemRoot\System32\schtasks.exe" /delete /tn $reminderTask /f *> $null
+            & "$env:SystemRoot\System32\schtasks.exe" /delete /tn $outServiceTask /f *> $null
+            & "$env:SystemRoot\System32\schtasks.exe" /delete /tn $outReminderTask /f *> $null
         } finally {
             $ErrorActionPreference = $prev
         }

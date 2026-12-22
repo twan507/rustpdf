@@ -2,16 +2,17 @@
 # Compatible with Windows PowerShell 5.1 (64-bit and 32-bit); ASCII only.
 #
 # Usage:
-#   setup-update.ps1 -Action Install|Remove|EmitXml [-InstallDir <dir>]
+#   setup-update.ps1 -Action Install|Remove|EmitXml|CheckDir [-InstallDir <dir>]
 #                    [-Root <default CommonApplicationData\RustPDF>]
 #                    [-TaskPrefix <default "RustPDF ">]
 #                    [-KeepExisting] [-OutDir <for EmitXml>]
 #
-# Exit codes: 0 = success, 1 = error (prints reason).
+# Exit codes: 0 = success (or inside Program Files for CheckDir), 1 = error (prints reason),
+#             3 = outside Program Files (CheckDir).
 
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('Install', 'Remove', 'EmitXml')]
+    [ValidateSet('Install', 'Remove', 'EmitXml', 'CheckDir')]
     [string]$Action,
 
     [string]$InstallDir = '',
@@ -349,6 +350,97 @@ function Remove-UpdateTasksAndRoot {
     Remove-PathWithRd -Path $RootPath
 }
 
+function Get-ProgramFilesRoots {
+    $roots = New-Object System.Collections.Generic.List[string]
+    try {
+        $hklm64 = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+            [Microsoft.Win32.RegistryHive]::LocalMachine,
+            [Microsoft.Win32.RegistryView]::Registry64
+        )
+        try {
+            $sub = $hklm64.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion')
+            if ($null -ne $sub) {
+                try {
+                    foreach ($valName in @('ProgramFilesDir', 'ProgramFilesDir (x86)')) {
+                        $val = $sub.GetValue($valName)
+                        if ($val -is [string] -and (-not [string]::IsNullOrWhiteSpace($val))) {
+                            $norm = Trim-TrailingSep -Path ([IO.Path]::GetFullPath($val))
+                            $seen = $false
+                            foreach ($existing in $roots) {
+                                if ($existing.Equals($norm, [StringComparison]::OrdinalIgnoreCase)) { $seen = $true }
+                            }
+                            if (-not $seen) { [void]$roots.Add($norm) }
+                        }
+                    }
+                } finally {
+                    $sub.Dispose()
+                }
+            }
+        } finally {
+            $hklm64.Dispose()
+        }
+    } catch { }
+
+    try {
+        $x86 = [Environment]::GetFolderPath('ProgramFilesX86')
+        if (-not [string]::IsNullOrWhiteSpace($x86)) {
+            $norm = Trim-TrailingSep -Path ([IO.Path]::GetFullPath($x86))
+            $seen = $false
+            foreach ($existing in $roots) {
+                if ($existing.Equals($norm, [StringComparison]::OrdinalIgnoreCase)) { $seen = $true }
+            }
+            if (-not $seen) { [void]$roots.Add($norm) }
+        }
+    } catch { }
+
+    return $roots.ToArray()
+}
+
+function Test-InProgramFiles {
+    param([string]$Dir)
+    if ([string]::IsNullOrWhiteSpace($Dir)) { return $false }
+    $raw = $Dir.Trim()
+    if ($raw.Contains('"')) { return $false }
+    # Require an explicit drive-rooted path; reject relative, drive-relative, and UNC paths.
+    if ($raw -notmatch '^[A-Za-z]:[\\/]') { return $false }
+    try {
+        $full = Trim-TrailingSep -Path ([IO.Path]::GetFullPath($raw))
+        $roots = Get-ProgramFilesRoots
+        if ($roots.Length -eq 0) { return $false }
+
+        $matchedRoot = $null
+        foreach ($pfRoot in $roots) {
+            $prefix = $pfRoot + '\'
+            if ($full.Length -gt $prefix.Length -and $full.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+                $matchedRoot = $pfRoot
+                break
+            }
+        }
+        if ($null -eq $matchedRoot) { return $false }
+
+        # Verify Program Files itself and every existing component down to $full is a real directory
+        # with no ReparsePoint along the path.
+        $rootAttrs = Get-RawAttributes -Path $matchedRoot
+        if ($null -eq $rootAttrs) { return $false }
+        if (($rootAttrs -band [IO.FileAttributes]::Directory) -eq 0) { return $false }
+        if (($rootAttrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+
+        $rel = $full.Substring($matchedRoot.Length + 1)
+        $cur = $matchedRoot
+        foreach ($segment in $rel.Split('\')) {
+            if ([string]::IsNullOrWhiteSpace($segment)) { return $false }
+            $cur = Join-Path $cur $segment
+            $attrs = Get-RawAttributes -Path $cur
+            if ($null -eq $attrs) { break }
+            if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+            if (($attrs -band [IO.FileAttributes]::Directory) -eq 0) { return $false }
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
 function Test-TaskExists {
     param([string]$TaskName)
     $schtasks = Join-Path $script:SystemDir 'schtasks.exe'
@@ -524,6 +616,13 @@ try {
     $serviceTask = $TaskPrefix + 'Update'
     $reminderTask = $TaskPrefix + 'Update Reminder'
 
+    if ($Action -eq 'CheckDir') {
+        if (Test-InProgramFiles -Dir $InstallDir) {
+            exit 0
+        }
+        exit 3
+    }
+
     if ($Action -eq 'EmitXml') {
         if ([string]::IsNullOrWhiteSpace($InstallDir)) {
             throw "EmitXml requires -InstallDir"
@@ -553,6 +652,12 @@ try {
         }
         if ($InstallDir.Contains('"')) {
             throw "InstallDir must not contain quotes"
+        }
+
+        if (-not (Test-InProgramFiles -Dir $InstallDir)) {
+            Remove-UpdateTasksAndRoot -TaskNames @($serviceTask, $reminderTask) -RootPath $Root
+            Write-Output 'outside Program Files: no update tasks'
+            exit 0
         }
 
         $updates = Join-Path $Root 'updates'
