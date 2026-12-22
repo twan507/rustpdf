@@ -559,6 +559,10 @@ pub struct PdfiumApi {
         Option<unsafe extern "C" fn(FpdfPageObject, *const c_char)>,
     pub fpdf_page_obj_get_clip_path: Option<unsafe extern "C" fn(FpdfPageObject) -> *mut c_void>,
     pub fpdf_clip_path_count_paths: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    pub fpdf_clip_path_count_path_segments:
+        Option<unsafe extern "C" fn(*mut c_void, c_int) -> c_int>,
+    pub fpdf_clip_path_get_path_segment:
+        Option<unsafe extern "C" fn(*mut c_void, c_int, c_int) -> FpdfPathSegment>,
     pub fpdf_page_obj_has_transparency: Option<unsafe extern "C" fn(FpdfPageObject) -> FpdfBool>,
     pub fpdf_font_get_family_name:
         Option<unsafe extern "C" fn(FpdfFont, *mut c_char, usize) -> usize>,
@@ -603,6 +607,8 @@ pub struct PdfiumApi {
             *mut c_double,
         ) -> FpdfBool,
     >,
+    pub fpdf_text_get_text_object:
+        Option<unsafe extern "C" fn(FpdfTextPage, c_int) -> FpdfPageObject>,
 }
 
 // SAFETY: All PDFium calls are serialized by `PDFIUM_LOCK`.
@@ -977,6 +983,14 @@ impl PdfiumApi {
                     .get(b"FPDFClipPath_CountPaths\0")
                     .ok()
                     .map(|s| *s),
+                fpdf_clip_path_count_path_segments: lib
+                    .get(b"FPDFClipPath_CountPathSegments\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_clip_path_get_path_segment: lib
+                    .get(b"FPDFClipPath_GetPathSegment\0")
+                    .ok()
+                    .map(|s| *s),
                 fpdf_page_obj_has_transparency: lib
                     .get(b"FPDFPageObj_HasTransparency\0")
                     .ok()
@@ -1032,6 +1046,10 @@ impl PdfiumApi {
                     .map(|s| *s),
                 fpdf_text_get_char_box: lib
                     .get(b"FPDFText_GetCharBox\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_text_get_text_object: lib
+                    .get(b"FPDFText_GetTextObject\0")
                     .ok()
                     .map(|s| *s),
                 _lib: lib,

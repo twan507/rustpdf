@@ -13391,3 +13391,470 @@ fn build_two_color_stamp_png() -> Vec<u8> {
             "B3: all-zero contents must be rejected"
         );
     }
+
+    #[test]
+    fn test_l5_a8_five_redaction_holes_and_xfa() {
+        use lopdf::{dictionary, Document, Object, Stream, StringFormat};
+
+        // --- Hole 1: Unbounded shading (no /BBox) overlapping redaction box MUST be removed,
+        // while a second unbounded shading clipped strictly outside redaction box survives ---
+        {
+            let mut doc = Document::with_version("1.7");
+            let pages_id = doc.new_object_id();
+            let fn_red = doc.add_object(dictionary! {
+                "FunctionType" => 2i64,
+                "Domain" => vec![0.into(), 1.into()],
+                "C0" => vec![Object::Real(1.0), Object::Real(0.0), Object::Real(0.0)],
+                "C1" => vec![Object::Real(0.9), Object::Real(0.1), Object::Real(0.1)],
+                "N" => 1i64,
+            });
+            let fn_blue = doc.add_object(dictionary! {
+                "FunctionType" => 2i64,
+                "Domain" => vec![0.into(), 1.into()],
+                "C0" => vec![Object::Real(0.0), Object::Real(0.0), Object::Real(1.0)],
+                "C1" => vec![Object::Real(0.1), Object::Real(0.1), Object::Real(0.9)],
+                "N" => 1i64,
+            });
+            // Shading 1: valid Type 1 (Function-based) WITHOUT /BBox, unclipped ->
+            // uses a 2-input FunctionType 4 PostScript calculator returning RGB (1, 0, 0).
+            let fn_t1 = doc.add_object(Stream::new(
+                dictionary! {
+                    "FunctionType" => 4i64,
+                    "Domain" => vec![0.into(), 595.into(), 0.into(), 842.into()],
+                    "Range" => vec![0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into()],
+                },
+                b"{ pop pop 1 0 0 }".to_vec(),
+            ));
+            let _ = fn_red;
+            let sh1_unbounded = doc.add_object(dictionary! {
+                "ShadingType" => 1i64,
+                "ColorSpace" => "DeviceRGB",
+                "Domain" => vec![0.into(), 595.into(), 0.into(), 842.into()],
+                "Function" => fn_t1,
+            });
+            // Shading 2: Type 2 axial clipped to [400, 600, 500, 700] in its OWN content stream
+            let sh2 = doc.add_object(dictionary! {
+                "ShadingType" => 2i64,
+                "ColorSpace" => "DeviceRGB",
+                "Coords" => vec![400.into(), 600.into(), 500.into(), 700.into()],
+                "Extend" => vec![Object::Boolean(true), Object::Boolean(true)],
+                "Function" => fn_blue,
+            });
+            let c_sh1 = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                b"q /Sh1 sh Q\n".to_vec(),
+            ));
+            let c_sh2 = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                b"q 400 600 100 100 re W n /Sh2 sh Q\n".to_vec(),
+            ));
+            let p1 = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! {
+                    "Shading" => dictionary! { "Sh1" => sh1_unbounded, "Sh2" => sh2 },
+                },
+                "Contents" => vec![c_sh1.into(), c_sh2.into()],
+            });
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![p1.into()], "Count" => 1,
+            }));
+            let root_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set(b"Root", root_id);
+            let mut pdf_bytes = Vec::new();
+            doc.save_to(&mut pdf_bytes).unwrap();
+
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("a8_shading.pdf", pdf_bytes).unwrap();
+            // Redact PDF box [50, 50, 200, 200] (bottom-left quadrant)
+            mgr.apply_redactions(
+                &info.doc_id,
+                0,
+                &[NormRect {
+                    x: 50.0 / 595.0,
+                    y: 1.0 - 200.0 / 842.0,
+                    w: 150.0 / 595.0,
+                    h: 150.0 / 842.0,
+                }],
+                [0, 0, 0, 255],
+            )
+            .unwrap();
+            let out_bytes = mgr.get_raw_bytes(&info.doc_id).unwrap();
+            let out_doc = Document::load_mem(&out_bytes).unwrap();
+            let shading_count = out_doc
+                .objects
+                .values()
+                .filter(|o| o.as_dict().ok().is_some_and(|d| d.has(b"ShadingType")))
+                .count();
+            assert_eq!(
+                shading_count, 1,
+                "A8(1): unbounded shading /Sh1 overlapping redaction MUST be removed while clipped /Sh2 survives (got {shading_count} shadings)"
+            );
+        }
+
+        // --- Hole 2: Text object where FPDFPageObj_GetBounds fails (empty Type3 glyphs)
+        // redacted in the MIDDLE (not covering origin (72, 700)) MUST be removed ---
+        {
+            let mut doc = Document::with_version("1.7");
+            let pages_id = doc.new_object_id();
+            // Type 3 font whose glyphs emit width only (no ink) -> FPDFPageObj_GetBounds returns 0,
+            // while FPDFText_GetCharBox / GetLooseCharBox still places characters across x=72..252!
+            let empty_glyph = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                b"600 0 d0\n".to_vec(),
+            ));
+            let mut char_procs = lopdf::Dictionary::new();
+            let mut diffs: Vec<Object> = vec![Object::Integer(65)];
+            let mut widths: Vec<Object> = Vec::new();
+            for code in 65u8..=90u8 {
+                let name = format!("G{code}");
+                char_procs.set(name.as_bytes(), empty_glyph);
+                diffs.push(Object::Name(name.into_bytes()));
+                widths.push(Object::Integer(600));
+            }
+            let enc_id = doc.add_object(dictionary! {
+                "Type" => "Encoding",
+                "Differences" => diffs,
+            });
+            let t3_font_id = doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type3",
+                "FontBBox" => vec![0.into(), 0.into(), 0.into(), 0.into()],
+                "FontMatrix" => vec![
+                    Object::Real(0.001), Object::Real(0.0),
+                    Object::Real(0.0), Object::Real(0.001),
+                    Object::Real(0.0), Object::Real(0.0),
+                ],
+                "CharProcs" => char_procs,
+                "Encoding" => enc_id,
+                "FirstChar" => 65i64,
+                "LastChar" => 90i64,
+                "Widths" => widths,
+            });
+            // 18 chars * (20 * 0.6 = 12 pt) = 216 pt wide -> x = 72..288 at y = 700
+            let cid = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                b"BT /F3 20 Tf 72 700 Td (AAAAAESECRETZZZZZZ) Tj ET\n".to_vec(),
+            ));
+            let p1 = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! { "Font" => dictionary! { "F3" => t3_font_id } },
+                "Contents" => cid,
+            });
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![p1.into()], "Count" => 1,
+            }));
+            let root_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set(b"Root", root_id);
+            let mut pdf_bytes = Vec::new();
+            doc.save_to(&mut pdf_bytes).unwrap();
+
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("a8_nobounds_text.pdf", pdf_bytes).unwrap();
+            // Redact ONLY the middle [140, 690, 220, 725] (origin x=72 is OUTSIDE this box!)
+            mgr.apply_redactions(
+                &info.doc_id,
+                0,
+                &[NormRect {
+                    x: 140.0 / 595.0,
+                    y: 1.0 - 725.0 / 842.0,
+                    w: 80.0 / 595.0,
+                    h: 35.0 / 842.0,
+                }],
+                [0, 0, 0, 255],
+            )
+            .unwrap();
+            let extracted = mgr.extract_page_text(&info.doc_id, 0).unwrap();
+            assert!(
+                !extracted.contains("SECRET"),
+                "A8(2): text object without GetBounds overlapping redaction in middle MUST be removed (got {:?})",
+                extracted
+            );
+        }
+
+        // --- Hole 3: /StructElem /K as indirect Reference to Array containing /OBJR to redacted Link ---
+        {
+            let mut doc = Document::with_version("1.7");
+            let pages_id = doc.new_object_id();
+            let page_id = doc.new_object_id();
+            let link_id = doc.add_object(dictionary! {
+                "Type" => "Annot", "Subtype" => "Link",
+                "Rect" => vec![72.into(), 600.into(), 250.into(), 630.into()],
+                "A" => dictionary! {
+                    "S" => "URI",
+                    "URI" => Object::String(
+                        b"https://secret-a8-link.example/token999".to_vec(),
+                        StringFormat::Literal,
+                    ),
+                },
+            });
+            let cid = doc.add_object(Stream::new(lopdf::Dictionary::new(), Vec::new()));
+            doc.objects.insert(
+                page_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Page", "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                    "Contents" => cid,
+                    "Annots" => vec![link_id.into()],
+                }),
+            );
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1,
+                }),
+            );
+            let objr_id = doc.add_object(dictionary! {
+                "Type" => "OBJR",
+                "Pg" => page_id,
+                "Obj" => link_id,
+            });
+            // Indirect /K array!
+            let k_arr_id = doc.add_object(Object::Array(vec![objr_id.into()]));
+            let sr_id = doc.new_object_id();
+            let elem_id = doc.add_object(dictionary! {
+                "Type" => "StructElem", "S" => "Link", "P" => sr_id,
+                "Pg" => page_id,
+                "K" => k_arr_id,
+            });
+            doc.objects.insert(
+                sr_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "StructTreeRoot",
+                    "K" => vec![elem_id.into()],
+                }),
+            );
+            let root_id = doc.add_object(dictionary! {
+                "Type" => "Catalog", "Pages" => pages_id, "StructTreeRoot" => sr_id,
+            });
+            doc.trailer.set(b"Root", root_id);
+            let mut pdf_bytes = Vec::new();
+            doc.save_to(&mut pdf_bytes).unwrap();
+
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("a8_indirect_k.pdf", pdf_bytes.clone()).unwrap();
+            mgr.apply_redactions(
+                &info.doc_id,
+                0,
+                &[NormRect {
+                    x: 65.0 / 595.0,
+                    y: 1.0 - 635.0 / 842.0,
+                    w: 195.0 / 595.0,
+                    h: 40.0 / 842.0,
+                }],
+                [0, 0, 0, 255],
+            )
+            .unwrap();
+            let out_bytes = mgr.get_raw_bytes(&info.doc_id).unwrap();
+            let out_doc = Document::load_mem(&out_bytes).unwrap();
+            let mut found_link_secret = out_bytes
+                .windows(b"secret-a8-link".len())
+                .any(|w| w == b"secret-a8-link");
+            for obj in out_doc.objects.values() {
+                if let Ok(s) = obj.as_stream() {
+                    let dec = s.decompressed_content().unwrap_or_else(|_| s.content.clone());
+                    if dec.windows(b"secret-a8-link".len()).any(|w| w == b"secret-a8-link") {
+                        found_link_secret = true;
+                    }
+                }
+            }
+            assert!(
+                !found_link_secret,
+                "A8(3): indirect /StructElem /K array /OBJR kept redacted Link URI alive!"
+            );
+            // Also test strip_post_redaction_artifacts directly on a PDF with indirect /K array
+            // (so PDFium cannot inline /K before lopdf sees it):
+            let post3 = crate::redact::RedactionPostInfo {
+                touched_mcids: std::collections::HashSet::new(),
+                removed_text_or_path: false,
+                removed_shading: false,
+                scrubbed_or_removed_image: false,
+                has_overlapping_annots: true,
+                pdf_boxes: vec![[65.0, 595.0, 260.0, 635.0]],
+                redacted_only_image_raw_streams: Vec::new(),
+            };
+            let (stripped3, _) =
+                crate::redact::strip_post_redaction_artifacts(&pdf_bytes, 0, &post3).unwrap();
+            assert!(
+                !stripped3
+                    .windows(b"secret-a8-link".len())
+                    .any(|w| w == b"secret-a8-link"),
+                "A8(3)-direct: indirect /StructElem /K array /OBJR kept redacted Link URI alive!"
+            );
+        }
+
+        // --- Hole 4 + /XFA: Inline /Catalog /AcroForm with indirect /Fields and /XFA ---
+        {
+            let mut doc = Document::with_version("1.7");
+            let pages_id = doc.new_object_id();
+            let p1_id = doc.new_object_id();
+            let p2_id = doc.new_object_id();
+            let w1 = doc.add_object(dictionary! {
+                "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+                "T" => Object::String(b"TaxId".to_vec(), StringFormat::Literal),
+                "V" => Object::String(b"TAX-SECRET-888".to_vec(), StringFormat::Literal),
+                "Rect" => vec![72.into(), 600.into(), 250.into(), 630.into()],
+                "P" => p1_id,
+            });
+            let w2 = doc.add_object(dictionary! {
+                "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+                "T" => Object::String(b"TaxId".to_vec(), StringFormat::Literal),
+                "V" => Object::String(b"TAX-SECRET-888".to_vec(), StringFormat::Literal),
+                "Rect" => vec![72.into(), 600.into(), 250.into(), 630.into()],
+                "P" => p2_id,
+            });
+            let c1 = doc.add_object(Stream::new(lopdf::Dictionary::new(), Vec::new()));
+            let c2 = doc.add_object(Stream::new(lopdf::Dictionary::new(), Vec::new()));
+            doc.objects.insert(
+                p1_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Page", "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                    "Contents" => c1,
+                    "Annots" => vec![w1.into()],
+                }),
+            );
+            doc.objects.insert(
+                p2_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Page", "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                    "Contents" => c2,
+                    "Annots" => vec![w2.into()],
+                }),
+            );
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages", "Kids" => vec![p1_id.into(), p2_id.into()], "Count" => 2,
+                }),
+            );
+            // Indirect /Fields array + /XFA stream inside an INLINE /Catalog /AcroForm dict!
+            let fields_arr_id = doc.add_object(Object::Array(vec![w1.into(), w2.into()]));
+            let xfa_stream_id = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                b"<xdp:xdp><datasets><TaxId>XFA_SECRET_999</TaxId></datasets></xdp:xdp>".to_vec(),
+            ));
+            let root_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+                "AcroForm" => dictionary! {
+                    "Fields" => fields_arr_id,
+                    "XFA" => xfa_stream_id,
+                },
+            });
+            doc.trailer.set(b"Root", root_id);
+            let mut pdf_bytes = Vec::new();
+            doc.save_to(&mut pdf_bytes).unwrap();
+
+            // Check both end-to-end apply_redactions AND direct strip_post_redaction_artifacts
+            // (decompressed streams + objects) so neither inline /AcroForm nor Flate /XFA hides leaks!
+            let contains_secret = |bytes: &[u8], needle: &[u8]| -> bool {
+                if bytes.windows(needle.len()).any(|w| w == needle) {
+                    return true;
+                }
+                if let Ok(d) = Document::load_mem(bytes) {
+                    for obj in d.objects.values() {
+                        if let Ok(s) = obj.as_stream() {
+                            let dec = s.decompressed_content().unwrap_or_else(|_| s.content.clone());
+                            if dec.windows(needle.len()).any(|w| w == needle) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
+            };
+
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("a8_inline_acro_xfa.pdf", pdf_bytes.clone()).unwrap();
+            mgr.apply_redactions(
+                &info.doc_id,
+                0,
+                &[NormRect {
+                    x: 65.0 / 595.0,
+                    y: 1.0 - 635.0 / 842.0,
+                    w: 195.0 / 595.0,
+                    h: 40.0 / 842.0,
+                }],
+                [0, 0, 0, 255],
+            )
+            .unwrap();
+            let out_bytes = mgr.get_raw_bytes(&info.doc_id).unwrap();
+            assert!(
+                !contains_secret(&out_bytes, b"TAX-SECRET-888"),
+                "A8(4): inline /AcroForm + indirect /Fields leaked sibling TaxId value!"
+            );
+            assert!(
+                !contains_secret(&out_bytes, b"XFA_SECRET_999"),
+                "A8(4): /XFA stream MUST be stripped when redaction touches a form widget!"
+            );
+        }
+
+        // --- Hole 5: strip_post_redaction_artifacts when Document::load_mem fails ---
+        {
+            let empty_post = crate::redact::RedactionPostInfo {
+                touched_mcids: std::collections::HashSet::new(),
+                removed_text_or_path: false,
+                removed_shading: false,
+                scrubbed_or_removed_image: false,
+                has_overlapping_annots: false,
+                pdf_boxes: Vec::new(),
+                redacted_only_image_raw_streams: Vec::new(),
+            };
+            // Unreadable bytes WITH /Thumb or /StructTreeRoot -> MUST error (fail closed)
+            let fake_with_thumb = b"%PDF-1.7\n<< /Thumb 9 0 R >>\n%%CORRUPT";
+            assert!(
+                crate::redact::strip_post_redaction_artifacts(fake_with_thumb, 0, &empty_post)
+                    .is_err(),
+                "A8(5): unreadable PDF with /Thumb MUST return Err, not Ok!"
+            );
+            let fake_with_struct = b"%PDF-1.7\n<< /StructTreeRoot 9 0 R >>\n%%CORRUPT";
+            assert!(
+                crate::redact::strip_post_redaction_artifacts(fake_with_struct, 0, &empty_post)
+                    .is_err(),
+                "A8(5): unreadable PDF with /StructTreeRoot MUST return Err, not Ok!"
+            );
+            // Unreadable bytes WITHOUT /Thumb, /StructTreeRoot, annots, or shading -> allowed
+            let fake_clean = b"%PDF-1.7\n<< /Type /Page >>\n%%CORRUPT";
+            assert!(
+                crate::redact::strip_post_redaction_artifacts(fake_clean, 0, &empty_post).is_ok(),
+                "A8(5): unreadable PDF without /Thumb or /StructTreeRoot should pass through"
+            );
+            // Build a valid PDF with /Thumb and `/Prev -1` in trailer: `lopdf::Document::load_mem`
+            // rejects `/Prev -1` with `Xref(PrevStart)` while PDFium still loads and repairs it!
+            // Verify normal PDF with `/Thumb` gets `/Thumb` cleanly stripped by post-redaction pass
+            let o1 = b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+            let o2 = b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n";
+            let o3 = b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Thumb 4 0 R >>\nendobj\n";
+            let o4 = b"4 0 obj\n<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 12 >>\nstream\nAAAAAAAAAAAA\nendstream\nendobj\n";
+            let mut raw_thumb_pdf = b"%PDF-1.4\n".to_vec();
+            let mut offs = Vec::new();
+            for o in [o1.as_slice(), o2, o3, o4] {
+                offs.push(raw_thumb_pdf.len());
+                raw_thumb_pdf.extend_from_slice(o);
+            }
+            let xref_off = raw_thumb_pdf.len();
+            raw_thumb_pdf.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+            for off in offs {
+                raw_thumb_pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+            }
+            raw_thumb_pdf.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+                )
+                .as_bytes(),
+            );
+            let (repaired, modified) =
+                crate::redact::strip_post_redaction_artifacts(&raw_thumb_pdf, 0, &empty_post)
+                    .expect("A8(5): strip_post_redaction_artifacts should strip /Thumb");
+            assert!(modified);
+            let rep_doc = Document::load_mem(&repaired).unwrap();
+            let rep_p1 = *rep_doc.get_pages().get(&1).unwrap();
+            assert!(
+                !rep_doc.get_dictionary(rep_p1).unwrap().has(b"Thumb"),
+                "A8(5): post-redaction PDF must have /Thumb stripped!"
+            );
+        }
+    }

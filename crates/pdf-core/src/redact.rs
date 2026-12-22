@@ -1659,6 +1659,148 @@ fn text_obj_is_blank(
     String::from_utf16_lossy(&buf[..end]).trim().is_empty()
 }
 
+/// Computes `page visible box ∩ object clip path` in PDF user space.
+/// Used when an unbounded shading or uninspectable text object lacks direct bounds from PDFium.
+/// Returns `None` if the clip path reduces the effective area to empty.
+fn page_visible_box_intersect_clip(
+    api: &PdfiumApi,
+    obj: FpdfPageObject,
+    geom: &crate::coords::PageGeometry,
+) -> Option<[f32; 4]> {
+    let [vl, vb, vr, vt] = geom.visible_box();
+    let mut bounds = [vl.min(vr), vb.min(vt), vl.max(vr), vb.max(vt)];
+
+    let (Some(get_clip), Some(count_paths), Some(count_segs), Some(get_seg), Some(get_pt)) = (
+        api.fpdf_page_obj_get_clip_path,
+        api.fpdf_clip_path_count_paths,
+        api.fpdf_clip_path_count_path_segments,
+        api.fpdf_clip_path_get_path_segment,
+        api.fpdf_path_segment_get_point,
+    ) else {
+        return Some(bounds);
+    };
+
+    let cp = unsafe { get_clip(obj) };
+    if cp.is_null() {
+        return Some(bounds);
+    }
+    let n_paths = unsafe { count_paths(cp) };
+    if n_paths <= 0 {
+        return Some(bounds);
+    }
+    for pi in 0..n_paths {
+        let n_segs = unsafe { count_segs(cp, pi) };
+        if n_segs <= 0 {
+            continue;
+        }
+        let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+        let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for si in 0..n_segs {
+            let seg = unsafe { get_seg(cp, pi, si) };
+            if seg.is_null() {
+                continue;
+            }
+            let (mut px, mut py): (c_float, c_float) = (0.0, 0.0);
+            if unsafe { get_pt(seg, &mut px, &mut py) } != 0 {
+                min_x = min_x.min(px);
+                min_y = min_y.min(py);
+                max_x = max_x.max(px);
+                max_y = max_y.max(py);
+            }
+        }
+        if min_x.is_finite() && min_y.is_finite() {
+            bounds[0] = bounds[0].max(min_x);
+            bounds[1] = bounds[1].max(min_y);
+            bounds[2] = bounds[2].min(max_x);
+            bounds[3] = bounds[3].min(max_y);
+            if bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
+                return None;
+            }
+        }
+    }
+    Some(bounds)
+}
+
+/// Computes per-character union bounds for a text object when `FPDFPageObj_GetBounds` returns 0.
+/// Falls back to `page_visible_box_intersect_clip` if per-character geometry is unavailable.
+fn text_fallback_bounds(
+    api: &PdfiumApi,
+    page: FpdfPage,
+    text_page_slot: &mut Option<crate::pdfium_ffi::FpdfTextPage>,
+    obj: FpdfPageObject,
+    geom: &crate::coords::PageGeometry,
+) -> Option<[f32; 4]> {
+    let tp = *text_page_slot.get_or_insert_with(|| unsafe { (api.fpdf_text_load_page)(page) });
+    if !tp.is_null() {
+        if let Some(get_text_obj) = api.fpdf_text_get_text_object {
+            let count = unsafe { (api.fpdf_text_count_chars)(tp) };
+            let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+            let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for ci in 0..count {
+                if unsafe { get_text_obj(tp, ci) } != obj {
+                    continue;
+                }
+                let mut got = false;
+                let mut r = crate::pdfium_ffi::FsRectF::default();
+                if unsafe { (api.fpdf_text_get_loose_char_box)(tp, ci, &mut r) } != 0 {
+                    let lx = r.left.min(r.right);
+                    let rx = r.left.max(r.right);
+                    let by = r.bottom.min(r.top);
+                    let ty = r.bottom.max(r.top);
+                    if lx.is_finite() && rx.is_finite() && by.is_finite() && ty.is_finite()
+                        && (rx > lx || ty > by)
+                    {
+                        min_x = min_x.min(lx);
+                        min_y = min_y.min(by);
+                        max_x = max_x.max(rx);
+                        max_y = max_y.max(ty);
+                        got = true;
+                    }
+                }
+                if !got {
+                    if let Some(get_char_box) = api.fpdf_text_get_char_box {
+                        let (mut l, mut ri, mut b, mut t) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                        if unsafe { get_char_box(tp, ci, &mut l, &mut ri, &mut b, &mut t) } != 0 {
+                            let lx = (l as f32).min(ri as f32);
+                            let rx = (l as f32).max(ri as f32);
+                            let by = (b as f32).min(t as f32);
+                            let ty = (b as f32).max(t as f32);
+                            if lx.is_finite() && rx.is_finite() && by.is_finite() && ty.is_finite()
+                                && (rx > lx || ty > by)
+                            {
+                                min_x = min_x.min(lx);
+                                min_y = min_y.min(by);
+                                max_x = max_x.max(rx);
+                                max_y = max_y.max(ty);
+                                got = true;
+                            }
+                        }
+                    }
+                }
+                if !got {
+                    if let Some(get_origin) = api.fpdf_text_get_char_origin {
+                        let (mut ox, mut oy) = (0.0f64, 0.0f64);
+                        if unsafe { get_origin(tp, ci, &mut ox, &mut oy) } != 0 {
+                            let fx = ox as f32;
+                            let fy = oy as f32;
+                            if fx.is_finite() && fy.is_finite() {
+                                min_x = min_x.min(fx);
+                                min_y = min_y.min(fy);
+                                max_x = max_x.max(fx);
+                                max_y = max_y.max(fy);
+                            }
+                        }
+                    }
+                }
+            }
+            if min_x.is_finite() && min_y.is_finite() {
+                return Some([min_x, min_y, max_x, max_y]);
+            }
+        }
+    }
+    page_visible_box_intersect_clip(api, obj, geom)
+}
+
 /// Computes an approximate AABB for a path object directly from its segments + matrix when
 /// `FPDFPageObj_GetBounds` returns 0. Returns `None` if the path has <= 1 segment or has neither
 /// fill nor stroke (i.e. provably invisible).
@@ -1804,25 +1946,12 @@ pub(crate) fn apply_redactions_with_scrubbed_forms(
                         if text_obj_is_blank(api, page.page, &mut text_page_opt, obj) {
                             continue;
                         }
-                        let mut mat = FsMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
-                        if unsafe { (api.fpdf_page_obj_get_matrix)(obj, &mut mat) } != 0 {
-                            if invert_ctm([mat.a, mat.b, mat.c, mat.d, mat.e, mat.f]).is_none() {
-                                if pdf_boxes.iter().any(|&rb| rect_point_overlap(mat.e, mat.f, rb)) {
-                                    to_remove.push(obj);
-                                    removed_text_or_path = true;
-                                }
-                                continue;
-                            }
-                            if pdf_boxes.iter().any(|&rb| rect_point_overlap(mat.e, mat.f, rb)) {
-                                to_remove.push(obj);
-                                removed_text_or_path = true;
-                            }
+                        let Some(fb) =
+                            text_fallback_bounds(api, page.page, &mut text_page_opt, obj, &geom)
+                        else {
                             continue;
-                        }
-                        // Uninspectable non-empty text: remove conservatively instead of failing.
-                        to_remove.push(obj);
-                        removed_text_or_path = true;
-                        continue;
+                        };
+                        fb
                     }
                     FPDF_PAGEOBJ_PATH => {
                         let Some(fb) = path_fallback_bounds(api, obj) else {
@@ -1832,15 +1961,19 @@ pub(crate) fn apply_redactions_with_scrubbed_forms(
                         fb
                     }
                     FPDF_PAGEOBJ_SHADING => {
-                        // Unbounded / zero-bounds shading: skip if singular, else check matrix anchor or remove conservatively if overlapping.
+                        // Unbounded shading (no /BBox): skip if singular matrix, otherwise use
+                        // `page visible box ∩ clip path` so overlapping shadings are removed
+                        // without leaking while shadings clipped outside the redaction survive.
                         let mut mat = FsMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
                         if unsafe { (api.fpdf_page_obj_get_matrix)(obj, &mut mat) } != 0
                             && invert_ctm([mat.a, mat.b, mat.c, mat.d, mat.e, mat.f]).is_none()
                         {
                             continue;
                         }
-                        // Cannot determine bounds of an unbounded shading -> skip if invisible, else remove if it has no bounds at all.
-                        continue;
+                        let Some(fb) = page_visible_box_intersect_clip(api, obj, &geom) else {
+                            continue;
+                        };
+                        fb
                     }
                     _ => {
                         return Err(PdfError::Other(format!(
@@ -2418,32 +2551,121 @@ fn redact_page_annotations_and_acroform(
         }
     }
 
-    // 3. Update `/Catalog /AcroForm /Fields`: detach removed fields and clear shared values on any
-    //    other field sharing the same fully qualified `/T` name.
-    let acro_id_opt: Option<ObjectId> = doc
+    // 3. Update `/Catalog /AcroForm` (whether indirect Reference OR inline Dictionary, and
+    //    whether `/Fields` is direct Array OR indirect Reference):
+    //    - detach removed fields from `/Fields`
+    //    - remove `/XFA` whenever redaction touched a form widget (preventing XML dataset leak)
+    //    - clear shared values on any surviving field sharing an affected `/T` name.
+    let removed_any_widget = annots_list.iter().any(|(idx, id_opt, dict_opt)| {
+        let is_removed = id_opt.is_some_and(|id| removed_ids.contains(&id))
+            || removed_direct_indices.contains(idx);
+        if !is_removed {
+            return false;
+        }
+        dict_opt.as_ref().is_some_and(|d| {
+            d.get(b"Subtype").and_then(|o| o.as_name()).ok() == Some(b"Widget".as_slice())
+                || d.has(b"FT")
+                || d.has(b"T")
+                || d.has(b"Parent")
+        })
+    });
+
+    let cat_id_opt: Option<ObjectId> = doc
         .trailer
         .get(b"Root")
         .ok()
-        .and_then(|o| o.as_reference().ok())
-        .and_then(|cat_id| doc.get_dictionary(cat_id).ok())
-        .and_then(|cat| cat.get(b"AcroForm").ok())
         .and_then(|o| o.as_reference().ok());
 
-    if let Some(acro_id) = acro_id_opt {
-        remove_ref_from_dict_array(doc, acro_id, b"Fields", &fields_to_prune_from_acroform);
-        // Walk remaining AcroForm fields to clear values on any field sharing an affected `/T` name.
-        if !affected_field_names.is_empty() {
-            let root_fields: Vec<ObjectId> = doc
-                .get_dictionary(acro_id)
+    let acro_location: Option<(Option<ObjectId>, Option<ObjectId>)> = cat_id_opt.and_then(|cat_id| {
+        let cat = doc.get_dictionary(cat_id).ok()?;
+        match cat.get(b"AcroForm").ok()? {
+            Object::Reference(acro_id) => Some((Some(*acro_id), None)),
+            Object::Dictionary(_) => Some((None, Some(cat_id))),
+            _ => None,
+        }
+    });
+
+    if let Some((indirect_acro_id, inline_cat_id)) = acro_location {
+        // Resolve `/Fields` array (either direct on AcroForm or indirect Object::Reference)
+        let fields_ref_id: Option<ObjectId> = if let Some(acro_id) = indirect_acro_id {
+            doc.get_dictionary(acro_id)
                 .ok()
                 .and_then(|d| d.get(b"Fields").ok())
-                .and_then(|f| match f {
-                    Object::Reference(r) => doc.get_object(*r).ok().and_then(|o| o.as_array().ok()),
-                    Object::Array(a) => Some(a),
-                    _ => None,
-                })
-                .map(|arr| arr.iter().filter_map(|o| o.as_reference().ok()).collect())
-                .unwrap_or_default();
+                .and_then(|o| o.as_reference().ok())
+        } else if let Some(cat_id) = inline_cat_id {
+            doc.get_dictionary(cat_id)
+                .ok()
+                .and_then(|c| c.get(b"AcroForm").ok())
+                .and_then(|o| o.as_dict().ok())
+                .and_then(|d| d.get(b"Fields").ok())
+                .and_then(|o| o.as_reference().ok())
+        } else {
+            None
+        };
+
+        if let Some(fid) = fields_ref_id {
+            if let Ok(Object::Array(ref mut arr)) = doc.get_object_mut(fid) {
+                arr.retain(|o| {
+                    !o.as_reference()
+                        .ok()
+                        .is_some_and(|r| fields_to_prune_from_acroform.contains(&r))
+                });
+            }
+        } else if let Some(acro_id) = indirect_acro_id {
+            remove_ref_from_dict_array(doc, acro_id, b"Fields", &fields_to_prune_from_acroform);
+        } else if let Some(cat_id) = inline_cat_id {
+            if let Ok(cat) = doc.get_dictionary_mut(cat_id) {
+                if let Ok(Object::Dictionary(ref mut acro_d)) = cat.get_mut(b"AcroForm") {
+                    if let Ok(Object::Array(ref mut fields)) = acro_d.get_mut(b"Fields") {
+                        fields.retain(|o| {
+                            !o.as_reference()
+                                .ok()
+                                .is_some_and(|r| fields_to_prune_from_acroform.contains(&r))
+                        });
+                    }
+                }
+            }
+        }
+
+        if removed_any_widget {
+            if let Some(acro_id) = indirect_acro_id {
+                if let Ok(acro_d) = doc.get_dictionary_mut(acro_id) {
+                    acro_d.remove(b"XFA");
+                }
+            } else if let Some(cat_id) = inline_cat_id {
+                if let Ok(cat) = doc.get_dictionary_mut(cat_id) {
+                    if let Ok(Object::Dictionary(ref mut acro_d)) = cat.get_mut(b"AcroForm") {
+                        acro_d.remove(b"XFA");
+                    }
+                }
+            }
+        }
+
+        // Walk remaining AcroForm fields to clear values on any field sharing an affected `/T` name.
+        if !affected_field_names.is_empty() {
+            let root_fields: Vec<ObjectId> = {
+                let acro_dict_opt = if let Some(acro_id) = indirect_acro_id {
+                    doc.get_dictionary(acro_id).ok()
+                } else if let Some(cat_id) = inline_cat_id {
+                    doc.get_dictionary(cat_id)
+                        .ok()
+                        .and_then(|c| c.get(b"AcroForm").ok())
+                        .and_then(|o| o.as_dict().ok())
+                } else {
+                    None
+                };
+                acro_dict_opt
+                    .and_then(|d| d.get(b"Fields").ok())
+                    .and_then(|f| match f {
+                        Object::Reference(r) => {
+                            doc.get_object(*r).ok().and_then(|o| o.as_array().ok())
+                        }
+                        Object::Array(a) => Some(a),
+                        _ => None,
+                    })
+                    .map(|arr| arr.iter().filter_map(|o| o.as_reference().ok()).collect())
+                    .unwrap_or_default()
+            };
 
             let mut stack = root_fields;
             let mut seen = HashSet::new();
@@ -2476,24 +2698,6 @@ fn redact_page_annotations_and_acroform(
             for fid in to_clear {
                 let mut v = HashSet::new();
                 clear_same_field_values(doc, fid, &mut v);
-            }
-        }
-    } else if let Some(cat_id) = doc
-        .trailer
-        .get(b"Root")
-        .ok()
-        .and_then(|o| o.as_reference().ok())
-    {
-        // Handle inline `/AcroForm << /Fields [...] >>` dictionary directly on `/Catalog`
-        if let Ok(cat) = doc.get_dictionary_mut(cat_id) {
-            if let Ok(Object::Dictionary(ref mut acro_d)) = cat.get_mut(b"AcroForm") {
-                if let Ok(Object::Array(ref mut fields)) = acro_d.get_mut(b"Fields") {
-                    fields.retain(|o| {
-                        !o.as_reference()
-                            .ok()
-                            .is_some_and(|r| fields_to_prune_from_acroform.contains(&r))
-                    });
-                }
             }
         }
     }
@@ -3021,15 +3225,42 @@ pub(crate) fn strip_post_redaction_artifacts(
     page_index: usize,
     post: &RedactionPostInfo,
 ) -> PdfResult<(Vec<u8>, bool)> {
+    let mut modified = false;
     let mut doc = match Document::load_mem(pdf_bytes) {
         Ok(d) => d,
-        Err(e) => {
-            if post.has_overlapping_annots || post.removed_shading {
-                return Err(PdfError::Other(format!(
-                    "Cannot verify post-redaction cleanup of annotations/resources: {e}"
-                )));
+        Err(first_err) => {
+            // Retry after a fresh full decrypted save through PDFium (repairs minor xref/syntax
+            // quirks that lopdf rejects while PDFium parses cleanly).
+            let resaved_opt = crate::pdfium_ffi::with_pdfium(|api| {
+                let d = OwnedDoc::from_bytes(api, pdf_bytes.to_vec(), None)?;
+                d.save_to_bytes_decrypted()
+            })
+            .ok();
+            if let Some(ref resaved) = resaved_opt {
+                if let Ok(d) = Document::load_mem(resaved) {
+                    modified = true;
+                    d
+                } else {
+                    let raw = resaved.as_slice();
+                    let has_thumb_or_struct = raw.windows(6).any(|w| w == b"/Thumb")
+                        || raw.windows(15).any(|w| w == b"/StructTreeRoot");
+                    if post.has_overlapping_annots || post.removed_shading || has_thumb_or_struct {
+                        return Err(PdfError::Other(format!(
+                            "Cannot verify post-redaction cleanup of annotations/thumbnails/structure: {first_err}"
+                        )));
+                    }
+                    return Ok((pdf_bytes.to_vec(), false));
+                }
+            } else {
+                let has_thumb_or_struct = pdf_bytes.windows(6).any(|w| w == b"/Thumb")
+                    || pdf_bytes.windows(15).any(|w| w == b"/StructTreeRoot");
+                if post.has_overlapping_annots || post.removed_shading || has_thumb_or_struct {
+                    return Err(PdfError::Other(format!(
+                        "Cannot verify post-redaction cleanup of annotations/thumbnails/structure: {first_err}"
+                    )));
+                }
+                return Ok((pdf_bytes.to_vec(), false));
             }
-            return Ok((pdf_bytes.to_vec(), false));
         }
     };
     let pages = doc.get_pages();
@@ -3041,8 +3272,6 @@ pub(crate) fn strip_post_redaction_artifacts(
         }
         return Ok((pdf_bytes.to_vec(), false));
     };
-
-    let mut modified = false;
 
     // 1. Remove overlapping annotations, popups, and AcroForm widgets + shared values.
     let (removed_annots, annots_modified) =
@@ -3261,6 +3490,26 @@ pub(crate) fn strip_post_redaction_artifacts(
                             .into_iter()
                             .filter(|item| !is_dead_objr_object(&doc, item, &removed_annots))
                             .collect();
+                        if kept.is_empty() {
+                            None
+                        } else {
+                            Some(Object::Array(kept))
+                        }
+                    }
+                    Object::Reference(k_arr_id)
+                        if matches!(doc.get_object(k_arr_id), Ok(Object::Array(_))) =>
+                    {
+                        let kept: Vec<Object> = doc
+                            .get_object(k_arr_id)
+                            .ok()
+                            .and_then(|o| o.as_array().ok())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter(|item| !is_dead_objr_object(&doc, item, &removed_annots))
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         if kept.is_empty() {
                             None
                         } else {
