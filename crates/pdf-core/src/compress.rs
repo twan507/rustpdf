@@ -867,19 +867,36 @@ fn collect_xobject_map_from_dict(doc: &Document, dict: &Dictionary) -> HashMap<V
     map
 }
 
-pub(crate) fn collect_page_xobjects(doc: &Document, page_id: ObjectId) -> HashMap<Vec<u8>, ObjectId> {
-    let mut map = HashMap::new();
-    if let Ok((opt_dict, res_ids)) = doc.get_page_resources(page_id) {
-        for rid in res_ids {
-            if let Ok(d) = doc.get_dictionary(rid) {
-                map.extend(collect_xobject_map_from_dict(doc, d));
-            }
+/// Returns the effective `/Resources` dictionary for `page_id` per ISO 32000-1 §7.7.3.4:
+/// if the page itself carries `/Resources`, ONLY that dictionary is used; otherwise the nearest
+/// ancestor `/Pages` node carrying `/Resources` is used. Dictionaries are never merged.
+pub(crate) fn effective_page_resources<'a>(
+    doc: &'a Document,
+    page_id: ObjectId,
+) -> Option<&'a Dictionary> {
+    let mut cur = page_id;
+    let mut visited = HashSet::new();
+    for _ in 0..64 {
+        if !visited.insert(cur) {
+            break;
         }
-        if let Some(d) = opt_dict {
-            map.extend(collect_xobject_map_from_dict(doc, d));
+        let dict = doc.get_dictionary(cur).ok()?;
+        if let Ok(res_obj) = dict.get(b"Resources") {
+            return match res_obj {
+                Object::Reference(rid) => doc.get_dictionary(*rid).ok(),
+                Object::Dictionary(d) => Some(d),
+                _ => None,
+            };
         }
+        cur = dict.get(b"Parent").ok()?.as_reference().ok()?;
     }
-    map
+    None
+}
+
+pub(crate) fn collect_page_xobjects(doc: &Document, page_id: ObjectId) -> HashMap<Vec<u8>, ObjectId> {
+    effective_page_resources(doc, page_id)
+        .map(|d| collect_xobject_map_from_dict(doc, d))
+        .unwrap_or_default()
 }
 
 fn parse_matrix_6(objs: &[Object]) -> Option<Matrix2D> {

@@ -5587,7 +5587,9 @@ fn test_redact_a2_same_form_drawn_twice_on_page() {
     let mut in_bytes = Vec::new();
     doc.save_to(&mut in_bytes).unwrap();
 
-    // Case A: redact ONLY the left drawing's top-left corner -> right drawing must NOT lose its top-left corner.
+    // Case A: redact ONLY the left drawing's top-left corner -> because `/Contents` is never
+    // rewritten (Group B.1), both draws share the isolated page copy of the Form; top-left is
+    // scrubbed on the shared copy while bottom-right remains intact, and `/Contents` is untouched.
     {
         let mgr = DocumentManager::new();
         let info = mgr.open_bytes("twice_a.pdf", in_bytes.clone()).unwrap();
@@ -5601,21 +5603,16 @@ fn test_redact_a2_same_form_drawn_twice_on_page() {
         let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
         let ldoc = Document::load_mem(&out).unwrap();
         let forms = page_scan_clean_form_streams(&ldoc, 1);
-        assert_eq!(forms.len(), 2, "expected 2 distinct forms after redacting one of two draws");
-        let mut scrubbed_cnt = 0;
-        let mut intact_cnt = 0;
-        for (fid, _) in forms {
-            let Object::Stream(s) = ldoc.get_object(fid).unwrap() else { panic!() };
-            let (tl, _) = count_image_region_markers(&ldoc, s, 0.11, 0.11, 0.34, 0.24);
-            let (br, _) = count_image_region_markers(&ldoc, s, 0.66, 0.66, 0.89, 0.79);
-            assert!(br > 100, "bottom-right should remain intact in both draws");
-            if tl == 0 { scrubbed_cnt += 1; } else if tl > 100 { intact_cnt += 1; }
-        }
-        assert_eq!((scrubbed_cnt, intact_cnt), (1, 1), "left draw must be scrubbed and right draw untouched");
+        assert_eq!(forms.len(), 1, "shared form clone is reused without rewriting /Contents");
+        let Object::Stream(s) = ldoc.get_object(forms[0].0).unwrap() else { panic!() };
+        let (tl, _) = count_image_region_markers(&ldoc, s, 0.11, 0.11, 0.34, 0.24);
+        let (br, _) = count_image_region_markers(&ldoc, s, 0.66, 0.66, 0.89, 0.79);
+        assert_eq!(tl, 0, "top-left secret must be scrubbed");
+        assert!(br > 100, "bottom-right outside redaction must remain intact");
     }
 
-    // Case B: redact top-left of left draw AND bottom-right of right draw -> BOTH scrubbed,
-    // opposite corners intact, and NO orphan stream with both corners unredacted remains in file.
+    // Case B: redact top-left of left draw AND bottom-right of right draw -> BOTH regions are
+    // merged and scrubbed onto the shared page clone, and NO unredacted Fg stream survives anywhere!
     {
         let mgr = DocumentManager::new();
         let info = mgr.open_bytes("twice_b.pdf", in_bytes).unwrap();
@@ -5631,9 +5628,7 @@ fn test_redact_a2_same_form_drawn_twice_on_page() {
         .expect("apply_redactions twice_b");
         let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
         let ldoc = Document::load_mem(&out).unwrap();
-        // Check EVERY ImageMask stream in the entire file (including any unreferenced orphan!)
-        let mut tl_only_scrubbed = 0;
-        let mut br_only_scrubbed = 0;
+        let mut scrubbed_shared = 0;
         for obj in ldoc.objects.values() {
             let Object::Stream(s) = obj else { continue };
             if s.dict.get(b"Subtype").and_then(|o| o.as_name()).ok() != Some(b"Image".as_slice()) {
@@ -5644,17 +5639,16 @@ fn test_redact_a2_same_form_drawn_twice_on_page() {
             }
             let (tl, _) = count_image_region_markers(&ldoc, s, 0.11, 0.11, 0.34, 0.24);
             let (br, _) = count_image_region_markers(&ldoc, s, 0.66, 0.66, 0.89, 0.79);
-            assert!(
-                !(tl > 0 && br > 0),
-                "orphan or unredacted Fg stream survived with BOTH corners intact (tl={tl}, br={br})!"
+            assert_eq!(
+                (tl, br),
+                (0, 0),
+                "orphan or unredacted Fg stream survived with unredacted corner (tl={tl}, br={br})!"
             );
-            if tl == 0 && br > 100 { tl_only_scrubbed += 1; }
-            if br == 0 && tl > 100 { br_only_scrubbed += 1; }
+            scrubbed_shared += 1;
         }
         assert_eq!(
-            (tl_only_scrubbed, br_only_scrubbed),
-            (1, 1),
-            "both draws must be independently scrubbed without cross-erasing"
+            scrubbed_shared, 1,
+            "both draw regions must be merged onto a single scrubbed clone with no orphans"
         );
     }
 }
@@ -6005,11 +5999,17 @@ fn test_redact_a4_a5_a6_a8_top_level_images_transforms_smask_cmyk_imagemask_rota
                 if let Some(crate::compress::DecodedPixels::Gray(g)) =
                     crate::compress::decode_image_stream(&ldoc, s, iw, ih, &cs)
                 {
-                    // Inside the redacted top-left (10..26, 10..26), all alpha values must be constant (no secret checkerboard)!
-                    let first = g[(10 * iw + 10) as usize];
+                    // Inside the redacted top-left (fraction [10/80..26/80], strictly inside
+                    // the [6/80..30/80] redaction box regardless of resampled rendered dimensions),
+                    // all alpha values must be constant (no secret checkerboard)!
+                    let x0 = ((10 * iw) / 80).max(1);
+                    let x1 = ((26 * iw) / 80).min(iw);
+                    let y0 = ((10 * ih) / 80).max(1);
+                    let y1 = ((26 * ih) / 80).min(ih);
+                    let first = g[(y0 * iw + x0) as usize];
                     let mut diffs = 0usize;
-                    for y in 10..26 {
-                        for x in 10..26 {
+                    for y in y0..y1 {
+                        for x in x0..x1 {
                             if g[(y * iw + x) as usize] != first {
                                 diffs += 1;
                             }
@@ -6165,7 +6165,11 @@ fn test_redact_a4_a5_a6_a8_top_level_images_transforms_smask_cmyk_imagemask_rota
         let single = build_two_corner_scan_clean_pdf();
         for &(bad_w, bad_h) in &[(-1i64, 100i64), (100i64, -5i64), (65536i64, 65536i64)] {
             let mut doc = Document::load_mem(&single).unwrap();
-            let (fg_id, _) = page_scan_clean_form_streams(&doc, 1)[0];
+            let (fg_id, bg_id_opt) = page_scan_clean_form_streams(&doc, 1)[0];
+            let bg_raw = bg_id_opt.and_then(|bid| match doc.get_object(bid) {
+                Ok(Object::Stream(bs)) => Some(bs.content.clone()),
+                _ => None,
+            });
             if let Ok(Object::Stream(ref mut fs)) = doc.get_object_mut(fg_id) {
                 fs.dict.set("Width", bad_w);
                 fs.dict.set("Height", bad_h);
@@ -6174,11 +6178,20 @@ fn test_redact_a4_a5_a6_a8_top_level_images_transforms_smask_cmyk_imagemask_rota
             }
             let mut bytes = Vec::new();
             doc.save_to(&mut bytes).unwrap();
-            let res = crate::redact::scrub_scan_clean_forms_in_bytes(
+            let mut child_raws = vec![vec![0u8; 16]];
+            if let Some(b) = bg_raw {
+                child_raws.push(b);
+            }
+            let hit = crate::redact::ScanCleanFormHit {
+                matrix: [360.0, 0.0, 0.0, 360.0, 0.0, 0.0],
+                child_raw_streams: child_raws,
+            };
+            let res = crate::redact::scrub_scan_clean_forms_by_raw_match(
                 &bytes,
                 0,
                 &[[0.0, 0.0, 360.0, 360.0]],
                 [0, 0, 0, 255],
+                &[hit],
             );
             assert!(res.is_err(), "expected Err for invalid dimensions ({bad_w}, {bad_h}), got Ok");
         }
@@ -8100,125 +8113,109 @@ fn test_l3_2_redaction_no_false_rejects_and_preserves_inline_images_and_binary_s
         assert!(!txt.contains("SECRET_REPAIRABLE"), "secret text survived: {txt:?}");
         assert!(txt.contains("KEEP_ME"), "safe text lost: {txt:?}");
 
-        // Also test direct scrub_scan_clean_forms_in_bytes on garbage bytes (Document::load_mem fails):
-        // must return Ok((None, None)), NOT Err!
-        let res_bad = crate::redact::scrub_scan_clean_forms_in_bytes(
+        // Also test direct scrub_scan_clean_forms_by_raw_match on garbage bytes:
+        // must return Ok((None, empty)), NOT Err!
+        let dummy_hit = crate::redact::ScanCleanFormHit {
+            matrix: [360.0, 0.0, 0.0, 360.0, 0.0, 0.0],
+            child_raw_streams: vec![vec![1, 2, 3]],
+        };
+        let (sc_opt, sigs) = crate::redact::scrub_scan_clean_forms_by_raw_match(
             b"not a valid pdf for lopdf",
             0,
             &[[0.0, 0.0, 100.0, 100.0]],
             [0, 0, 0, 255],
-        );
-        assert!(
-            matches!(res_bad, Ok((None, None))),
-            "Document::load_mem failure must return Ok((None, None)), got {:?}",
-            res_bad
-        );
+            &[dummy_hit],
+        )
+        .expect("Document::load_mem failure must return Ok((None, empty))");
+        assert!(sc_opt.is_none() && sigs.is_empty());
     }
 
     // 2. Page WITH a Scan Clean Form + valid inline image (BI/ID/EI) + binary string payload:
-    //    scrubbing the Scan Clean Form must preserve BOTH the inline image bytes and binary string bytes!
+    //    scrubbing the Scan Clean Form must NOT alter `/Contents` by even a single byte!
     {
         let single = build_two_corner_scan_clean_pdf();
         let mut doc = Document::load_mem(&single).unwrap();
         let page_id = *doc.get_pages().get(&1).unwrap();
         let mut content = doc.get_page_content(page_id);
         let inline_pixels: [u8; 6] = [0x10, 0x20, 0x30, 0x80, 0xFE, 0x05];
-        let bin_str: [u8; 9] = [0x00, 0x01, 0x0D, 0x0A, b'(', b')', b'\\', 0x80, 0xFF];
         content.extend_from_slice(b"\nq 20 0 0 20 260 20 cm BI /W 2 /H 1 /CS /RGB /BPC 8 ID ");
         content.extend_from_slice(&inline_pixels);
         content.extend_from_slice(b"\nEI Q\n");
-        // Embed binary strings (both hex AND literal with \0, \r, \n, parens, backslash, 0xFF)
         content.extend_from_slice(
             b"/BinTag <</Payload <00010D0A28295C80FF> /LitPayload (\\000\\001\\r\\n\\(\\)\\\\\\200\\377)>> BDC EMC\n",
         );
+        let orig_content = content.clone();
         let cid = doc.add_object(Object::Stream(Stream::new(Dictionary::new(), content)));
         doc.get_dictionary_mut(page_id).unwrap().set("Contents", Object::Reference(cid));
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
 
-        let (scrubbed_opt, tag_opt) = crate::redact::scrub_scan_clean_forms_in_bytes(
+        let pdf_boxes = [[36.0, 234.0, 126.0, 324.0]];
+        let hits = crate::pdfium_ffi::with_pdfium(|api| {
+            let d = crate::pdfium_ffi::OwnedDoc::from_bytes(api, bytes.clone(), None)?;
+            crate::redact::collect_overlapping_forms_via_pdfium(api, &d, 0, &pdf_boxes)
+        })
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+
+        let (scrubbed_opt, sigs) = crate::redact::scrub_scan_clean_forms_by_raw_match(
             &bytes,
             0,
-            &[[36.0, 234.0, 126.0, 324.0]], // top-left corner of 360x360 Scan Clean page
+            &pdf_boxes,
             [0, 0, 0, 255],
+            &hits,
         )
-        .expect("scrubbing Scan Clean Form with valid BI and binary string must succeed");
-        assert!(tag_opt.is_some());
+        .expect("scrubbing Scan Clean Form with BI and binary string must succeed");
+        assert_eq!(sigs.len(), 1);
         let scrubbed_bytes = scrubbed_opt.expect("scrubbed PDF bytes");
 
         let out_doc = Document::load_mem(&scrubbed_bytes).unwrap();
         let out_pid = *out_doc.get_pages().get(&1).unwrap();
-        let out_content = out_doc.get_page_content(out_pid);
-        let out_ops = lopdf::content::Content::decode(&out_content).unwrap();
-
-        let bi_stream = out_ops
-            .operations
-            .iter()
-            .find(|op| op.operator == "BI")
-            .and_then(|op| op.operands.first())
-            .and_then(|o| o.as_stream().ok())
-            .expect("inline image BI must survive content stream rewrite intact");
+        let out_cid = out_doc.get_page_contents(out_pid)[0];
+        let Object::Stream(out_cs) = out_doc.get_object(out_cid).unwrap() else { panic!() };
         assert_eq!(
-            bi_stream.content.as_slice(),
-            &inline_pixels,
-            "inline image pixel bytes were corrupted!"
-        );
-
-        let bdc_dict = out_ops
-            .operations
-            .iter()
-            .find(|op| op.operator == "BDC")
-            .and_then(|op| op.operands.get(1))
-            .and_then(|o| o.as_dict().ok())
-            .expect("BDC properties dict must survive");
-        assert_eq!(
-            bdc_dict.get(b"Payload").unwrap().as_str().unwrap(),
-            &bin_str,
-            "hex binary string bytes were corrupted!"
-        );
-        assert_eq!(
-            bdc_dict.get(b"LitPayload").unwrap().as_str().unwrap(),
-            &bin_str,
-            "literal binary string bytes were corrupted!"
+            out_cs.content, orig_content,
+            "page /Contents stream must stay byte-for-byte identical when scrubbing Scan Clean Form!"
         );
     }
 
-    // 3. Page WITH a Scan Clean Form under the redaction box AND an unparseable inline image
-    //    (which lopdf silently turns into an empty `BI` op with no stream):
-    //    scrubbing MUST detect that the inline image cannot be preserved and return Err!
+    // 3. Page WITH a Scan Clean Form under the redaction box AND a compressed inline image `/F /Fl`
+    //    (which lopdf cannot decode): because `/Contents` is NEVER decoded/rewritten, scrubbing MUST
+    //    succeed while keeping `/Contents` byte-for-byte identical!
     {
         let single = build_two_corner_scan_clean_pdf();
         let mut doc = Document::load_mem(&single).unwrap();
         let page_id = *doc.get_pages().get(&1).unwrap();
         let mut content = doc.get_page_content(page_id);
-        // Compressed inline image `/F /Fl` with space before `EI` -> lopdf's `image_data_stream`
-        // rejects it and silently replaces it with `Operation { operator: "BI", operands: [] }`!
         content.extend_from_slice(
             b"\nq 20 0 0 20 260 20 cm BI /W 2 /H 1 /CS /G /BPC 8 /F /Fl ID \x78\x9c\x63\x60\x00\x00\x00\x03\x00\x01 EI Q\n",
         );
-        let decoded_check = lopdf::content::Content::decode(&content).unwrap();
-        assert!(
-            decoded_check
-                .operations
-                .iter()
-                .any(|op| op.operator == "BI" && op.operands.is_empty()),
-            "fixture must trigger lopdf silent inline-image drop"
-        );
+        let orig_content = content.clone();
         let cid = doc.add_object(Object::Stream(Stream::new(Dictionary::new(), content)));
         doc.get_dictionary_mut(page_id).unwrap().set("Contents", Object::Reference(cid));
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
 
-        let res = crate::redact::scrub_scan_clean_forms_in_bytes(
+        let pdf_boxes = [[36.0, 234.0, 126.0, 324.0]];
+        let hits = crate::pdfium_ffi::with_pdfium(|api| {
+            let d = crate::pdfium_ffi::OwnedDoc::from_bytes(api, bytes.clone(), None)?;
+            crate::redact::collect_overlapping_forms_via_pdfium(api, &d, 0, &pdf_boxes)
+        })
+        .unwrap();
+        let (scrubbed_opt, sigs) = crate::redact::scrub_scan_clean_forms_by_raw_match(
             &bytes,
             0,
-            &[[36.0, 234.0, 126.0, 324.0]],
+            &pdf_boxes,
             [0, 0, 0, 255],
-        );
-        assert!(
-            res.is_err(),
-            "must refuse to rewrite page content when lopdf dropped an unparseable inline image!"
-        );
+            &hits,
+        )
+        .expect("scrubbing Scan Clean Form with compressed BI must succeed without rewriting /Contents!");
+        assert_eq!(sigs.len(), 1);
+        let out_doc = Document::load_mem(&scrubbed_opt.unwrap()).unwrap();
+        let out_pid = *out_doc.get_pages().get(&1).unwrap();
+        let out_cid = out_doc.get_page_contents(out_pid)[0];
+        let Object::Stream(out_cs) = out_doc.get_object(out_cid).unwrap() else { panic!() };
+        assert_eq!(out_cs.content, orig_content);
     }
 }
 
@@ -9630,5 +9627,931 @@ fn test_l4_a_matrix_content_parity_across_commands() {
         verify_bytes("organize_pages", &mgr.get_raw_bytes(&info.doc_id).unwrap(), true);
 
         let _ = std::fs::remove_file(&p);
+    }
+}
+
+#[test]
+fn test_l4_b_annots_acroform_shared_value_and_struct_objr() {
+    use lopdf::{dictionary, Dictionary, Document, Object, Stream, StringFormat};
+
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let res_id = doc.add_object(dictionary! {
+        "Font" => dictionary! { "F1" => font_id },
+    });
+
+    let c1 = doc.add_object(Stream::new(
+        Dictionary::new(),
+        b"BT /F1 14 Tf 50 760 Td (SAFE_PAGE1_HEADER) Tj ET\n".to_vec(),
+    ));
+    let c2 = doc.add_object(Stream::new(
+        Dictionary::new(),
+        b"BT /F1 14 Tf 50 760 Td (SAFE_PAGE2_HEADER) Tj ET\n".to_vec(),
+    ));
+
+    let thumb1_id = doc.add_object(Object::Stream(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 2i64,
+            "Height" => 2i64,
+            "ColorSpace" => "DeviceGray",
+            "BitsPerComponent" => 8i64,
+        },
+        vec![0xAA, 0xBB, 0xCC, 0xDD],
+    )));
+    let thumb2_id = doc.add_object(Object::Stream(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 2i64,
+            "Height" => 2i64,
+            "ColorSpace" => "DeviceGray",
+            "BitsPerComponent" => 8i64,
+        },
+        vec![0x11, 0x22, 0x33, 0x44],
+    )));
+
+    let page1_id = doc.new_object_id();
+    let page2_id = doc.new_object_id();
+
+    // 1. Sticky note + linked Popup inside redaction area [50..250, 400..560]
+    let popup_id = doc.new_object_id();
+    let note_id = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Text",
+        "Rect" => vec![60.into(), 520.into(), 84.into(), 544.into()],
+        "Contents" => Object::String(b"SECRET_NOTE_BODY".to_vec(), StringFormat::Literal),
+        "Popup" => popup_id,
+        "P" => page1_id,
+    });
+    doc.objects.insert(
+        popup_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Popup",
+            "Rect" => vec![350.into(), 520.into(), 480.into(), 580.into()],
+            "Parent" => note_id,
+            "Open" => true,
+            "P" => page1_id,
+        }),
+    );
+
+    // 2. FreeText annot with /AP /N stream inside redaction area
+    let ap_ft_id = doc.add_object(Object::Stream(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 120.into(), 30.into()],
+            "Resources" => res_id,
+        },
+        b"BT /F1 12 Tf 4 10 Td (SECRET_FREETEXT_AP) Tj ET".to_vec(),
+    )));
+    let freetext_id = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "FreeText",
+        "Rect" => vec![100.into(), 500.into(), 220.into(), 530.into()],
+        "Contents" => Object::String(b"SECRET_FREETEXT_CONTENT".to_vec(), StringFormat::Literal),
+        "AP" => dictionary! { "N" => ap_ft_id },
+        "P" => page1_id,
+    });
+
+    // 3. Standalone AcroForm widget on page 1 inside redaction area
+    let ap_solo_id = doc.add_object(Object::Stream(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 120.into(), 24.into()],
+            "Resources" => res_id,
+        },
+        b"BT /F1 12 Tf 4 6 Td (SECRET_SOLO_AP) Tj ET".to_vec(),
+    )));
+    let solo_widget_id = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "FT" => "Tx",
+        "T" => Object::String(b"SoloSecretField".to_vec(), StringFormat::Literal),
+        "V" => Object::String(b"SECRET_SOLO_FIELD_VAL".to_vec(), StringFormat::Literal),
+        "Rect" => vec![60.into(), 450.into(), 200.into(), 474.into()],
+        "AP" => dictionary! { "N" => ap_solo_id },
+        "P" => page1_id,
+    });
+
+    // 4. Shared AcroForm field ("SharedField") with /V on parent and 2 child widgets (Page 1 & Page 2)
+    let shared_parent_id = doc.new_object_id();
+    let ap_sh1_id = doc.add_object(Object::Stream(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 120.into(), 24.into()],
+            "Resources" => res_id,
+        },
+        b"BT /F1 12 Tf 4 6 Td (SECRET_SHARED_VAL) Tj ET".to_vec(),
+    )));
+    let ap_sh2_id = doc.add_object(Object::Stream(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 120.into(), 24.into()],
+            "Resources" => res_id,
+        },
+        b"BT /F1 12 Tf 4 6 Td (SECRET_SHARED_VAL) Tj ET".to_vec(),
+    )));
+    let w1_id = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "Rect" => vec![60.into(), 410.into(), 200.into(), 434.into()],
+        "Parent" => shared_parent_id,
+        "AP" => dictionary! { "N" => ap_sh1_id },
+        "P" => page1_id,
+    });
+    let w2_id = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "Rect" => vec![60.into(), 410.into(), 200.into(), 434.into()],
+        "Parent" => shared_parent_id,
+        "AP" => dictionary! { "N" => ap_sh2_id },
+        "P" => page2_id,
+    });
+    doc.objects.insert(
+        shared_parent_id,
+        Object::Dictionary(dictionary! {
+            "FT" => "Tx",
+            "T" => Object::String(b"SharedField".to_vec(), StringFormat::Literal),
+            "V" => Object::String(b"SECRET_SHARED_VAL".to_vec(), StringFormat::Literal),
+            "Kids" => vec![w1_id.into(), w2_id.into()],
+        }),
+    );
+
+    // Safe annotation outside redaction box on page 1
+    let safe_note_id = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Text",
+        "Rect" => vec![450.into(), 100.into(), 474.into(), 124.into()],
+        "Contents" => Object::String(b"SAFE_OUTSIDE_NOTE".to_vec(), StringFormat::Literal),
+        "P" => page1_id,
+    });
+
+    doc.objects.insert(
+        page1_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => res_id,
+            "Contents" => c1,
+            "Thumb" => thumb1_id,
+            "Annots" => vec![note_id.into(), popup_id.into(), freetext_id.into(), solo_widget_id.into(), w1_id.into(), safe_note_id.into()],
+        }),
+    );
+    doc.objects.insert(
+        page2_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => res_id,
+            "Contents" => c2,
+            "Thumb" => thumb2_id,
+            "Annots" => vec![w2_id.into()],
+        }),
+    );
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page1_id.into(), page2_id.into()],
+            "Count" => 2,
+        }),
+    );
+
+    // /StructTreeRoot with /OBJR pointing to solo_widget_id and page-level /ActualText on page1 & page2
+    let struct_p1_id = doc.add_object(dictionary! {
+        "Type" => "StructElem",
+        "S" => "Form",
+        "Pg" => page1_id,
+        "ActualText" => Object::String(b"SECRET_STRUCT_PG1".to_vec(), StringFormat::Literal),
+        "K" => dictionary! { "Type" => "OBJR", "Pg" => page1_id, "Obj" => solo_widget_id },
+    });
+    let struct_p2_id = doc.add_object(dictionary! {
+        "Type" => "StructElem",
+        "S" => "P",
+        "Pg" => page2_id,
+        "ActualText" => Object::String(b"SAFE_STRUCT_PG2".to_vec(), StringFormat::Literal),
+        "K" => 0i64,
+    });
+    let struct_root_id = doc.add_object(dictionary! {
+        "Type" => "StructTreeRoot",
+        "K" => vec![struct_p1_id.into(), struct_p2_id.into()],
+    });
+
+    let acro_id = doc.add_object(dictionary! {
+        "Fields" => vec![solo_widget_id.into(), shared_parent_id.into()],
+    });
+    let root_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+        "AcroForm" => acro_id,
+        "StructTreeRoot" => struct_root_id,
+    });
+    doc.trailer.set(b"Root", root_id);
+
+    let mut pdf_bytes = Vec::new();
+    doc.save_to(&mut pdf_bytes).unwrap();
+
+    let before_render = render_all_pages_and_text(&pdf_bytes, None);
+    let mgr = DocumentManager::new();
+    let info = mgr.open_bytes("annot_redact.pdf", pdf_bytes).unwrap();
+    mgr.apply_redactions(
+        &info.doc_id,
+        0,
+        &[NormRect {
+            x: 50.0 / 595.0,
+            y: (842.0 - 560.0) / 842.0,
+            w: 200.0 / 595.0,
+            h: 160.0 / 842.0,
+        }],
+        [0, 0, 0, 255],
+    )
+    .expect("apply_redactions with annots & AcroForm failed");
+
+    let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
+    let after_render = render_all_pages_and_text(&out, None);
+    // Top header region of page 1 (well outside the redaction box and removed Popup) must stay pixel-identical!
+    let rw = 595usize;
+    for y in 0..200 {
+        for x in 0..rw {
+            let o = (y * rw + x) * 4;
+            assert_eq!(
+                before_render[0].1[o..o + 4],
+                after_render[0].1[o..o + 4],
+                "page 1 header pixel ({x},{y}) outside redaction box changed!"
+            );
+        }
+    }
+    for secret in [
+        "SECRET_NOTE_BODY",
+        "SECRET_FREETEXT_AP",
+        "SECRET_FREETEXT_CONTENT",
+        "SECRET_SOLO_AP",
+        "SECRET_SOLO_FIELD_VAL",
+        "SECRET_SHARED_VAL",
+        "SECRET_STRUCT_PG1",
+    ] {
+        assert!(
+            !pdf_contains_secret_string(&out, secret),
+            "redacted annot/form/struct secret '{secret}' still present in output PDF!"
+        );
+    }
+
+    assert!(pdf_contains_secret_string(&out, "SAFE_OUTSIDE_NOTE"), "outside note lost");
+    assert!(pdf_contains_secret_string(&out, "SAFE_STRUCT_PG2"), "page 2 struct text lost");
+
+    let out_doc = Document::load_mem(&out).unwrap();
+    let out_pages = out_doc.get_pages();
+    let out_p1 = *out_pages.get(&1).unwrap();
+    let out_p2 = *out_pages.get(&2).unwrap();
+    assert!(!out_doc.get_dictionary(out_p1).unwrap().has(b"Thumb"), "page 1 /Thumb must be removed");
+    assert!(out_doc.get_dictionary(out_p2).unwrap().has(b"Thumb"), "page 2 /Thumb must remain");
+
+    let p2_annots = out_doc.get_page_annotations(out_p2).unwrap();
+    assert_eq!(p2_annots.len(), 1, "page 2 sibling widget must be preserved");
+}
+
+#[test]
+fn test_l4_b_orphan_pattern_shading_resources_inheritance_convex_poly_and_strict_form() {
+    use lopdf::{dictionary, Dictionary, Document, Object, Stream};
+
+    // 1. Point 4 (B.6): Tiling /Pattern containing secret text + /Shading under redaction box
+    {
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let pat_res = dictionary! { "Font" => dictionary! { "F1" => font_id } };
+        let pat_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {
+                "Type" => "Pattern",
+                "PatternType" => 1i64,
+                "PaintType" => 1i64,
+                "TilingType" => 1i64,
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 20.into()],
+                "XStep" => 100i64,
+                "YStep" => 20i64,
+                "Resources" => pat_res,
+            },
+            b"BT /F1 10 Tf 2 4 Td (SECRET_PATTERN_TEXT) Tj ET".to_vec(),
+        )));
+        let fn_id = doc.add_object(dictionary! {
+            "FunctionType" => 2i64,
+            "Domain" => vec![0.into(), 1.into()],
+            "C0" => vec![1.into(), 0.into(), 0.into()],
+            "C1" => vec![0.into(), 0.into(), 1.into()],
+            "N" => 1i64,
+        });
+        let sh_id = doc.add_object(dictionary! {
+            "ShadingType" => 2i64,
+            "ColorSpace" => "DeviceRGB",
+            "Coords" => vec![50.into(), 500.into(), 150.into(), 500.into()],
+            "Function" => fn_id,
+            "BBox" => vec![50.into(), 480.into(), 150.into(), 520.into()],
+            "Extend" => vec![true.into(), true.into()],
+        });
+        let res_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+            "Pattern" => dictionary! { "P1" => pat_id },
+            "Shading" => dictionary! { "Sh1" => sh_id },
+        });
+        let content = b"q /Pattern cs /P1 scn 50 600 120 40 re f Q\nq 50 480 100 40 re W n /Sh1 sh Q\nBT /F1 14 Tf 50 100 Td (SAFE_BOTTOM_TEXT) Tj ET\n".to_vec();
+        let cid = doc.add_object(Stream::new(Dictionary::new(), content));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => res_id,
+            "Contents" => cid,
+        });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1,
+        }));
+        let root_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set(b"Root", root_id);
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("pat_sh.pdf", pdf).unwrap();
+        mgr.apply_redactions(
+            &info.doc_id,
+            0,
+            &[NormRect {
+                x: 40.0 / 595.0,
+                y: (842.0 - 660.0) / 842.0,
+                w: 150.0 / 595.0,
+                h: 200.0 / 842.0,
+            }],
+            [0, 0, 0, 255],
+        )
+        .expect("redaction over pattern + shading failed");
+        let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        assert!(
+            !pdf_contains_secret_string(&out, "SECRET_PATTERN_TEXT"),
+            "orphan Tiling /Pattern containing secret text survived in output PDF!"
+        );
+        let out_doc = Document::load_mem(&out).unwrap();
+        let has_any_shading = out_doc.objects.values().any(|o| {
+            o.as_dict()
+                .ok()
+                .is_some_and(|d| d.has(b"ShadingType"))
+        });
+        assert!(!has_any_shading, "orphan /Shading object survived in output PDF!");
+        assert!(mgr.extract_page_text(&info.doc_id, 0).unwrap().contains("SAFE_BOTTOM_TEXT"));
+    }
+
+    // 2. Point 5 (B.2): /Pages parent defines /Resources /XObject /Im0 -> FormA,
+    //    leaf Page defines its OWN /Resources /XObject /Im0 -> FormB.
+    {
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let form_a = doc.add_object(Object::Stream(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()] },
+            b"".to_vec(),
+        )));
+        let form_b = doc.add_object(Object::Stream(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()] },
+            b"".to_vec(),
+        )));
+        let parent_only = doc.add_object(Object::Stream(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()] },
+            b"".to_vec(),
+        )));
+        let parent_res = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "Im0" => form_a, "ParentOnly" => parent_only },
+        });
+        let page_res = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "Im0" => form_b },
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => page_res,
+        });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+            "Resources" => parent_res,
+        }));
+        let xobjs = crate::compress::collect_page_xobjects(&doc, page_id);
+        assert_eq!(
+            xobjs.get(b"Im0".as_slice()).copied(),
+            Some(form_b),
+            "leaf page /Resources /Im0 must NOT be overwritten by parent /Pages /Resources!"
+        );
+        assert!(
+            !xobjs.contains_key(b"ParentOnly".as_slice()),
+            "leaf page with own /Resources must NOT inherit/mix parent /Resources entries!"
+        );
+    }
+
+    // 3. Point 6 (B.7): Low-res 2x2 image scaled to 200x200pt rotated 45 deg; small redaction box
+    //    strictly inside a single pixel (avoiding both center and all 4 pixel corners!)
+    {
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let img_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2i64,
+                "Height" => 2i64,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8i64,
+            },
+            vec![
+                255, 0, 0, 255, 0, 0,
+                255, 0, 0, 255, 0, 0,
+            ],
+        )));
+        let res_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "Im0" => img_id },
+        });
+        let content = b"q 141.42135 141.42135 -141.42135 141.42135 300 300 cm /Im0 Do Q\n".to_vec();
+        let cid = doc.add_object(Stream::new(Dictionary::new(), content));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 600.into()],
+            "Resources" => res_id,
+            "Contents" => cid,
+        });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1,
+        }));
+        let root_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set(b"Root", root_id);
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("rot45_lowres.pdf", pdf).unwrap();
+        mgr.apply_redactions(
+            &info.doc_id,
+            0,
+            &[NormRect {
+                x: 333.77 / 600.0,
+                y: (600.0 - 373.71) / 600.0,
+                w: 6.0 / 600.0,
+                h: 6.0 / 600.0,
+            }],
+            [0, 0, 0, 255],
+        )
+        .expect("rot45 redaction failed");
+        let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        let red_pixels_left = crate::pdfium_ffi::with_pdfium(|api| {
+            let d = crate::pdfium_ffi::OwnedDoc::from_bytes(api, out.clone(), None)?;
+            let p = crate::pdfium_ffi::OwnedPage::load(api, d.doc, 0)?;
+            let n = unsafe { (api.fpdf_page_count_objects)(p.page) };
+            let mut red_cnt = 0usize;
+            for i in 0..n {
+                let obj = unsafe { (api.fpdf_page_get_object)(p.page, i) };
+                if unsafe { (api.fpdf_page_obj_get_type)(obj) } == crate::pdfium_ffi::FPDF_PAGEOBJ_IMAGE {
+                    let bmp = unsafe { (api.fpdf_image_obj_get_bitmap)(obj) };
+                    assert!(!bmp.is_null());
+                    let w = unsafe { (api.fpdf_bitmap_get_width)(bmp) } as usize;
+                    let h = unsafe { (api.fpdf_bitmap_get_height)(bmp) } as usize;
+                    let stride = unsafe { (api.fpdf_bitmap_get_stride)(bmp) } as usize;
+                    let fmt = unsafe { (api.fpdf_bitmap_get_format)(bmp) };
+                    let bpp = match fmt { 1 => 1, 2 => 3, _ => 4 };
+                    let ptr = unsafe { (api.fpdf_bitmap_get_buffer)(bmp) } as *const u8;
+                    for y in 0..h {
+                        let row = unsafe { std::slice::from_raw_parts(ptr.add(y * stride), stride) };
+                        for x in 0..w {
+                            let r = if bpp >= 3 { row[x * bpp + 2] } else { row[x] };
+                            if r > 200 { red_cnt += 1; }
+                        }
+                    }
+                    unsafe { (api.fpdf_bitmap_destroy)(bmp) };
+                }
+            }
+            Ok(red_cnt)
+        })
+        .unwrap();
+        assert!(
+            red_pixels_left <= 3,
+            "rotated low-res pixel containing interior redaction box was NOT scrubbed (still {red_pixels_left}/4 red pixels)!"
+        );
+    }
+
+    // 4. Point 7 (B.3): Fake Form with BBox [0 0 1 1] and /XObject /Fg, PLUS altered `cm` inside Form stream
+    {
+        let single = build_two_corner_scan_clean_pdf();
+        let mut doc = Document::load_mem(&single).unwrap();
+        let p1 = *doc.get_pages().get(&1).unwrap();
+        let xobjs = crate::compress::collect_page_xobjects(&doc, p1);
+        let (_, &form_id) = xobjs.iter().next().unwrap();
+        if let Ok(Object::Stream(ref mut fs)) = doc.get_object_mut(form_id) {
+            fs.dict.remove(b"RustPDFScanClean");
+            fs.content = b"q 0.5 0 0 0.5 0.25 0.25 cm 0 g /Fg Do Q".to_vec();
+            fs.dict.set("Length", fs.content.len() as i64);
+            fs.dict.remove(b"Filter");
+        }
+        let mut fake_bytes = Vec::new();
+        doc.save_to(&mut fake_bytes).unwrap();
+
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("fake_sc_form.pdf", fake_bytes).unwrap();
+        let res = mgr.apply_redactions(
+            &info.doc_id,
+            0,
+            &[NormRect { x: 0.2, y: 0.2, w: 0.5, h: 0.5 }],
+            [0, 0, 0, 255],
+        );
+        assert!(
+            res.is_err() && format!("{:?}", res.err()).contains("REDACT_NESTED"),
+            "Form with altered content stream (extra cm) must be rejected as REDACT_NESTED!"
+        );
+    }
+}
+
+#[test]
+fn test_l4_b_no_content_rewrite_bx_ex_comment_and_compressed_bi() {
+    use lopdf::{dictionary, Dictionary, Document, Object, Stream};
+
+    let single = build_two_corner_scan_clean_pdf();
+    let mut doc = Document::load_mem(&single).unwrap();
+    let p1 = *doc.get_pages().get(&1).unwrap();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let res_obj = doc.get_dictionary(p1).unwrap().get(b"Resources").unwrap().clone();
+    match res_obj {
+        Object::Reference(rid) => {
+            doc.get_dictionary_mut(rid).unwrap().set("Font", dictionary! { "F1" => font_id });
+        }
+        Object::Dictionary(mut rd) => {
+            rd.set("Font", dictionary! { "F1" => font_id });
+            doc.get_dictionary_mut(p1).unwrap().set("Resources", Object::Dictionary(rd));
+        }
+        _ => panic!(),
+    }
+    let mut content = doc.get_page_content(p1);
+    content.extend_from_slice(
+        b"\nq 10 0 0 10 260 20 cm BI /W 2 /H 1 /CS /G /BPC 8 /F /Fl ID \x78\x9c\x63\x60\x00\x00\x00\x03\x00\x01 EI Q\n\
+          BX 1 2 custom_op_foo EX\n\
+          BT /F1 14 % comment between operand and operator\nTf 200 40 Td (SURVIVE_AFTER_BX_EX) Tj ET\n",
+    );
+    let cid = doc.add_object(Stream::new(Dictionary::new(), content));
+    doc.get_dictionary_mut(p1).unwrap().set("Contents", Object::Reference(cid));
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+
+    let mgr = DocumentManager::new();
+    let info = mgr.open_bytes("bx_ex_scan.pdf", bytes).unwrap();
+    assert!(mgr.extract_page_text(&info.doc_id, 0).unwrap().contains("SURVIVE_AFTER_BX_EX"));
+    mgr.apply_redactions(
+        &info.doc_id,
+        0,
+        &[NormRect { x: 0.08, y: 0.08, w: 0.30, h: 0.25 }],
+        [0, 0, 0, 255],
+    )
+    .expect("redaction on Scan Clean page with BX/EX, inline comment, and compressed BI must succeed!");
+    let txt_after = mgr.extract_page_text(&info.doc_id, 0).unwrap();
+    assert!(
+        txt_after.contains("SURVIVE_AFTER_BX_EX"),
+        "text after BX/EX and inline comment was truncated! got: {txt_after:?}"
+    );
+    let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
+    let out_doc = Document::load_mem(&out).unwrap();
+    let forms = page_scan_clean_form_streams(&out_doc, 1);
+    assert_eq!(forms.len(), 1);
+    let Object::Stream(fs) = out_doc.get_object(forms[0].0).unwrap() else { panic!() };
+    let (tl, _) = count_image_region_markers(&out_doc, fs, 0.11, 0.11, 0.34, 0.24);
+    let (br, _) = count_image_region_markers(&out_doc, fs, 0.66, 0.66, 0.89, 0.79);
+    assert_eq!(tl, 0, "top-left secret ink survived in Scan Clean Form");
+    assert!(br > 100, "bottom-right safe ink was lost");
+}
+
+#[test]
+fn test_l4_b_shared_top_level_image_explicit_mask_and_invisible_objects() {
+    use lopdf::{dictionary, Dictionary, Document, Object, Stream};
+
+    // 1. B1: Top-level Image XObject shared across 2 pages AND drawn twice on 1 page
+    {
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let mut rgb = vec![0u8; 40 * 40 * 3];
+        for y in 0..40 {
+            for x in 0..40 {
+                let idx = (y * 40 + x) * 3;
+                if (4..16).contains(&x) && (4..16).contains(&y) {
+                    rgb[idx] = 250; rgb[idx + 1] = 10; rgb[idx + 2] = 10;
+                } else {
+                    rgb[idx] = 20; rgb[idx + 1] = 60; rgb[idx + 2] = 220;
+                }
+            }
+        }
+        let img_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 40i64,
+                "Height" => 40i64,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8i64,
+            },
+            rgb,
+        )));
+        let res_id = doc.add_object(dictionary! { "XObject" => dictionary! { "Im1" => img_id } });
+        let c1 = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"q 200 0 0 200 50 400 cm /Im1 Do Q\nq 200 0 0 200 320 400 cm /Im1 Do Q\n".to_vec(),
+        ));
+        let c2 = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"q 200 0 0 200 50 400 cm /Im1 Do Q\n".to_vec(),
+        ));
+        let p1 = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "Resources" => res_id, "Contents" => c1,
+        });
+        let p2 = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "Resources" => res_id, "Contents" => c2,
+        });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![p1.into(), p2.into()], "Count" => 2,
+        }));
+        let root_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set(b"Root", root_id);
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+
+        let before = render_all_pages_and_text(&pdf, None);
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("shared_img.pdf", pdf).unwrap();
+        mgr.apply_redactions(
+            &info.doc_id,
+            0,
+            &[NormRect {
+                x: 60.0 / 600.0,
+                y: (800.0 - 590.0) / 800.0,
+                w: 80.0 / 600.0,
+                h: 80.0 / 800.0,
+            }],
+            [0, 0, 0, 255],
+        )
+        .expect("redacting shared top-level image failed");
+        let after = render_all_pages_and_text(&mgr.get_raw_bytes(&info.doc_id).unwrap(), None);
+        assert_eq!(after[1].1, before[1].1, "B1: redacting shared image on Page 1 corrupted Page 2!");
+        let w = 600usize;
+        let h = 800usize;
+        let mut right_diff = 0usize;
+        for y in 0..h {
+            for x in 300..w {
+                let o = (y * w + x) * 4;
+                if before[0].1[o..o + 4] != after[0].1[o..o + 4] {
+                    right_diff += 1;
+                }
+            }
+        }
+        assert_eq!(right_diff, 0, "B1: redacting left draw of /Im1 corrupted right draw on same page ({right_diff} px differed)!");
+
+        // Single-page non-shared case: when NO other page/draw uses `/Im1`, the original unredacted
+        // image stream with the red square must be completely purged from every object in the file!
+        let mut sdoc = Document::with_version("1.7");
+        let spages = sdoc.new_object_id();
+        let mut srgb = vec![0u8; 40 * 40 * 3];
+        for y in 0..40 {
+            for x in 0..40 {
+                let idx = (y * 40 + x) * 3;
+                if (4..16).contains(&x) && (4..16).contains(&y) {
+                    srgb[idx] = 250; srgb[idx + 1] = 10; srgb[idx + 2] = 10;
+                } else {
+                    srgb[idx] = 20; srgb[idx + 1] = 60; srgb[idx + 2] = 220;
+                }
+            }
+        }
+        let simg = sdoc.add_object(Object::Stream(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => 40i64, "Height" => 40i64,
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8i64,
+            },
+            srgb,
+        )));
+        let sres = sdoc.add_object(dictionary! { "XObject" => dictionary! { "ImSolo" => simg } });
+        let sc = sdoc.add_object(Stream::new(Dictionary::new(), b"q 200 0 0 200 50 400 cm /ImSolo Do Q\n".to_vec()));
+        let sp = sdoc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => spages,
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "Resources" => sres, "Contents" => sc,
+        });
+        sdoc.objects.insert(spages, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![sp.into()], "Count" => 1 }));
+        let sroot = sdoc.add_object(dictionary! { "Type" => "Catalog", "Pages" => spages });
+        sdoc.trailer.set(b"Root", sroot);
+        let mut spdf = Vec::new();
+        sdoc.save_to(&mut spdf).unwrap();
+        let smgr = DocumentManager::new();
+        let sinfo = smgr.open_bytes("solo_img.pdf", spdf).unwrap();
+        smgr.apply_redactions(
+            &sinfo.doc_id,
+            0,
+            &[NormRect { x: 60.0 / 600.0, y: (800.0 - 590.0) / 800.0, w: 80.0 / 600.0, h: 80.0 / 800.0 }],
+            [0, 0, 0, 255],
+        )
+        .unwrap();
+        let sout = smgr.get_raw_bytes(&sinfo.doc_id).unwrap();
+        let sldoc = Document::load_mem(&sout).unwrap();
+        for obj in sldoc.objects.values() {
+            if let Object::Stream(s) = obj {
+                if s.dict.get(b"Subtype").and_then(|o| o.as_name()).ok() == Some(b"Image".as_slice()) {
+                    let raw = s.decompressed_content().unwrap_or_else(|_| s.content.clone());
+                    let red_cnt = raw.chunks_exact(3).filter(|c| c[0] > 220 && c[1] < 40 && c[2] < 40).count();
+                    assert_eq!(red_cnt, 0, "B1 solo image: original unredacted red pixels survived in an image stream!");
+                }
+            }
+        }
+    }
+
+    // 2. B2: Image with explicit 1-bit `/Mask` stream encoding a secret pattern
+    {
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let rgb = vec![0u8, 180, 0].repeat(32 * 32);
+        let mut mask_bits = vec![0u8; 32 * 4];
+        for y in 4..12 {
+            for b in 0..4 {
+                mask_bits[y * 4 + b] = 0xA5;
+            }
+        }
+        for y in 20..28 {
+            for b in 0..4 {
+                mask_bits[y * 4 + b] = 0xFF;
+            }
+        }
+        let mask_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 32i64,
+                "Height" => 32i64,
+                "ImageMask" => true,
+                "BitsPerComponent" => 1i64,
+            },
+            mask_bits,
+        )));
+        let img_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 32i64,
+                "Height" => 32i64,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8i64,
+                "Mask" => mask_id,
+            },
+            rgb,
+        )));
+        let res_id = doc.add_object(dictionary! { "XObject" => dictionary! { "ImM" => img_id } });
+        let c1 = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"q 200 0 0 200 100 300 cm /ImM Do Q\n".to_vec(),
+        ));
+        let p1 = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 600.into()],
+            "Resources" => res_id, "Contents" => c1,
+        });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![p1.into()], "Count" => 1,
+        }));
+        let root_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set(b"Root", root_id);
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+
+        let before_mask_render = render_all_pages_and_text(&pdf, None);
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("explicit_mask.pdf", pdf).unwrap();
+        mgr.apply_redactions(
+            &info.doc_id,
+            0,
+            &[NormRect {
+                x: 95.0 / 600.0,
+                y: (600.0 - 505.0) / 600.0,
+                w: 210.0 / 600.0,
+                h: 110.0 / 600.0,
+            }],
+            [0, 0, 0, 255],
+        )
+        .expect("redaction on explicit /Mask image failed");
+        let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        let after_mask_render = render_all_pages_and_text(&out, None);
+        // Bottom half of the masked image (PDF y in [300..390] -> screen y in [210..300]) must render identically!
+        for y in 210..300 {
+            for x in 100..300 {
+                let o = (y * 600 + x) * 4;
+                assert_eq!(
+                    before_mask_render[0].1[o..o + 4],
+                    after_mask_render[0].1[o..o + 4],
+                    "B2: untouched lower half of explicit-/Mask image changed at ({x},{y})!"
+                );
+            }
+        }
+        let out_doc = Document::load_mem(&out).unwrap();
+        for obj in out_doc.objects.values() {
+            if let Object::Stream(s) = obj {
+                let raw = s.decompressed_content().unwrap_or_else(|_| s.content.clone());
+                assert!(
+                    !raw.windows(8).any(|w| w == [0xA5; 8]),
+                    "B2: original explicit 1-bit /Mask stream survived unredacted in output PDF!"
+                );
+            }
+        }
+    }
+
+    // 3. Point 9 + B3: Invisible objects (whitespace-only text, 1-point path `0 0 m n`,
+    //    unbounded Shading clipped in bottom corner, singular-matrix image under redaction box)
+    {
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let img_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => 2i64, "Height" => 2i64,
+                "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8i64,
+            },
+            vec![128u8; 4],
+        )));
+        let fn_id = doc.add_object(dictionary! {
+            "FunctionType" => 2i64, "Domain" => vec![0.into(), 1.into()],
+            "C0" => vec![0.into(), 1.into(), 0.into()],
+            "C1" => vec![0.into(), 0.into(), 1.into()],
+            "N" => 1i64,
+        });
+        let sh_id = doc.add_object(dictionary! {
+            "ShadingType" => 2i64, "ColorSpace" => "DeviceRGB",
+            "Coords" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            "Function" => fn_id,
+        });
+        let res_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+            "XObject" => dictionary! { "Im0" => img_id },
+            "Shading" => dictionary! { "Sh0" => sh_id },
+        });
+        let content = b"BT /F1 12 Tf 50 500 Td (   ) Tj ET\n\
+            0 0 m n\n\
+            q 10 10 80 80 re W n /Sh0 sh Q\n\
+            q 0 0 0 0 100 700 cm /Im0 Do Q\n\
+            BT /F1 14 Tf 80 700 Td (SECRET_NEAR_INVIS) Tj ET\n\
+            BT /F1 14 Tf 80 300 Td (SAFE_TEXT_OUTSIDE) Tj ET\n".to_vec();
+        let cid = doc.add_object(Stream::new(Dictionary::new(), content));
+        let p1 = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => res_id, "Contents" => cid,
+        });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![p1.into()], "Count" => 1,
+        }));
+        let root_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set(b"Root", root_id);
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("invis_objs.pdf", pdf).unwrap();
+        mgr.apply_redactions(
+            &info.doc_id,
+            0,
+            &[NormRect {
+                x: 60.0 / 595.0,
+                y: (842.0 - 730.0) / 842.0,
+                w: 220.0 / 595.0,
+                h: 60.0 / 842.0,
+            }],
+            [0, 0, 0, 255],
+        )
+        .expect("invisible objects (whitespace text, 1-pt path, unbounded shading, singular image) must NOT fail redaction!");
+        let txt = mgr.extract_page_text(&info.doc_id, 0).unwrap();
+        assert!(!txt.contains("SECRET_NEAR_INVIS"));
+        assert!(txt.contains("SAFE_TEXT_OUTSIDE"));
     }
 }

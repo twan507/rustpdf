@@ -2245,45 +2245,122 @@ impl DocumentManager {
             (s.bytes.clone(), s.password.clone(), s.is_encrypted)
         };
 
-        let (work_bytes, prot) = if is_encrypted {
-            let (plain, prot) = security::decrypt_for_edit(&bytes, password.as_deref())?;
-            (Arc::new(plain), prot)
-        } else {
-            (bytes, None)
-        };
-
-        let new_plain = with_pdfium(|api| {
-            // Compute PDF-space boxes via PDFium geometry (handles /Rotate and /CropBox accurately).
+        // Step 1 (PDFium): inspect page geometry, overlapping Forms (raw image bytes), and
+        // overlapping annotations directly via PDFium with the original password — no lopdf yet!
+        let (pdf_boxes, form_hits, orig_perms, orig_needs_pw) = with_pdfium(|api| {
+            let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), password.as_deref())?;
+            let orig_perms = doc.doc_permissions();
+            let orig_needs_pw = is_encrypted
+                && password.is_some()
+                && OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), None).is_err();
             let pdf_boxes: Vec<[f32; 4]> = {
-                let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&work_bytes), None)?;
                 let page = OwnedPage::load(api, doc.doc, page_index)?;
                 let geom = page.geometry();
                 rects.iter().map(|&nr| geom.norm_ui_rect_to_pdf(nr)).collect()
             };
+            let form_hits =
+                redact::collect_overlapping_forms_via_pdfium(api, &doc, page_index, &pdf_boxes)?;
+            Ok((pdf_boxes, form_hits, orig_perms, orig_needs_pw))
+        })?;
 
-            let (scrubbed_bytes, scrubbed_mark_tag) = redact::scrub_scan_clean_forms_in_bytes(
+        let new_bytes = if is_encrypted && form_hits.is_empty() {
+            // PDFium-first path on encrypted PDFs with no overlapping Form XObjects:
+            // redact directly in PDFium with the password; only fall back to PDFium-decrypt +
+            // lopdf-cleanup + lopdf-reencrypt if post-redaction cleanup (e.g. /Thumb, /Annots,
+            // /StructTreeRoot, orphan /Pattern /Shading /XObject) actually needs lopdf edits.
+            let (saved_enc, plain_for_check, post_info) = with_pdfium(|api| {
+                let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), password.as_deref())?;
+                let post_info = redact::apply_redactions_with_scrubbed_forms(
+                    api,
+                    &doc,
+                    page_index,
+                    rects,
+                    fill_rgba,
+                    &[],
+                )?;
+                let saved_enc = doc.save_to_bytes_full()?;
+                security::verify_pdfium_saved_protection(
+                    api,
+                    true,
+                    orig_needs_pw,
+                    orig_perms,
+                    &saved_enc,
+                    password.as_deref(),
+                )?;
+                let plain_for_check = doc.save_to_bytes_decrypted()?;
+                Ok((saved_enc, plain_for_check, post_info))
+            })?;
+
+            let (cleaned_plain, did_modify) =
+                redact::strip_post_redaction_artifacts(&plain_for_check, page_index, &post_info)?;
+            if did_modify {
+                let prot = security::extract_protection(&bytes, password.as_deref())?;
+                let re_enc = security::maybe_reapply_protection(cleaned_plain, prot.as_ref())?;
+                with_pdfium(|api| {
+                    security::verify_pdfium_saved_protection(
+                        api,
+                        true,
+                        orig_needs_pw,
+                        orig_perms,
+                        &re_enc,
+                        password.as_deref(),
+                    )
+                })?;
+                re_enc
+            } else {
+                saved_enc
+            }
+        } else {
+            // Unencrypted PDF OR encrypted PDF with overlapping Form XObjects needing lopdf scrub:
+            let (work_bytes, prot) = if is_encrypted {
+                let (plain, prot) = security::decrypt_for_edit(&bytes, password.as_deref())?;
+                (Arc::new(plain), prot)
+            } else {
+                (bytes, None)
+            };
+
+            let (scrubbed_bytes, scrubbed_sigs) = redact::scrub_scan_clean_forms_by_raw_match(
                 &work_bytes,
                 page_index,
                 &pdf_boxes,
                 fill_rgba,
+                &form_hits,
             )?;
 
-            let doc = match scrubbed_bytes {
-                Some(b) => OwnedDoc::from_bytes(api, b, None)?,
-                None => OwnedDoc::from_arc_bytes(api, Arc::clone(&work_bytes), None)?,
-            };
-            let touched_mcids = redact::apply_redactions_with_scrubbed_forms(
-                api,
-                &doc,
-                page_index,
-                rects,
-                fill_rgba,
-                scrubbed_mark_tag.as_deref(),
-            )?;
-            let saved = doc.save_to_bytes_full()?;
-            redact::strip_post_redaction_artifacts(&saved, page_index, &touched_mcids)
-        })?;
-        let new_bytes = security::maybe_reapply_protection(new_plain, prot.as_ref())?;
+            let (saved_plain, post_info) = with_pdfium(|api| {
+                let doc = match scrubbed_bytes {
+                    Some(b) => OwnedDoc::from_bytes(api, b, None)?,
+                    None => OwnedDoc::from_arc_bytes(api, Arc::clone(&work_bytes), None)?,
+                };
+                let post_info = redact::apply_redactions_with_scrubbed_forms(
+                    api,
+                    &doc,
+                    page_index,
+                    rects,
+                    fill_rgba,
+                    &scrubbed_sigs,
+                )?;
+                let saved = doc.save_to_bytes_full()?;
+                Ok((saved, post_info))
+            })?;
+
+            let (cleaned_plain, _) =
+                redact::strip_post_redaction_artifacts(&saved_plain, page_index, &post_info)?;
+            let out = security::maybe_reapply_protection(cleaned_plain, prot.as_ref())?;
+            if is_encrypted {
+                with_pdfium(|api| {
+                    security::verify_pdfium_saved_protection(
+                        api,
+                        true,
+                        orig_needs_pw,
+                        orig_perms,
+                        &out,
+                        password.as_deref(),
+                    )
+                })?;
+            }
+            out
+        };
 
         let updated_pages = Self::compute_pages(&new_bytes, password.as_deref())?;
         let mut guard = self.sessions.lock().unwrap();

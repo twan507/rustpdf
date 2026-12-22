@@ -481,6 +481,8 @@ pub struct PdfiumApi {
     >,
     pub fpdf_image_obj_get_image_pixel_size:
         unsafe extern "C" fn(FpdfPageObject, *mut c_uint, *mut c_uint) -> FpdfBool,
+    pub fpdf_image_obj_get_image_data_raw:
+        Option<unsafe extern "C" fn(FpdfPageObject, *mut c_void, c_ulong) -> c_ulong>,
     pub fpdf_image_obj_load_jpeg_file_inline: unsafe extern "C" fn(
         *mut FpdfPage,
         c_int,
@@ -846,6 +848,10 @@ impl PdfiumApi {
                     lib,
                     b"FPDFImageObj_GetImagePixelSize\0"
                 ),
+                fpdf_image_obj_get_image_data_raw: lib
+                    .get(b"FPDFImageObj_GetImageDataRaw\0")
+                    .ok()
+                    .map(|s| *s),
                 fpdf_image_obj_load_jpeg_file_inline: load_sym!(
                     lib,
                     b"FPDFImageObj_LoadJpegFileInline\0"
