@@ -63,7 +63,7 @@ fn disk(e: impl std::fmt::Display) -> UpdateError {
     UpdateError::Disk(e.to_string())
 }
 
-fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
+pub fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
     let mut parts = s.split('.').map(|p| {
         let digits = !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
         digits.then(|| p.parse::<u64>().ok()).flatten()

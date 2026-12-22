@@ -2,6 +2,7 @@ mod commands;
 mod markdown;
 mod md_export;
 mod single_instance;
+mod update_state;
 mod updater;
 mod window_ipc;
 
