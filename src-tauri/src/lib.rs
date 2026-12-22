@@ -2,6 +2,7 @@ mod commands;
 mod markdown;
 mod md_export;
 mod single_instance;
+mod updater;
 mod window_ipc;
 
 use commands::AppState;
@@ -121,6 +122,7 @@ pub fn run() {
             build_mdlocal_response(404, "text/plain; charset=utf-8", b"Not found".to_vec())
         })
         .manage(state)
+        .manage(updater::UpdateService::new())
         .setup(move |app| {
             {
                 let mut fs = forward_state_for_setup.lock().unwrap();
@@ -142,6 +144,7 @@ pub fn run() {
                     Arc::clone(&manager_for_setup),
                 );
             }
+            updater::start(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| match event {
@@ -173,6 +176,9 @@ pub fn run() {
             commands::set_window_theme,
             commands::get_user_preferences,
             commands::set_user_preferences,
+            updater::get_update_info,
+            updater::check_for_update,
+            updater::install_update,
             commands::open_pdf,
             commands::create_blank_pdf,
             commands::close_doc,
@@ -376,16 +382,24 @@ mod tests {
         let saved = commands::UserPreferences {
             theme: "DARK".to_string(),
             lang: "VI".to_string(),
+            auto_update: false,
         };
         commands::save_user_preferences_to_path(&path, &saved).expect("save prefs");
         let loaded = commands::load_user_preferences_from_path(&path).expect("reload prefs");
         assert_eq!(loaded.theme, "dark");
         assert_eq!(loaded.lang, "vi");
+        assert!(!loaded.auto_update);
+
+        // Files written before auto-update existed keep it on
+        std::fs::write(&path, r#"{"theme":"dark","lang":"vi"}"#).expect("write old prefs");
+        let old = commands::load_user_preferences_from_path(&path).expect("reload old prefs");
+        assert!(old.auto_update);
 
         // Invalid values normalize safely back to defaults (light + en)
         let invalid = commands::UserPreferences {
             theme: "sepia".to_string(),
             lang: "fr".to_string(),
+            auto_update: true,
         };
         commands::save_user_preferences_to_path(&path, &invalid).expect("save invalid");
         let norm = commands::load_user_preferences_from_path(&path).expect("reload normalized");

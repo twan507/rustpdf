@@ -234,9 +234,30 @@ FunctionEnd
   !define MUI_PAGE_CUSTOMFUNCTION_SHOW RustPdfFinishShow
   !define MUI_FINISHPAGE_TITLE "RustPDF is ready to use"
   !define MUI_FINISHPAGE_TEXT "RustPDF ${VERSION} has been installed on your computer.$\r$\n$\r$\nClick Finish to close Setup."
-  !define MUI_FINISHPAGE_LINK "Visit RustPDF on GitHub"
-  !define MUI_FINISHPAGE_LINK_LOCATION "https://github.com/twan507/rustpdf"
+  !define MUI_FINISHPAGE_LINK "Visit the RustPDF website"
+  !define MUI_FINISHPAGE_LINK_LOCATION "https://rustpdf.twan.io.vn/"
   !define MUI_FINISHPAGE_LINK_COLOR "D94A27"
+!macroend
+
+; Explorer keeps the preview DLL and its pdfium.dll loaded. Windows refuses to overwrite a loaded DLL
+; but lets it be renamed, so move it aside and have Windows delete it at the next restart.
+!macro RUSTPDF_MOVE_ASIDE NAME
+  ${If} ${FileExists} "$INSTDIR\bin\${NAME}"
+    ClearErrors
+    Delete "$INSTDIR\bin\${NAME}"
+    ${If} ${Errors}
+      GetTempFileName $R0 "$INSTDIR\bin"
+      Delete $R0
+      Rename "$INSTDIR\bin\${NAME}" $R0
+      Delete /REBOOTOK $R0
+      SetRebootFlag false
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro NSIS_HOOK_PREINSTALL
+  !insertmacro RUSTPDF_MOVE_ASIDE "rustpdf_shell_preview.dll"
+  !insertmacro RUSTPDF_MOVE_ASIDE "pdfium.dll"
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
@@ -321,6 +342,14 @@ FunctionEnd
 
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $UpdateMode <> 1
+    ; Installers downloaded by the automatic updater
+    SetShellVarContext current
+    RMDir /r "$LOCALAPPDATA\RustPDF\updates"
+    RMDir "$LOCALAPPDATA\RustPDF"
+    !if "${INSTALLMODE}" == "perMachine"
+      SetShellVarContext all
+    !endif
+
     ; Clean up SHCTX (HKLM under perMachine)
     DeleteRegValue SHCTX "Software\RegisteredApplications" "RustPDF"
     DeleteRegKey SHCTX "Software\RustPDF\Capabilities"

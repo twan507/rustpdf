@@ -46,6 +46,7 @@ import { evictDocRenderCache } from "./api/renderCache";
 import { computeGroupBounds } from "./utils/editorGeometry";
 import { paragraphToRuns, runsToPlainText } from "./utils/richTextRuns";
 import { FileBackstage } from "./components/FileBackstage";
+import { UpdateConfirmModal, UpdatePill, useUpdateController } from "./components/UpdateUi";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { OrganizeStudio } from "./components/OrganizeStudio";
 import { PageCanvas } from "./components/PageCanvas";
@@ -794,6 +795,8 @@ export const App: React.FC = () => {
       alive = false;
     };
   }, []);
+
+  const updates = useUpdateController();
 
   const handleToggleLang = useCallback(() => {
     userTouchedPrefsRef.current.lang = true;
@@ -2201,7 +2204,9 @@ export const App: React.FC = () => {
         );
       }
     } catch (err) {
-      notify(tRef.current.errGeneric(String(err)));
+      const msg = String(err);
+      const nestedPage = msg.match(/REDACT_NESTED: page (\d+)/)?.[1];
+      notify(nestedPage ? tRef.current.errRedactNested(Number(nestedPage)) : tRef.current.errGeneric(msg));
     }
   }, [pendingRedactions, redactFill, updateActiveDoc, notify]);
 
@@ -4577,6 +4582,7 @@ export const App: React.FC = () => {
           )}
         </div>
         <div className="status-bar-group">
+          <UpdatePill lang={lang} updates={updates} />
           {activeTab && (
             <>
               {activeTab.kind === "pdf" && (
@@ -4695,6 +4701,7 @@ export const App: React.FC = () => {
       {fileMenuOpen && (
         <FileBackstage
           lang={lang}
+          updates={updates}
           doc={activeTab?.doc ?? null}
           docKind={activeTab?.kind ?? "pdf"}
           currentPage={activeTab?.currentPage ?? 0}
@@ -4717,6 +4724,8 @@ export const App: React.FC = () => {
         />
       )}
 
+      {updates.confirming && <UpdateConfirmModal lang={lang} updates={updates} />}
+
       {modal === "md_export" && activeTab?.kind === "markdown" && activeTab.md && (
         <MarkdownExportModal
           lang={lang}
@@ -4733,8 +4742,10 @@ export const App: React.FC = () => {
 
       {modal === "scan_clean" && activeTab && activeTab.kind !== "markdown" && (
         <ScanCleanModal
+          key={activeTab.doc.doc_id}
           lang={lang}
           doc={activeTab.doc}
+          signed={activeTab.signatures.length > 0}
           currentPage={activeTab.currentPage}
           onClose={() => setModal(null)}
           onDocUpdated={updateActiveDoc}

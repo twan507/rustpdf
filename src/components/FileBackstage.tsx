@@ -12,6 +12,7 @@ import {
   Lock,
   Monitor,
   Printer,
+  RefreshCw,
   Save,
   SaveAll,
   ShieldCheck,
@@ -21,6 +22,7 @@ import { pdfApi } from "../api/pdfApi";
 import { isMarkdownPath } from "../api/mdApi";
 import { strings, type Lang } from "../i18n/vi";
 import { CompressPanel, useCompressController } from "./CompressPanel";
+import { UpdatePanel, type UpdateController } from "./UpdateUi";
 import type {
   CompressPreset,
   DefaultPdfAppStatus,
@@ -31,10 +33,11 @@ import type {
   ShellPreviewStatus,
 } from "../types";
 
-export type BackstageSection = "open" | "create" | "save_as" | "export" | "optimize" | "explorer";
+export type BackstageSection = "open" | "create" | "save_as" | "export" | "optimize" | "explorer" | "update";
 
 export interface FileBackstageProps {
   lang: Lang;
+  updates: UpdateController;
   doc: DocInfo | null;
   docKind?: DocKind;
   currentPage: number;
@@ -64,6 +67,7 @@ function extractParentDir(filePath: string): string | null {
 
 export const FileBackstage: React.FC<FileBackstageProps> = ({
   lang,
+  updates,
   doc,
   docKind = "pdf",
   currentPage,
@@ -370,6 +374,16 @@ export const FileBackstage: React.FC<FileBackstageProps> = ({
           >
             <Monitor size={15} />
             <span>{t.bsExplorerSection}</span>
+          </button>
+
+          <button
+            type="button"
+            className={`backstage-item ${section === "update" ? "active" : ""}`}
+            data-tool="backstage-update"
+            onClick={() => setSection("update")}
+          >
+            <RefreshCw size={15} />
+            <span>{t.bsUpdateSection}</span>
           </button>
 
           <button
@@ -733,6 +747,17 @@ export const FileBackstage: React.FC<FileBackstageProps> = ({
                 )}
               </div>
             </>
+          )}
+
+          {section === "update" && (
+            <UpdatePanel
+              lang={lang}
+              updates={updates}
+              onInstall={() => {
+                onClose();
+                updates.setConfirming(true);
+              }}
+            />
           )}
 
           {section === "explorer" && (

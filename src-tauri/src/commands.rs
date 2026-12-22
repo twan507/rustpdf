@@ -36,6 +36,8 @@ pub struct UserPreferences {
     pub theme: String,
     #[serde(default = "default_pref_lang")]
     pub lang: String,
+    #[serde(default = "default_pref_auto_update")]
+    pub auto_update: bool,
 }
 
 fn default_pref_theme() -> String {
@@ -46,11 +48,16 @@ fn default_pref_lang() -> String {
     "en".to_string()
 }
 
+fn default_pref_auto_update() -> bool {
+    true
+}
+
 impl Default for UserPreferences {
     fn default() -> Self {
         Self {
             theme: default_pref_theme(),
             lang: default_pref_lang(),
+            auto_update: default_pref_auto_update(),
         }
     }
 }
@@ -66,7 +73,11 @@ pub fn normalize_user_preferences(prefs: UserPreferences) -> UserPreferences {
     } else {
         "en".to_string()
     };
-    UserPreferences { theme, lang }
+    UserPreferences {
+        theme,
+        lang,
+        auto_update: prefs.auto_update,
+    }
 }
 
 fn app_data_dir() -> Option<PathBuf> {
@@ -622,6 +633,7 @@ pub fn set_user_preferences(
     window: tauri::WebviewWindow,
     theme: Option<String>,
     lang: Option<String>,
+    auto_update: Option<bool>,
 ) -> Result<UserPreferences, String> {
     let mut current = load_user_preferences();
     let theme_updated = theme.is_some();
@@ -630,6 +642,9 @@ pub fn set_user_preferences(
     }
     if let Some(l) = lang {
         current.lang = l;
+    }
+    if let Some(a) = auto_update {
+        current.auto_update = a;
     }
     let next = normalize_user_preferences(current);
     if let Some(path) = preferences_path() {

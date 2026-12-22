@@ -591,6 +591,18 @@ export interface DefaultPdfAppStatus {
 export interface UserPreferences {
   theme: "light" | "dark";
   lang: "en" | "vi";
+  auto_update?: boolean;
+}
+
+export interface UpdateInfo {
+  /** False in builds made without an update address. */
+  enabled: boolean;
+  /** Check in the background after launch and every six hours. */
+  auto: boolean;
+  current_version: string;
+  state: "idle" | "checking" | "up_to_date" | "ready" | "error";
+  new_version: string | null;
+  error: "network" | "bad_data" | "disk" | null;
 }
 
 export type RulerUnit = "mm" | "cm" | "in" | "pt";
@@ -636,6 +648,7 @@ export interface ScanCleanProgress {
 export interface ScanCleanResult {
   doc_info: DocInfo;
   pages: ScanCleanPageReport[];
+  skipped_pages?: number[];
   original_bytes: number;
   new_bytes: number;
 }

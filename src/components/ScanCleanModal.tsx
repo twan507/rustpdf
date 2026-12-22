@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useReducer, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, ScanLine } from "lucide-react";
+import { AlertTriangle, ChevronLeft, ChevronRight, ScanLine } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { pdfApi } from "../api/pdfApi";
 import { strings, type Lang } from "../i18n/vi";
@@ -13,6 +13,8 @@ import type {
 export interface ScanCleanModalProps {
   lang: Lang;
   doc: DocInfo;
+  /** The document carries digital signatures, which cleaning destroys. */
+  signed: boolean;
   currentPage: number;
   onClose: () => void;
   onDocUpdated: (info: DocInfo, msg: string) => void;
@@ -70,6 +72,7 @@ function parsePages(input: string, allowed: Set<number>): number[] {
 export const ScanCleanModal: React.FC<ScanCleanModalProps> = ({
   lang,
   doc,
+  signed,
   currentPage,
   onClose,
   onDocUpdated,
@@ -266,7 +269,8 @@ export const ScanCleanModal: React.FC<ScanCleanModalProps> = ({
       const res = await pdfApi.cleanScannedPages(doc.doc_id, opts);
       onDocUpdated(
         res.doc_info,
-        t.scanCleanDone(res.pages.length, formatBytes(res.original_bytes), formatBytes(res.new_bytes)),
+        t.scanCleanDone(res.pages.length, formatBytes(res.original_bytes), formatBytes(res.new_bytes)) +
+          (res.skipped_pages?.length ? ` ${t.scanCleanSkipped(compactRanges(res.skipped_pages))}` : ""),
       );
       onClose();
     } catch (e) {
@@ -342,6 +346,12 @@ export const ScanCleanModal: React.FC<ScanCleanModalProps> = ({
 
         <div className="scanclean-grid">
           <div className="scanclean-settings">
+            {signed && (
+              <div className="compress-warn-banner" data-tool="scanclean-sig-warning">
+                <AlertTriangle size={14} />
+                <span>{t.scanCleanSigWarning}</span>
+              </div>
+            )}
             {scanPages === null && !error && <div className="scanclean-muted">{t.scanCleanDetecting}</div>}
             {scanPages !== null && scanPages.length > 0 && (
               <>

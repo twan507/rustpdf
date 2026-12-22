@@ -648,6 +648,9 @@ export const strings = {
       `Đang làm sạch ${done}/${total} (trang ${page})…`,
     scanCleanDone: (n: number, before: string, after: string) =>
       `Đã làm sạch ${n} trang scan (${before} → ${after}). Nhấn Ctrl+Z để hoàn tác.`,
+    scanCleanSkipped: (pages: string) => `Bỏ qua trang ${pages} vì không đọc được định dạng ảnh.`,
+    scanCleanSigWarning:
+      "Tệp có chữ ký số. Làm sạch sẽ làm mất hiệu lực chữ ký và không khôi phục lại bản đã ký được sau khi lưu đè. Hãy lưu thành tệp khác.",
     scanCleanNoPages: "Không có trang scan nào trong phạm vi đã chọn.",
     ocrLangLabel: "Ngôn ngữ nhận dạng",
     ocrViMissingHint:
@@ -721,6 +724,29 @@ export const strings = {
     replaceImageBtn: "Thay ảnh khác...",
     ungroupFormBtn: "Tách nhóm Form (Ungroup)",
     formChildCountLabel: (n: number) => `Chứa ${n} đối tượng con bên trong`,
+    bsUpdateSection: "Cập nhật",
+    updatePill: (v: string) => `Có bản ${v} · Cập nhật`,
+    updateConfirmTitle: (v: string) => `Cập nhật lên bản ${v}`,
+    updateConfirmDesc:
+      "RustPDF sẽ đóng, cài bản mới rồi tự mở lại. Windows sẽ hỏi quyền quản trị; hãy chọn Yes để tiếp tục.",
+    updateNow: "Cập nhật ngay",
+    updateLater: "Để sau",
+    updateInstalledVersion: (v: string) => `RustPDF ${v}`,
+    updateChecking: "Đang kiểm tra bản mới…",
+    updateUpToDate: "Bạn đang dùng bản mới nhất.",
+    updateReady: (v: string) => `Bản ${v} đã tải xong, sẵn sàng cài.`,
+    updateErrorNetwork: "Không kết nối được máy chủ cập nhật. Kiểm tra mạng rồi thử lại.",
+    updateErrorOther: "Chưa tải được bản mới. Ứng dụng sẽ tự thử lại sau.",
+    updateUnavailable: "Bản dựng này không có tự động cập nhật.",
+    updateCheckNow: "Kiểm tra cập nhật",
+    updateAutoLabel: "Tự động kiểm tra và tải bản mới",
+    updatePrivacy:
+      "RustPDF chỉ tải thông tin phiên bản và bộ cài từ rustpdf.twan.io.vn, không gửi dữ liệu nào của bạn.",
+    updateRefusedUnsaved: "Còn tệp chưa lưu. Hãy lưu hoặc đóng các tệp đó rồi cập nhật.",
+    updateRefusedOtherWindows: "Còn cửa sổ RustPDF khác đang mở. Hãy đóng các cửa sổ đó rồi cập nhật.",
+    updateRefusedCancelled: "Bạn chưa cấp quyền quản trị nên bản mới chưa được cài.",
+    updateRefusedDamaged: "Bộ cài đã tải bị hỏng. Hãy bấm Kiểm tra cập nhật để tải lại.",
+    updateRefusedOther: "Không mở được bộ cài. Hãy tải bản mới tại rustpdf.twan.io.vn.",
     bsExplorerSection: "Xem trước Explorer",
     bsExplorerTitle: "Xem trước & Ảnh thu nhỏ PDF trong Windows Explorer",
     bsExplorerDesc:
@@ -805,6 +831,8 @@ export const strings = {
     errExtract: (e: string) => `Lỗi trích xuất: ${e}`,
     errOrganize: (e: string) => `Lỗi tổ chức trang: ${e}`,
     errGeneric: (e: string) => `Lỗi: ${e}`,
+    errRedactNested: (page: number) =>
+      `Chưa xóa mật được trang ${page}: vùng đánh dấu có nội dung nằm trong một nhóm (ví dụ trang đã Làm sạch scan). Hãy xóa mật trước khi làm sạch, hoặc rã nhóm đối tượng rồi thử lại.`,
 
     // Windows Default PDF App
     bsDefaultPdfTitle: "Trình mở PDF mặc định",
@@ -1589,6 +1617,9 @@ export const strings = {
       `Cleaning ${done}/${total} (page ${page})…`,
     scanCleanDone: (n: number, before: string, after: string) =>
       `Cleaned ${n} scanned pages (${before} → ${after}). Press Ctrl+Z to undo.`,
+    scanCleanSkipped: (pages: string) => `Skipped page ${pages}: image format cannot be read.`,
+    scanCleanSigWarning:
+      "Signed PDF. Cleaning invalidates the signatures, and once saved over the original the signed version cannot be restored. Save to a new file instead.",
     scanCleanNoPages: "No scanned pages in the selected scope.",
     ocrLangLabel: "Recognition Language",
     ocrViMissingHint:
@@ -1662,6 +1693,29 @@ export const strings = {
     replaceImageBtn: "Replace Image...",
     ungroupFormBtn: "Ungroup Form XObject",
     formChildCountLabel: (n: number) => `Contains ${n} nested child objects`,
+    bsUpdateSection: "Updates",
+    updatePill: (v: string) => `Version ${v} available · Update`,
+    updateConfirmTitle: (v: string) => `Update to version ${v}`,
+    updateConfirmDesc:
+      "RustPDF will close, install the new version and open again. Windows will ask for administrator permission; choose Yes to continue.",
+    updateNow: "Update now",
+    updateLater: "Later",
+    updateInstalledVersion: (v: string) => `RustPDF ${v}`,
+    updateChecking: "Checking for a new version…",
+    updateUpToDate: "You have the latest version.",
+    updateReady: (v: string) => `Version ${v} is downloaded and ready to install.`,
+    updateErrorNetwork: "Could not reach the update server. Check your connection and try again.",
+    updateErrorOther: "The new version could not be downloaded. RustPDF will try again later.",
+    updateUnavailable: "This build has no automatic updates.",
+    updateCheckNow: "Check for updates",
+    updateAutoLabel: "Check for and download new versions automatically",
+    updatePrivacy:
+      "RustPDF only downloads version information and installers from rustpdf.twan.io.vn. None of your data is sent.",
+    updateRefusedUnsaved: "Some files have unsaved changes. Save or close them, then update.",
+    updateRefusedOtherWindows: "There are other RustPDF windows open. Close them, then update.",
+    updateRefusedCancelled: "The update was cancelled because administrator permission was not given.",
+    updateRefusedDamaged: "The downloaded installer is damaged. Choose Check for updates to download it again.",
+    updateRefusedOther: "The installer could not be started. Download the new version from rustpdf.twan.io.vn.",
     bsExplorerSection: "Explorer Preview",
     bsExplorerTitle: "Windows Explorer PDF Thumbnails & Preview Pane",
     bsExplorerDesc:
@@ -1746,6 +1800,8 @@ export const strings = {
     errExtract: (e: string) => `Extract failed: ${e}`,
     errOrganize: (e: string) => `Organize failed: ${e}`,
     errGeneric: (e: string) => `Error: ${e}`,
+    errRedactNested: (page: number) =>
+      `Page ${page} was not redacted: the marked area has content inside a grouped object (for example a page that was scan-cleaned). Redact before cleaning, or ungroup the object and try again.`,
 
     // Windows Default PDF App
     bsDefaultPdfTitle: "Default PDF Reader",

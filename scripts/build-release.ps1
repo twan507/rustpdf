@@ -87,7 +87,10 @@ try {
     Copy-Item -Force $PreviewSrc $PreviewDst
     Write-Host "Copied shell preview DLL -> $PreviewDst"
 
-    # 5. Build production Tauri desktop app & NSIS installer
+    # 5. Build production Tauri desktop app & NSIS installer. The update address is embedded in the
+    #    app; a build without it never checks for updates.
+    if (-not $env:RUSTPDF_UPDATE_URL) { $env:RUSTPDF_UPDATE_URL = "https://rustpdf.twan.io.vn/" }
+    Write-Host "Update address: $env:RUSTPDF_UPDATE_URL"
     Write-Host "Building RustPDF release bundle (pnpm tauri build)..."
     & pnpm tauri build
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

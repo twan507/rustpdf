@@ -44,6 +44,7 @@ import type {
   SigningCertInfo,
   SmartSearchResponse,
   TransferTabInput,
+  UpdateInfo,
   UserPreferences,
   WatermarkConfig,
 } from "../types";
@@ -78,7 +79,11 @@ export const pdfApi = {
     invoke<UserPreferences>("set_user_preferences", {
       theme: prefs.theme ?? null,
       lang: prefs.lang ?? null,
+      autoUpdate: prefs.auto_update ?? null,
     }),
+  getUpdateInfo: () => invoke<UpdateInfo>("get_update_info"),
+  checkForUpdate: () => invoke<UpdateInfo>("check_for_update"),
+  installUpdate: () => invoke<void>("install_update"),
   openPdf: (path: string, password?: string) =>
     invoke<DocInfo>("open_pdf", { path, password: password ?? null }),
   createBlankPdf: (widthPt = 595.28, heightPt = 841.89) =>

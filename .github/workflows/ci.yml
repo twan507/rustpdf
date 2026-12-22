@@ -75,16 +75,18 @@ jobs:
           New-Item -ItemType Directory -Force -Path resources/bin | Out-Null
           Copy-Item -Force target/release/rustpdf_shell_preview.dll resources/bin/rustpdf_shell_preview.dll
 
-      - name: Run Rust workspace tests (65 tests)
+      - name: Run Rust workspace tests
         shell: pwsh
         run: cargo test --workspace -- --nocapture
 
-      - name: Run headless Edge E2E tests (30 suites)
+      - name: Run headless Edge E2E tests
         shell: pwsh
         run: pnpm run test:e2e
 
       - name: Build Tauri NSIS installer
         shell: pwsh
+        env:
+          RUSTPDF_UPDATE_URL: https://rustpdf.twan.io.vn/
         run: pnpm tauri build
 
       - name: Upload NSIS installer artifact

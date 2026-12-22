@@ -13,9 +13,18 @@ if (Test-Path $DllPath) {
     exit 0
 }
 
-$Url = "https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-win-x64.tgz"
+# Pinned so every build ships the PDFium the tests ran against. To upgrade: change both values, delete
+# resources/bin/pdfium.dll, fetch again and run the whole test suite.
+$Version = "8193"
+$Sha256 = "7af887b8d1644395b5b2f536c67e58c8901e6cd5d3ae78b6d1aa94e6cb92017f"
+$Url = "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F$Version/pdfium-win-x64.tgz"
 Write-Host "Downloading $Url ..."
 Invoke-WebRequest -Uri $Url -OutFile $TgzPath -UseBasicParsing
+$Actual = (Get-FileHash -Algorithm SHA256 $TgzPath).Hash.ToLowerInvariant()
+if ($Actual -ne $Sha256) {
+    Remove-Item -Force $TgzPath
+    throw "pdfium-win-x64.tgz has SHA-256 $Actual, expected $Sha256"
+}
 
 $TempExtract = Join-Path $BinDir "_extract_tmp"
 if (Test-Path $TempExtract) { Remove-Item -Recurse -Force $TempExtract }
