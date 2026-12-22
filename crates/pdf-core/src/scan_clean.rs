@@ -2005,6 +2005,7 @@ fn unorient<P: image::Pixel>(img: &ImageBuffer<P, Vec<P::Subpixel>>) -> ImageBuf
 struct Comp {
     area: u32,
     dark: u32,
+    mid: u32,
     colored: u32,
     x0: u32,
     y0: u32,
@@ -2412,7 +2413,7 @@ fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool) -
         .map(|p| ((299 * p[0] as u32 + 587 * p[1] as u32 + 114 * p[2] as u32) / 1000) as u8)
         .collect();
     let mut lab = vec![0u32; n];
-    let mut comps = vec![Comp { area: 0, dark: 0, colored: 0, x0: 0, y0: 0, x1: 0, y1: 0 }];
+    let mut comps = vec![Comp { area: 0, dark: 0, mid: 0, colored: 0, x0: 0, y0: 0, x1: 0, y1: 0 }];
     let mut stack = Vec::new();
     let has_content = bg.has_content;
     let is_content_px = |i: usize| -> bool {
@@ -2427,13 +2428,14 @@ fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool) -
             continue;
         }
         let id = comps.len() as u32;
-        let mut c = Comp { area: 0, dark: 0, colored: 0, x0: u32::MAX, y0: u32::MAX, x1: 0, y1: 0 };
+        let mut c = Comp { area: 0, dark: 0, mid: 0, colored: 0, x0: u32::MAX, y0: u32::MAX, x1: 0, y1: 0 };
         lab[start] = id;
         stack.push(start);
         while let Some(i) = stack.pop() {
             let (x, y) = ((i % w_us) as u32, (i / w_us) as u32);
             c.area += 1;
             c.dark += (lum[i] < 160) as u32;
+            c.mid += (lum[i] < 200) as u32;
             let p3 = i * 3;
             let sat = sat_of([raw[p3] as f32, raw[p3 + 1] as f32, raw[p3 + 2] as f32]);
             c.colored += (sat > 40.0) as u32;
@@ -2486,8 +2488,6 @@ fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool) -
                 && (c.x1 < band_x || c.y1 < band_y || c.x0 + band_x > w || c.y0 + band_y > h);
             let in_wide = c.x1 < 3 * band_x || c.y1 < 3 * band_y || c.x0 + 3 * band_x > w || c.y0 + 3 * band_y > h;
             let edge_junk = in_wide && !is_straight_rule && c.dark < 150;
-            let tiny = c.dark < 6;
-            let faint = c.dark == 0 && c.area < 400;
             let mut isolated = false;
             if c.area < 80 {
                 let (gx0, gy0) = ((c.x0.saturating_sub(rad) / cell) as usize, (c.y0.saturating_sub(rad) / cell) as usize);
@@ -2501,6 +2501,10 @@ fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool) -
                 }
                 isolated = sum <= c.area + 60;
             }
+            let is_faint_long_stroke =
+                !in_band && !isolated && long_side >= 18 && c.area >= 20 && c.mid >= 12;
+            let tiny = c.dark < 6 && !is_faint_long_stroke;
+            let faint = c.dark == 0 && c.area < 400 && !is_faint_long_stroke;
             in_band || edge_junk || tiny || faint || isolated
         })
         .collect();
@@ -2912,15 +2916,164 @@ pub(crate) fn clean_page_with_overlays(
         false
     };
 
-    // 600-dpi text layer
+    // 600-dpi text layer with two-level hysteresis restricted strictly to faint-ink strokes
+    // (such as light pencil handwriting), leaving normal printed ink at the exact `thr` threshold.
     let thr = (150 + 15 * opts.text_weight.clamp(-2, 2)) as f32;
+    let thr_seed = (thr + 36.0).min(206.0);
+    let thr_weak = (thr + 52.0).min(218.0);
+    let thr_vdark = (thr - 25.0).max(80.0);
+
+    // Detect surviving 300-dpi neutral components that consist predominantly of faint strokes
+    // (pencil / light ink: most pixels lie in [thr, thr_seed) with almost no < thr_vdark core).
+    let ww_us = ww as usize;
+    let wh_us = wh as usize;
+    let n300 = ww_us * wh_us;
+    let mut faint_stroke = vec![false; n300];
+    let mut has_faint_stroke = false;
+    {
+        let clean_raw = clean.as_raw();
+        let mut vis = vec![false; n300];
+        let mut stack = Vec::new();
+        let mut primary_comps: Vec<Vec<usize>> = Vec::new();
+        let mut small_faint_cands: Vec<(u32, u32, Vec<usize>)> = Vec::new();
+        let fcell = 32u32;
+        let fgw = ww.div_ceil(fcell) as usize;
+        let fgh = wh.div_ceil(fcell) as usize;
+        let mut primary_grid = vec![false; fgw * fgh];
+
+        for start in 0..n300 {
+            if clean_l[start] >= 235 || vis[start] {
+                continue;
+            }
+            let p3 = start * 3;
+            if opts.keep_color
+                && sat_of([clean_raw[p3] as f32, clean_raw[p3 + 1] as f32, clean_raw[p3 + 2] as f32]) > 45.0
+            {
+                vis[start] = true;
+                continue;
+            }
+            let (sx0, sy0) = ((start % ww_us) as f32, (start / ww_us) as f32);
+            if bg_has_content {
+                let (gx, gy) = geo.map(sx0, sy0);
+                if bg.is_content(gx, gy) {
+                    vis[start] = true;
+                    continue;
+                }
+            }
+            vis[start] = true;
+            stack.push(start);
+            let mut comp = Vec::new();
+            let (mut x0, mut y0, mut x1, mut y1) = (ww, wh, 0u32, 0u32);
+            let (mut strong_cnt, mut seed_cnt, mut vdark_cnt) = (0usize, 0usize, 0usize);
+            while let Some(i) = stack.pop() {
+                let (u, v) = ((i % ww_us) as u32, (i / ww_us) as u32);
+                x0 = x0.min(u);
+                y0 = y0.min(v);
+                x1 = x1.max(u);
+                y1 = y1.max(v);
+                comp.push(i);
+                let (gx, gy) = geo.map(u as f32, v as f32);
+                let nx = (gx.round() as i64).clamp(0, ow as i64 - 1) as usize;
+                let ny = (gy.round() as i64).clamp(0, oh as i64 - 1) as usize;
+                let nl = nlum[ny * ow as usize + nx] as f32;
+                if nl < thr_seed {
+                    seed_cnt += 1;
+                    if nl < thr {
+                        strong_cnt += 1;
+                        if nl < thr_vdark {
+                            vdark_cnt += 1;
+                        }
+                    }
+                }
+                for dy in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        let (nu, nv) = (u as i32 + dx, v as i32 + dy);
+                        if nu < 0 || nv < 0 || nu >= ww as i32 || nv >= wh as i32 {
+                            continue;
+                        }
+                        let j = nv as usize * ww_us + nu as usize;
+                        if clean_l[j] < 235 && !vis[j] {
+                            let jp3 = j * 3;
+                            if opts.keep_color
+                                && sat_of([
+                                    clean_raw[jp3] as f32,
+                                    clean_raw[jp3 + 1] as f32,
+                                    clean_raw[jp3 + 2] as f32,
+                                ]) > 45.0
+                            {
+                                vis[j] = true;
+                                continue;
+                            }
+                            if bg_has_content {
+                                let (jgx, jgy) = geo.map(nu as f32, nv as f32);
+                                if bg.is_content(jgx, jgy) {
+                                    vis[j] = true;
+                                    continue;
+                                }
+                            }
+                            vis[j] = true;
+                            stack.push(j);
+                        }
+                    }
+                }
+            }
+            if seed_cnt >= 4 && strong_cnt * 2 < seed_cnt && vdark_cnt * 5 < seed_cnt {
+                let long_side = (x1 - x0 + 1).max(y1 - y0 + 1);
+                if seed_cnt >= 6 && (long_side >= 12 || comp.len() >= 18) {
+                    let gx0 = (x0 / fcell) as usize;
+                    let gx1 = (x1 / fcell) as usize;
+                    let gy0 = (y0 / fcell) as usize;
+                    let gy1 = (y1 / fcell) as usize;
+                    for gy in gy0..=gy1.min(fgh - 1) {
+                        for gx in gx0..=gx1.min(fgw - 1) {
+                            primary_grid[gy * fgw + gx] = true;
+                        }
+                    }
+                    primary_comps.push(comp);
+                } else if comp.len() >= 8 {
+                    small_faint_cands.push(((x0 + x1) / 2, (y0 + y1) / 2, comp));
+                }
+            }
+        }
+        if !primary_comps.is_empty() {
+            has_faint_stroke = true;
+            for comp in primary_comps {
+                for i in comp {
+                    faint_stroke[i] = true;
+                }
+            }
+            // Also keep small faint diacritics / punctuation sitting directly beside primary faint strokes.
+            for (cx, cy, comp) in small_faint_cands {
+                let cgx = (cx / fcell) as usize;
+                let cgy = (cy / fcell) as usize;
+                let mut near_primary = false;
+                for gy in cgy.saturating_sub(1)..=(cgy + 1).min(fgh - 1) {
+                    for gx in cgx.saturating_sub(1)..=(cgx + 1).min(fgw - 1) {
+                        if primary_grid[gy * fgw + gx] {
+                            near_primary = true;
+                            break;
+                        }
+                    }
+                }
+                if near_primary {
+                    for i in comp {
+                        faint_stroke[i] = true;
+                    }
+                }
+            }
+        }
+    }
+
     let (mw, mh) = (ww * 2, wh * 2);
     let mut mask = GrayImage::from_pixel(mw, mh, Luma([255]));
     mask.par_chunks_mut(mw as usize).enumerate().for_each(|(vv, row)| {
         let v = (vv as f32 + 0.5) / 2.0 - 0.5;
         let (a0, a1) = geo.field.row_coeffs(v);
+        let v300 = (vv / 2) as usize;
+        let frow = v300 * ww_us;
         for (uu, px) in row.iter_mut().enumerate() {
-            if !kept((uu / 2) as i64, (vv / 2) as i64) {
+            let u300 = uu / 2;
+            if !kept(u300 as i64, v300 as i64) {
                 continue;
             }
             let u = (uu as f32 + 0.5) / 2.0 - 0.5;
@@ -2928,15 +3081,70 @@ pub(crate) fn clean_page_with_overlays(
             if bg_has_content && bg.is_content(x, y) {
                 continue; // large continuous-tone fills/photos stay in the background layer
             }
-            if bicubic_lum(&nlum, ow, oh, x, y) >= thr {
-                continue;
+            let lum_v = bicubic_lum(&nlum, ow, oh, x, y);
+            let is_faint = has_faint_stroke && faint_stroke[frow + u300];
+            if !is_faint {
+                if lum_v >= thr {
+                    continue;
+                }
+                if opts.keep_color && sat_of(bilinear_rgb(&norm, x, y)) > 45.0 {
+                    continue; // coloured ink stays in the background layer
+                }
+                *px = 0;
+            } else {
+                if lum_v >= thr_weak {
+                    continue;
+                }
+                if opts.keep_color && sat_of(bilinear_rgb(&norm, x, y)) > 45.0 {
+                    continue;
+                }
+                *px = if lum_v < thr_seed { 0 } else { 128 };
             }
-            if opts.keep_color && sat_of(bilinear_rgb(&norm, x, y)) > 45.0 {
-                continue; // coloured ink stays in the background layer
-            }
-            *px = 0;
         }
     });
+    if has_faint_stroke {
+        // Two-level hysteresis: promote weak faint-stroke pixels (128) only when 8-connected to
+        // a stronger faint-stroke seed pixel (0) within faint-stroke regions.
+        let mw_us = mw as usize;
+        let mh_us = mh as usize;
+        let raw_m = mask.as_mut();
+        let mut hstack = Vec::new();
+        for y in 0..mh_us {
+            let frow = (y / 2) * ww_us;
+            let mrow = y * mw_us;
+            for x in 0..mw_us {
+                if raw_m[mrow + x] == 0 && faint_stroke[frow + (x / 2)] {
+                    hstack.push(mrow + x);
+                }
+            }
+        }
+        while let Some(idx) = hstack.pop() {
+            let (x, y) = (idx % mw_us, idx / mw_us);
+            for dy in -1i32..=1 {
+                let ny = y as i32 + dy;
+                if ny < 0 || ny >= mh_us as i32 {
+                    continue;
+                }
+                let nrow = ny as usize * mw_us;
+                for dx in -1i32..=1 {
+                    let nx = x as i32 + dx;
+                    if nx < 0 || nx >= mw_us as i32 {
+                        continue;
+                    }
+                    let j = nrow + nx as usize;
+                    if raw_m[j] == 128 {
+                        raw_m[j] = 0;
+                        hstack.push(j);
+                    }
+                }
+            }
+        }
+        for p in raw_m.iter_mut() {
+            if *p == 128 {
+                *p = 255;
+            }
+        }
+    }
     drop(norm);
     drop(nlum);
 
@@ -5834,5 +6042,113 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn faint_pencil_note_stays_continuous_without_thickening_printed_text_or_dirtying_paper() {
+        let (w, h) = (1400u32, 1200u32);
+        let paper = [243u8, 241, 236];
+        let mut clean_ref = RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
+
+        // Upper half: printed text in dark ink (28,26,30) and faded photocopier ink (95,95,100)
+        for line in 0..4u32 {
+            let y0 = 120 + line * 75;
+            let ink = if line < 2 { Rgb([28, 26, 30]) } else { Rgb([95, 95, 100]) };
+            for x in 140..1240 {
+                if (x / 40) % 4 == 3 {
+                    continue;
+                }
+                let gx = x % 14;
+                if gx >= 11 {
+                    continue;
+                }
+                for dy in 0..20 {
+                    if gx < 3 || gx >= 9 || dy < 3 || dy >= 17 {
+                        clean_ref.put_pixel(x, y0 + dy, ink);
+                    }
+                }
+            }
+        }
+
+        // Middle band (y=560..640): faint pencil handwriting strokes (165,165,168), 3-4 px thick
+        let mut pencil_ref_pts = Vec::new();
+        for word in 0..7u32 {
+            let x_start = 150 + word * 155;
+            for i in 0..125u32 {
+                let x = x_start + i;
+                let y = (595.0 + 18.0 * (i as f32 / 14.0).sin() + 6.0 * (i as f32 / 5.0).cos()) as u32;
+                for dy in 0..4 {
+                    for dx in 0..2 {
+                        let px = (x + dx).min(w - 1);
+                        let py = (y + dy).min(h - 1);
+                        clean_ref.put_pixel(px, py, Rgb([165, 165, 168]));
+                        if dy == 1 || dy == 2 {
+                            pencil_ref_pts.push((px, py));
+                        }
+                    }
+                }
+            }
+        }
+        pencil_ref_pts.sort_unstable();
+        pencil_ref_pts.dedup();
+
+        // Lower half (y=820..1120): empty paper with 30 isolated random dirt specks (90,85,80)
+        let mut scanned = simulate_scan_degradation(&clean_ref, paper, 9);
+        for k in 0..30u32 {
+            let sx = 120 + (k * 197) % (w - 240);
+            let sy = 850 + (k * 89) % 240;
+            for dy in 0..3 {
+                for dx in 0..3 {
+                    scanned.put_pixel(sx + dx, sy + dy, Rgb([90, 85, 80]));
+                }
+            }
+        }
+
+        let opts = ScanCleanOptions {
+            straighten: false,
+            remove_borders: false,
+            ..Default::default()
+        };
+        let page = clean_page(scanned, 300.0, 0, &opts);
+        let comp = composite_for_display(&page, 0);
+
+        // 1. Faint pencil strokes must be recovered continuously in the 600-dpi mask
+        let pencil_hit = pencil_ref_pts
+            .iter()
+            .filter(|&&(x, y)| {
+                (0..2).any(|dy| (0..2).any(|dx| page.mask.get_pixel(x * 2 + dx, y * 2 + dy)[0] == 0))
+            })
+            .count();
+        let pencil_pct = (pencil_hit as f64 * 100.0) / pencil_ref_pts.len() as f64;
+        assert!(
+            pencil_pct >= 80.0,
+            "faint pencil stroke fragmented/lost from mask: kept only {pencil_pct:.1}% ({pencil_hit}/{})",
+            pencil_ref_pts.len()
+        );
+
+        // 2. Empty paper region with isolated dirt specks must remain completely clean
+        let empty_dirty = (830..1120u32)
+            .flat_map(|y| (100..(w - 100)).map(move |x| (x, y)))
+            .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 245)
+            .count();
+        assert!(
+            empty_dirty <= 25,
+            "empty paper background got dirty: {empty_dirty} non-white pixels"
+        );
+
+        // 3. Printed text must NOT thicken relative to rendered reference ink count
+        let ref_printed = (100..440u32)
+            .flat_map(|y| (120..1260u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| luma(clean_ref.get_pixel(x, y)) < 130)
+            .count();
+        let out_printed = (100..440u32)
+            .flat_map(|y| (120..1260u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 128)
+            .count();
+        let ratio = out_printed as f64 / ref_printed.max(1) as f64;
+        assert!(
+            (0.90..=1.12).contains(&ratio),
+            "printed text thickness drifted: ratio={ratio:.3} (out={out_printed}, ref={ref_printed})"
+        );
     }
 }
