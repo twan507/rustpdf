@@ -4718,11 +4718,12 @@ fn classify_incremental_diff(
         let mut matched_ids: HashSet<ObjectId> = HashSet::new();
         let mut direct_a_count = 0usize;
         let same_annot_rect = |dict_a: &Dictionary, dict_b: &Dictionary| -> bool {
-            match (dict_a.get(b"Rect").ok(), dict_b.get(b"Rect").ok()) {
-                (Some(ra), Some(rb)) => {
-                    canonical_obj_hash(&rev_a, ra) == canonical_obj_hash(rev_b_doc, rb)
-                }
-                (None, None) => true,
+            match (
+                extract_dict_rect_box(&rev_a, dict_a),
+                extract_dict_rect_box(rev_b_doc, dict_b),
+            ) {
+                (Some(ra), Some(rb)) => (0..4).all(|i| (ra[i] - rb[i]).abs() <= 1e-3),
+                (None, None) => !dict_a.has(b"Rect") && !dict_b.has(b"Rect"),
                 _ => false,
             }
         };

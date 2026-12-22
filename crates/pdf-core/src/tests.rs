@@ -15616,3 +15616,101 @@ fn build_two_color_stamp_png() -> Vec<u8> {
             );
         }
     }
+
+    #[test]
+    fn test_l6_minor1_same_annot_rect_integer_vs_real() {
+        use crate::types::{SignCertSource, SignPdfReq};
+        use lopdf::{dictionary, Document, Object, Stream, StringFormat};
+
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let cid = doc.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            b"BT /F1 14 Tf 72 720 Td (Signed Contract Text) Tj ET\n".to_vec(),
+        ));
+        let page_id = doc.new_object_id();
+        // Existing /FT /Tx widget with INTEGER `/Rect [72 500 250 525]`
+        let tx_widget_id = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::String(b"FullName".to_vec(), StringFormat::Literal),
+            "V" => Object::String(b"".to_vec(), StringFormat::Literal),
+            "Rect" => vec![72.into(), 500.into(), 250.into(), 525.into()],
+            "P" => page_id,
+            "F" => 4i64,
+        });
+        doc.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+                "Contents" => cid,
+                "Annots" => vec![tx_widget_id.into()],
+            }),
+        );
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1,
+            }),
+        );
+        let acro_id = doc.add_object(dictionary! {
+            "Fields" => vec![tx_widget_id.into()],
+        });
+        let root_id = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => pages_id, "AcroForm" => acro_id,
+        });
+        doc.trailer.set(b"Root", root_id);
+        let mut base_pdf = Vec::new();
+        doc.save_to(&mut base_pdf).unwrap();
+
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("l6_m1.pdf", base_pdf).unwrap();
+        mgr.sign_pdf(
+            &info.doc_id,
+            &SignPdfReq {
+                source: SignCertSource::SelfSigned {
+                    common_name: "Signer M1".into(),
+                },
+                page_index: 0,
+                rect: NormRect { x: 0.08, y: 0.80, w: 0.30, h: 0.08 },
+                signer_label: "Signer M1".into(),
+                reason: "Approve".into(),
+                location: "VN".into(),
+                stamp_png_bytes: None,
+            },
+        )
+        .unwrap();
+        let signed1 = mgr.get_raw_bytes(&info.doc_id).unwrap();
+
+        // Incremental update fills `/FT /Tx` and rewrites `/Rect` as REAL `[72.0 500.0 250.0 525.0]`
+        let prev = Document::load_mem(&signed1).unwrap();
+        let mut inc = lopdf::IncrementalDocument::create_from(signed1.clone(), prev);
+        inc.opt_clone_object_to_new_document(tx_widget_id).unwrap();
+        let wd = inc.new_document.get_dictionary_mut(tx_widget_id).unwrap();
+        wd.set(b"V", Object::String(b"Nguyen Van A".to_vec(), StringFormat::Literal));
+        wd.set(
+            b"Rect",
+            Object::Array(vec![
+                Object::Real(72.0),
+                Object::Real(500.0),
+                Object::Real(250.0),
+                Object::Real(525.0),
+            ]),
+        );
+        let mut filled = Vec::new();
+        inc.save_to(&mut filled).unwrap();
+
+        let mgr2 = DocumentManager::new();
+        let info2 = mgr2.open_bytes("l6_m1_filled.pdf", filled).unwrap();
+        let sigs = mgr2.verify_pdf_signatures(&info2.doc_id).unwrap();
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(
+            sigs[0].subsequent_changes, "unsigned_updates",
+            "L6 Minor 1: filling existing form field with identical numeric /Rect (Int -> Real) must NOT be flagged as content_modified (got {:?})",
+            sigs[0]
+        );
+    }
