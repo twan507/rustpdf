@@ -215,13 +215,13 @@ Lệnh Tauri: `get_update_info`, `check_for_update`, `install_update` (trả nga
 
 - `check_for_update`: đặt `Check`, chạy `schtasks /run`, chờ `last_check` đổi. Tối đa 60 giây, hoặc 30 phút khi còn tệp `.part` trong `updates`. `last_ok < last_check` là lỗi `network`, không phải «mới nhất».
 - `install_update`: đặt `Install`, chạy tác vụ, chờ `installed.at` đổi, tối đa 10 phút. Hết giờ hoặc hỏng thì xoá dấu hiệu, lỗi `install`.
-- Tác vụ không chạy được: lỗi `service`, giao diện dẫn tới `https://rustpdf.twan.io.vn/`.
+- Lúc mở app xem tác vụ `RustPDF Update` có không và chạy được không (`mode: "service" | "self"`). Không có thì dùng nguyên đường của 1.0.0: `Updater` tải vào `%LOCALAPPDATA%\RustPDF\updates`, bấm thì kiểm lại, mở bộ cài có hỏi quyền, app đóng rồi mở lại. Giữ hộp xác nhận và các lý do từ chối cho đường này.
+- Đường `service` mà tác vụ gọi không được giữa chừng: lỗi `service`, giao diện dẫn tới `https://rustpdf.twan.io.vn/`.
 - `installed` khi `installed.ok` và `installed.version` mới hơn bản đang chạy.
-- Lúc mở app: xoá `%LOCALAPPDATA%\RustPDF\updates` do 1.0.0 để lại.
-- Bỏ phần tự tải và tự mở bộ cài trong app, cùng các chữ chỉ dùng cho nó.
+- Lúc mở app ở đường `service`: xoá `%LOCALAPPDATA%\RustPDF\updates` do 1.0.0 để lại.
 
 - [ ] Test Rust cho hàm thuần `info_from(state: &MachineState, current: &str, ...) -> UpdateInfo`: từng `state` ở trên, và mất mạng không ra `up_to_date`.
-- [ ] Sửa suite 31: nút ở thanh dưới, đang cài, lỗi mạng, lỗi tác vụ có link trang tải, hai ô bật/tắt gọi đúng lệnh, không lẫn tiếng Việt.
+- [ ] Suite 31 giữ nguyên cho đường `self`, thêm các ca của đường `service`: nút ở thanh dưới, đang cài, lỗi mạng, lỗi tác vụ có link trang tải, hai ô bật/tắt gọi đúng lệnh, không lẫn tiếng Việt.
 - [ ] Commit `feat(update): app talks to the update service`.
 
 ## Việc 6: Chuyển sang bản mới

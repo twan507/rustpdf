@@ -80,7 +80,8 @@ Không làm: công tắc tắt từ xa, khoá app, đếm ngày, gửi dữ li�
 
 - Mọi kiểu cài đều tạo hoặc sửa hai tác vụ và thư mục `%ProgramData%\RustPDF`, nên máy đang ở 1.0.0 lên bản này là có đủ.
 - Từ 1.0.0 lên bản này còn hỏi quyền một lần, vì bước cập nhật do bản đang cài điều khiển. Từ bản này trở đi mới cài ngầm.
-- Tác vụ bị xoá hay bị chính sách công ty chặn: app báo không tự cập nhật được và dẫn tới trang tải.
+- **Chỉ tạo tác vụ quyền hệ thống khi app nằm trong Program Files.** Cài ở chỗ khác (ví dụ `D:\RustPDF`) thì tài khoản thường sửa được `rustpdf.exe`, nên tác vụ sẽ thành lỗ hổng. Người dùng vẫn được chọn thư mục tuỳ ý.
+- Máy không có tác vụ (cài ngoài Program Files, tác vụ bị xoá, chính sách công ty chặn): cập nhật như 1.0.0, tức là tải trong app, hỏi quyền quản trị rồi cài. Cửa sổ nhắc chỉ hiện khi app đang mở.
 - Gỡ cài xoá cả hai tác vụ và `%ProgramData%\RustPDF`. Không đụng tệp PDF, Markdown, danh sách tệp gần đây, cài đặt.
 
 ## Kiểm thử
