@@ -113,7 +113,7 @@ export const ScanCleanModal: React.FC<ScanCleanModalProps> = ({
         setScanPages(pages);
         const nonPhotos = pages.filter((p) => !p.photo_like);
         const cur = nonPhotos.find((p) => p.page_index === currentPage);
-        setPreviewIdx(cur ? cur.page_index : nonPhotos[0]?.page_index ?? pages[0]?.page_index ?? null);
+        setPreviewIdx(cur ? cur.page_index : nonPhotos[0]?.page_index ?? null);
       })
       .catch((e) => alive && setError(t.errScanCleanDetect(String(e))));
     return () => {
@@ -150,9 +150,11 @@ export const ScanCleanModal: React.FC<ScanCleanModalProps> = ({
     [selected, straighten, despeckle, removeBorders, keepColor, weight],
   );
 
-  // keep the page in view inside the selection when the scope changes
+  // keep the page in view inside the selection (or clear it when the selection is empty)
   useEffect(() => {
-    if (selected.length && (previewIdx === null || !selected.includes(previewIdx))) {
+    if (!selected.length) {
+      if (previewIdx !== null) setPreviewIdx(null);
+    } else if (previewIdx === null || !selected.includes(previewIdx)) {
       setPreviewIdx(selected[0]);
     }
   }, [selected, previewIdx]);
@@ -433,6 +435,7 @@ export const ScanCleanModal: React.FC<ScanCleanModalProps> = ({
 
                 {straighten &&
                   previewIdx !== null &&
+                  selected.includes(previewIdx) &&
                   cacheRef.current.get(previewIdx)?.report?.straighten_skipped && (
                     <div className="scanclean-muted" data-tool="scanclean-straighten-skipped">
                       {t.scanCleanStraightenSkipped(previewIdx + 1)}
@@ -471,7 +474,8 @@ export const ScanCleanModal: React.FC<ScanCleanModalProps> = ({
                 <ChevronLeft size={16} />
               </button>
               <span>
-                {t.scanCleanPreviewPage} {previewIdx === null ? "–" : previewIdx + 1}
+                {t.scanCleanPreviewPage}{" "}
+                {previewIdx === null || !selected.includes(previewIdx) ? "–" : previewIdx + 1}
               </span>
               <button
                 type="button"

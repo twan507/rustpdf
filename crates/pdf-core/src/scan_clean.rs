@@ -107,6 +107,47 @@ fn page_has_visible_text(ops: &Content) -> bool {
     false
 }
 
+/// Recursively check whether an AcroForm field tree (`/Fields` -> `/Kids` -> ...) references `page_id` via `/P`.
+fn acroform_fields_reference_page(
+    doc: &Document,
+    arr: &[Object],
+    page_id: ObjectId,
+    visited: &mut HashSet<ObjectId>,
+    depth: usize,
+) -> bool {
+    if depth >= 16 {
+        return false;
+    }
+    for f in arr {
+        let fdict = match f {
+            Object::Reference(fid) => {
+                if !visited.insert(*fid) {
+                    continue;
+                }
+                doc.get_dictionary(*fid).ok()
+            }
+            Object::Dictionary(d) => Some(d),
+            _ => None,
+        };
+        let Some(fdict) = fdict else { continue };
+        if fdict.get(b"P").and_then(|o| o.as_reference()).ok() == Some(page_id) {
+            return true;
+        }
+        if let Ok(kids_obj) = fdict.get(b"Kids") {
+            let kids_arr = match kids_obj {
+                Object::Reference(r) => doc.get_object(*r).ok().and_then(|o| o.as_array().ok()),
+                other => other.as_array().ok(),
+            };
+            if let Some(kids) = kids_arr {
+                if acroform_fields_reference_page(doc, kids, page_id, visited, depth + 1) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// True if the page contains anything overlaid on top of the scan image: any text (including
 /// invisible OCR text), vector path painting / shading, annotations, or AcroForm widgets.
 fn page_has_overlays(doc: &Document, page_id: ObjectId, ops: &Content) -> bool {
@@ -131,7 +172,7 @@ fn page_has_overlays(doc: &Document, page_id: ObjectId, ops: &Content) -> bool {
             }
         }
     }
-    // Also check catalog /AcroForm /Fields referencing this page via /P (rare fallback).
+    // Also check catalog /AcroForm /Fields (including nested /Kids) referencing this page via /P.
     if let Ok(cat) = doc.catalog() {
         if let Ok(af_obj) = cat.get(b"AcroForm") {
             let af_dict = match af_obj {
@@ -142,14 +183,9 @@ fn page_has_overlays(doc: &Document, page_id: ObjectId, ops: &Content) -> bool {
                 Object::Reference(r) => doc.get_object(*r).ok().and_then(|o| o.as_array().ok()),
                 other => other.as_array().ok(),
             }) {
-                for f in fields_arr {
-                    if let Ok(fid) = f.as_reference() {
-                        if let Ok(fdict) = doc.get_dictionary(fid) {
-                            if fdict.get(b"P").and_then(|o| o.as_reference()).ok() == Some(page_id) {
-                                return true;
-                            }
-                        }
-                    }
+                let mut visited = HashSet::new();
+                if acroform_fields_reference_page(doc, fields_arr, page_id, &mut visited, 0) {
+                    return true;
                 }
             }
         }
@@ -235,7 +271,11 @@ pub(crate) fn find_scan_candidates(doc: &Document) -> Vec<ScanCandidate> {
         let d = &stream.dict;
         let w = d.get(b"Width").and_then(|o| o.as_i64()).unwrap_or(0);
         let h = d.get(b"Height").and_then(|o| o.as_i64()).unwrap_or(0);
-        if w * h < MIN_SCAN_PIXELS
+        if w <= 0
+            || h <= 0
+            || w > u32::MAX as i64
+            || h > u32::MAX as i64
+            || w.saturating_mul(h) < MIN_SCAN_PIXELS
             || d.get(b"ImageMask").and_then(|o| o.as_bool()).unwrap_or(false)
             || d.has(b"SMask")
             || d.has(b"Mask")
@@ -1502,15 +1542,17 @@ fn skew_angle(img: &RgbImage) -> (f32, bool) {
     if pts.len() < 500 {
         return (0.0, false);
     }
-    let diag = ((w * w + h * h) as f32).sqrt();
+    let diag = (((w as u64) * (w as u64) + (h as u64) * (h as u64)) as f64).sqrt() as f32;
     let nb = (diag / 2.0) as usize + 4;
     let score = |a: f32| -> (f64, f64) {
         let (sn, cs) = a.to_radians().sin_cos();
         let mut hu = vec![0u32; nb];
         let mut hv = vec![0u32; nb];
         for &(x, y) in &pts {
-            hu[((x * cs + y * sn + diag / 2.0) / 2.0) as usize] += 1;
-            hv[((-x * sn + y * cs + diag / 2.0) / 2.0) as usize] += 1;
+            let iu = (((x * cs + y * sn + diag / 2.0) / 2.0) as usize).min(nb - 1);
+            let iv = (((-x * sn + y * cs + diag / 2.0) / 2.0) as usize).min(nb - 1);
+            hu[iu] += 1;
+            hv[iv] += 1;
         }
         let sq = |h: &[u32]| h.iter().map(|&c| (c as f64) * (c as f64)).sum::<f64>();
         (sq(&hu), sq(&hv))
@@ -1541,8 +1583,11 @@ fn skew_angle(img: &RgbImage) -> (f32, bool) {
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .unwrap_or((0.0, zero_score));
     // Only rotate when the best angle is clearly stronger than 0° and stands out above the baseline.
+    // When the projection peak is very sharp (real text lines, best >= 1.25 * median), a smaller
+    // margin over 0° suffices because 0° sits on the shoulder of a 0.3°-0.5° peak.
+    let min_zero_gain = if best_score >= med_score * 1.25 { 1.015 } else { 1.06 };
     let confident = best_angle.abs() >= 0.15
-        && best_score >= zero_score * 1.06
+        && best_score >= zero_score * min_zero_gain
         && best_score >= med_score * 1.08;
     if confident {
         (best_angle, vertical)
@@ -2111,7 +2156,7 @@ fn strip_solid_edge_borders(img: &mut RgbImage, norm: &RgbImage, bg: &Background
 fn despeckle(img: &mut RgbImage, bg: &Background, geo: &Geo, keep_color: bool) -> usize {
     let (w, h) = img.dimensions();
     let w_us = w as usize;
-    let n = (w * h) as usize;
+    let n = w_us * (h as usize);
     let raw = img.as_raw();
     let lum: Vec<u8> = raw
         .par_chunks_exact(3)
@@ -2572,7 +2617,7 @@ pub(crate) fn clean_page_with_overlays(
     drop(nlum);
 
     // background: drop neutral pixels the text layer already covers
-    let mut cover = vec![false; (ww * wh) as usize];
+    let mut cover = vec![false; (ww as usize) * (wh as usize)];
     for v in 0..wh {
         for u in 0..ww {
             let m = |a: u32, b: u32| mask.get_pixel(a, b)[0] == 0;
@@ -2631,7 +2676,8 @@ pub(crate) fn encode_mask_g4(mask: &GrayImage) -> PdfResult<Vec<u8>> {
     if w > u16::MAX as u32 || h == 0 {
         return Err(PdfError::Other("text layer too large for CCITT".into()));
     }
-    let mut enc = fax::encoder::Encoder::new(fax::VecWriter::with_capacity((w * h / 64) as usize));
+    let cap = ((w as u64).saturating_mul(h as u64) / 64).min(usize::MAX as u64) as usize;
+    let mut enc = fax::encoder::Encoder::new(fax::VecWriter::with_capacity(cap));
     for row in mask.as_raw().chunks_exact(w as usize) {
         enc.encode_line(row.iter().map(|&p| if p < 128 { fax::Color::Black } else { fax::Color::White }), w as u16)
             .map_err(|_| PdfError::Other("CCITT encode failed".into()))?;
@@ -3276,7 +3322,11 @@ mod tests {
             remove_borders: false,
             ..Default::default()
         };
-        let page = clean_page(src, 300.0, 0, &opts);
+        let page = clean_page(src.clone(), 300.0, 0, &opts);
+        if std::env::var("SCAN_CLEAN_DUMP_DIR").is_ok() {
+            maybe_dump_png("v1-06-standalone-edge-rules-before", &src);
+            maybe_dump_png("v1-06-standalone-edge-rules-after", &composite_for_display(&page, 0));
+        }
         assert_eq!(mask_ink_in(&page.mask, 0, 390, 16, 420), 0, "left edge speck remained");
         assert_eq!(mask_ink_in(&page.mask, w - 16, 690, w, 720), 0, "right edge speck remained");
     }
@@ -3344,7 +3394,11 @@ mod tests {
             straighten: false,
             ..Default::default()
         };
-        let page = clean_page(src, 300.0, 0, &opts);
+        let page = clean_page(src.clone(), 300.0, 0, &opts);
+        if std::env::var("SCAN_CLEAN_DUMP_DIR").is_ok() {
+            maybe_dump_png("v1-06-standalone-edge-rules-before", &src);
+            maybe_dump_png("v1-06-standalone-edge-rules-after", &composite_for_display(&page, 0));
+        }
         let comp = composite_for_display(&page, 0);
         let mean = mean_rgb_in(&comp, 460, 460, 616, 616);
         for k in 0..3 {
@@ -3381,7 +3435,11 @@ mod tests {
             straighten: false,
             ..Default::default()
         };
-        let page = clean_page(src, 300.0, 0, &opts);
+        let page = clean_page(src.clone(), 300.0, 0, &opts);
+        if std::env::var("SCAN_CLEAN_DUMP_DIR").is_ok() {
+            maybe_dump_png("v1-06-standalone-edge-rules-before", &src);
+            maybe_dump_png("v1-06-standalone-edge-rules-after", &composite_for_display(&page, 0));
+        }
         let comp = composite_for_display(&page, 0);
         let mean = mean_rgb_in(&comp, 460, 460, 616, 616);
         let target = [30.0f32, 60.0, 160.0];
@@ -3428,7 +3486,11 @@ mod tests {
             remove_borders: false,
             ..Default::default()
         };
-        let page = clean_page(src, 300.0, 0, &opts);
+        let page = clean_page(src.clone(), 300.0, 0, &opts);
+        if std::env::var("SCAN_CLEAN_DUMP_DIR").is_ok() {
+            maybe_dump_png("v1-06-standalone-edge-rules-before", &src);
+            maybe_dump_png("v1-06-standalone-edge-rules-after", &composite_for_display(&page, 0));
+        }
         let comp = composite_for_display(&page, 0);
         // Shadowed paper area near the left margin (between text lines) must turn white
         let left_paper = mean_rgb_in(&comp, 40, 180, 160, 225);
@@ -3692,6 +3754,14 @@ mod tests {
         assert_eq!(cleaned_tall.report.warp_px, 0.0);
     }
 
+    fn maybe_dump_png(name: &str, img: &RgbImage) {
+        if let Ok(dir) = std::env::var("SCAN_CLEAN_DUMP_DIR") {
+            let p = std::path::Path::new(&dir);
+            let _ = std::fs::create_dir_all(p);
+            let _ = img.save(p.join(format!("{name}.png")));
+        }
+    }
+
     fn pixel_match_frac<F>(img: &RgbImage, x0: u32, y0: u32, x1: u32, y1: u32, pred: F) -> f32
     where
         F: Fn([u8; 3]) -> bool,
@@ -3728,6 +3798,10 @@ mod tests {
             };
             let page = clean_page(cover.clone(), 300.0, 0, &opts);
             let comp = composite_for_display(&page, 0);
+            if remove_borders {
+                maybe_dump_png("v1-01-blue-cover-before", &cover);
+                maybe_dump_png("v1-01-blue-cover-after", &comp);
+            }
             let is_blue = |p: [u8; 3]| {
                 (p[0] as i32 - 30).abs() <= 25
                     && (p[1] as i32 - 60).abs() <= 25
@@ -3774,6 +3848,10 @@ mod tests {
             };
             let page = clean_page(banner_img.clone(), 300.0, 0, &opts);
             let comp = composite_for_display(&page, 0);
+            if remove_borders {
+                maybe_dump_png("v1-02-gray150-banner-before", &banner_img);
+                maybe_dump_png("v1-02-gray150-banner-after", &comp);
+            }
             let is_gray150 = |p: [u8; 3]| {
                 (p[0] as i32 - 155).abs() <= 25
                     && (p[1] as i32 - 155).abs() <= 25
@@ -3816,6 +3894,10 @@ mod tests {
             };
             let page = clean_page(photo_edge.clone(), 300.0, 0, &opts);
             let comp = composite_for_display(&page, 0);
+            if remove_borders {
+                maybe_dump_png("v1-03-photo-right-edge-before", &photo_edge);
+                maybe_dump_png("v1-03-photo-right-edge-after", &comp);
+            }
             let mut ok = 0usize;
             let mut tot = 0usize;
             for y in 124..1076 {
@@ -3885,6 +3967,10 @@ mod tests {
             };
             let page = clean_page(stamp_img.clone(), 300.0, 0, &opts);
             let comp = composite_for_display(&page, 0);
+            if remove_borders {
+                maybe_dump_png("v1-04-red-stamp-edges-before", &stamp_img);
+                maybe_dump_png("v1-04-red-stamp-edges-after", &comp);
+            }
             let is_red = |p: [u8; 3]| p[0] >= 160 && p[1] <= 90 && p[2] <= 95;
             for &(x0, y0, x1, y1) in &stamps {
                 let frac = pixel_match_frac(&comp, x0, y0, x1, y1, is_red);
@@ -3957,6 +4043,8 @@ mod tests {
         };
         let page_on = clean_page(src.clone(), 300.0, 0, &opts_on);
         let comp_on = composite_for_display(&page_on, 0);
+        maybe_dump_png("v1-05-noisy-border-frame-4px-before", &src);
+        maybe_dump_png("v1-05-noisy-border-frame-4px-after", &comp_on);
         let border_white = pixel_match_frac(&comp_on, 0, 0, 28, h, |p| luma(&Rgb(p)) >= 245);
         assert!(
             border_white >= 0.99,
@@ -4037,7 +4125,11 @@ mod tests {
             remove_borders: true,
             ..Default::default()
         };
-        let page = clean_page(src, 300.0, 0, &opts);
+        let page = clean_page(src.clone(), 300.0, 0, &opts);
+        if std::env::var("SCAN_CLEAN_DUMP_DIR").is_ok() {
+            maybe_dump_png("v1-06-standalone-edge-rules-before", &src);
+            maybe_dump_png("v1-06-standalone-edge-rules-after", &composite_for_display(&page, 0));
+        }
         assert!(
             mask_ink_in(&page.mask, 1, 610, 7, 1190) > 3000,
             "standalone vertical outer table rule near left edge was deleted by despeckle"
@@ -4070,14 +4162,14 @@ mod tests {
 
     #[test]
     fn dark_and_pastel_paper_pages_are_not_photo_like() {
-        let cases: &[(&str, [u8; 3])] = &[
-            ("dark paper luma 135", [135, 135, 135]),
-            ("dark paper luma 140", [140, 140, 138]),
-            ("dark paper luma 144", [144, 144, 144]),
-            ("light blue paper", [190, 220, 245]),
-            ("light pink paper", [245, 200, 210]),
+        let cases: &[(&str, &str, [u8; 3])] = &[
+            ("dark paper luma 135", "v2-01-dark-paper-135", [135, 135, 135]),
+            ("dark paper luma 140", "", [140, 140, 138]),
+            ("dark paper luma 144", "", [144, 144, 144]),
+            ("light blue paper", "v2-02-light-blue-paper", [190, 220, 245]),
+            ("light pink paper", "v2-03-light-pink-paper", [245, 200, 210]),
         ];
-        for &(label, paper) in cases {
+        for &(label, dump_slug, paper) in cases {
             let img = make_text_page_on_paper(1200, 1200, paper);
             assert!(
                 !is_photo_like(&img),
@@ -4088,8 +4180,12 @@ mod tests {
                 remove_borders: false,
                 ..Default::default()
             };
-            let page = clean_page(img, 300.0, 0, &opts);
+            let page = clean_page(img.clone(), 300.0, 0, &opts);
             let comp = composite_for_display(&page, 0);
+            if !dump_slug.is_empty() {
+                maybe_dump_png(&format!("{dump_slug}-before"), &img);
+                maybe_dump_png(&format!("{dump_slug}-after"), &comp);
+            }
             let paper_mean = mean_rgb_in(&comp, 200, 180, 1000, 215);
             for k in 0..3 {
                 assert!(
@@ -4144,6 +4240,8 @@ mod tests {
         }
         let grad_page = clean_page(grad_img.clone(), 300.0, 0, &opts);
         let grad_comp = composite_for_display(&grad_page, 0);
+        maybe_dump_png("v2-04-gray-gradient-before", &grad_img);
+        maybe_dump_png("v2-04-gray-gradient-after", &grad_comp);
         // Mid-gradient (orig ~161..181) and dark-gradient (orig ~125..145) must NOT be bleached white
         let mid_mean = mean_rgb_in(&grad_comp, 500, 460, 620, 620);
         let orig_mid = mean_rgb_in(&grad_img, 500, 460, 620, 620);
@@ -4194,6 +4292,8 @@ mod tests {
         }
         let bw_page = clean_page(bw_img.clone(), 300.0, 0, &opts);
         let bw_comp = composite_for_display(&bw_page, 0);
+        maybe_dump_png("v2-05-bw-photo-before", &bw_img);
+        maybe_dump_png("v2-05-bw-photo-after", &bw_comp);
         let sky_got = mean_rgb_in(&bw_comp, 260, 240, 840, 340);
         let sky_orig = mean_rgb_in(&bw_img, 260, 240, 840, 340);
         assert!(
@@ -4238,8 +4338,10 @@ mod tests {
                 }
             }
         }
-        let spine_page = clean_page(spine_img, 300.0, 0, &opts);
+        let spine_page = clean_page(spine_img.clone(), 300.0, 0, &opts);
         let spine_comp = composite_for_display(&spine_page, 0);
+        maybe_dump_png("v2-06-steep-spine-shadow-before", &spine_img);
+        maybe_dump_png("v2-06-steep-spine-shadow-after", &spine_comp);
         // Shadowed paper between text lines inside x = 12..72 must whiten cleanly
         let spine_paper = mean_rgb_in(&spine_comp, 14, 175, 72, 215);
         for k in 0..3 {
@@ -4300,6 +4402,8 @@ mod tests {
         }
         let combo_page = clean_page(combo_img.clone(), 300.0, 0, &opts);
         let combo_comp = composite_for_display(&combo_page, 0);
+        maybe_dump_png("v2-07-combined-spine-grad-bw-before", &combo_img);
+        maybe_dump_png("v2-07-combined-spine-grad-bw-after", &combo_comp);
         let combo_spine_paper = mean_rgb_in(&combo_comp, 14, 180, 72, 235);
         assert!(
             combo_spine_paper[0] >= 242.0 && combo_spine_paper[1] >= 242.0 && combo_spine_paper[2] >= 242.0,
@@ -4566,5 +4670,227 @@ mod tests {
                 peak_pf
             );
         }
+    }
+
+    #[test]
+    fn find_scan_candidates_skips_non_positive_dimensions() {
+        // Negative Width and Height multiply to a positive product >= MIN_SCAN_PIXELS!
+        let bad_img = Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => -1200i64, "Height" => -1200i64,
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+            },
+            vec![0u8; 64],
+        );
+        let pdf = scan_pdf(vec![bad_img], &[(0, false)]);
+        let doc = Document::load_mem(&pdf).unwrap();
+        let cands = find_scan_candidates(&doc);
+        assert!(
+            cands.is_empty(),
+            "negative Width/Height image must not be accepted as a scan candidate: {cands:?}"
+        );
+    }
+
+    #[test]
+    fn acroform_nested_fields_kids_detected_as_overlay() {
+        let mut doc = Document::with_version("1.5");
+        let img_id = doc.add_object(jpeg_scan(1.5));
+        let tree = doc.new_object_id();
+        let content = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"q 360 0 0 360 0 0 cm /Im0 Do Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => tree, "Contents" => content,
+            "MediaBox" => vec![0.into(), 0.into(), 360.into(), 360.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => img_id } },
+        });
+        // Widget nested under /AcroForm /Fields -> ParentField /Kids -> ChildWidget (/P page_id),
+        // without being listed in the page's /Annots array.
+        let leaf_widget = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("FieldLeaf"),
+            "P" => Object::Reference(page_id),
+            "Rect" => vec![40.into(), 40.into(), 140.into(), 60.into()],
+        });
+        let parent_field = doc.add_object(dictionary! {
+            "T" => Object::string_literal("Section1"),
+            "Kids" => vec![Object::Reference(leaf_widget)],
+        });
+        doc.objects.insert(
+            tree,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => tree,
+            "AcroForm" => dictionary! {
+                "Fields" => vec![Object::Reference(parent_field)],
+            },
+        });
+        doc.trailer.set("Root", root);
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+
+        let (_, reports, _) = clean_all(&pdf).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert!(
+            reports[0].straighten_skipped,
+            "page referenced by nested /AcroForm /Fields /Kids must skip straightening"
+        );
+        assert_eq!(reports[0].skew_deg, 0.0);
+    }
+
+    #[test]
+    fn sparse_text_page_tilted_0_3_to_0_5_deg_is_straightened() {
+        // Sparse memo/letter on A4 300 dpi (2480 x 3508):
+        // Case A: 3 short sparse glyph-like lines (700 px wide)
+        // Case B: 3 very short lines (450 px wide, ~1.5 inches at 300 dpi) tilted 0.3°..0.5°
+        let (w, h) = (2480u32, 3508u32);
+        for &(line_w, tilt_deg) in &[
+            (700u32, 0.3f32),
+            (700, 0.4),
+            (700, 0.5),
+            (450, 0.3),
+            (450, 0.4),
+            (450, 0.5),
+        ] {
+            let mut img = RgbImage::from_pixel(w, h, Rgb([242, 240, 236]));
+            let t = tilt_deg.to_radians().tan();
+            for line in 0..3 {
+                let y0 = 600.0 + line as f32 * 110.0;
+                for x in 500..(500 + line_w) {
+                    if (x / 40) % 4 == 3 {
+                        continue;
+                    }
+                    let gx = x % 14;
+                    let yc = y0 + (x as f32 - w as f32 / 2.0) * t;
+                    for dy in 0..22 {
+                        let on_stroke = gx < 3 || dy < 3 || dy >= 19 || (dy >= 9 && dy < 12 && gx < 10);
+                        if on_stroke {
+                            let y = (yc as i32 + dy) as u32;
+                            if y < h {
+                                img.put_pixel(x, y, Rgb([30, 30, 34]));
+                            }
+                        }
+                    }
+                }
+            }
+            let (ang, vertical) = skew_angle(&img);
+            assert!(!vertical, "sparse w={line_w} tilt={tilt_deg}° wrongly marked vertical");
+            assert!(
+                (ang.abs() - tilt_deg).abs() <= 0.15,
+                "sparse 3-line (w={line_w}) page tilted {tilt_deg}° was not straightened: skew_angle returned {ang:.2}°"
+            );
+        }
+
+        // Case C: realistic mixed-height sparse text (4 short lines of 800 px, varying ascender/descender heights)
+        for &tilt_deg in &[0.3f32, 0.4, 0.5] {
+            let mut img = RgbImage::from_pixel(w, h, Rgb([242, 240, 236]));
+            let t = tilt_deg.to_radians().tan();
+            for line in 0..4u32 {
+                let y0 = 700.0 + line as f32 * 130.0;
+                for x in 400..1200u32 {
+                    if (x / 52) % 4 == 3 {
+                        continue;
+                    }
+                    let ch_idx = x / 16;
+                    let gx = x % 16;
+                    if gx >= 12 {
+                        continue; // letter spacing
+                    }
+                    let y_top = if (ch_idx + line) % 3 == 0 { 0i32 } else { 7 };
+                    let y_bot = if (ch_idx + line) % 5 == 0 { 28i32 } else { 22 };
+                    let yc = y0 + (x as f32 - w as f32 / 2.0) * t;
+                    for dy in y_top..y_bot {
+                        let on_stroke = gx < 3 || gx >= 9 || dy == y_top || dy == y_top + 1 || dy == y_bot - 1 || dy == y_bot - 2;
+                        if on_stroke {
+                            let y = (yc as i32 + dy) as u32;
+                            if y < h {
+                                img.put_pixel(x, y, Rgb([30, 30, 34]));
+                            }
+                        }
+                    }
+                }
+            }
+            let (ang, vertical) = skew_angle(&img);
+            assert!(!vertical, "mixed sparse tilt={tilt_deg}° wrongly marked vertical");
+            assert!(
+                (ang.abs() - tilt_deg).abs() <= 0.15,
+                "mixed-height sparse 4-line page tilted {tilt_deg}° was not straightened: skew_angle returned {ang:.2}°"
+            );
+        }
+
+        // Case D: REAL PDFium-rendered sparse A4 page (4 short lines of 11 pt Helvetica, tilted 0.3°, 0.4°, 0.5°)
+        for &tilt_deg in &[0.3f32, 0.4, 0.5] {
+            let rad = (-tilt_deg).to_radians();
+            let (s, c) = rad.sin_cos();
+            let ops = format!(
+                "BT /F1 11 Tf {c:.6} {s:.6} {ms:.6} {c:.6} 72 720 Tm (Short memo header line one) Tj ET\n\
+                 BT /F1 11 Tf {c:.6} {s:.6} {ms:.6} {c:.6} 72 700 Tm (Second short line with descenders g p q y) Tj ET\n\
+                 BT /F1 11 Tf {c:.6} {s:.6} {ms:.6} {c:.6} 72 680 Tm (Third brief note line on sparse page) Tj ET\n\
+                 BT /F1 11 Tf {c:.6} {s:.6} {ms:.6} {c:.6} 72 660 Tm (Signature line) Tj ET\n",
+                ms = -s
+            );
+            let mut doc = Document::with_version("1.5");
+            let font = doc.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            });
+            let content = doc.add_object(Stream::new(Dictionary::new(), ops.into_bytes()));
+            let tree = doc.new_object_id();
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => tree, "Contents" => content,
+                "MediaBox" => vec![0.into(), 0.into(), 595.28f32.into(), 841.89f32.into()],
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            });
+            doc.objects.insert(
+                tree,
+                Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![Object::Reference(page_id)], "Count" => 1 }),
+            );
+            let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+            doc.trailer.set("Root", root);
+            let mut pdf_bytes = Vec::new();
+            doc.save_to(&mut pdf_bytes).unwrap();
+            let img = crate::pdfium_ffi::with_pdfium(|api| {
+                let odoc = crate::pdfium_ffi::OwnedDoc::from_bytes(api, pdf_bytes, None)?;
+                let (rw, rh, bgra) = crate::render::render_page_bgra(api, &odoc, 0, 300.0 / 72.0, 4096)?;
+                let mut rgb = Vec::with_capacity((rw * rh * 3) as usize);
+                for px in bgra.chunks_exact(4) {
+                    rgb.push(px[2]);
+                    rgb.push(px[1]);
+                    rgb.push(px[0]);
+                }
+                Ok(RgbImage::from_raw(rw, rh, rgb).unwrap())
+            })
+            .unwrap();
+            let (ang, vertical) = skew_angle(&img);
+            assert!(!vertical, "real PDFium sparse tilt={tilt_deg}° wrongly marked vertical");
+            assert!(
+                (ang.abs() - tilt_deg).abs() <= 0.15,
+                "real PDFium sparse 4-line page tilted {tilt_deg}° was NOT straightened: skew_angle returned {ang:.2}°"
+            );
+        }
+    }
+
+    #[test]
+    fn skew_angle_and_encode_mask_g4_handle_dimensions_above_46341_without_u32_overflow() {
+        // Side > 46341 overflows u32 in w * w + h * h if not widened to u64.
+        let mut wide = RgbImage::from_pixel(46_350, 2, Rgb([255, 255, 255]));
+        for x in (0..2000u32).step_by(2) {
+            wide.put_pixel(x, 0, Rgb([0, 0, 0]));
+        }
+        let _ = skew_angle(&wide);
+
+        // Width near u16::MAX in encode_mask_g4 must not overflow u32 capacity math.
+        let mask = GrayImage::from_pixel(65_535, 2, Luma([255]));
+        let encoded = encode_mask_g4(&mask).expect("CCITT G4 encode should succeed");
+        assert!(!encoded.is_empty());
     }
 }
