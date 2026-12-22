@@ -647,22 +647,24 @@ pub fn recognize_page_words(
     recognize_bgra_words(&bgra, w, h, lang_tag)
 }
 
-/// Fit a robust Theil-Sen baseline `vy = intercept + slope * vx` (in top-down visual pt)
-/// for words on a single OCR line. Flat lines stay strictly horizontal (`slope = 0.0`).
-fn fit_robust_baseline(pts: &[(f32, f32)]) -> (f32, f32) {
-    let mut ys: Vec<f32> = pts.iter().map(|p| p.1).collect();
-    ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let med_y = ys[ys.len() / 2];
-    if pts.len() < 2 {
-        return (0.0, med_y);
+/// Minimum words and horizontal span (in visual pt) required for an OCR line to fit its own
+/// independent skew slope; shorter lines inherit the page-wide consensus slope from long lines.
+const LONG_OCR_LINE_MIN_WORDS: usize = 4;
+const LONG_OCR_LINE_MIN_SPAN_PT: f32 = 160.0;
+
+/// Fit a robust Theil-Sen slope `dy / dx` (in top-down visual pt) for word centers on a long OCR line.
+/// Flat lines return strictly `0.0`.
+fn fit_robust_slope(pts: &[(f32, f32)]) -> f32 {
+    if pts.len() < LONG_OCR_LINE_MIN_WORDS {
+        return 0.0;
     }
     let x_min = pts.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
     let x_max = pts.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
     let span_x = x_max - x_min;
-    if span_x < 36.0 {
-        return (0.0, med_y);
+    if span_x < LONG_OCR_LINE_MIN_SPAN_PT {
+        return 0.0;
     }
-    let min_dx = (span_x * 0.15).max(12.0);
+    let min_dx = (span_x * 0.15).max(16.0);
     let mut slopes = Vec::new();
     for i in 0..pts.len() {
         for j in (i + 1)..pts.len() {
@@ -673,18 +675,30 @@ fn fit_robust_baseline(pts: &[(f32, f32)]) -> (f32, f32) {
         }
     }
     if slopes.is_empty() {
-        return (0.0, med_y);
+        return 0.0;
     }
     slopes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let max_slope = 8.0f32.to_radians().tan();
     let slope = slopes[slopes.len() / 2].clamp(-max_slope, max_slope);
     if slope.atan().to_degrees().abs() < 0.25 || (slope * span_x).abs() < 1.2 {
-        return (0.0, med_y);
+        return 0.0;
     }
-    let mut intercepts: Vec<f32> = pts.iter().map(|&(x, y)| y - slope * x).collect();
-    intercepts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let intercept = intercepts[intercepts.len() / 2];
-    (slope, intercept)
+    slope
+}
+
+/// Recover true rotated rectangle `(w_true, h_true)` from an axis-aligned OCR word bounding box
+/// `(w_aabb, h_aabb)` tilted by `angle_rad`, eliminating `W * sin(|θ|)` height inflation on long words.
+fn deinflate_rotated_word_box(w_aabb: f32, h_aabb: f32, angle_rad: f32) -> (f32, f32) {
+    let abs_a = angle_rad.abs();
+    if abs_a < 1e-4 {
+        return (w_aabb.max(2.0), h_aabb.max(4.0));
+    }
+    let (s, c) = abs_a.sin_cos();
+    let denom = (c * c - s * s).max(0.5);
+    let h_floor = (h_aabb * 0.35).max(4.0);
+    let h_true = ((h_aabb * c - w_aabb * s) / denom).clamp(h_floor, h_aabb.max(4.0));
+    let w_true = ((w_aabb - h_true * s) / c.max(0.5)).clamp(2.0, (w_aabb / c.max(0.5)).max(2.0));
+    (w_true, h_true)
 }
 
 pub(crate) fn embed_ocr_words_layer(
@@ -717,38 +731,96 @@ pub(crate) fn embed_ocr_words_layer(
     // Align baselines (including line slope for skewed scans) & font sizes across words on the
     // same visual OCR line so selection tracks each word accurately without spurious line breaks.
     let ocr_lines = crate::text_flow::group_ocr_words_into_lines(words);
-    for line_idxs in &ocr_lines {
+
+    // Precompute per-line word centers and estimate a global page-wide skew slope from long lines
+    // so short 2-3 word lines never receive spurious tilt from descender/diacritic height variation.
+    let line_centers: Vec<Vec<(f32, f32)>> = ocr_lines
+        .iter()
+        .map(|line_idxs| {
+            line_idxs
+                .iter()
+                .map(|&wi| {
+                    let nr = words[wi].norm_rect;
+                    (
+                        (nr.x + nr.w * 0.5) * disp_w,
+                        (nr.y + nr.h * 0.5) * disp_h,
+                    )
+                })
+                .collect()
+        })
+        .collect();
+
+    let mut long_slopes: Vec<f32> = Vec::new();
+    let mut is_long_line: Vec<bool> = Vec::with_capacity(ocr_lines.len());
+    let mut line_own_slope: Vec<f32> = Vec::with_capacity(ocr_lines.len());
+    for centers in &line_centers {
+        let span_x = if centers.len() >= 2 {
+            let x_min = centers.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+            let x_max = centers.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+            x_max - x_min
+        } else {
+            0.0
+        };
+        let long = centers.len() >= LONG_OCR_LINE_MIN_WORDS && span_x >= LONG_OCR_LINE_MIN_SPAN_PT;
+        is_long_line.push(long);
+        let s = if long { fit_robust_slope(centers) } else { 0.0 };
+        line_own_slope.push(s);
+        if long {
+            long_slopes.push(s);
+        }
+    }
+    let page_slope = if long_slopes.is_empty() {
+        0.0
+    } else {
+        long_slopes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        long_slopes[long_slopes.len() / 2]
+    };
+
+    for (li, line_idxs) in ocr_lines.iter().enumerate() {
         if line_idxs.is_empty() {
             continue;
         }
-        let mut line_heights: Vec<f32> = line_idxs
-            .iter()
-            .map(|&wi| (words[wi].norm_rect.h * disp_h).max(4.0))
-            .collect();
-        line_heights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let med_box_h = line_heights[line_heights.len() / 2];
-        let line_font_size = (med_box_h * 0.85).clamp(4.0, 96.0);
-
-        let pts: Vec<(f32, f32)> = line_idxs
-            .iter()
-            .map(|&wi| {
-                let nr = words[wi].norm_rect;
-                let vx = (nr.x + nr.w * 0.5) * disp_w;
-                let vy = (nr.y + nr.h * 0.85).min(0.995) * disp_h;
-                (vx, vy)
-            })
-            .collect();
-        let (slope, intercept) = fit_robust_baseline(&pts);
+        let centers = &line_centers[li];
+        let slope = if is_long_line[li] {
+            line_own_slope[li]
+        } else {
+            page_slope
+        };
         let angle_rad = -slope.atan();
         let angle_deg = angle_rad.to_degrees();
         let cos_a = angle_rad.cos().max(0.5);
 
+        // De-inflate each word's AABB height & width using the fitted line skew so tilted long words
+        // do not inflate font size or push the baseline downward.
+        let mut true_dims: Vec<(f32, f32)> = Vec::with_capacity(line_idxs.len());
+        let mut true_heights: Vec<f32> = Vec::with_capacity(line_idxs.len());
+        for &wi in line_idxs {
+            let nr = words[wi].norm_rect;
+            let (wt, ht) = deinflate_rotated_word_box(nr.w * disp_w, nr.h * disp_h, angle_rad);
+            true_dims.push((wt, ht));
+            true_heights.push(ht);
+        }
+        true_heights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med_true_h = true_heights[true_heights.len() / 2];
+        let line_font_size = (med_true_h * 0.85).clamp(4.0, 96.0);
+
+        // Baseline sits 0.35 * med_true_h below the invariant word center `cy` (= y + 0.85 * h when straight).
+        let mut intercepts: Vec<f32> = centers
+            .iter()
+            .map(|&(cx, cy)| (cy + 0.35 * med_true_h) - slope * cx)
+            .collect();
+        intercepts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let intercept = intercepts[intercepts.len() / 2];
+
         for (pos, &wi) in line_idxs.iter().enumerate() {
             let wb = &words[wi];
-            let box_w = (wb.norm_rect.w * disp_w / cos_a).max(2.0);
+            let (box_w, _) = true_dims[pos];
+            let (cx, _) = centers[pos];
             let is_last_on_line = pos + 1 == line_idxs.len();
+            let word_x_pt = (cx - box_w * 0.5 * cos_a).clamp(0.0, disp_w);
+            let word_x_norm = (word_x_pt / disp_w).clamp(0.0, 0.995);
             let word_baseline_ny =
-                ((intercept + slope * (wb.norm_rect.x * disp_w)) / disp_h).clamp(0.005, 0.995);
+                ((intercept + slope * word_x_pt) / disp_h).clamp(0.005, 0.995);
 
             unsafe {
                 let tobj = (api.fpdf_page_obj_create_text_obj)(doc.doc, fnt, line_font_size);
@@ -780,7 +852,7 @@ pub(crate) fn embed_ocr_words_layer(
                 (api.fpdf_page_obj_set_fill_color)(tobj, 0, 0, 0, 0);
 
                 let m = geom.upright_text_matrix(
-                    wb.norm_rect.x,
+                    word_x_norm,
                     word_baseline_ny,
                     0.0,
                     0.0,
@@ -878,4 +950,242 @@ pub fn ocr_pages(
         used_lang,
         modified_doc,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::NormRect;
+
+    struct EmbeddedTextStats {
+        font_size: f32,
+        rotation_deg: f32,
+    }
+
+    fn embed_and_inspect_text_objects(
+        page_w: f32,
+        page_h: f32,
+        words: &[OcrWordBox],
+    ) -> (Vec<EmbeddedTextStats>, crate::types::PageTextMap) {
+        let font_bytes = crate::fonts::load_font_bytes("Arial", false, false).expect("Arial font");
+        let saved = crate::pdfium_ffi::with_pdfium(|api| {
+            let doc = OwnedDoc::new_empty(api)?;
+            let p = unsafe { (api.fpdf_page_new)(doc.doc, 0, page_w as f64, page_h as f64) };
+            unsafe { (api.fpdf_close_page)(p) };
+            assert!(embed_ocr_words_layer(api, &doc, 0, words, &font_bytes)?);
+            doc.save_to_bytes_full()
+        })
+        .expect("embed OCR layer");
+
+        crate::pdfium_ffi::with_pdfium(|api| {
+            let doc = OwnedDoc::from_bytes(api, saved, None)?;
+            let page = OwnedPage::load(api, doc.doc, 0)?;
+            let count = unsafe { (api.fpdf_page_count_objects)(page.page) };
+            let mut stats = Vec::new();
+            for i in 0..count {
+                let obj = unsafe { (api.fpdf_page_get_object)(page.page, i) };
+                if obj.is_null() {
+                    continue;
+                }
+                let mut mat = FsMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
+                let mut fs = 0.0f32;
+                unsafe {
+                    (api.fpdf_page_obj_get_matrix)(obj, &mut mat);
+                    (api.fpdf_text_obj_get_font_size)(obj, &mut fs);
+                }
+                let rot_deg = mat.b.atan2(mat.a).to_degrees();
+                // Effective font size in pt accounts for vertical scale in matrix (c, d)
+                let sy = mat.c.hypot(mat.d).max(1e-4);
+                stats.push(EmbeddedTextStats {
+                    font_size: fs * sy,
+                    rotation_deg: rot_deg,
+                });
+            }
+            drop(page);
+            let tm = crate::render::get_page_text_map(api, &doc, 0)?;
+            Ok((stats, tm))
+        })
+        .expect("inspect embedded OCR")
+    }
+
+    #[test]
+    fn short_straight_line_with_descender_and_vietnamese_diacritics_stays_level() {
+        let page_w = 595.28f32;
+        let page_h = 841.89f32;
+        // Case 1: 2-word straight line: "ABC" (h=10 pt, no descender) next to "paging" (h=14 pt, descender)
+        let words_2 = vec![
+            OcrWordBox {
+                text: "ABC".into(),
+                norm_rect: NormRect {
+                    x: 100.0 / page_w,
+                    y: 200.0 / page_h,
+                    w: 36.0 / page_w,
+                    h: 10.0 / page_h,
+                },
+            },
+            OcrWordBox {
+                text: "paging".into(),
+                norm_rect: NormRect {
+                    x: 170.0 / page_w,
+                    y: 200.0 / page_h,
+                    w: 48.0 / page_w,
+                    h: 14.0 / page_h,
+                },
+            },
+        ];
+        let (objs2, _) = embed_and_inspect_text_objects(page_w, page_h, &words_2);
+        assert_eq!(objs2.len(), 2);
+        for (i, o) in objs2.iter().enumerate() {
+            assert!(
+                o.rotation_deg.abs() < 0.05,
+                "short straight 2-word line word {i} got spurious tilt {:.2}°",
+                o.rotation_deg
+            );
+        }
+
+        // Case 2: 3-word straight Vietnamese line: "CỘNG" "HÒA" "gặp"
+        let words_3 = vec![
+            OcrWordBox {
+                text: "CỘNG".into(),
+                norm_rect: NormRect {
+                    x: 100.0 / page_w,
+                    y: 197.0 / page_h,
+                    w: 38.0 / page_w,
+                    h: 13.0 / page_h,
+                },
+            },
+            OcrWordBox {
+                text: "HÒA".into(),
+                norm_rect: NormRect {
+                    x: 146.0 / page_w,
+                    y: 197.0 / page_h,
+                    w: 32.0 / page_w,
+                    h: 13.0 / page_h,
+                },
+            },
+            OcrWordBox {
+                text: "gặp".into(),
+                norm_rect: NormRect {
+                    x: 186.0 / page_w,
+                    y: 201.0 / page_h,
+                    w: 28.0 / page_w,
+                    h: 13.0 / page_h,
+                },
+            },
+        ];
+        let (objs3, _) = embed_and_inspect_text_objects(page_w, page_h, &words_3);
+        assert_eq!(objs3.len(), 3);
+        for (i, o) in objs3.iter().enumerate() {
+            assert!(
+                o.rotation_deg.abs() < 0.05,
+                "short straight 3-word Vietnamese line word {i} got spurious tilt {:.2}°",
+                o.rotation_deg
+            );
+        }
+    }
+
+    #[test]
+    fn skewed_long_word_aabb_at_4deg_does_not_inflate_font_size() {
+        let page_w = 595.28f32;
+        let page_h = 841.89f32;
+        // 4.0° skewed line with realistic axis-aligned bounding boxes (h_aabb = H*cos + W*sin)
+        // True text height is 12 pt (expected font size ~10.2 pt), long words 110..145 pt wide!
+        let theta = 4.0f32.to_radians();
+        let (sin_t, cos_t) = theta.sin_cos();
+        let slope = theta.tan();
+        let true_h = 12.0f32;
+        let specs = [
+            ("Implementation", 50.0f32, 115.0f32),
+            ("Documentation", 175.0f32, 120.0f32),
+            ("Architecture", 305.0f32, 105.0f32),
+            ("Specification", 420.0f32, 125.0f32),
+        ];
+        let words: Vec<OcrWordBox> = specs
+            .iter()
+            .map(|&(txt, x0, true_w)| {
+                let w_aabb = true_w * cos_t + true_h * sin_t;
+                let h_aabb = true_h * cos_t + true_w * sin_t;
+                let cx = x0 + w_aabb * 0.5;
+                let cy = 220.0 + (cx - 50.0) * slope;
+                OcrWordBox {
+                    text: txt.into(),
+                    norm_rect: NormRect {
+                        x: (cx - w_aabb * 0.5) / page_w,
+                        y: (cy - h_aabb * 0.5) / page_h,
+                        w: w_aabb / page_w,
+                        h: h_aabb / page_h,
+                    },
+                }
+            })
+            .collect();
+
+        let (objs, _) = embed_and_inspect_text_objects(page_w, page_h, &words);
+        assert_eq!(objs.len(), 4);
+        for (i, o) in objs.iter().enumerate() {
+            let fs = o.font_size;
+            assert!(
+                fs >= 8.0 && fs <= 12.5,
+                "skewed 4° long-word AABB inflated font_size to {fs:.2} pt (expected ~10.2 pt) on word {i}"
+            );
+            assert!(
+                (o.rotation_deg.abs() - 4.0).abs() <= 0.6,
+                "expected ~4° tilt, got {:.2}° on word {i}",
+                o.rotation_deg
+            );
+        }
+    }
+
+    #[test]
+    fn short_line_inherits_global_page_skew_from_long_lines() {
+        let page_w = 595.28f32;
+        let page_h = 841.89f32;
+        let slope = 2.0f32.to_radians().tan();
+        let mut words = Vec::new();
+        // Long skewed line 1 (6 words spanning 340 pt at 2.0°)
+        for (i, txt) in ["The", "quick", "brown", "fox", "jumps", "high"].iter().enumerate() {
+            let x = 60.0 + i as f32 * 60.0;
+            let cy = 180.0 + (x + 22.0 - 60.0) * slope;
+            words.push(OcrWordBox {
+                text: (*txt).into(),
+                norm_rect: NormRect {
+                    x: x / page_w,
+                    y: (cy - 7.0) / page_h,
+                    w: 44.0 / page_w,
+                    h: 14.0 / page_h,
+                },
+            });
+        }
+        // Short 2-word line with descender height mismatch ("ABC" 10 pt next to "paging" 14 pt) on the SAME 2.0° skewed page
+        let cy_a = 260.0 + (100.0 + 18.0 - 60.0) * slope;
+        let cy_b = 260.0 + (170.0 + 24.0 - 60.0) * slope;
+        words.push(OcrWordBox {
+            text: "ABC".into(),
+            norm_rect: NormRect {
+                x: 100.0 / page_w,
+                y: (cy_a - 5.0) / page_h,
+                w: 36.0 / page_w,
+                h: 10.0 / page_h,
+            },
+        });
+        words.push(OcrWordBox {
+            text: "paging".into(),
+            norm_rect: NormRect {
+                x: 170.0 / page_w,
+                y: (cy_b - 5.0) / page_h,
+                w: 48.0 / page_w,
+                h: 14.0 / page_h,
+            },
+        });
+
+        let (objs, _) = embed_and_inspect_text_objects(page_w, page_h, &words);
+        assert_eq!(objs.len(), 8);
+        // The last two words ("ABC", "paging") must inherit ~-2.0° from the long line, not ~-4.5° or 0°
+        for idx in [6usize, 7] {
+            assert!(
+                (objs[idx].rotation_deg - (-2.0)).abs() <= 0.35,
+                "short line on 2° skewed page did not inherit global skew: got {:.2}°",
+                objs[idx].rotation_deg
+            );
+        }
+    }
 }
