@@ -5383,3 +5383,48 @@ html[data-theme="dark"] .sig-status-badge.invalid {
   font-size: 13px;
   font-weight: 500;
 }
+
+/* Unified Delayed Tooltip */
+.app-tooltip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 9000;
+  pointer-events: none;
+  user-select: none;
+  width: max-content;
+  max-width: min(320px, calc(100vw - 16px));
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
+  opacity: 0;
+  visibility: hidden;
+  transition: none;
+}
+
+html[data-theme="dark"] .app-tooltip {
+  background: var(--surface-alt);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
+}
+
+.app-tooltip.visible {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 100ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-tooltip.visible {
+    transition: none;
+  }
+}

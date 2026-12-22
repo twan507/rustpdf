@@ -66,6 +66,7 @@ import { MarkdownRibbon } from "./markdown/MarkdownRibbon";
 import { MarkdownWorkspace } from "./markdown/MarkdownWorkspace";
 import "./markdown/markdown.css";
 import { nextRulerUnit } from "./utils/rulerMath";
+import { initUnifiedTooltips } from "./utils/tooltip";
 import type {
   AnnotationInfo,
   AnnotTool,
@@ -838,6 +839,8 @@ export const App: React.FC = () => {
   const handoff = useHandoff(getHandoffSnapshot, handleHandoffFailed);
   const appShellRef = useRef<HTMLDivElement | null>(null);
   const [showSwitchingOverlay, setShowSwitchingOverlay] = useState(false);
+
+  useEffect(() => initUnifiedTooltips(), []);
 
   useLayoutEffect(() => {
     const shell = appShellRef.current;

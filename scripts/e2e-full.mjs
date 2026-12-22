@@ -4540,7 +4540,207 @@ async function main() {
     );
     await evalJs(`localStorage.removeItem("__e2e_prompt_cfg__")`);
     console.log("SUITE 33 PASS: Update Reminder Window (EN/VI, Dark/Light, Remind later, progress -> done, error download link)");
-    console.log("\nALL 33 E2E SUITES PASSED!");
+
+    // =========================================================================
+    // SUITE 34: Unified Delayed Tooltips (0.7s rest delay, jitter >3px, click/wheel/key hide, disabled, live lang, viewport bounds)
+    // =========================================================================
+    const s34Start = Date.now();
+    await evalJs(`
+      localStorage.setItem("rustpdf_lang", "en");
+      localStorage.setItem("rustpdf_theme", "light");
+      localStorage.removeItem("__e2e_resume_tabs__");
+      localStorage.removeItem("__e2e_startup_files__");
+    `);
+    await send("Page.navigate", { url: APP_URL });
+    assert(await waitForCond(`!!document.querySelector('[data-tool="file-tab"]')`, 5000), "Suite 34: app did not mount");
+    await evalJs(`window.dispatchEvent(new CustomEvent("rustpdf:open-external-files", { detail: ["C:\\\\Docs\\\\TooltipTest.pdf"] }))`);
+    assert(
+      await waitForCond(`document.querySelectorAll('.doc-tab').length === 1 && !!document.querySelector('[data-tool="zoom-in"]:not([disabled])')`, 5000),
+      "Suite 34: TooltipTest.pdf did not open"
+    );
+    await ensureDrawing();
+
+    const getTip = () => evalJs(`(() => {
+      const el = document.querySelector('.app-tooltip');
+      if (!el) return { exists: false, visible: false, opacity: 0, text: '', pointerEvents: '', rect: null, vw: window.innerWidth, vh: window.innerHeight };
+      const cs = getComputedStyle(el);
+      const opacity = parseFloat(cs.opacity) || 0;
+      const visible = el.classList.contains('visible') && cs.visibility !== 'hidden' && opacity > 0;
+      const r = el.getBoundingClientRect();
+      return {
+        exists: true,
+        visible,
+        hasVisibleClass: el.classList.contains('visible'),
+        opacity,
+        text: el.textContent || '',
+        pointerEvents: cs.pointerEvents,
+        rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height },
+        vw: window.innerWidth,
+        vh: window.innerHeight,
+      };
+    })()`);
+
+    const centerOf = (sel) => evalJs(`(() => {
+      const el = document.querySelector(${JSON.stringify(sel)});
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+    })()`);
+
+    const waitTipShown = (timeoutMs = 1100) =>
+      waitForCond(`(() => { const el = document.querySelector('.app-tooltip.visible'); return !!el && getComputedStyle(el).visibility !== 'hidden' && parseFloat(getComputedStyle(el).opacity) > 0.5; })()`, timeoutMs, 30);
+
+    const zoomInPt = await centerOf('[data-tool="zoom-in"]');
+    const zoomOutPt = await centerOf('[data-tool="zoom-out"]');
+    const modeHandPt = await centerOf('[data-tool="mode-hand"]');
+    const undoPt = await centerOf('[data-tool="qat-undo"]');
+    const closePt = await centerOf('[data-tool="win-close"]');
+    const statusRightPt = await centerOf('.status-bar button[title="Properties Pane"]');
+    assert(zoomInPt && zoomOutPt && modeHandPt && undoPt && closePt && statusRightPt, "Suite 34: required UI buttons missing");
+
+    // 1. Rest on ribbon button: hidden before 600ms, visible with exact text by 1000ms
+    await mouseMove(5, 5);
+    const tRest = Date.now();
+    await mouseMove(zoomInPt.x, zoomInPt.y);
+    const waitBefore600 = Math.max(0, 500 - (Date.now() - tRest));
+    if (waitBefore600 > 0) await sleep(waitBefore600);
+    const tipEarly = await getTip();
+    assert(!tipEarly.visible && !tipEarly.hasVisibleClass, `Suite 34: tooltip appeared too early (${Date.now() - tRest}ms): ${JSON.stringify(tipEarly)}`);
+    assert(await waitTipShown(Math.max(450, 1050 - (Date.now() - tRest))), "Suite 34: tooltip did not appear within 1000ms on zoom-in");
+    const tipZoomIn = await getTip();
+    assert(
+      tipZoomIn.text === "Zoom In" &&
+        tipZoomIn.pointerEvents === "none" &&
+        tipZoomIn.rect.top >= zoomInPt.bottom &&
+        !new RegExp(viRe).test(tipZoomIn.text),
+      `Suite 34: zoom-in tooltip mismatch: ${JSON.stringify(tipZoomIn)}`
+    );
+
+    // Leave button -> native title attribute must still be intact
+    await mouseMove(5, 5);
+    assert(
+      (await evalJs(`document.querySelector('[data-tool="zoom-in"]')?.getAttribute('title')`)) === "Zoom In",
+      "Suite 34: zoom-in title was not restored after leaving"
+    );
+
+    // 2. Move back and forth > 3px on button for 1.5s: must NOT appear
+    const jitterStart = Date.now();
+    let step = 0;
+    while (Date.now() - jitterStart < 1520) {
+      const dx = step % 2 === 0 ? -4 : 4;
+      await mouseMove(zoomInPt.x + dx, zoomInPt.y);
+      step += 1;
+      await sleep(160);
+      const tCur = await getTip();
+      assert(!tCur.visible && !tCur.hasVisibleClass, `Suite 34: tooltip appeared while moving >3px at step ${step}`);
+    }
+
+    // 3. While visible, move to another button: hides immediately, new one stays hidden before 600ms, then appears
+    assert(await waitTipShown(1100), "Suite 34: tooltip did not appear after jitter stopped");
+    const tSwitch = Date.now();
+    await mouseMove(zoomOutPt.x, zoomOutPt.y);
+    const tipSwitchedNow = await getTip();
+    assert(!tipSwitchedNow.visible && !tipSwitchedNow.hasVisibleClass, `Suite 34: old tooltip did not hide immediately on switch: ${JSON.stringify(tipSwitchedNow)}`);
+    const waitSwitchBefore600 = Math.max(0, 500 - (Date.now() - tSwitch));
+    if (waitSwitchBefore600 > 0) await sleep(waitSwitchBefore600);
+    const tipSwitchEarly = await getTip();
+    assert(!tipSwitchEarly.visible && !tipSwitchEarly.hasVisibleClass, `Suite 34: new tooltip appeared before 600ms after switch (${Date.now() - tSwitch}ms)`);
+    assert(await waitTipShown(Math.max(450, 1050 - (Date.now() - tSwitch))), "Suite 34: zoom-out tooltip did not appear after switch");
+    assert((await getTip()).text === "Zoom Out", `Suite 34: zoom-out tooltip text mismatch: ${(await getTip()).text}`);
+
+    // 4. While visible, click -> hides immediately and stays hidden for 1s; leaving and returning shows it again
+    await mouseDown(zoomOutPt.x, zoomOutPt.y);
+    await mouseUp(zoomOutPt.x, zoomOutPt.y);
+    const tipAfterClick = await getTip();
+    assert(!tipAfterClick.visible && !tipAfterClick.hasVisibleClass, "Suite 34: tooltip did not hide immediately on click");
+    await sleep(1050);
+    const tipAfter1s = await getTip();
+    assert(!tipAfter1s.visible && !tipAfter1s.hasVisibleClass, "Suite 34: tooltip re-appeared after click without leaving");
+    await mouseMove(5, 5);
+    await mouseMove(zoomOutPt.x, zoomOutPt.y);
+    assert(await waitTipShown(1100), "Suite 34: tooltip did not re-appear after leaving and returning");
+
+    // 5. Scroll (wheel) and keydown hide immediately
+    await mouseWheel(zoomOutPt.x, zoomOutPt.y, 120);
+    assert(
+      await waitForCond(`!document.querySelector('.app-tooltip.visible')`, 400, 20),
+      `Suite 34: tooltip did not hide on wheel/scroll: ${JSON.stringify(await getTip())}`
+    );
+    await mouseMove(modeHandPt.x, modeHandPt.y);
+    assert(await waitTipShown(1100), "Suite 34: mode-hand tooltip did not appear");
+    assert((await getTip()).text === "Drag to pan pages (H or hold Space)", `Suite 34: mode-hand text mismatch: ${(await getTip()).text}`);
+    await keyPress("Escape", "Escape");
+    const tipAfterKey = await getTip();
+    assert(!tipAfterKey.visible && !tipAfterKey.hasVisibleClass, "Suite 34: tooltip did not hide on keydown");
+
+    // 6. Disabled button with title shows tooltip (hit disabled button surface directly, not just inner SVG)
+    assert(await evalJs(`document.querySelector('[data-tool="qat-undo"]')?.disabled === true`), "Suite 34: qat-undo expected to be disabled");
+    await mouseMove(Math.round(undoPt.left + 3), Math.round(undoPt.top + 3));
+    assert(await waitTipShown(1100), "Suite 34: disabled button (qat-undo) tooltip did not appear");
+    const tipDisabled = await getTip();
+    assert(tipDisabled.text === "Undo", `Suite 34: disabled qat-undo tooltip mismatch: ${JSON.stringify(tipDisabled)}`);
+    await mouseMove(5, 5);
+    assert(
+      (await evalJs(`document.querySelector('[data-tool="qat-undo"]')?.getAttribute('title')`)) === "Undo",
+      "Suite 34: disabled qat-undo title was not restored after leaving"
+    );
+
+    // 7. Live language switch while hovering updates tooltip text and restores updated title on leave
+    await mouseMove(zoomInPt.x, zoomInPt.y);
+    assert(await waitTipShown(1100), "Suite 34: zoom-in tooltip did not appear before lang switch");
+    await evalJs(`document.querySelector('[data-tool="toggle-lang"]')?.click()`);
+    assert(
+      await waitForCond(`document.querySelector('.app-tooltip.visible')?.textContent === 'Phóng to'`, 800, 30),
+      `Suite 34: tooltip did not update live on EN->VI switch, got: ${JSON.stringify(await getTip())}`
+    );
+    await mouseMove(5, 5);
+    assert(
+      (await evalJs(`document.querySelector('[data-tool="zoom-in"]')?.getAttribute('title')`)) === "Phóng to",
+      "Suite 34: zoom-in title did not preserve updated Vietnamese value after leaving"
+    );
+    await evalJs(`document.querySelector('[data-tool="toggle-lang"]')?.click()`);
+    assert(
+      await waitForCond(`document.querySelector('[data-tool="zoom-in"]')?.getAttribute('title') === 'Zoom In'`, 800, 30),
+      "Suite 34: language did not switch back to EN"
+    );
+
+    // 8. Viewport bounds at right edge (win-close) and bottom edge (status bar) + inert suppression + zero VI leak
+    await mouseMove(closePt.x, closePt.y);
+    assert(await waitTipShown(1100), "Suite 34: right-edge win-close tooltip did not appear");
+    const tipClose = await getTip();
+    assert(
+      tipClose.text === "Close" &&
+        tipClose.rect.left >= 0 &&
+        tipClose.rect.right <= tipClose.vw &&
+        tipClose.rect.top >= 0 &&
+        tipClose.rect.bottom <= tipClose.vh,
+      `Suite 34: right-edge tooltip out of viewport: ${JSON.stringify(tipClose)}`
+    );
+
+    await mouseMove(statusRightPt.x, statusRightPt.y);
+    assert(await waitTipShown(1100), "Suite 34: bottom status-bar tooltip did not appear");
+    const tipStatus = await getTip();
+    assert(
+      tipStatus.text === "Properties Pane" &&
+        tipStatus.rect.left >= 0 &&
+        tipStatus.rect.right <= tipStatus.vw &&
+        tipStatus.rect.top >= 0 &&
+        tipStatus.rect.bottom <= tipStatus.vh &&
+        tipStatus.rect.bottom <= statusRightPt.top,
+      `Suite 34: bottom status-bar tooltip out of viewport or not above button: ${JSON.stringify(tipStatus)}`
+    );
+    assert(!(await evalJs(`new RegExp("${viRe}").test(document.body.innerText)`)), "Suite 34: VI leak in EN tooltip mode");
+
+    // Inert .app-shell hides visible tooltip immediately
+    await evalJs(`document.querySelector('.app-shell').inert = true`);
+    assert(
+      await waitForCond(`!document.querySelector('.app-tooltip.visible')`, 400, 30),
+      "Suite 34: tooltip did not hide when .app-shell became inert"
+    );
+    await evalJs(`document.querySelector('.app-shell').inert = false`);
+    await mouseMove(5, 5);
+    console.log(`SUITE 34 PASS: Unified Delayed Tooltips (${((Date.now() - s34Start) / 1000).toFixed(1)}s)`);
+    console.log("\nALL 34 E2E SUITES PASSED!");
     ws.close();
   } finally {
     try { await closeBrowser(); } catch {}
