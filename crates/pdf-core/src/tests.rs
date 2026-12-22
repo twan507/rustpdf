@@ -4657,3 +4657,143 @@ fn test_extract_non_bmp_surrogate_pair_math_symbols() {
         tm.rects[x_pos]
     );
 }
+
+#[test]
+fn test_ocr_layer_tracks_skewed_1_5_deg_line_and_reads_as_one_line() {
+    let page_w = 595.28f32;
+    let page_h = 841.89f32;
+    let slope = 1.5f32.to_radians().tan(); // sloping downward left-to-right by 1.5°
+    let labels = [
+        "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "India", "Juliet",
+    ];
+    let box_h_pt = 14.0f32;
+    let box_w_pt = 42.0f32;
+    let x_start_pt = 50.0f32;
+    let step_pt = 48.0f32; // spans ~480 pt
+    let y0_pt = 200.0f32;
+
+    let words: Vec<crate::ocr::OcrWordBox> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, &txt)| {
+            let x_pt = x_start_pt + i as f32 * step_pt;
+            let cx_pt = x_pt + box_w_pt * 0.5;
+            // Inject a single 4.5 pt vertical outlier on word 5 to verify robust slope fitting
+            let outlier = if i == 5 { -4.5f32 } else { 0.0 };
+            let y_pt = y0_pt + (cx_pt - x_start_pt) * slope + outlier;
+            crate::ocr::OcrWordBox {
+                text: txt.to_string(),
+                norm_rect: NormRect {
+                    x: x_pt / page_w,
+                    y: y_pt / page_h,
+                    w: box_w_pt / page_w,
+                    h: box_h_pt / page_h,
+                },
+            }
+        })
+        .collect();
+
+    let font_bytes = crate::fonts::load_font_bytes("Arial", false, false).expect("Arial font");
+    let saved = crate::pdfium_ffi::with_pdfium(|api| {
+        let doc = crate::pdfium_ffi::OwnedDoc::new_empty(api)?;
+        let p = unsafe { (api.fpdf_page_new)(doc.doc, 0, page_w as f64, page_h as f64) };
+        unsafe { (api.fpdf_close_page)(p) };
+        let inserted = crate::ocr::embed_ocr_words_layer(api, &doc, 0, &words, &font_bytes)?;
+        assert!(inserted);
+        doc.save_to_bytes_full()
+    })
+    .expect("embed skewed OCR layer");
+
+    let (tm, extracted) = crate::pdfium_ffi::with_pdfium(|api| {
+        let doc = crate::pdfium_ffi::OwnedDoc::from_bytes(api, saved, None)?;
+        let tm = crate::render::get_page_text_map(api, &doc, 0)?;
+        let extracted = crate::render::extract_page_text(api, &doc, 0)?;
+        Ok((tm, extracted))
+    })
+    .expect("read back skewed OCR");
+
+    // Must read back as a single continuous line containing every word
+    assert!(
+        !extracted.contains('\n'),
+        "skewed OCR line broke into multiple lines: {extracted:?}"
+    );
+    for lbl in &labels {
+        assert!(extracted.contains(lbl), "missing word {lbl} in {extracted:?}");
+    }
+
+    // Check vertical deviation of every non-outlier word's embedded box vs its OCR box (<= 1.5 pt)
+    let chars: Vec<char> = tm.text.chars().collect();
+    for (i, &lbl) in labels.iter().enumerate() {
+        if i == 5 {
+            continue; // skip injected outlier
+        }
+        let needle: Vec<char> = lbl.chars().collect();
+        let start = chars
+            .windows(needle.len())
+            .position(|w| w == needle.as_slice())
+            .unwrap_or_else(|| panic!("word {lbl} not found in text map {:?}", tm.text));
+        let mut cy_sum = 0.0f32;
+        let mut cy_cnt = 0usize;
+        for ci in start..start + needle.len() {
+            let r = tm.rects[ci];
+            if r[2] > 0.0001 && r[3] > 0.0001 {
+                cy_sum += (r[1] + r[3] * 0.5) * page_h;
+                cy_cnt += 1;
+            }
+        }
+        assert!(cy_cnt > 0, "no rects for {lbl}");
+        let actual_cy_pt = cy_sum / cy_cnt as f32;
+        let expected_cy_pt = (words[i].norm_rect.y + words[i].norm_rect.h * 0.5) * page_h;
+        let err_pt = (actual_cy_pt - expected_cy_pt).abs();
+        assert!(
+            err_pt <= 1.5,
+            "word {i} ({lbl}) deviated by {err_pt:.2} pt (actual_cy={actual_cy_pt:.2}, expected_cy={expected_cy_pt:.2})"
+        );
+    }
+}
+
+#[test]
+fn test_ocr_layer_straight_line_stays_level_and_continuous() {
+    let page_w = 595.28f32;
+    let page_h = 841.89f32;
+    let labels = ["One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight"];
+    let jitter = [0.0f32, 0.4, -0.3, 0.2, -0.4, 0.3, -0.2, 0.1];
+    let words: Vec<crate::ocr::OcrWordBox> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, &txt)| crate::ocr::OcrWordBox {
+            text: txt.to_string(),
+            norm_rect: NormRect {
+                x: (60.0 + i as f32 * 56.0) / page_w,
+                y: (300.0 + jitter[i]) / page_h,
+                w: 44.0 / page_w,
+                h: 14.0 / page_h,
+            },
+        })
+        .collect();
+
+    let font_bytes = crate::fonts::load_font_bytes("Arial", false, false).expect("Arial font");
+    let saved = crate::pdfium_ffi::with_pdfium(|api| {
+        let doc = crate::pdfium_ffi::OwnedDoc::new_empty(api)?;
+        let p = unsafe { (api.fpdf_page_new)(doc.doc, 0, page_w as f64, page_h as f64) };
+        unsafe { (api.fpdf_close_page)(p) };
+        assert!(crate::ocr::embed_ocr_words_layer(api, &doc, 0, &words, &font_bytes)?);
+        doc.save_to_bytes_full()
+    })
+    .expect("embed straight OCR layer");
+
+    let (tm, extracted) = crate::pdfium_ffi::with_pdfium(|api| {
+        let doc = crate::pdfium_ffi::OwnedDoc::from_bytes(api, saved, None)?;
+        let tm = crate::render::get_page_text_map(api, &doc, 0)?;
+        let extracted = crate::render::extract_page_text(api, &doc, 0)?;
+        Ok((tm, extracted))
+    })
+    .expect("read back straight OCR");
+
+    assert_eq!(extracted, "One Two Three Four Five Six Seven Eight");
+    // Straight line should remain level: first and last word centers within 0.5 pt
+    let first_r = tm.rects.iter().find(|r| r[2] > 0.0001 && r[3] > 0.0001).unwrap();
+    let last_r = tm.rects.iter().rev().find(|r| r[2] > 0.0001 && r[3] > 0.0001).unwrap();
+    let dy_pt = ((first_r[1] + first_r[3] * 0.5) - (last_r[1] + last_r[3] * 0.5)).abs() * page_h;
+    assert!(dy_pt <= 0.5, "straight OCR line was unexpectedly tilted: dy={dy_pt:.2} pt");
+}

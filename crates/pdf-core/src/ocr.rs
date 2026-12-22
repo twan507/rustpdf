@@ -647,6 +647,168 @@ pub fn recognize_page_words(
     recognize_bgra_words(&bgra, w, h, lang_tag)
 }
 
+/// Fit a robust Theil-Sen baseline `vy = intercept + slope * vx` (in top-down visual pt)
+/// for words on a single OCR line. Flat lines stay strictly horizontal (`slope = 0.0`).
+fn fit_robust_baseline(pts: &[(f32, f32)]) -> (f32, f32) {
+    let mut ys: Vec<f32> = pts.iter().map(|p| p.1).collect();
+    ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med_y = ys[ys.len() / 2];
+    if pts.len() < 2 {
+        return (0.0, med_y);
+    }
+    let x_min = pts.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+    let x_max = pts.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+    let span_x = x_max - x_min;
+    if span_x < 36.0 {
+        return (0.0, med_y);
+    }
+    let min_dx = (span_x * 0.15).max(12.0);
+    let mut slopes = Vec::new();
+    for i in 0..pts.len() {
+        for j in (i + 1)..pts.len() {
+            let dx = pts[j].0 - pts[i].0;
+            if dx.abs() >= min_dx {
+                slopes.push((pts[j].1 - pts[i].1) / dx);
+            }
+        }
+    }
+    if slopes.is_empty() {
+        return (0.0, med_y);
+    }
+    slopes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let max_slope = 8.0f32.to_radians().tan();
+    let slope = slopes[slopes.len() / 2].clamp(-max_slope, max_slope);
+    if slope.atan().to_degrees().abs() < 0.25 || (slope * span_x).abs() < 1.2 {
+        return (0.0, med_y);
+    }
+    let mut intercepts: Vec<f32> = pts.iter().map(|&(x, y)| y - slope * x).collect();
+    intercepts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let intercept = intercepts[intercepts.len() / 2];
+    (slope, intercept)
+}
+
+pub(crate) fn embed_ocr_words_layer(
+    api: &PdfiumApi,
+    doc: &OwnedDoc,
+    page_index: usize,
+    words: &[OcrWordBox],
+    font_bytes: &[u8],
+) -> PdfResult<bool> {
+    if words.is_empty() {
+        return Ok(false);
+    }
+    let page = OwnedPage::load(api, doc.doc, page_index)?;
+    let geom = page.geometry();
+    let (disp_w, disp_h) = geom.display_size();
+    let fnt = unsafe {
+        (api.fpdf_text_load_font)(
+            doc.doc,
+            font_bytes.as_ptr(),
+            font_bytes.len() as c_uint,
+            FPDF_FONT_TRUETYPE,
+            1,
+        )
+    };
+    if fnt.is_null() {
+        return Ok(false);
+    }
+
+    let mut inserted_any = false;
+    // Align baselines (including line slope for skewed scans) & font sizes across words on the
+    // same visual OCR line so selection tracks each word accurately without spurious line breaks.
+    let ocr_lines = crate::text_flow::group_ocr_words_into_lines(words);
+    for line_idxs in &ocr_lines {
+        if line_idxs.is_empty() {
+            continue;
+        }
+        let mut line_heights: Vec<f32> = line_idxs
+            .iter()
+            .map(|&wi| (words[wi].norm_rect.h * disp_h).max(4.0))
+            .collect();
+        line_heights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med_box_h = line_heights[line_heights.len() / 2];
+        let line_font_size = (med_box_h * 0.85).clamp(4.0, 96.0);
+
+        let pts: Vec<(f32, f32)> = line_idxs
+            .iter()
+            .map(|&wi| {
+                let nr = words[wi].norm_rect;
+                let vx = (nr.x + nr.w * 0.5) * disp_w;
+                let vy = (nr.y + nr.h * 0.85).min(0.995) * disp_h;
+                (vx, vy)
+            })
+            .collect();
+        let (slope, intercept) = fit_robust_baseline(&pts);
+        let angle_rad = -slope.atan();
+        let angle_deg = angle_rad.to_degrees();
+        let cos_a = angle_rad.cos().max(0.5);
+
+        for (pos, &wi) in line_idxs.iter().enumerate() {
+            let wb = &words[wi];
+            let box_w = (wb.norm_rect.w * disp_w / cos_a).max(2.0);
+            let is_last_on_line = pos + 1 == line_idxs.len();
+            let word_baseline_ny =
+                ((intercept + slope * (wb.norm_rect.x * disp_w)) / disp_h).clamp(0.005, 0.995);
+
+            unsafe {
+                let tobj = (api.fpdf_page_obj_create_text_obj)(doc.doc, fnt, line_font_size);
+                if tobj.is_null() {
+                    continue;
+                }
+                let word_txt = if is_last_on_line {
+                    wb.text.clone()
+                } else {
+                    format!("{} ", wb.text)
+                };
+                let u16s = to_utf16_null(&word_txt);
+                if (api.fpdf_text_set_text)(tobj, u16s.as_ptr()) == 0 {
+                    (api.fpdf_page_obj_destroy)(tobj);
+                    continue;
+                }
+
+                let (mut l, mut b, mut r, mut t) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                let sx = if (api.fpdf_page_obj_get_bounds)(tobj, &mut l, &mut b, &mut r, &mut t)
+                    != 0
+                {
+                    let nat_w = (r - l).abs().max(1.0);
+                    (box_w / nat_w).clamp(0.4, 2.5)
+                } else {
+                    1.0
+                };
+
+                (api.fpdf_text_obj_set_text_render_mode)(tobj, FPDF_TEXTRENDERMODE_INVISIBLE);
+                (api.fpdf_page_obj_set_fill_color)(tobj, 0, 0, 0, 0);
+
+                let m = geom.upright_text_matrix(
+                    wb.norm_rect.x,
+                    word_baseline_ny,
+                    0.0,
+                    0.0,
+                    angle_deg,
+                );
+                let mat = FsMatrix {
+                    a: m[0] * sx,
+                    b: m[1] * sx,
+                    c: m[2],
+                    d: m[3],
+                    e: m[4],
+                    f: m[5],
+                };
+                (api.fpdf_page_obj_set_matrix)(tobj, &mat);
+                (api.fpdf_page_insert_object)(page.page, tobj);
+                inserted_any = true;
+            }
+        }
+    }
+    unsafe {
+        if inserted_any {
+            (api.fpdf_page_generate_content)(page.page);
+        }
+        (api.fpdf_font_close)(fnt);
+    }
+    Ok(inserted_any)
+}
+
 pub fn ocr_pages(
     api: &PdfiumApi,
     doc: &OwnedDoc,
@@ -702,123 +864,8 @@ pub fn ocr_pages(
 
         if embed_searchable_layer && !words.is_empty() {
             if let Some(ref fbytes) = font_bytes {
-                let page = OwnedPage::load(api, doc.doc, p_idx)?;
-                let geom = page.geometry();
-                let fnt = unsafe {
-                    (api.fpdf_text_load_font)(
-                        doc.doc,
-                        fbytes.as_ptr(),
-                        fbytes.len() as c_uint,
-                        FPDF_FONT_TRUETYPE,
-                        1,
-                    )
-                };
-                if !fnt.is_null() {
-                    let mut inserted_any = false;
-                    // Align baselines & font sizes across words on the same visual OCR line
-                    // so PDFium and external PDF viewers select lines continuously instead of
-                    // inserting spurious line breaks between individual words.
-                    let ocr_lines = crate::text_flow::group_ocr_words_into_lines(&words);
-                    for line_idxs in &ocr_lines {
-                        if line_idxs.is_empty() {
-                            continue;
-                        }
-                        let mut line_heights: Vec<f32> = line_idxs
-                            .iter()
-                            .map(|&wi| {
-                                let pb = geom.norm_ui_rect_to_pdf(words[wi].norm_rect);
-                                (pb[3] - pb[1]).abs().max(4.0)
-                            })
-                            .collect();
-                        line_heights.sort_by(|a, b| {
-                            a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
-                        });
-                        let med_box_h = line_heights[line_heights.len() / 2];
-                        let line_font_size = (med_box_h * 0.85).clamp(4.0, 96.0);
-
-                        let mut baselines: Vec<f32> = line_idxs
-                            .iter()
-                            .map(|&wi| {
-                                let nr = words[wi].norm_rect;
-                                (nr.y + nr.h * 0.85).min(0.995)
-                            })
-                            .collect();
-                        baselines.sort_by(|a, b| {
-                            a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
-                        });
-                        let line_baseline_ny = baselines[baselines.len() / 2];
-
-                        for (pos, &wi) in line_idxs.iter().enumerate() {
-                            let wb = &words[wi];
-                            let pdf_box = geom.norm_ui_rect_to_pdf(wb.norm_rect);
-                            let box_w = (pdf_box[2] - pdf_box[0]).abs().max(2.0);
-                            let is_last_on_line = pos + 1 == line_idxs.len();
-
-                            unsafe {
-                                let tobj = (api.fpdf_page_obj_create_text_obj)(
-                                    doc.doc,
-                                    fnt,
-                                    line_font_size,
-                                );
-                                if tobj.is_null() {
-                                    continue;
-                                }
-                                let word_txt = if is_last_on_line {
-                                    wb.text.clone()
-                                } else {
-                                    format!("{} ", wb.text)
-                                };
-                                let u16s = to_utf16_null(&word_txt);
-                                if (api.fpdf_text_set_text)(tobj, u16s.as_ptr()) == 0 {
-                                    (api.fpdf_page_obj_destroy)(tobj);
-                                    continue;
-                                }
-
-                                let (mut l, mut b, mut r, mut t) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-                                let sx = if (api.fpdf_page_obj_get_bounds)(
-                                    tobj, &mut l, &mut b, &mut r, &mut t,
-                                ) != 0
-                                {
-                                    let nat_w = (r - l).abs().max(1.0);
-                                    (box_w / nat_w).clamp(0.4, 2.5)
-                                } else {
-                                    1.0
-                                };
-
-                                (api.fpdf_text_obj_set_text_render_mode)(
-                                    tobj,
-                                    FPDF_TEXTRENDERMODE_INVISIBLE,
-                                );
-                                (api.fpdf_page_obj_set_fill_color)(tobj, 0, 0, 0, 0);
-
-                                let m = geom.upright_text_matrix(
-                                    wb.norm_rect.x,
-                                    line_baseline_ny,
-                                    0.0,
-                                    0.0,
-                                    0.0,
-                                );
-                                let mat = FsMatrix {
-                                    a: m[0] * sx,
-                                    b: m[1] * sx,
-                                    c: m[2],
-                                    d: m[3],
-                                    e: m[4],
-                                    f: m[5],
-                                };
-                                (api.fpdf_page_obj_set_matrix)(tobj, &mat);
-                                (api.fpdf_page_insert_object)(page.page, tobj);
-                                inserted_any = true;
-                            }
-                        }
-                    }
-                    unsafe {
-                        if inserted_any {
-                            (api.fpdf_page_generate_content)(page.page);
-                            modified_doc = true;
-                        }
-                        (api.fpdf_font_close)(fnt);
-                    }
+                if embed_ocr_words_layer(api, doc, p_idx, &words, fbytes)? {
+                    modified_doc = true;
                 }
             }
         }
