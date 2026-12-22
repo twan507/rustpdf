@@ -1923,9 +1923,18 @@ fn strip_field_value_keys(dict: &mut Dictionary) -> bool {
     changed
 }
 
-/// Recursively strips values/appearances from all sibling widgets & sub-fields under `node_id`
-/// while preserving the widget annotations themselves on other pages.
-fn clear_shared_field_values_recursive(
+fn field_has_own_name(doc: &Document, id: ObjectId) -> bool {
+    doc.get_dictionary(id)
+        .ok()
+        .and_then(|d| d.get(b"T").ok())
+        .and_then(|o| o.as_str().ok())
+        .is_some_and(|s| !s.is_empty())
+}
+
+/// Strips values/appearances from `node_id` and any unnamed widget kids (kids without their own
+/// `/T` name, i.e., widgets belonging to the SAME field per ISO 32000-1 §12.7.3.2). Distinct child
+/// sub-fields with their own `/T` are never touched.
+fn clear_same_field_values(
     doc: &mut Document,
     node_id: ObjectId,
     visited: &mut HashSet<ObjectId>,
@@ -1952,7 +1961,8 @@ fn clear_shared_field_values_recursive(
         }
     }
     for kid in kids {
-        if clear_shared_field_values_recursive(doc, kid, visited) {
+        // Only clear kids that do NOT have their own `/T` (widgets sharing this field).
+        if !field_has_own_name(doc, kid) && clear_same_field_values(doc, kid, visited) {
             changed = true;
         }
     }
@@ -2063,15 +2073,21 @@ fn redact_page_annotations_and_acroform(
     }
 
     // Collect full field names and parent chains of all removed widget/annotations BEFORE detaching.
+    // Only clear a parent's shared value when the removed widget has NO `/T` of its own (i.e. it
+    // belongs to the same terminal field as its parent, rather than being an independent named
+    // sibling under a non-terminal field group).
     let mut affected_field_names: HashSet<Vec<u8>> = HashSet::new();
-    let mut parent_ids_to_update: Vec<ObjectId> = Vec::new();
+    let mut parent_updates: std::collections::BTreeMap<ObjectId, bool> =
+        std::collections::BTreeMap::new();
     for &aid in &removed_ids {
         if let Some(fname) = full_field_name(doc, aid) {
             affected_field_names.insert(fname);
         }
         if let Ok(d) = doc.get_dictionary(aid) {
             if let Ok(pid) = d.get(b"Parent").and_then(|o| o.as_reference()) {
-                parent_ids_to_update.push(pid);
+                let shares_parent_field = !field_has_own_name(doc, aid);
+                let entry = parent_updates.entry(pid).or_insert(false);
+                *entry |= shares_parent_field;
             }
         }
     }
@@ -2143,18 +2159,19 @@ fn redact_page_annotations_and_acroform(
         }
     }
 
-    // 2. Detach removed widgets from their `/Parent /Kids`, clear shared values on the parent and
-    //    surviving sibling widgets (keeping sibling widgets intact on other pages!), and remove
-    //    now-empty parent fields from `/AcroForm /Fields`.
+    // 2. Detach removed widgets from their `/Parent /Kids`, clear shared values ONLY when the
+    //    removed widget belonged to the parent's own field (no `/T` of its own), and detach
+    //    now-empty parent groups without touching sibling fields' values.
     let mut fields_to_prune_from_acroform: HashSet<ObjectId> = removed_ids.clone();
-    for pid in parent_ids_to_update {
+    for (pid, shares_parent_field) in parent_updates {
         let (_, empty_after) = remove_ref_from_dict_array(doc, pid, b"Kids", &removed_ids);
-        // Clear shared value on this parent and all surviving sibling widgets
-        let mut visited = HashSet::new();
-        clear_shared_field_values_recursive(doc, pid, &mut visited);
+        if shares_parent_field {
+            let mut visited = HashSet::new();
+            clear_same_field_values(doc, pid, &mut visited);
+        }
         if empty_after {
             fields_to_prune_from_acroform.insert(pid);
-            // Walk up ancestors if any became empty
+            // Walk up ancestors detaching only now-empty groups (never clearing sibling values).
             let mut cur = pid;
             for _ in 0..16 {
                 let Some(gp) = doc
@@ -2168,8 +2185,6 @@ fn redact_page_annotations_and_acroform(
                 let mut cur_set = HashSet::new();
                 cur_set.insert(cur);
                 let (_, gp_empty) = remove_ref_from_dict_array(doc, gp, b"Kids", &cur_set);
-                let mut v2 = HashSet::new();
-                clear_shared_field_values_recursive(doc, gp, &mut v2);
                 if gp_empty {
                     fields_to_prune_from_acroform.insert(gp);
                     cur = gp;
@@ -2237,7 +2252,7 @@ fn redact_page_annotations_and_acroform(
             }
             for fid in to_clear {
                 let mut v = HashSet::new();
-                clear_shared_field_values_recursive(doc, fid, &mut v);
+                clear_same_field_values(doc, fid, &mut v);
             }
         }
     } else if let Some(cat_id) = doc

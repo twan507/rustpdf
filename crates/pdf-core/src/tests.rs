@@ -11828,3 +11828,172 @@ fn build_two_color_stamp_png() -> Vec<u8> {
             verify_double_sign("rustpdf_compressed", compressed_inc_sig1, None);
         }
     }
+
+    // =========================================================================
+    // Lượt 5 — A2: Hierarchical AcroForm redaction preserves sibling fields
+    // =========================================================================
+
+    #[test]
+    fn test_l5_a2_hierarchical_acroform_preserves_sibling_fields() {
+        use lopdf::{dictionary, Document, Object, Stream, StringFormat};
+
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let c1 = doc.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            b"BT /F1 12 Tf 72 780 Td (Customer Form) Tj ET\n".to_vec(),
+        ));
+        let p1 = doc.new_object_id();
+
+        let group_id = doc.new_object_id();
+        let root_group_id = doc.new_object_id();
+        let sub_only_group_id = doc.new_object_id();
+
+        // Sibling fields under /T (KhachHang), each with its OWN /T and /V:
+        let hoten_id = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "Parent" => group_id,
+            "T" => Object::String(b"HoTen".to_vec(), StringFormat::Literal),
+            "V" => Object::String(b"Nguyen Van A".to_vec(), StringFormat::Literal),
+            "P" => p1,
+            "Rect" => vec![72.into(), 700.into(), 260.into(), 724.into()],
+        });
+        let diachi_id = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "Parent" => group_id,
+            "T" => Object::String(b"DiaChi".to_vec(), StringFormat::Literal),
+            "V" => Object::String(b"Ha Noi".to_vec(), StringFormat::Literal),
+            "P" => p1,
+            "Rect" => vec![72.into(), 650.into(), 260.into(), 674.into()],
+        });
+        let sdt_id = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "Parent" => group_id,
+            "T" => Object::String(b"SoDienThoai".to_vec(), StringFormat::Literal),
+            "V" => Object::String(b"0901234567".to_vec(), StringFormat::Literal),
+            "P" => p1,
+            "Rect" => vec![72.into(), 600.into(), 260.into(), 624.into()],
+        });
+        doc.objects.insert(
+            group_id,
+            Object::Dictionary(dictionary! {
+                "T" => Object::String(b"KhachHang".to_vec(), StringFormat::Literal),
+                "Parent" => root_group_id,
+                "Kids" => vec![hoten_id.into(), diachi_id.into(), sdt_id.into()],
+            }),
+        );
+
+        // Second sub-group with a single child field that becomes empty upon redaction;
+        // detaching it from root_group_id must NOT wipe sibling group `KhachHang`!
+        let temp_secret_id = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "Parent" => sub_only_group_id,
+            "T" => Object::String(b"MaPin".to_vec(), StringFormat::Literal),
+            "V" => Object::String(b"999888".to_vec(), StringFormat::Literal),
+            "P" => p1,
+            "Rect" => vec![72.into(), 540.into(), 260.into(), 564.into()],
+        });
+        doc.objects.insert(
+            sub_only_group_id,
+            Object::Dictionary(dictionary! {
+                "T" => Object::String(b"BaoMat".to_vec(), StringFormat::Literal),
+                "Parent" => root_group_id,
+                "Kids" => vec![temp_secret_id.into()],
+            }),
+        );
+        doc.objects.insert(
+            root_group_id,
+            Object::Dictionary(dictionary! {
+                "T" => Object::String(b"HoSo".to_vec(), StringFormat::Literal),
+                "Kids" => vec![group_id.into(), sub_only_group_id.into()],
+            }),
+        );
+
+        doc.objects.insert(
+            p1,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+                "Contents" => c1,
+                "Annots" => vec![hoten_id.into(), diachi_id.into(), sdt_id.into(), temp_secret_id.into()],
+            }),
+        );
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![p1.into()], "Count" => 1,
+            }),
+        );
+        let acro_id = doc.add_object(dictionary! { "Fields" => vec![root_group_id.into()] });
+        let root_id = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => pages_id, "AcroForm" => acro_id,
+        });
+        doc.trailer.set(b"Root", root_id);
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("hier_form.pdf", pdf).unwrap();
+        // Redact ONLY `SoDienThoai` (y=600..624) and `MaPin` (y=540..564); leave `HoTen` & `DiaChi` untouched!
+        mgr.apply_redactions(
+            &info.doc_id,
+            0,
+            &[
+                NormRect {
+                    x: 65.0 / 595.0,
+                    y: (842.0 - 630.0) / 842.0,
+                    w: 210.0 / 595.0,
+                    h: 36.0 / 842.0,
+                },
+                NormRect {
+                    x: 65.0 / 595.0,
+                    y: (842.0 - 570.0) / 842.0,
+                    w: 210.0 / 595.0,
+                    h: 36.0 / 842.0,
+                },
+            ],
+            [0, 0, 0, 255],
+        )
+        .unwrap();
+
+        let out = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        let out_str = String::from_utf8_lossy(&out);
+        assert!(!out_str.contains("0901234567"), "redacted SoDienThoai leaked!");
+        assert!(!out_str.contains("999888"), "redacted MaPin leaked!");
+
+        let lo = Document::load_mem(&out).unwrap();
+        let mut found_hoten = false;
+        let mut found_diachi = false;
+        let mut found_baomat = false;
+        for obj in lo.objects.values() {
+            if let Ok(d) = obj.as_dict() {
+                let t = d.get(b"T").ok().and_then(|o| o.as_str().ok());
+                let v = d.get(b"V").ok().and_then(|o| o.as_str().ok());
+                if t == Some(b"HoTen") {
+                    assert_eq!(
+                        v,
+                        Some(b"Nguyen Van A".as_slice()),
+                        "A2: sibling field HoTen value was wiped!"
+                    );
+                    found_hoten = true;
+                }
+                if t == Some(b"DiaChi") {
+                    assert_eq!(
+                        v,
+                        Some(b"Ha Noi".as_slice()),
+                        "A2: sibling field DiaChi value was wiped!"
+                    );
+                    found_diachi = true;
+                }
+                if t == Some(b"BaoMat") {
+                    found_baomat = true;
+                }
+            }
+        }
+        assert!(found_hoten && found_diachi, "A2: sibling fields HoTen/DiaChi missing!");
+        assert!(!found_baomat, "A2: empty parent group BaoMat should have been pruned!");
+    }
