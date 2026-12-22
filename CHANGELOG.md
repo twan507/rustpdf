@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - **Scan Clean edge preservation (`crates/pdf-core/src/scan_clean.rs`):** Despeckle now strips only solid dark scanner borders near page edges instead of deleting entire connected drawing frames, table rules, and attached text that touch the page margin.
+- **Scan Clean tone preservation & photo-page detection (`crates/pdf-core/src/scan_clean.rs`, `ScanCleanModal.tsx`):** Background illumination is now estimated from real paper and harmonically interpolated across large grey/colour fills and embedded images so colours no longer wash out while gradual shadows still whiten; full-page photos and coloured covers are marked `photo_like` and skipped when cleaning all scanned pages.
 
 ---
 

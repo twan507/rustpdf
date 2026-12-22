@@ -663,6 +663,7 @@ export interface ScanPageInfo {
   width_px: number;
   height_px: number;
   dpi: number;
+  photo_like?: boolean;
 }
 
 export interface ScanCleanPageReport {

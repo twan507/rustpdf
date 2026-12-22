@@ -702,6 +702,8 @@ pub struct ScanPageInfo {
     pub width_px: u32,
     pub height_px: u32,
     pub dpi: f32,
+    #[serde(default)]
+    pub photo_like: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

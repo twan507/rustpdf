@@ -109,8 +109,9 @@ export const ScanCleanModal: React.FC<ScanCleanModalProps> = ({
       .then((pages) => {
         if (!alive) return;
         setScanPages(pages);
-        const cur = pages.find((p) => p.page_index === currentPage);
-        setPreviewIdx(cur ? cur.page_index : pages[0]?.page_index ?? null);
+        const nonPhotos = pages.filter((p) => !p.photo_like);
+        const cur = nonPhotos.find((p) => p.page_index === currentPage);
+        setPreviewIdx(cur ? cur.page_index : nonPhotos[0]?.page_index ?? pages[0]?.page_index ?? null);
       })
       .catch((e) => alive && setError(t.errScanCleanDetect(String(e))));
     return () => {
@@ -120,12 +121,20 @@ export const ScanCleanModal: React.FC<ScanCleanModalProps> = ({
   }, [doc.doc_id]);
 
   const allowed = useMemo(() => new Set((scanPages ?? []).map((p) => p.page_index)), [scanPages]);
+  const textScanPages = useMemo(
+    () => (scanPages ?? []).filter((p) => !p.photo_like).map((p) => p.page_index),
+    [scanPages],
+  );
+  const photoPages = useMemo(
+    () => (scanPages ?? []).filter((p) => p.photo_like).map((p) => p.page_index),
+    [scanPages],
+  );
   const selected = useMemo(() => {
     if (!scanPages) return [];
-    if (scope === "all") return scanPages.map((p) => p.page_index);
+    if (scope === "all") return textScanPages;
     if (scope === "current") return allowed.has(currentPage) ? [currentPage] : [];
     return parsePages(custom, allowed);
-  }, [scanPages, scope, custom, currentPage, allowed]);
+  }, [scanPages, scope, custom, currentPage, allowed, textScanPages]);
 
   const opts: ScanCleanOptions = useMemo(
     () => ({
@@ -370,7 +379,7 @@ export const ScanCleanModal: React.FC<ScanCleanModalProps> = ({
                     disabled={running}
                     onChange={(e) => setScope(e.target.value as Scope)}
                   >
-                    <option value="all">{t.scanCleanScopeAll(scanPages.length)}</option>
+                    <option value="all">{t.scanCleanScopeAll(textScanPages.length)}</option>
                     {allowed.has(currentPage) && (
                       <option value="current">
                         {t.scanCleanScopeCurrent} ({currentPage + 1})
@@ -378,6 +387,11 @@ export const ScanCleanModal: React.FC<ScanCleanModalProps> = ({
                     )}
                     <option value="custom">{t.scanCleanScopeCustom}</option>
                   </select>
+                  {scope === "all" && photoPages.length > 0 && (
+                    <div className="scanclean-muted" data-tool="scanclean-photo-skipped">
+                      {t.scanCleanSkippedPhoto(compactRanges(photoPages))}
+                    </div>
+                  )}
                   {scope === "custom" && (
                     <input
                       type="text"

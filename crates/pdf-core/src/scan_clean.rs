@@ -249,10 +249,22 @@ fn collect_drawn_xobjects(doc: &Document, id: ObjectId, out: &mut HashSet<Object
 
 pub fn detect_scanned_pages(bytes: &[u8]) -> PdfResult<Vec<ScanPageInfo>> {
     let doc = Document::load_mem(bytes).map_err(|e| PdfError::Other(format!("lopdf load failed: {e}")))?;
-    Ok(find_scan_candidates(&doc)
-        .into_iter()
-        .map(|c| ScanPageInfo { page_index: c.page_index, width_px: c.width, height_px: c.height, dpi: c.dpi })
-        .collect())
+    let cands = find_scan_candidates(&doc);
+    let mut infos: Vec<ScanPageInfo> = cands
+        .par_iter()
+        .map(|c| {
+            let photo_like = decode_candidate(&doc, c).map(|img| is_photo_like(&img)).unwrap_or(false);
+            ScanPageInfo {
+                page_index: c.page_index,
+                width_px: c.width,
+                height_px: c.height,
+                dpi: c.dpi,
+                photo_like,
+            }
+        })
+        .collect();
+    infos.sort_by_key(|p| p.page_index);
+    Ok(infos)
 }
 
 fn decode_candidate(doc: &Document, c: &ScanCandidate) -> PdfResult<RgbImage> {
@@ -291,13 +303,123 @@ fn luma(p: &Rgb<u8>) -> u8 {
 }
 
 #[inline]
+fn luma_f(c: [f32; 3]) -> f32 {
+    0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
+}
+
+#[inline]
 fn sat_of(c: [f32; 3]) -> f32 {
     c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
 }
 
+#[inline]
+fn looks_like_paper_rgb(c: [f32; 3], min_luma: f32) -> bool {
+    let l = luma_f(c);
+    if l < min_luma {
+        return false;
+    }
+    let mx = c[0].max(c[1]).max(c[2]);
+    let mn = c[0].min(c[1]).min(c[2]);
+    let sat = mx - mn;
+    if c[0] >= c[1] && c[1] >= c[2] {
+        // Warm / aged / ivory paper may have moderate yellow tint.
+        sat <= 55.0 && sat <= mx * 0.28
+    } else {
+        sat <= 35.0
+    }
+}
+
+#[inline]
+fn chroma_diff(c: [f32; 3], paper_ref: [f32; 3]) -> f32 {
+    let lc = luma_f(c).max(1.0);
+    let lp = luma_f(paper_ref).max(1.0);
+    let s = lp / lc;
+    (c[0] * s - paper_ref[0])
+        .abs()
+        .max((c[1] * s - paper_ref[1]).abs())
+        .max((c[2] * s - paper_ref[2]).abs())
+}
+
+/// Detect full-page photographs or full-bleed coloured covers that are not scanned text pages.
+/// Keeps a generous safety margin so a text page containing a half-page photo returns `false`.
+pub(crate) fn is_photo_like(img: &RgbImage) -> bool {
+    let (w, h) = img.dimensions();
+    if w < 16 || h < 16 {
+        return false;
+    }
+    let x0 = w / 20;
+    let x1 = (w - x0).max(x0 + 1);
+    let y0 = h / 20;
+    let y1 = (h - y0).max(y0 + 1);
+    let (cw, ch) = (x1 - x0, y1 - y0);
+    let sw = cw.min(160) as usize;
+    let sh = ch.min(220) as usize;
+    let mut grid_l = vec![0u8; sw * sh];
+    let mut grid_paper = vec![false; sw * sh];
+    let mut paper_px = 0usize;
+    let mut photo_tone_px = 0usize;
+    let total = sw * sh;
+    for sy in 0..sh {
+        let y = y0 + ((sy as u32 * ch) / sh as u32).min(ch - 1);
+        for sx in 0..sw {
+            let x = x0 + ((sx as u32 * cw) / sw as u32).min(cw - 1);
+            let p = img.get_pixel(x, y).0;
+            let cf = [p[0] as f32, p[1] as f32, p[2] as f32];
+            let l = luma_f(cf);
+            let is_p = looks_like_paper_rgb(cf, 145.0);
+            let is_bright_p = looks_like_paper_rgb(cf, 170.0);
+            let sat = sat_of(cf);
+            let idx = sy * sw + sx;
+            grid_l[idx] = l.round().clamp(0.0, 255.0) as u8;
+            grid_paper[idx] = is_p;
+            if is_p {
+                paper_px += 1;
+            }
+            if !is_bright_p && (l > 65.0 || sat > 35.0) {
+                photo_tone_px += 1;
+            }
+        }
+    }
+    let paper_frac = paper_px as f32 / total as f32;
+    if paper_frac < 0.22 {
+        return true;
+    }
+    let photo_tone_frac = photo_tone_px as f32 / total as f32;
+    if photo_tone_frac > 0.78 {
+        let mut bins = [0usize; 16];
+        for sy in 0..sh.saturating_sub(1) {
+            for sx in 0..sw.saturating_sub(1) {
+                let idx = sy * sw + sx;
+                if !grid_paper[idx] {
+                    continue;
+                }
+                let l0 = grid_l[idx] as i32;
+                let gx = (l0 - grid_l[idx + 1] as i32).abs();
+                let gy = (l0 - grid_l[idx + sw] as i32).abs();
+                if gx + gy < 18 {
+                    bins[(grid_l[idx] as usize) >> 4] += 1;
+                }
+            }
+        }
+        let max_3bin = (0usize..16)
+            .map(|b| {
+                let lo = b.saturating_sub(1);
+                let hi = (b + 1).min(15);
+                bins[lo..=hi].iter().sum::<usize>()
+            })
+            .max()
+            .unwrap_or(0);
+        let paper_mode_frac = max_3bin as f32 / total as f32;
+        if paper_mode_frac < 0.18 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Normalized colour -> cleaned colour: paper white, neutral ink crisp, coloured ink kept.
 fn tone_px(c: [f32; 3], t: &Tone, keep_color: bool) -> [u8; 3] {
-    let l = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+    let l = luma_f(c);
     let tt = ((l - t.black) / (t.white - t.black)).clamp(0.0, 1.0);
     let mut lt = 255.0 * tt.powf(t.gamma);
     if lt >= 242.0 {
@@ -313,12 +435,172 @@ fn tone_px(c: [f32; 3], t: &Tone, keep_color: bool) -> [u8; 3] {
     o
 }
 
-/// Coarse paper/illumination estimate: block max -> max filter -> blur, sampled bilinearly.
+/// Colour handling inside large solid/continuous-tone regions (photos, grey/colour fills):
+/// white paper border stays pure white, while interior tones keep their paper-normalized values.
+fn content_tone_px(c: [f32; 3], keep_color: bool) -> [u8; 3] {
+    let l = luma_f(c);
+    if l >= 235.0 && sat_of(c) <= 28.0 {
+        return [255, 255, 255];
+    }
+    if keep_color {
+        [
+            c[0].round().clamp(0.0, 255.0) as u8,
+            c[1].round().clamp(0.0, 255.0) as u8,
+            c[2].round().clamp(0.0, 255.0) as u8,
+        ]
+    } else {
+        let g = l.round().clamp(0.0, 255.0) as u8;
+        [g, g, g]
+    }
+}
+
+/// Coarse-to-fine harmonic interpolation filling `!known` cells smoothly from surrounding paper cells.
+fn interpolate_unknown_cells(vals: &mut [[f32; 3]], known: &[bool], w: usize, h: usize) {
+    if known.iter().all(|&k| k) {
+        return;
+    }
+    if w <= 4 && h <= 4 {
+        let mut sum = [0f64; 3];
+        let mut cnt = 0usize;
+        for (v, &k) in vals.iter().zip(known.iter()) {
+            if k {
+                for c in 0..3 {
+                    sum[c] += v[c] as f64;
+                }
+                cnt += 1;
+            }
+        }
+        let avg = if cnt > 0 {
+            [(sum[0] / cnt as f64) as f32, (sum[1] / cnt as f64) as f32, (sum[2] / cnt as f64) as f32]
+        } else {
+            [255.0; 3]
+        };
+        for (v, &k) in vals.iter_mut().zip(known.iter()) {
+            if !k {
+                *v = avg;
+            }
+        }
+    } else {
+        let cw = w.div_ceil(2);
+        let ch = h.div_ceil(2);
+        let mut cvals = vec![[255.0f32; 3]; cw * ch];
+        let mut cknown = vec![false; cw * ch];
+        for cy in 0..ch {
+            for cx in 0..cw {
+                let mut sum = [0f32; 3];
+                let mut cnt = 0usize;
+                for dy in 0..2 {
+                    let y = cy * 2 + dy;
+                    if y >= h {
+                        continue;
+                    }
+                    for dx in 0..2 {
+                        let x = cx * 2 + dx;
+                        if x >= w {
+                            continue;
+                        }
+                        let i = y * w + x;
+                        if known[i] {
+                            for c in 0..3 {
+                                sum[c] += vals[i][c];
+                            }
+                            cnt += 1;
+                        }
+                    }
+                }
+                if cnt > 0 {
+                    let ci = cy * cw + cx;
+                    cknown[ci] = true;
+                    cvals[ci] = [sum[0] / cnt as f32, sum[1] / cnt as f32, sum[2] / cnt as f32];
+                }
+            }
+        }
+        interpolate_unknown_cells(&mut cvals, &cknown, cw, ch);
+        // Bilinear upsample into unknown cells
+        for y in 0..h {
+            let fy = ((y as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, (ch - 1) as f32);
+            let y0 = fy as usize;
+            let y1 = (y0 + 1).min(ch - 1);
+            let ty = fy - y0 as f32;
+            for x in 0..w {
+                let idx = y * w + x;
+                if known[idx] {
+                    continue;
+                }
+                let fx = ((x as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, (cw - 1) as f32);
+                let x0 = fx as usize;
+                let x1 = (x0 + 1).min(cw - 1);
+                let tx = fx - x0 as f32;
+                let a = cvals[y0 * cw + x0];
+                let b = cvals[y0 * cw + x1];
+                let c = cvals[y1 * cw + x0];
+                let d = cvals[y1 * cw + x1];
+                let mut out = [0f32; 3];
+                for k in 0..3 {
+                    let top = a[k] * (1.0 - tx) + b[k] * tx;
+                    let bot = c[k] * (1.0 - tx) + d[k] * tx;
+                    out[k] = top * (1.0 - ty) + bot * ty;
+                }
+                vals[idx] = out;
+            }
+        }
+    }
+    // Gauss-Seidel Laplacian relaxation on unknown cells
+    let iters = if w <= 4 && h <= 4 { 8 } else { 6 };
+    for _ in 0..iters {
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                if known[idx] {
+                    continue;
+                }
+                let mut sum = [0f32; 3];
+                let mut cnt = 0.0f32;
+                if x > 0 {
+                    let v = vals[idx - 1];
+                    for k in 0..3 {
+                        sum[k] += v[k];
+                    }
+                    cnt += 1.0;
+                }
+                if x + 1 < w {
+                    let v = vals[idx + 1];
+                    for k in 0..3 {
+                        sum[k] += v[k];
+                    }
+                    cnt += 1.0;
+                }
+                if y > 0 {
+                    let v = vals[idx - w];
+                    for k in 0..3 {
+                        sum[k] += v[k];
+                    }
+                    cnt += 1.0;
+                }
+                if y + 1 < h {
+                    let v = vals[idx + w];
+                    for k in 0..3 {
+                        sum[k] += v[k];
+                    }
+                    cnt += 1.0;
+                }
+                if cnt > 0.0 {
+                    vals[idx] = [sum[0] / cnt, sum[1] / cnt, sum[2] / cnt];
+                }
+            }
+        }
+    }
+}
+
+/// Coarse paper/illumination estimate derived from real paper cells and harmonically
+/// interpolated across large dark/coloured content regions (photos, fills, covers).
 struct Background {
     gw: usize,
     gh: usize,
     block: f32,
     cells: Vec<[f32; 3]>,
+    /// True for coarse blocks belonging to large continuous-tone fills/photos (not paper+text).
+    content: Vec<bool>,
 }
 
 impl Background {
@@ -327,7 +609,8 @@ impl Background {
         let (w, h) = img.dimensions();
         let gw = w.div_ceil(block) as usize;
         let gh = h.div_ceil(block) as usize;
-        let g: Vec<[f32; 3]> = (0..gw * gh)
+        let n = gw * gh;
+        let g: Vec<[f32; 3]> = (0..n)
             .into_par_iter()
             .map(|i| {
                 let (gx, gy) = ((i % gw) as u32, (i / gw) as u32);
@@ -343,40 +626,215 @@ impl Background {
                 [m[0] as f32, m[1] as f32, m[2] as f32]
             })
             .collect();
-        let at = |v: &Vec<[f32; 3]>, x: i64, y: i64| v[y.clamp(0, gh as i64 - 1) as usize * gw + x.clamp(0, gw as i64 - 1) as usize];
-        let r = 3i64;
-        let mut mx: Vec<[f32; 3]> = (0..gw * gh)
-            .map(|i| {
-                let (gx, gy) = ((i % gw) as i64, (i / gw) as i64);
-                let mut m = [0f32; 3];
-                for dy in -r..=r {
-                    for dx in -r..=r {
-                        let v = at(&g, gx + dx, gy + dy);
-                        for c in 0..3 {
-                            m[c] = m[c].max(v[c]);
-                        }
+
+        // Separable max filter of radius r = 2 blocks (~3.4 mm at 300 dpi): crosses text strokes
+        // while creating a sharp step at the boundary of any large solid fill or image.
+        let r = 2i64;
+        let mut mh = vec![[0f32; 3]; n];
+        for gy in 0..gh {
+            let row = gy * gw;
+            for gx in 0..gw {
+                let lo = (gx as i64 - r).max(0) as usize;
+                let hi = (gx as i64 + r).min(gw as i64 - 1) as usize;
+                let mut mv = [0f32; 3];
+                for xx in lo..=hi {
+                    let v = g[row + xx];
+                    for c in 0..3 {
+                        mv[c] = mv[c].max(v[c]);
                     }
                 }
-                m
-            })
-            .collect();
-        for _ in 0..2 {
-            let src = mx.clone();
-            for (i, cell) in mx.iter_mut().enumerate() {
-                let (gx, gy) = ((i % gw) as i64, (i / gw) as i64);
-                let mut s = [0f32; 3];
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        let v = at(&src, gx + dx, gy + dy);
-                        for c in 0..3 {
-                            s[c] += v[c] / 9.0;
-                        }
-                    }
-                }
-                *cell = s;
+                mh[row + gx] = mv;
             }
         }
-        Self { gw, gh, block: block as f32, cells: mx }
+        let mut mx = vec![[0f32; 3]; n];
+        for gy in 0..gh {
+            let lo = (gy as i64 - r).max(0) as usize;
+            let hi = (gy as i64 + r).min(gh as i64 - 1) as usize;
+            for gx in 0..gw {
+                let mut mv = [0f32; 3];
+                for yy in lo..=hi {
+                    let v = mh[yy * gw + gx];
+                    for c in 0..3 {
+                        mv[c] = mv[c].max(v[c]);
+                    }
+                }
+                mx[gy * gw + gx] = mv;
+            }
+        }
+
+        // Estimate reference paper colour from bright, low-saturation paper-like cells.
+        let mut paper_cands: Vec<(f32, [f32; 3])> = mx
+            .iter()
+            .copied()
+            .filter(|&c| looks_like_paper_rgb(c, 135.0))
+            .map(|c| (luma_f(c), c))
+            .collect();
+        if paper_cands.len() < (n / 100).max(1) {
+            // No real paper on the page (e.g. full-bleed coloured cover cleaned explicitly).
+            return Self {
+                gw,
+                gh,
+                block: block as f32,
+                cells: vec![[255.0; 3]; n],
+                content: vec![true; n],
+            };
+        }
+        paper_cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let lo = (paper_cands.len() * 75) / 100;
+        let hi = ((paper_cands.len() * 95) / 100).max(lo + 1).min(paper_cands.len());
+        let slice = &paper_cands[lo..hi];
+        let mut paper_ref = [255.0f32; 3];
+        for k in 0..3 {
+            let mut ch: Vec<f32> = slice.iter().map(|(_, c)| c[k]).collect();
+            ch.sort_by(|a, b| a.total_cmp(b));
+            paper_ref[k] = ch[ch.len() / 2];
+        }
+        let ref_l = luma_f(paper_ref);
+
+        // Seed paper mask at bright cells matching paper chroma, then grow smoothly into
+        // gradual illumination shadows (book spine, uneven lighting) while stopping at sharp
+        // boundaries of solid grey/colour fills and photographs.
+        let mut is_paper = vec![false; n];
+        let mut queue = std::collections::VecDeque::new();
+        let seed_l_min = (ref_l - 22.0).max(120.0);
+        for (i, &c) in mx.iter().enumerate() {
+            if luma_f(c) >= seed_l_min && chroma_diff(c, paper_ref) <= 22.0 && looks_like_paper_rgb(c, 120.0) {
+                is_paper[i] = true;
+                queue.push_back(i);
+            }
+        }
+        if queue.is_empty() {
+            return Self {
+                gw,
+                gh,
+                block: block as f32,
+                cells: vec![[255.0; 3]; n],
+                content: vec![true; n],
+            };
+        }
+        let min_shadow_l = (ref_l * 0.45).max(85.0);
+        let max_step = 12.0f32;
+        while let Some(u) = queue.pop_front() {
+            let lu = luma_f(mx[u]);
+            let (ux, uy) = (u % gw, u / gw);
+            let nbrs = [
+                (ux > 0).then(|| u - 1),
+                (ux + 1 < gw).then(|| u + 1),
+                (uy > 0).then(|| u - gw),
+                (uy + 1 < gh).then(|| u + gw),
+            ];
+            for v in nbrs.into_iter().flatten() {
+                if is_paper[v] {
+                    continue;
+                }
+                let cv = mx[v];
+                let lv = luma_f(cv);
+                if lv >= min_shadow_l && chroma_diff(cv, paper_ref) <= 26.0 && (lu - lv).abs() <= max_step {
+                    is_paper[v] = true;
+                    queue.push_back(v);
+                }
+            }
+        }
+
+        let has_non_paper = is_paper.iter().any(|&p| !p);
+        if has_non_paper {
+            interpolate_unknown_cells(&mut mx, &is_paper, gw, gh);
+        }
+
+        // Smooth background with two separable 3-tap box passes.
+        let mut tmp = vec![[0f32; 3]; n];
+        for _ in 0..2 {
+            for gy in 0..gh {
+                let row = gy * gw;
+                for gx in 0..gw {
+                    let a = mx[row + gx.saturating_sub(1)];
+                    let b = mx[row + gx];
+                    let c = mx[row + (gx + 1).min(gw - 1)];
+                    tmp[row + gx] = [
+                        (a[0] + b[0] + c[0]) / 3.0,
+                        (a[1] + b[1] + c[1]) / 3.0,
+                        (a[2] + b[2] + c[2]) / 3.0,
+                    ];
+                }
+            }
+            for gy in 0..gh {
+                let y0 = gy.saturating_sub(1) * gw;
+                let y1 = gy * gw;
+                let y2 = (gy + 1).min(gh - 1) * gw;
+                for gx in 0..gw {
+                    let a = tmp[y0 + gx];
+                    let b = tmp[y1 + gx];
+                    let c = tmp[y2 + gx];
+                    mx[y1 + gx] = [
+                        (a[0] + b[0] + c[0]) / 3.0,
+                        (a[1] + b[1] + c[1]) / 3.0,
+                        (a[2] + b[2] + c[2]) / 3.0,
+                    ];
+                }
+            }
+        }
+
+        // Build precise content mask extending from `!is_paper` cores out to the exact boundary
+        // of solid fills/photos without swallowing nearby text lines.
+        let mut content = vec![false; n];
+        if has_non_paper {
+            let mut solid = vec![false; n];
+            for i in 0..n {
+                let b = mx[i];
+                let ng = [
+                    (g[i][0] * 255.0 / b[0].max(60.0)).min(255.0),
+                    (g[i][1] * 255.0 / b[1].max(60.0)).min(255.0),
+                    (g[i][2] * 255.0 / b[2].max(60.0)).min(255.0),
+                ];
+                solid[i] = luma_f(ng) < 228.0 || sat_of(ng) > 28.0;
+            }
+            let mut core = vec![false; n];
+            let mut q = std::collections::VecDeque::new();
+            for i in 0..n {
+                if !is_paper[i] {
+                    core[i] = true;
+                    q.push_back((i, 0u8));
+                }
+            }
+            // Walk outward up to r + 2 blocks across solid (non-paper-containing) blocks.
+            while let Some((u, dist)) = q.pop_front() {
+                if dist >= 4 {
+                    continue;
+                }
+                let (ux, uy) = (u % gw, u / gw);
+                let nbrs = [
+                    (ux > 0).then(|| u - 1),
+                    (ux + 1 < gw).then(|| u + 1),
+                    (uy > 0).then(|| u - gw),
+                    (uy + 1 < gh).then(|| u + gw),
+                ];
+                for v in nbrs.into_iter().flatten() {
+                    if !core[v] && solid[v] {
+                        core[v] = true;
+                        q.push_back((v, dist + 1));
+                    }
+                }
+            }
+            // Dilate by 1 block to include edge blocks straddling the boundary of the fill.
+            for gy in 0..gh {
+                for gx in 0..gw {
+                    if !core[gy * gw + gx] {
+                        continue;
+                    }
+                    let y0 = gy.saturating_sub(1);
+                    let y1 = (gy + 1).min(gh - 1);
+                    let x0 = gx.saturating_sub(1);
+                    let x1 = (gx + 1).min(gw - 1);
+                    for yy in y0..=y1 {
+                        for xx in x0..=x1 {
+                            content[yy * gw + xx] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        Self { gw, gh, block: block as f32, cells: mx, content }
     }
 
     fn at(&self, x: f32, y: f32) -> [f32; 3] {
@@ -394,10 +852,20 @@ impl Background {
         }
         o
     }
+
+    #[inline]
+    fn is_content(&self, x: f32, y: f32) -> bool {
+        if x < 0.0 || y < 0.0 {
+            return false;
+        }
+        let gx = ((x / self.block) as usize).min(self.gw - 1);
+        let gy = ((y / self.block) as usize).min(self.gh - 1);
+        self.content[gy * self.gw + gx]
+    }
 }
 
-/// Divide out paper colour and uneven illumination (in place).
-fn normalize(img: &mut RgbImage, dpi: f32) {
+/// Divide out paper colour and uneven illumination (in place), returning the estimated background.
+fn normalize(img: &mut RgbImage, dpi: f32) -> Background {
     let bg = Background::estimate(img, dpi);
     let w = img.width() as usize;
     img.par_chunks_mut(3 * w).enumerate().for_each(|(y, row)| {
@@ -408,6 +876,7 @@ fn normalize(img: &mut RgbImage, dpi: f32) {
             }
         }
     });
+    bg
 }
 
 fn cubic(t: f32) -> [f32; 4] {
@@ -1148,7 +1617,7 @@ pub(crate) fn clean_page(src: RgbImage, src_dpi: f32, page_index: usize, opts: &
     };
     drop(small);
 
-    normalize(&mut norm, src_dpi);
+    let bg = normalize(&mut norm, src_dpi);
     let nlum: Vec<u8> = norm.pixels().map(luma).collect();
 
     // 300-dpi cleaned page in the corrected frame
@@ -1156,7 +1625,13 @@ pub(crate) fn clean_page(src: RgbImage, src_dpi: f32, page_index: usize, opts: &
     clean.par_chunks_mut(3 * ww as usize).enumerate().for_each(|(v, row)| {
         for u in 0..ww as usize {
             let (x, y) = geo.map(u as f32, v as f32);
-            row[u * 3..u * 3 + 3].copy_from_slice(&tone_px(bicubic_rgb(&norm, x, y), &TONE, opts.keep_color));
+            let px = bicubic_rgb(&norm, x, y);
+            let out = if bg.is_content(x, y) {
+                content_tone_px(px, opts.keep_color)
+            } else {
+                tone_px(px, &TONE, opts.keep_color)
+            };
+            row[u * 3..u * 3 + 3].copy_from_slice(&out);
         }
     });
     let specks_removed = if opts.despeckle { despeckle(&mut clean) } else { 0 };
@@ -1198,6 +1673,9 @@ pub(crate) fn clean_page(src: RgbImage, src_dpi: f32, page_index: usize, opts: &
             }
             let u = (uu as f32 + 0.5) / 2.0 - 0.5;
             let (x, y) = geo.map(u, v);
+            if bg.is_content(x, y) {
+                continue; // large continuous-tone fills/photos stay in the background layer
+            }
             if bicubic_lum(&nlum, ow, oh, x, y) >= thr {
                 continue;
             }
@@ -1420,12 +1898,23 @@ where
 {
     let mut doc = Document::load_mem(bytes).map_err(|e| PdfError::Other(format!("lopdf load failed: {e}")))?;
     let mut cands = find_scan_candidates(&doc);
+    let explicit_selection = opts.pages.is_some();
     if let Some(sel) = &opts.pages {
         let sel: HashSet<usize> = sel.iter().copied().collect();
         cands.retain(|c| sel.contains(&c.page_index));
     }
     if cands.is_empty() {
         return Err(PdfError::Other("no scanned pages to clean".into()));
+    }
+    // When cleaning "All scanned pages" (pages == None), skip full-page photo / cover pages.
+    if !explicit_selection {
+        cands.retain(|c| match decode_candidate(&doc, c) {
+            Ok(img) => !is_photo_like(&img),
+            Err(_) => true, // keep undecodable candidates so they are reported in `skipped`
+        });
+        if cands.is_empty() {
+            return Err(PdfError::Other("no scanned pages to clean".into()));
+        }
     }
     let total = cands.len();
     let mut reports = Vec::with_capacity(total);
@@ -1866,5 +2355,257 @@ mod tests {
         let page = clean_page(src, 300.0, 0, &opts);
         assert_eq!(mask_ink_in(&page.mask, 0, 390, 16, 420), 0, "left edge speck remained");
         assert_eq!(mask_ink_in(&page.mask, w - 16, 690, w, 720), 0, "right edge speck remained");
+    }
+
+    /// Mean RGB inside `[x0..x1, y0..y1]` of a 300-dpi display composite.
+    fn mean_rgb_in(img: &RgbImage, x0: u32, y0: u32, x1: u32, y1: u32) -> [f32; 3] {
+        let mut s = [0f64; 3];
+        let mut n = 0u64;
+        for y in y0..y1.min(img.height()) {
+            for x in x0..x1.min(img.width()) {
+                let p = img.get_pixel(x, y).0;
+                for k in 0..3 {
+                    s[k] += p[k] as f64;
+                }
+                n += 1;
+            }
+        }
+        [
+            (s[0] / n.max(1) as f64) as f32,
+            (s[1] / n.max(1) as f64) as f32,
+            (s[2] / n.max(1) as f64) as f32,
+        ]
+    }
+
+    fn jpeg_stream_from_rgb(img: &RgbImage) -> Stream {
+        let mut data = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, 88)
+            .encode_image(img)
+            .unwrap();
+        let mut s = Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => img.width() as i64, "Height" => img.height() as i64,
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8, "Filter" => "DCTDecode",
+            },
+            data,
+        );
+        s.allows_compression = false;
+        s
+    }
+
+    #[test]
+    fn gray_block_20mm_keeps_tone() {
+        let (w, h) = (1200u32, 1200u32);
+        let mut src = RgbImage::from_pixel(w, h, Rgb([242, 240, 236]));
+        // Normal black text lines at top
+        for line in 0..4 {
+            let y0 = 100 + line * 50;
+            for x in 120..1080 {
+                if (x / 24) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..12 {
+                    src.put_pixel(x, y0 + dy, Rgb([35, 35, 40]));
+                }
+            }
+        }
+        // Solid gray-150 block, 20 mm wide (~236 px at 300 dpi)
+        for y in 420..656 {
+            for x in 420..656 {
+                src.put_pixel(x, y, Rgb([150, 150, 150]));
+            }
+        }
+        let opts = ScanCleanOptions {
+            straighten: false,
+            ..Default::default()
+        };
+        let page = clean_page(src, 300.0, 0, &opts);
+        let comp = composite_for_display(&page, 0);
+        let mean = mean_rgb_in(&comp, 460, 460, 616, 616);
+        for k in 0..3 {
+            assert!(
+                (mean[k] - 150.0).abs() <= 15.0,
+                "gray-150 interior channel {k} drifted to {:.1} (mean={mean:?})",
+                mean[k]
+            );
+        }
+    }
+
+    #[test]
+    fn color_block_20mm_keeps_hue_and_depth() {
+        let (w, h) = (1200u32, 1200u32);
+        let mut src = RgbImage::from_pixel(w, h, Rgb([242, 240, 236]));
+        for line in 0..4 {
+            let y0 = 100 + line * 50;
+            for x in 120..1080 {
+                if (x / 24) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..12 {
+                    src.put_pixel(x, y0 + dy, Rgb([35, 35, 40]));
+                }
+            }
+        }
+        // Solid deep blue (30, 60, 160) block, 20 mm wide (~236 px at 300 dpi)
+        for y in 420..656 {
+            for x in 420..656 {
+                src.put_pixel(x, y, Rgb([30, 60, 160]));
+            }
+        }
+        let opts = ScanCleanOptions {
+            straighten: false,
+            ..Default::default()
+        };
+        let page = clean_page(src, 300.0, 0, &opts);
+        let comp = composite_for_display(&page, 0);
+        let mean = mean_rgb_in(&comp, 460, 460, 616, 616);
+        let target = [30.0f32, 60.0, 160.0];
+        for k in 0..3 {
+            assert!(
+                (mean[k] - target[k]).abs() <= 30.0,
+                "blue block channel {k} drifted: got {:.1}, expected {:.1} (mean={mean:?})",
+                mean[k],
+                target[k]
+            );
+        }
+        assert!(mean[2] > mean[1] + 50.0 && mean[1] > mean[0] + 10.0, "hue lost: {mean:?}");
+    }
+
+    #[test]
+    fn gradual_shadow_to_60_percent_still_turns_white() {
+        let (w, h) = (1200u32, 1200u32);
+        let mut src = RgbImage::new(w, h);
+        // Paper darkens gradually from 100% on the right to 60% on the left edge (book spine / uneven light)
+        for y in 0..h {
+            for x in 0..w {
+                let f = 0.60 + 0.40 * (x as f32 / (w - 1) as f32);
+                src.put_pixel(
+                    x,
+                    y,
+                    Rgb([(240.0 * f) as u8, (236.0 * f) as u8, (230.0 * f) as u8]),
+                );
+            }
+        }
+        // Dark text across both bright and shadowed parts
+        for line in 0..10 {
+            let y0 = 150 + line * 90;
+            for x in 100..1100 {
+                if (x / 30) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..14 {
+                    src.put_pixel(x, y0 + dy, Rgb([28, 28, 30]));
+                }
+            }
+        }
+        let opts = ScanCleanOptions {
+            straighten: false,
+            remove_borders: false,
+            ..Default::default()
+        };
+        let page = clean_page(src, 300.0, 0, &opts);
+        let comp = composite_for_display(&page, 0);
+        // Shadowed paper area near the left margin (between text lines) must turn white
+        let left_paper = mean_rgb_in(&comp, 40, 180, 160, 225);
+        for k in 0..3 {
+            assert!(
+                left_paper[k] >= 245.0,
+                "shadowed 60% paper did not turn white: channel {k}={:.1} ({left_paper:?})",
+                left_paper[k]
+            );
+        }
+        assert!(page.background.is_none(), "shadowed paper left grey background: {}", page.report.layers);
+    }
+
+    #[test]
+    fn photo_like_detects_cover_and_photo_and_skips_when_all_selected() {
+        // Page 0: full-bleed coloured book cover
+        let mut cover = RgbImage::from_pixel(1200, 1200, Rgb([30, 60, 160]));
+        for y in 400..440 {
+            for x in 300..900 {
+                cover.put_pixel(x, y, Rgb([245, 245, 245]));
+            }
+        }
+        // Page 1: full-page colourful photograph (smooth natural gradients & varied hues)
+        let mut photo = RgbImage::new(1200, 1200);
+        for y in 0..1200 {
+            for x in 0..1200 {
+                let r = (40 + ((x * 170) / 1200) + ((y * 30) / 1200)).min(255) as u8;
+                let g = (70 + ((y * 130) / 1200)).min(255) as u8;
+                let b = (160u32.saturating_sub((x * 110) / 1200) + ((y * 40) / 1200)).min(255) as u8;
+                photo.put_pixel(x, y, Rgb([r, g, b]));
+            }
+        }
+        // Page 2: normal scanned text document
+        let doc_img = synthetic_scan(1200, 1200, 0.0);
+
+        let pdf = scan_pdf(
+            vec![
+                jpeg_stream_from_rgb(&cover),
+                jpeg_stream_from_rgb(&photo),
+                jpeg_stream_from_rgb(&doc_img),
+            ],
+            &[(0, false), (1, false), (2, false)],
+        );
+
+        let infos = detect_scanned_pages(&pdf).unwrap();
+        assert_eq!(infos.len(), 3);
+        assert!(infos[0].photo_like, "full-bleed color cover should be photo_like");
+        assert!(infos[1].photo_like, "full-page photo should be photo_like");
+        assert!(!infos[2].photo_like, "text scan should not be photo_like");
+
+        // Scope = all (pages: None) skips photo_like pages
+        let (_, reports, _) = clean_all(&pdf).unwrap();
+        assert_eq!(
+            reports.iter().map(|r| r.page_index).collect::<Vec<_>>(),
+            vec![2],
+            "all-pages clean must skip photo_like pages"
+        );
+
+        // Explicit page selection (current page) still cleans the photo_like page
+        let opts_single = ScanCleanOptions {
+            pages: Some(vec![0]),
+            straighten: false,
+            ..Default::default()
+        };
+        let (_, reports_single, _) =
+            clean_scanned_pages(&pdf, &opts_single, &AtomicBool::new(false), |_, _, _| {}).unwrap();
+        assert_eq!(reports_single.len(), 1);
+        assert_eq!(reports_single[0].page_index, 0);
+    }
+
+    #[test]
+    fn document_with_half_page_photo_is_not_photo_like() {
+        let (w, h) = (1200u32, 1200u32);
+        let mut img = RgbImage::from_pixel(w, h, Rgb([232, 228, 220]));
+        // Top half (50% of the page area): colourful photograph
+        for y in 40..640 {
+            for x in 60..1140 {
+                let r = (30 + ((x * 190) / w)).min(255) as u8;
+                let g = (60 + ((y * 140) / 640)).min(255) as u8;
+                let b = (180u32.saturating_sub((x * 120) / w)) as u8;
+                img.put_pixel(x, y, Rgb([r, g, b]));
+            }
+        }
+        // Bottom half: normal text lines on paper
+        for line in 0..8 {
+            let y0 = 690 + line * 55;
+            for x in 100..1100 {
+                if (x / 28) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..12 {
+                    img.put_pixel(x, y0 + dy, Rgb([35, 35, 40]));
+                }
+            }
+        }
+        let pdf = scan_pdf(vec![jpeg_stream_from_rgb(&img)], &[(0, false)]);
+        let infos = detect_scanned_pages(&pdf).unwrap();
+        assert_eq!(infos.len(), 1);
+        assert!(
+            !infos[0].photo_like,
+            "document page with a half-page photo must NOT be marked photo_like"
+        );
     }
 }
