@@ -348,10 +348,55 @@ where
     Ok(())
 }
 
-/// Removes stale `rustpdf-detach-*` and `rustpdf-transfer-*` regular files older than 24 hours
-/// from `dir` without following directory junctions or file symlinks.
+fn parse_detach_transfer_creator_pid(lower: &str) -> Option<u32> {
+    let rest = lower
+        .strip_prefix("rustpdf-detach-")
+        .or_else(|| lower.strip_prefix("rustpdf-transfer-"))?;
+    let first = rest.split('-').next()?;
+    let pid = first.parse::<u32>().ok()?;
+    (pid > 0).then_some(pid)
+}
+
+#[cfg(windows)]
+fn is_process_running(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+        fn GetExitCodeProcess(h_process: isize, lp_exit_code: *mut u32) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+        fn GetLastError() -> u32;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle == 0 {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        ok != 0 && code == STILL_ACTIVE
+    }
+}
+
+#[cfg(not(windows))]
+fn is_process_running(pid: u32) -> bool {
+    pid == std::process::id()
+}
+
+/// Removes stale `rustpdf-detach-*` and `rustpdf-transfer-*` regular files older than 10 minutes
+/// from `dir` without following directory junctions or file symlinks, skipping files whose
+/// creator PID is still running.
 pub(crate) fn cleanup_stale_detach_transfer_files(dir: &std::path::Path, now: SystemTime) {
-    const MAX_AGE_SECS: u64 = 24 * 60 * 60;
+    const MAX_AGE_SECS: u64 = 10 * 60;
     if !crate::handoff::is_real_dir_no_follow(dir) {
         return;
     }
@@ -379,6 +424,9 @@ pub(crate) fn cleanup_stale_detach_transfer_files(dir: &std::path::Path, now: Sy
         };
         if let Ok(age) = now.duration_since(modified) {
             if age.as_secs() >= MAX_AGE_SECS {
+                if parse_detach_transfer_creator_pid(&lower).is_some_and(is_process_running) {
+                    continue;
+                }
                 let _ = std::fs::remove_file(&path);
             }
         }
@@ -2932,12 +2980,12 @@ mod tests {
         std::fs::write(&unrelated, b"keep").unwrap();
         std::fs::create_dir_all(&sub_dir).unwrap();
 
-        // Simulate `now` = 25 hours in the future for old files, and keep `fresh_detach` within 1 hour
+        // Simulate `now` = 25 hours in the future for old files, and keep `fresh_detach` within 5 minutes (< 10m)
         let now_plus_25h = SystemTime::now() + std::time::Duration::from_secs(25 * 3600);
-        // Set mtime of fresh_detach to now + 24h30m so its age relative to now_plus_25h is only 30m
+        // Set mtime of fresh_detach so its age relative to now_plus_25h is only 5 minutes
         let fresh_f = std::fs::File::options().write(true).open(&fresh_detach).unwrap();
         fresh_f
-            .set_modified(now_plus_25h - std::time::Duration::from_secs(1800))
+            .set_modified(now_plus_25h - std::time::Duration::from_secs(5 * 60))
             .unwrap();
         drop(fresh_f);
 
@@ -2945,7 +2993,7 @@ mod tests {
         assert!(!old_detach_json.exists(), "old detach json must be cleaned");
         assert!(!old_detach_pdf.exists(), "old detach pdf must be cleaned");
         assert!(!old_transfer_pdf.exists(), "old transfer pdf must be cleaned");
-        assert!(fresh_detach.exists(), "fresh detach json (<24h) must be kept");
+        assert!(fresh_detach.exists(), "fresh detach json (<10m) must be kept");
         assert!(unrelated.exists(), "unrelated file must never be touched");
         assert!(sub_dir.exists(), "directory named rustpdf-detach-* must not be removed");
 
@@ -2971,6 +3019,95 @@ mod tests {
             cleanup_stale_detach_transfer_files(&junc_link, now_plus_25h);
             assert!(victim.exists(), "A11: junction target must never be touched");
             let _ = std::fs::remove_dir(&junc_link);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_l6_minor6_cleanup_10m_and_skip_live_creator_pid() {
+        let my_pid = std::process::id();
+        let tmp_dir = std::env::temp_dir().join(format!("rustpdf_l6_m6_{my_pid}"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // Spawn a real short-lived child process so we test BOTH live-PID preservation and
+        // post-exit cleanup cleanly!
+        #[cfg(windows)]
+        let mut child = {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            std::process::Command::new("cmd")
+                .args(["/d", "/q"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        #[cfg(windows)]
+        let child_pid = child.id();
+
+        let stale_dead_detach = tmp_dir.join("rustpdf-detach-99999999-aaa-1.json");
+        let stale_dead_transfer = tmp_dir.join("rustpdf-transfer-99999999-bbb-2.pdf");
+        let stale_self_live = tmp_dir.join(format!("rustpdf-detach-{my_pid}-ccc-3.json"));
+        #[cfg(windows)]
+        let stale_child_live = tmp_dir.join(format!("rustpdf-transfer-{child_pid}-ddd-4.pdf"));
+        let fresh_dead_detach = tmp_dir.join("rustpdf-detach-99999999-eee-5.json");
+
+        std::fs::write(&stale_dead_detach, b"{\"password\":\"s\"}").unwrap();
+        std::fs::write(&stale_dead_transfer, b"%PDF").unwrap();
+        std::fs::write(&stale_self_live, b"{\"password\":\"live\"}").unwrap();
+        #[cfg(windows)]
+        std::fs::write(&stale_child_live, b"%PDF").unwrap();
+        std::fs::write(&fresh_dead_detach, b"{\"password\":\"fresh\"}").unwrap();
+
+        // Simulate `now` = 11 minutes in the future so stale files are 11 min old (> 10 min),
+        // while `fresh_dead_detach` is 5 min old (< 10 min).
+        let now_plus_11m = SystemTime::now() + std::time::Duration::from_secs(11 * 60);
+        let fresh_f = std::fs::File::options()
+            .write(true)
+            .open(&fresh_dead_detach)
+            .unwrap();
+        fresh_f
+            .set_modified(now_plus_11m - std::time::Duration::from_secs(5 * 60))
+            .unwrap();
+        drop(fresh_f);
+
+        cleanup_stale_detach_transfer_files(&tmp_dir, now_plus_11m);
+
+        assert!(
+            !stale_dead_detach.exists(),
+            "L6 Minor 6: >10m detach json from dead PID must be deleted"
+        );
+        assert!(
+            !stale_dead_transfer.exists(),
+            "L6 Minor 6: >10m transfer pdf from dead PID must be deleted"
+        );
+        assert!(
+            stale_self_live.exists(),
+            "L6 Minor 6: >10m file whose creator PID (self) is still running must be kept"
+        );
+        #[cfg(windows)]
+        assert!(
+            stale_child_live.exists(),
+            "L6 Minor 6: >10m file whose creator child PID is still running must be kept"
+        );
+        assert!(
+            fresh_dead_detach.exists(),
+            "L6 Minor 6: <10m file must be kept even if PID is dead"
+        );
+
+        #[cfg(windows)]
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            cleanup_stale_detach_transfer_files(&tmp_dir, now_plus_11m);
+            assert!(
+                !stale_child_live.exists(),
+                "L6 Minor 6: once creator child PID exits, >10m transfer file must be deleted"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
