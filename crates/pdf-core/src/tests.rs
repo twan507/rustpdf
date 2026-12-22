@@ -7679,3 +7679,237 @@ fn test_c2_signed_and_protected_pdf_incremental_updates() {
         let _ = std::fs::remove_file(&p);
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn test_d_atomic_save_preserves_original_and_handles_edge_cases() {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let pid = std::process::id();
+    let base_dir = std::env::temp_dir().join(format!("rustpdf_d_atomic_{pid}"));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&base_dir).unwrap();
+
+    let mgr = DocumentManager::new();
+    let info1 = mgr.create_blank_pdf(595.28, 841.89).unwrap();
+    mgr.add_text_object(
+        &info1.doc_id, 0, "ORIGINAL_V1_CONTENT", 0.1, 0.2, "Arial", false, false, 14.0, [0, 0, 0, 255],
+    )
+    .unwrap();
+    let v1_bytes = mgr.get_raw_bytes(&info1.doc_id).unwrap();
+
+    let info2 = mgr.create_blank_pdf(595.28, 841.89).unwrap();
+    mgr.add_text_object(
+        &info2.doc_id, 0, "UPDATED_V2_CONTENT_LONGER", 0.1, 0.2, "Arial", false, false, 14.0, [0, 0, 0, 255],
+    )
+    .unwrap();
+    let v2_bytes = mgr.get_raw_bytes(&info2.doc_id).unwrap();
+    assert_ne!(v1_bytes, v2_bytes);
+
+    let count_dir_entries = |dir: &std::path::Path| -> usize {
+        std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).count()
+    };
+
+    // 1. Atomic replacement proof (not in-place truncation!) + attribute preservation (ReplaceFileW)
+    {
+        let sub = base_dir.join("replace");
+        std::fs::create_dir_all(&sub).unwrap();
+        let target = sub.join("doc.pdf");
+        mgr.save_doc(&info1.doc_id, Some(target.to_str().unwrap())).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), v1_bytes);
+        assert_eq!(count_dir_entries(&sub), 1, "temp file leaked after creating new file");
+
+        // Set FILE_ATTRIBUTE_HIDDEN on target to verify ReplaceFileW preserves file attributes.
+        unsafe extern "system" {
+            fn GetFileAttributesW(lpFileName: *const u16) -> u32;
+            fn SetFileAttributesW(lpFileName: *const u16, dwFileAttributes: u32) -> i32;
+        }
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        let wide: Vec<u16> = target
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let orig_attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        assert_ne!(orig_attrs, u32::MAX);
+        assert_ne!(
+            unsafe { SetFileAttributesW(wide.as_ptr(), orig_attrs | FILE_ATTRIBUTE_HIDDEN) },
+            0
+        );
+
+        // Hold an open reader handle with full sharing (FILE_SHARE_READ|WRITE|DELETE = 7).
+        // With std::fs::write (in-place truncation), this handle immediately sees v2_bytes;
+        // with atomic ReplaceFileW, this open handle continues reading v1_bytes untouched!
+        let mut old_handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(7)
+            .open(&target)
+            .unwrap();
+
+        mgr.save_doc(&info2.doc_id, Some(target.to_str().unwrap())).unwrap();
+        assert_eq!(count_dir_entries(&sub), 1, "temp file leaked after atomic overwrite");
+
+        // Opening target by path must return v2_bytes
+        assert_eq!(std::fs::read(&target).unwrap(), v2_bytes);
+
+        // The existing open handle MUST still see v1_bytes (proving no in-place truncation!)
+        old_handle.seek(SeekFrom::Start(0)).unwrap();
+        let mut from_old_handle = Vec::new();
+        old_handle.read_to_end(&mut from_old_handle).unwrap();
+        assert!(
+            from_old_handle == v1_bytes,
+            "save_doc truncated/overwrote the original file in place instead of replacing atomically!"
+        );
+        drop(old_handle);
+
+        // FILE_ATTRIBUTE_HIDDEN must have been preserved by ReplaceFileW
+        let new_attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        assert_ne!(
+            new_attrs & FILE_ATTRIBUTE_HIDDEN,
+            0,
+            "ReplaceFileW must preserve original file attributes (HIDDEN)"
+        );
+    }
+
+    // 2. Read-only target: must return Err with (os error 5), keep original bytes, leave no temp files
+    {
+        let sub = base_dir.join("readonly");
+        std::fs::create_dir_all(&sub).unwrap();
+        let target = sub.join("locked_ro.pdf");
+        std::fs::write(&target, &v1_bytes).unwrap();
+        let mut perms = std::fs::metadata(&target).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&target, perms).unwrap();
+
+        let err = mgr
+            .save_doc(&info2.doc_id, Some(target.to_str().unwrap()))
+            .expect_err("saving over a read-only file must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("(os error 5)"),
+            "read-only save error must preserve (os error 5) for formatUserError, got: {msg}"
+        );
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            v1_bytes,
+            "read-only original file must remain intact"
+        );
+        assert_eq!(count_dir_entries(&sub), 1, "temp file leaked after read-only failure");
+
+        let mut perms = std::fs::metadata(&target).unwrap().permissions();
+        perms.set_readonly(false);
+        std::fs::set_permissions(&target, perms).unwrap();
+    }
+
+    // 3. Target held open by another app (share_mode 0 and share_mode 1 = FILE_SHARE_READ only):
+    //    must return Err with (os error 32), keep original bytes, leave no temp files
+    for (tag, share) in [("exclusive", 0u32), ("read_shared", 1u32)] {
+        let sub = base_dir.join(format!("busy_{tag}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        let target = sub.join("busy.pdf");
+        std::fs::write(&target, &v1_bytes).unwrap();
+
+        let _holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(share == 0)
+            .share_mode(share)
+            .open(&target)
+            .unwrap();
+
+        let err = mgr
+            .save_doc(&info2.doc_id, Some(target.to_str().unwrap()))
+            .expect_err("saving over a locked file must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("(os error 32)") || msg.contains("(os error 33)"),
+            "locked ({tag}) save error must preserve (os error 32/33) for formatUserError, got: {msg}"
+        );
+        assert_eq!(count_dir_entries(&sub), 1, "temp file leaked after locked ({tag}) failure");
+        drop(_holder);
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            v1_bytes,
+            "locked ({tag}) original file must remain completely intact"
+        );
+    }
+
+    // 4. Long path (> 260 chars): creating new file AND overwriting existing file must succeed
+    {
+        let mut long_dir = base_dir.clone();
+        while long_dir.to_string_lossy().len() < 265 {
+            long_dir = long_dir.join("segment_1234567890_abcdef");
+        }
+        // Create deep directories using extended path prefix
+        let ext_long_dir = format!(r"\\?\{}", long_dir.to_string_lossy());
+        std::fs::create_dir_all(&ext_long_dir).unwrap();
+        let long_target = long_dir.join("very_long_output_document_name.pdf");
+        assert!(
+            long_target.to_string_lossy().len() > 270,
+            "expected path > 270 chars, got {}",
+            long_target.to_string_lossy().len()
+        );
+
+        // Save new file at long path (passed WITHOUT \\?\ prefix, as real callers do!)
+        mgr.save_doc(&info1.doc_id, Some(long_target.to_str().unwrap()))
+            .expect("atomic save must create new file at >260 char long path");
+        let ext_long_target = format!(r"\\?\{}", long_target.to_string_lossy());
+        assert_eq!(std::fs::read(&ext_long_target).unwrap(), v1_bytes);
+        assert_eq!(
+            count_dir_entries(std::path::Path::new(&ext_long_dir)),
+            1,
+            "temp file leaked at long path after create"
+        );
+
+        // Overwrite existing file at long path
+        mgr.save_doc(&info2.doc_id, Some(long_target.to_str().unwrap()))
+            .expect("atomic save must overwrite existing file at >260 char long path");
+        assert_eq!(std::fs::read(&ext_long_target).unwrap(), v2_bytes);
+        assert_eq!(
+            count_dir_entries(std::path::Path::new(&ext_long_dir)),
+            1,
+            "temp file leaked at long path after overwrite"
+        );
+    }
+
+    // 5. Missing parent directory preserves (os error 3), and other PDF write ops (save_doc_variant,
+    //    extract_pages_to_file) share the same atomic writer.
+    {
+        let missing = base_dir.join("does_not_exist_dir").join("out.pdf");
+        let err = mgr
+            .save_doc(&info2.doc_id, Some(missing.to_str().unwrap()))
+            .expect_err("saving into missing directory must fail");
+        assert!(
+            err.to_string().contains("(os error 3)"),
+            "missing dir error must preserve (os error 3), got: {}",
+            err
+        );
+
+        let sub = base_dir.join("other_ops");
+        std::fs::create_dir_all(&sub).unwrap();
+        let ro_target = sub.join("ro_variant.pdf");
+        std::fs::write(&ro_target, &v1_bytes).unwrap();
+        let mut perms = std::fs::metadata(&ro_target).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro_target, perms).unwrap();
+
+        let err_var = mgr
+            .save_doc_variant(&info2.doc_id, ro_target.to_str().unwrap(), false, None, None)
+            .expect_err("save_doc_variant over read-only must fail");
+        assert!(err_var.to_string().contains("(os error 5)"));
+        let err_ext = mgr
+            .extract_pages_to_file(&info2.doc_id, &[0], ro_target.to_str().unwrap())
+            .expect_err("extract_pages_to_file over read-only must fail");
+        assert!(err_ext.to_string().contains("(os error 5)"));
+        assert_eq!(std::fs::read(&ro_target).unwrap(), v1_bytes);
+        assert_eq!(count_dir_entries(&sub), 1);
+
+        let mut perms = std::fs::metadata(&ro_target).unwrap().permissions();
+        perms.set_readonly(false);
+        std::fs::set_permissions(&ro_target, perms).unwrap();
+    }
+
+    // Cleanup using extended prefix in case long path exists
+    let ext_base = format!(r"\\?\{}", base_dir.to_string_lossy());
+    let _ = std::fs::remove_dir_all(&ext_base);
+}

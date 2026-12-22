@@ -1,4 +1,5 @@
 pub mod annotations;
+pub mod atomic_io;
 pub mod compress;
 pub mod coords;
 pub mod document_ops;
@@ -20,6 +21,7 @@ pub mod text_edit;
 pub mod text_flow;
 pub mod types;
 
+pub use atomic_io::atomic_write_file;
 pub use security::enrich_pdf_metadata_and_outlines;
 
 #[cfg(test)]
@@ -436,7 +438,7 @@ impl DocumentManager {
             .map(|p| p.to_string())
             .or_else(|| s.file_path.clone())
             .ok_or_else(|| PdfError::Other("No target file path specified".into()))?;
-        std::fs::write(&path, s.bytes.as_slice())?;
+        atomic_write_file(&path, s.bytes.as_slice())?;
         s.file_path = Some(path.clone());
         s.file_name = PathBuf::from(&path)
             .file_name()
@@ -1473,7 +1475,7 @@ impl DocumentManager {
         let mut written = Vec::with_capacity(protected_chunks.len());
         for (i, data) in protected_chunks.into_iter().enumerate() {
             let out_path = PathBuf::from(output_dir).join(format!("{}_part{}.pdf", base_name, i + 1));
-            std::fs::write(&out_path, data)?;
+            atomic_write_file(&out_path, &data)?;
             written.push(out_path.to_string_lossy().to_string());
         }
         Ok(written)
@@ -1492,7 +1494,7 @@ impl DocumentManager {
             document_ops::extract_pages(api, &doc, pages)
         })?;
         let final_bytes = security::maybe_reapply_protection(out_bytes, prot.as_ref())?;
-        std::fs::write(output_path, final_bytes)?;
+        atomic_write_file(output_path, &final_bytes)?;
         Ok(output_path.to_string())
     }
 
@@ -1503,7 +1505,7 @@ impl DocumentManager {
         output_path: &str,
     ) -> PdfResult<String> {
         let out_bytes = with_pdfium(|api| document_ops::merge_files(api, inputs, flatten_dpi))?;
-        std::fs::write(output_path, out_bytes)?;
+        atomic_write_file(output_path, &out_bytes)?;
         Ok(output_path.to_string())
     }
 
@@ -1529,7 +1531,7 @@ impl DocumentManager {
             )
         })?;
         let final_bytes = security::maybe_reapply_protection(out_bytes, prot.as_ref())?;
-        std::fs::write(output_path, final_bytes)?;
+        atomic_write_file(output_path, &final_bytes)?;
         Ok(output_path.to_string())
     }
 
@@ -1553,7 +1555,7 @@ impl DocumentManager {
             )
         })?;
         let final_bytes = security::maybe_reapply_protection(out_bytes, prot.as_ref())?;
-        std::fs::write(output_path, final_bytes)?;
+        atomic_write_file(output_path, &final_bytes)?;
         Ok(output_path.to_string())
     }
 
@@ -1921,7 +1923,7 @@ impl DocumentManager {
             } else {
                 &bytes
             };
-            std::fs::write(path, bytes_to_write)?;
+            atomic_write_file(path, bytes_to_write)?;
             let guard = self.sessions.lock().unwrap();
             let s = guard
                 .get(doc_id)
@@ -2066,7 +2068,7 @@ impl DocumentManager {
             let _doc = OwnedDoc::from_bytes(api, rev_bytes.clone(), pw.as_deref())?;
             Ok(())
         })?;
-        std::fs::write(output_path, &rev_bytes)?;
+        atomic_write_file(output_path, &rev_bytes)?;
         Ok(())
     }
 
@@ -2268,7 +2270,7 @@ impl DocumentManager {
             }
         };
 
-        std::fs::write(output_path, &work_bytes)?;
+        atomic_write_file(output_path, &work_bytes)?;
 
         let mut guard = self.sessions.lock().unwrap();
         let s = guard

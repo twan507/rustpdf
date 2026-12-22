@@ -291,7 +291,7 @@ pub async fn detach_tab_to_new_window(
             let temp_pdf = tmp_dir.join(format!("rustpdf-detach-{id}.pdf"));
             let manifest_path = tmp_dir.join(format!("rustpdf-detach-{id}.json"));
 
-            std::fs::write(&temp_pdf, &snapshot.bytes)
+            pdf_core::atomic_write_file(&temp_pdf, &snapshot.bytes)
                 .map_err(|e| format!("Failed to write detached PDF temp file: {e}"))?;
 
             let manifest = DetachedManifest {
@@ -383,7 +383,7 @@ fn build_transferred_tab_spec(
     } else {
         let id = next_detach_id();
         let temp_pdf = std::env::temp_dir().join(format!("rustpdf-transfer-{id}.pdf"));
-        std::fs::write(&temp_pdf, &snapshot.bytes)
+        pdf_core::atomic_write_file(&temp_pdf, &snapshot.bytes)
             .map_err(|e| format!("Failed to write transfer PDF temp file: {e}"))?;
         Ok(TransferredTabSpec {
             temp_pdf: Some(temp_pdf.to_string_lossy().to_string()),
@@ -2681,7 +2681,7 @@ pub async fn export_markdown_to_pdf(
     let lock = Arc::clone(&state.md_export_lock);
     let pdf_bytes = md_export::render_html_to_pdf_bytes(&app, &md_mgr, &lock, html, config).await?;
     let saved = tauri::async_runtime::spawn_blocking(move || {
-        std::fs::write(&output_path, &pdf_bytes)
+        pdf_core::atomic_write_file(&output_path, &pdf_bytes)
             .map_err(|e| format!("Failed to save exported PDF: {e}"))?;
         record_recent_file(&output_path);
         Ok::<String, String>(output_path)
