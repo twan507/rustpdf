@@ -501,23 +501,35 @@ fn detect_line_dir(
     }
     let em_adv = max_w / aspect;
     let rotated_shape = g0.w >= g0.h * aspect * 1.05 || g1.w >= g1.h * aspect * 1.05;
-    let next2_goes_horizontal =
-        peek_next_box_glyph(chars, rects, angles, j1 + 1).is_some_and(|(g2, _, _)| {
+    let near_square_or_rotated = g0.w >= g0.h * aspect * 0.85 || g1.w >= g1.h * aspect * 0.85;
+    let g2_opt = peek_next_box_glyph(chars, rects, angles, j1 + 1);
+    let (next2_goes_horizontal, next2_continues_up, next2_continues_down) = match g2_opt {
+        Some((ref g2, _, _)) => {
             let dx2 = (g2.x + g2.w * 0.5) - (g1.x + g1.w * 0.5);
             let dy2 = ((g2.y + g2.h * 0.5) - (g1.y + g1.h * 0.5)) * aspect;
-            dx2.abs() > dy2.abs() * 1.5
-        });
+            let horiz = dx2.abs() > dy2.abs() * 1.5;
+            let x_ov2 = (g1.x + g1.w).min(g2.x + g2.w) - g1.x.max(g2.x);
+            let max_w2 = g1.w.max(g2.w);
+            let min_w2 = g1.w.min(g2.w);
+            let aligned_x2 = x_ov2 >= min_w2 * 0.25 && dx2.abs() <= max_w2 * 0.65 && dy2.abs() > dx2.abs() * 1.5;
+            (horiz, aligned_x2 && dy2 < 0.0, aligned_x2 && dy2 > 0.0)
+        }
+        None => (false, false, false),
+    };
     if dy_iso < 0.0 {
         let gap_up = g0.y - (g1.y + g1.h);
         let max_gap = if saw_space { em_adv * 1.5 } else { em_adv * 0.85 };
-        if rotated_shape && !next2_goes_horizontal && gap_up >= -em_adv * 0.40 && gap_up <= max_gap {
+        let shape_ok = rotated_shape || (near_square_or_rotated && (g2_opt.is_none() || next2_continues_up));
+        if shape_ok && !next2_goes_horizontal && gap_up >= -em_adv * 0.40 && gap_up <= max_gap {
             return LineDir::VerticalUp;
         }
     } else {
         let gap_down = g1.y - (g0.y + g0.h);
         let tight_down = !saw_space && gap_down >= -em_adv * 0.40 && gap_down <= em_adv * 0.22;
         let spaced_down = saw_space && gap_down >= -em_adv * 0.25 && gap_down <= em_adv * 1.0;
-        if (tight_down || spaced_down) && rotated_shape && !next2_goes_horizontal {
+        let shape_ok = rotated_shape
+            || (near_square_or_rotated && next2_continues_down && gap_down <= em_adv * 0.18);
+        if (tight_down || spaced_down) && shape_ok && !next2_goes_horizontal {
             return LineDir::VerticalDown;
         }
     }
@@ -1318,7 +1330,9 @@ pub fn reconstruct_flowing_text(map: &PageTextMap, aspect: f32) -> String {
 }
 
 /// Fit robust Theil-Sen normalized slope `dy_norm / dx_norm` for a set of word boxes.
-fn fit_ocr_segment_slope_norm(words: &[OcrWordBox], idxs: &[usize]) -> Option<f32> {
+/// Returns `(slope, single_seg_reliable)` where `single_seg_reliable` holds when the slope clears
+/// ascender/descender noise and >= 75% of pairwise slopes agree closely in sign and magnitude.
+fn fit_ocr_segment_slope_norm(words: &[OcrWordBox], idxs: &[usize], outer_span: f32) -> Option<(f32, bool)> {
     if idxs.len() < 2 {
         return None;
     }
@@ -1348,7 +1362,16 @@ fn fit_ocr_segment_slope_norm(words: &[OcrWordBox], idxs: &[usize]) -> Option<f3
     if slopes.is_empty() {
         return None;
     }
-    Some(median_f32(&mut slopes).clamp(-0.20, 0.20))
+    let slope = median_f32(&mut slopes).clamp(-0.20, 0.20);
+    let tol = slope.abs() * 0.45 + 0.004;
+    let agreeing = slopes
+        .iter()
+        .filter(|&&s| s * slope > 0.0 && (s - slope).abs() <= tol)
+        .count();
+    let reliable = slope.abs() >= 0.010
+        && (slope * outer_span).abs() >= 0.0045
+        && agreeing * 4 >= slopes.len() * 3;
+    Some((slope, reliable))
 }
 
 /// Group OCR word boxes into reading-order visual lines (returning indices into `words`).
@@ -1452,6 +1475,7 @@ pub fn group_ocr_words_into_lines(words: &[OcrWordBox]) -> Vec<Vec<usize>> {
     // long segments (>= 4 words, span >= 0.22 of page width). Require at least 2 long segments
     // leaning in the same direction (unless the page only contains a single split line).
     let mut long_slopes = Vec::new();
+    let mut long_reliable = Vec::new();
     for seg in &segs {
         if seg.len() < 4 {
             continue;
@@ -1466,8 +1490,9 @@ pub fn group_ocr_words_into_lines(words: &[OcrWordBox]) -> Vec<Vec<usize>> {
             .fold(f32::NEG_INFINITY, f32::max);
         let span = x_max - x_min;
         if span >= 0.22 {
-            if let Some(s) = fit_ocr_segment_slope_norm(words, seg) {
+            if let Some((s, rel)) = fit_ocr_segment_slope_norm(words, seg, span) {
                 long_slopes.push(s);
+                long_reliable.push(rel);
             }
         }
     }
@@ -1484,8 +1509,9 @@ pub fn group_ocr_words_into_lines(words: &[OcrWordBox]) -> Vec<Vec<usize>> {
         } else {
             0.0
         }
-    } else if long_slopes.len() == 1 && segs.len() <= 2 {
-        // Single-line page (split at most once across a wide gap)
+    } else if long_slopes.len() == 1 && (segs.len() <= 2 || long_reliable[0]) {
+        // Single-line page (split across 2 or more wide gaps) or tilted cover page with 1
+        // clearly skewed long segment + short segments.
         if long_slopes[0].abs() >= min_slope {
             long_slopes[0]
         } else {
@@ -2195,5 +2221,64 @@ mod tests {
         );
         assert_eq!(groups[0], vec![0, 1, 2]);
         assert_eq!(groups[1], vec![3]);
+    }
+
+    #[test]
+    fn skewed_single_line_split_into_three_segments_reunites() {
+        let page_w = 595.28f32;
+        let page_h = 841.89f32;
+        let slope = 3.0f32.to_radians().tan();
+        let mk = |txt: &str, x_pt: f32, w_pt: f32| {
+            let cx = x_pt + w_pt * 0.5;
+            let cy = 220.0 + (cx - 40.0) * slope;
+            OcrWordBox {
+                text: txt.into(),
+                norm_rect: crate::types::NormRect {
+                    x: x_pt / page_w,
+                    y: (cy - 4.5) / page_h,
+                    w: w_pt / page_w,
+                    h: 9.0 / page_h,
+                },
+            }
+        };
+        // 1 long segment (4 words spanning 140 pt >= 0.22*595) + 170 pt gap (dy ~ 9 pt > 0.55*9)
+        // + mid 2-word segment + 145 pt gap (dy ~ 8 pt > 0.55*9) + right 2-word segment -> 3 Pass-1 segments!
+        let words = vec![
+            mk("Muc", 40.0, 28.0),
+            mk("luc", 74.0, 24.0),
+            mk("chinh", 104.0, 34.0),
+            mk("thuc", 144.0, 36.0),
+            mk("Phan", 350.0, 28.0),
+            mk("II", 382.0, 12.0),
+            mk("Trang", 535.0, 30.0),
+            mk("12", 569.0, 14.0),
+        ];
+        let groups = group_ocr_words_into_lines(&words);
+        assert_eq!(
+            groups.len(),
+            1,
+            "3-segment skewed 3.0° OCR line failed to reunite: {groups:?}"
+        );
+        assert_eq!(groups[0], vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn vertical_near_square_glyphs_without_angles_stay_joined() {
+        let aspect = 1.414f32;
+        // 270° VerticalUp "MWMW" with near-square glyphs (w = 0.020, h*aspect = 0.0198 < w/1.05) and empty angles
+        let mut up = PageTextMap::default();
+        for (i, ch) in "MWMW".chars().enumerate() {
+            up.text.push(ch);
+            up.rects.push([0.20, 0.50 - i as f32 * 0.015, 0.020, 0.014]);
+        }
+        assert_eq!(reconstruct_flowing_text(&up, aspect), "MWMW");
+
+        // 90° VerticalDown "MWMW" with tight gap (0.001) and empty angles
+        let mut down = PageTextMap::default();
+        for (i, ch) in "MWMW".chars().enumerate() {
+            down.text.push(ch);
+            down.rects.push([0.20, 0.30 + i as f32 * 0.015, 0.020, 0.014]);
+        }
+        assert_eq!(reconstruct_flowing_text(&down, aspect), "MWMW");
     }
 }

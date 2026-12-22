@@ -279,3 +279,27 @@ test("Diem 4: mixed horizontal and vertical lines pick winning line by true aspe
   );
 });
 
+test("Diem 17: vertical near-square glyphs without/truncated angles stay joined and double-click on boxed space selects word", () => {
+  const aspect = 1.414;
+  // (a) 270° VerticalUp "MWMW" with near-square boxes (w=0.020, h=0.014 -> h*aspect=0.0198 < w/1.05)
+  const upRects = [0, 1, 2, 3].map((i) => [0.20, 0.50 - i * 0.015, 0.020, 0.014]);
+  const tmUpNoAngles = { text: "MWMW", rects: upRects };
+  assert.equal(buildTextSelection(tmUpNoAngles, 0, 3, aspect).text, "MWMW");
+  // Truncated angles array (length 1 < 4)
+  const tmUpTrunc = { text: "MWMW", rects: upRects, angles: [-1] };
+  assert.equal(buildTextSelection(tmUpTrunc, 0, 3, aspect).text, "MWMW");
+
+  // 90° VerticalDown "MWMW" with tight gap and missing angles
+  const downRects = [0, 1, 2, 3].map((i) => [0.20, 0.30 + i * 0.015, 0.020, 0.014]);
+  const tmDownNoAngles = { text: "MWMW", rects: downRects };
+  assert.equal(buildTextSelection(tmDownNoAngles, 0, 3, aspect).text, "MWMW");
+
+  // (b) Double-click on boxed ' ' (index 5) between "Hello" and "world"
+  const { tm } = makeLineMap(["Hello world"]);
+  assert.equal(tm.text[5], " ");
+  const bounds = findWordBoundsAt(tm, 5, aspect);
+  assert.ok(bounds !== null, "findWordBoundsAt on boxed intra-line space must not return null");
+  assert.equal(buildTextSelection(tm, bounds[0], bounds[1], aspect).text, "Hello");
+});
+
+

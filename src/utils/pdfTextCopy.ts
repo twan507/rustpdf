@@ -562,24 +562,35 @@ function detectLineDir(
 
   const emAdv = maxW / aspect;
   const rotatedShape = w0 >= h0 * aspect * 1.05 || g1.w >= g1.h * aspect * 1.05;
+  const nearSquareOrRotated = w0 >= h0 * aspect * 0.85 || g1.w >= g1.h * aspect * 0.85;
   const g2 = peekNextBoxGlyph(codePoints, rects, len, g1.idx + 1);
   let next2GoesHorizontal = false;
+  let next2ContinuesUp = false;
+  let next2ContinuesDown = false;
   if (g2) {
     const dx2 = g2.x + g2.w * 0.5 - (g1.x + g1.w * 0.5);
     const dy2 = (g2.y + g2.h * 0.5 - (g1.y + g1.h * 0.5)) * aspect;
     next2GoesHorizontal = Math.abs(dx2) > Math.abs(dy2) * 1.5;
+    const xOv2 = Math.min(g1.x + g1.w, g2.x + g2.w) - Math.max(g1.x, g2.x);
+    const maxW2 = Math.max(g1.w, g2.w);
+    const minW2 = Math.min(g1.w, g2.w);
+    const alignedX2 = xOv2 >= minW2 * 0.25 && Math.abs(dx2) <= maxW2 * 0.65 && Math.abs(dy2) > Math.abs(dx2) * 1.5;
+    next2ContinuesUp = alignedX2 && dy2 < 0;
+    next2ContinuesDown = alignedX2 && dy2 > 0;
   }
   if (dyIso < 0) {
     const gapUp = y0 - (g1.y + g1.h);
     const maxGap = g1.sawSpace ? emAdv * 1.5 : emAdv * 0.85;
-    if (rotatedShape && !next2GoesHorizontal && gapUp >= -emAdv * 0.4 && gapUp <= maxGap) {
+    const shapeOk = rotatedShape || (nearSquareOrRotated && (!g2 || next2ContinuesUp));
+    if (shapeOk && !next2GoesHorizontal && gapUp >= -emAdv * 0.4 && gapUp <= maxGap) {
       return "vertical_up";
     }
   } else {
     const gapDown = g1.y - (y0 + h0);
     const tightDown = !g1.sawSpace && gapDown >= -emAdv * 0.4 && gapDown <= emAdv * 0.22;
     const spacedDown = g1.sawSpace && gapDown >= -emAdv * 0.25 && gapDown <= emAdv * 1.0;
-    if ((tightDown || spacedDown) && rotatedShape && !next2GoesHorizontal) {
+    const shapeOk = rotatedShape || (nearSquareOrRotated && next2ContinuesDown && gapDown <= emAdv * 0.18);
+    if ((tightDown || spacedDown) && shapeOk && !next2GoesHorizontal) {
       return "vertical_down";
     }
   }
@@ -1303,11 +1314,28 @@ export function findWordBoundsAt(
   const layout = getParsedLayout(tm, aspect);
   if (idx < 0 || idx >= layout.len) return null;
 
-  const lineIdx = layout.charToLine[idx];
+  const directLineIdx = layout.charToLine[idx];
+  const lineIdx = directLineIdx >= 0 ? directLineIdx : layout.charEffectiveLine[idx];
   if (lineIdx < 0) return null;
 
   const line = layout.lines[lineIdx];
-  const pos = line.items.findIndex((it) => it.idx === idx);
+  if (line.items.length === 0) return null;
+
+  let pos = directLineIdx >= 0 ? line.items.findIndex((it) => it.idx === idx) : -1;
+  if (pos < 0) {
+    // Double-click landed on an intra-line whitespace character (charToLine === -1):
+    // snap to the nearest word item on that effective line.
+    let bestPos = -1;
+    let bestDist = Infinity;
+    for (let k = 0; k < line.items.length; k++) {
+      const dist = Math.abs(line.items[k].idx - idx);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestPos = k;
+      }
+    }
+    pos = bestPos;
+  }
   if (pos < 0) return null;
 
   let loPos = pos;
