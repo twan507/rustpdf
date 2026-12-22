@@ -1,5 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   buildTextSelection,
   findNearestCharIndex,
@@ -301,5 +306,223 @@ test("Diem 17: vertical near-square glyphs without/truncated angles stay joined 
   assert.ok(bounds !== null, "findWordBoundsAt on boxed intra-line space must not return null");
   assert.equal(buildTextSelection(tm, bounds[0], bounds[1], aspect).text, "Hello");
 });
+
+test("L5-B4: real PDFium spaces with explicit angle=0 still resolve findWordBoundsAt and findParagraphBoundsAt", () => {
+  // Real PDFium output from render.rs::propagate_missing_angles sets angles[space] = 0
+  for (const line of ["Hello world", "Hello  world", "Cộng hòa xã hội"]) {
+    const { tm, aspect } = makeLineMap([line], { spaceAngle: 0 });
+    for (let i = 0; i < tm.text.length; i++) {
+      if (tm.text[i] !== " ") continue;
+      const wb = findWordBoundsAt(tm, i, aspect);
+      assert.ok(wb !== null, `findWordBoundsAt returned null at space idx=${i} in ${JSON.stringify(line)}`);
+      const pb = findParagraphBoundsAt(tm, i, aspect);
+      assert.ok(pb !== null, `findParagraphBoundsAt returned null at space idx=${i} in ${JSON.stringify(line)}`);
+      assert.equal(buildTextSelection(tm, pb[0], pb[1], aspect).text, line.replace(/\s+/g, " "));
+    }
+  }
+});
+
+test("L5-B1: findNearestCharIndex matches 5129c35 identically on horizontal-only pages across dense point grids and handles mixed vertical hits", async () => {
+  const src5129 = execFileSync("git", ["show", "5129c35:src/utils/pdfTextCopy.ts"], {
+    encoding: "utf8",
+  });
+  const tmpFile = path.join(os.tmpdir(), `pdfTextCopy_5129c35_${process.pid}_${Date.now()}.mts`);
+  fs.writeFileSync(tmpFile, src5129, "utf8");
+  let mod5129;
+  try {
+    mod5129 = await import(pathToFileURL(tmpFile).href);
+  } finally {
+    fs.rmSync(tmpFile, { force: true });
+  }
+  const refNearest = mod5129.findNearestCharIndex;
+
+  const isInsideCharBox = (tm, idx, nx, ny) => {
+    if (idx < 0 || idx >= tm.rects.length) return false;
+    const [rx, ry, rw, rh] = tm.rects[idx];
+    return rw > 1e-6 && rh > 1e-6 && nx >= rx && nx <= rx + rw && ny >= ry && ny <= ry + rh;
+  };
+
+  const checkDenseGrid = (label, tm, aspect, x0, x1, y0, y1, nxSteps = 36, nySteps = 32) => {
+    let mismatches = 0;
+    let firstDetail = "";
+    for (let iy = 0; iy <= nySteps; iy++) {
+      const ny = y0 + ((y1 - y0) * iy) / nySteps;
+      for (let ix = 0; ix <= nxSteps; ix++) {
+        const nx = x0 + ((x1 - x0) * ix) / nxSteps;
+        const got = findNearestCharIndex(tm, nx, ny, aspect);
+        const ref = refNearest(tm, nx, ny);
+        if (got !== ref) {
+          // Only difference allowed is (a): cursor strictly inside `got`'s box while `ref` was not
+          if (isInsideCharBox(tm, got, nx, ny) && !isInsideCharBox(tm, ref, nx, ny)) {
+            continue;
+          }
+          mismatches += 1;
+          if (!firstDetail) {
+            firstDetail = `at (${nx.toFixed(4)}, ${ny.toFixed(4)}): got=${got}(${JSON.stringify(tm.text[got])}) ref5129=${ref}(${JSON.stringify(tm.text[ref])})`;
+          }
+        }
+      }
+    }
+    assert.equal(mismatches, 0, `${label}: ${mismatches} grid mismatches vs 5129c35 (${firstDetail})`);
+  };
+
+  // Helper to build pt-based horizontal layouts
+  const buildFromRuns = (pageW, pageH, runs) => {
+    let text = "";
+    const rects = [];
+    const angles = [];
+    for (let ri = 0; ri < runs.length; ri++) {
+      const run = runs[ri];
+      const cw = run.cw ?? 6.2;
+      const ch = run.ch ?? 11.8;
+      const slope = ((run.tiltDeg ?? 0) * Math.PI) / 180;
+      const tanS = Math.tan(slope);
+      const chars = Array.from(run.text);
+      for (let ci = 0; ci < chars.length; ci++) {
+        const x = run.x + ci * cw;
+        const y = run.y + (x - run.x) * tanS;
+        text += chars[ci];
+        rects.push([x / pageW, y / pageH, (cw * 0.92) / pageW, ch / pageH]);
+        angles.push(run.tiltDeg ?? 0);
+      }
+      if (ri + 1 < runs.length && run.newline !== false) {
+        text += "\r\n";
+        rects.push([0, 0, 0, 0], [0, 0, 0, 0]);
+        angles.push(-1, -1);
+      }
+    }
+    return { text, rects, angles, page_width_pt: pageW, page_height_pt: pageH };
+  };
+
+  // 1 & 2 & 3: Word 1.0x, 1.15x, 1.5x + short last line + first-line indent (A4 portrait & landscape)
+  for (const [orient, pw, ph] of [
+    ["A4-portrait", 595.28, 841.89],
+    ["A4-landscape", 841.89, 595.28],
+  ]) {
+    const asp = ph / pw;
+    for (const mult of [1.0, 1.15, 1.5]) {
+      const step = 12.6 * mult;
+      const tm = buildFromRuns(pw, ph, [
+        { text: "Can cu Luat Dau tu cong va cac van ban huong dan thi hanh", x: 108, y: 120 },
+        { text: "xet de nghi cua Phong Ke hoach tai To trinh so 128 ngay 12", x: 72, y: 120 + step },
+        { text: "Ghi chu.", x: 72, y: 120 + step * 2 },
+      ]);
+      checkDenseGrid(
+        `${orient} Word ${mult}x + indent + short-last`,
+        tm,
+        asp,
+        40 / pw,
+        460 / pw,
+        105 / ph,
+        (120 + step * 3) / ph
+      );
+    }
+  }
+
+  // 4: Two columns on A4 portrait
+  {
+    const pw = 595.28;
+    const ph = 841.89;
+    const runs = [];
+    for (let r = 0; r < 5; r++) {
+      runs.push({ text: `Cot trai dong thu ${r + 1} noi dung`, x: 55, y: 140 + r * 15 });
+    }
+    for (let r = 0; r < 5; r++) {
+      runs.push({ text: `Cot phai dong thu ${r + 1} noi dung`, x: 320, y: 143 + r * 15 });
+    }
+    const tm = buildFromRuns(pw, ph, runs);
+    checkDenseGrid("Two-column A4", tm, ph / pw, 40 / pw, 540 / pw, 125 / ph, 235 / ph);
+  }
+
+  // 5: Table with vertically-offset / merged center cell
+  {
+    const pw = 595.28;
+    const ph = 841.89;
+    const tm = buildFromRuns(pw, ph, [
+      { text: "1.", x: 60, y: 200, ch: 12, newline: false },
+      { text: "500.000", x: 460, y: 200, ch: 12 },
+      { text: "Chi phi tu van thiet ke ban ve thi cong", x: 120, y: 205, ch: 12 },
+    ]);
+    checkDenseGrid("Table offset middle cell", tm, ph / pw, 50 / pw, 520 / pw, 190 / ph, 228 / ph);
+    // Explicit direct-click inside 'a' of middle cell
+    const aIdx = tm.text.indexOf("a");
+    const [ax, ay, aw, ah] = tm.rects[aIdx];
+    assert.equal(findNearestCharIndex(tm, ax + aw * 0.5, ay + ah * 0.5, ph / pw), aIdx);
+  }
+
+  // 6: Skewed OCR text layers 1.5° and 3.0° (char centers + dense grid)
+  for (const tiltDeg of [1.5, 3.0]) {
+    const pw = 595.28;
+    const ph = 841.89;
+    const tm = buildFromRuns(pw, ph, [
+      { text: "Can cu Luat To chuc chinh quyen dia phuong ngay 19 thang 6 nam 2015", x: 50, y: 180, ch: 11.5, tiltDeg },
+      { text: "Luat sua doi bo sung mot so dieu cua Luat To chuc Chinh phu ngay 22", x: 50, y: 194, ch: 11.5, tiltDeg },
+      { text: "Can cu Nghi dinh so 30/2020/ND-CP ve cong tac van thu hanh chinh", x: 50, y: 208, ch: 11.5, tiltDeg },
+      { text: "Xet de nghi cua Truong phong Ke hoach tai To trinh so 128 ngay 12", x: 50, y: 222, ch: 11.5, tiltDeg },
+    ]);
+    checkDenseGrid(`Skewed OCR ${tiltDeg}deg`, tm, ph / pw, 40 / pw, 550 / pw, 170 / ph, 265 / ph);
+    // Every single boxed character center MUST select that exact character (0% line jumps!)
+    for (let i = 0; i < tm.rects.length; i++) {
+      const [rx, ry, rw, rh] = tm.rects[i];
+      if (rw <= 1e-6 || rh <= 1e-6) continue;
+      assert.equal(
+        findNearestCharIndex(tm, rx + rw * 0.5, ry + rh * 0.5, ph / pw),
+        i,
+        `OCR ${tiltDeg}deg center click on char ${i} jumped`
+      );
+    }
+  }
+
+  // 7: Vietnamese single-spaced stacked diacritics & descenders overlapping AABB by 2.5 pt
+  {
+    const pw = 595.28;
+    const ph = 841.89;
+    const tm = buildFromRuns(pw, ph, [
+      { text: "Quyết định", x: 72, y: 204, ch: 13.5 },
+      { text: "Ệ Cộng hòa xã hội chủ nghĩa Việt Nam", x: 72, y: 215, ch: 13.5 },
+    ]);
+    checkDenseGrid("Vietnamese stacked diacritics", tm, ph / pw, 60 / pw, 360 / pw, 200 / ph, 236 / ph);
+    const eIdx = tm.text.indexOf("Ệ");
+    assert.equal(findNearestCharIndex(tm, 75 / pw, 216.4 / ph, ph / pw), eIdx);
+  }
+
+  // 8: Mixed horizontal + vertical 270° label crossing horizontal line gap -> direct hit on 'H' wins
+  {
+    const pw = 595.28;
+    const ph = 841.89;
+    const asp = ph / pw;
+    let text = "";
+    const rects = [];
+    const angles = [];
+    const addH = (s, x0, y0) => {
+      for (let i = 0; i < s.length; i++) {
+        text += s[i];
+        rects.push([(x0 + i * 7) / pw, y0 / ph, 6.4 / pw, 12 / ph]);
+        angles.push(0);
+      }
+    };
+    addH("MaSo", 60, 180);
+    addH("GhiChu", 420, 180);
+    text += "\r\n";
+    rects.push([0, 0, 0, 0], [0, 0, 0, 0]);
+    angles.push(-1, -1);
+    const vStr = "NHANH_DOC";
+    let hCharIdx = -1;
+    for (let i = 0; i < vStr.length; i++) {
+      if (vStr[i] === "H") hCharIdx = text.length;
+      text += vStr[i];
+      rects.push([250 / pw, (220 - i * 10) / ph, 12 / pw, 9 / ph]);
+      angles.push(270);
+    }
+    const tm = { text, rects, angles, page_width_pt: pw, page_height_pt: ph };
+    const [hx, hy, hw, hh] = rects[hCharIdx];
+    assert.equal(
+      findNearestCharIndex(tm, hx + hw * 0.5, hy + hh * 0.5, asp),
+      hCharIdx,
+      "direct click on vertical label char 'H' crossing horizontal line gap must hit 'H'"
+    );
+  }
+});
+
 
 
