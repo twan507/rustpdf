@@ -1,8 +1,8 @@
 //! Machine-wide update service (`rustpdf.exe update-service`), run as SYSTEM by Task Scheduler.
 
 use crate::update_state::{
-    clear_marker, has_marker, is_trusted_dir, read_state, write_state, InstallOutcome, MachineDirs,
-    Marker, REMINDER_TASK,
+    clear_marker, has_marker, is_plain_file as meta_is_plain_file, is_trusted_dir, read_state,
+    write_state, InstallOutcome, MachineDirs, Marker, REMINDER_TASK,
 };
 use crate::updater::{parse_version, UpdateError, Updater, UPDATE_URL};
 use std::collections::HashMap;
@@ -137,23 +137,7 @@ impl Installer for NsisInstaller {
 }
 
 fn is_plain_file(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        let attrs = meta.file_attributes();
-        meta.file_type().is_file()
-            && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
-            && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_file()
-    }
+    fs::symlink_metadata(path).is_ok_and(|meta| meta_is_plain_file(&meta))
 }
 
 /// Removes `rustpdf.exe.old*` and `bin\*.dll.old*` once `rustpdf.exe` is in place;

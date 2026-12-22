@@ -114,7 +114,7 @@ impl Drop for Site {
     }
 }
 
-pub fn sha(body: &[u8]) -> String {
+fn sha(body: &[u8]) -> String {
     Sha256::digest(body)
         .iter()
         .map(|b| format!("{b:02x}"))

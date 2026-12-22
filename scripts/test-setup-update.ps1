@@ -260,7 +260,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "mklink /J failed for root3" }
 
     $out = & $shells[0].Exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $setupScript `
-        -Action Remove -InstallDir $installDir -Root $root3 -TaskPrefix $taskPrefix 2>&1
+        -Action Remove -Root $root3 -TaskPrefix $taskPrefix 2>&1
     Assert-True ($LASTEXITCODE -eq 0) ("Remove on junction root exits 0 (" + ($out -join '; ') + ")")
     $root3Exists = $true
     try { [void][IO.File]::GetAttributes($root3) } catch { $root3Exists = $false }
@@ -309,7 +309,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "mklink /J failed for nestedLink" }
 
     $out = & $shells[0].Exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $setupScript `
-        -Action Remove -InstallDir $installDir -Root $rootNested -TaskPrefix $taskPrefix 2>&1
+        -Action Remove -Root $rootNested -TaskPrefix $taskPrefix 2>&1
     Assert-True ($LASTEXITCODE -eq 0) ("Remove with nested junction in requests exits 0 (" + ($out -join '; ') + ")")
     Assert-True (-not (Test-Path -LiteralPath $rootNested)) "Remove deletes Root containing nested junction"
     Assert-True ((Test-Path -LiteralPath $victimFile) -and ([IO.File]::ReadAllText($victimFile) -eq 'do-not-delete')) "Nested junction target file untouched by Remove"
@@ -331,7 +331,7 @@ try {
 
     # --- Remove cleans tasks and real root ---
     & $shells[0].Exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $setupScript `
-        -Action Remove -InstallDir $installDir -Root $root1 -TaskPrefix $taskPrefix *> $null
+        -Action Remove -Root $root1 -TaskPrefix $taskPrefix *> $null
     Assert-True ($LASTEXITCODE -eq 0) "Remove on real root exits 0"
     Assert-True (-not (Test-TaskExists -TaskName $serviceTask)) "Update task removed"
     Assert-True (-not (Test-TaskExists -TaskName $reminderTask)) "Update Reminder task removed"

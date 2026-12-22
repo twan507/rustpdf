@@ -64,7 +64,7 @@ pub struct InstallOutcome {
     pub ok: bool,
 }
 
-fn is_plain_file(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_plain_file(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

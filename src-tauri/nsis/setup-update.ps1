@@ -2,8 +2,8 @@
 # Compatible with Windows PowerShell 5.1 (64-bit and 32-bit); ASCII only.
 #
 # Usage:
-#   setup-update.ps1 -Action Install|Remove|EmitXml -InstallDir <dir>
-#                    [-Root <default %ProgramData%\RustPDF>]
+#   setup-update.ps1 -Action Install|Remove|EmitXml [-InstallDir <dir>]
+#                    [-Root <default CommonApplicationData\RustPDF>]
 #                    [-TaskPrefix <default "RustPDF ">]
 #                    [-KeepExisting] [-OutDir <for EmitXml>]
 #
@@ -93,24 +93,8 @@ function Remove-PathWithRd {
     param([string]$Path)
     $attrs = Get-RawAttributes -Path $Path
     if ($null -eq $attrs) { return }
-    $isReparse = (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0)
-    $isDir = (($attrs -band [IO.FileAttributes]::Directory) -ne 0)
-    if ($isReparse) {
-        if (($attrs -band [IO.FileAttributes]::ReadOnly) -ne 0) {
-            [IO.File]::SetAttributes($Path, ($attrs -band (-bnot [IO.FileAttributes]::ReadOnly)))
-        }
-        if ($isDir) {
-            [IO.Directory]::Delete($Path, $false)
-        } else {
-            [IO.File]::Delete($Path)
-        }
-        return
-    }
-    if (-not $isDir) {
-        if (($attrs -band [IO.FileAttributes]::ReadOnly) -ne 0) {
-            [IO.File]::SetAttributes($Path, ($attrs -band (-bnot [IO.FileAttributes]::ReadOnly)))
-        }
-        [IO.File]::Delete($Path)
+    if ((($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or (($attrs -band [IO.FileAttributes]::Directory) -eq 0)) {
+        Remove-IfLinkOrFile -Path $Path
         return
     }
     if ($Path.Contains('"')) {
@@ -328,6 +312,43 @@ function Remove-OrRelockEntry {
     }
 }
 
+function Clear-SubdirContents {
+    param(
+        [string]$UpdatesPath,
+        [string]$RequestsPath
+    )
+    foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($UpdatesPath)) {
+        Remove-OrRelockEntry -Path $entry
+    }
+    foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($RequestsPath)) {
+        $name = [IO.Path]::GetFileName($entry)
+        $ea = Get-RawAttributes -Path $entry
+        $isPlainAutoOff = ($name -ieq 'auto-off') -and ($null -ne $ea) `
+            -and (($ea -band [IO.FileAttributes]::Directory) -eq 0) `
+            -and (($ea -band [IO.FileAttributes]::ReparsePoint) -eq 0)
+        if (-not $isPlainAutoOff) {
+            Remove-OrRelockEntry -Path $entry
+        }
+    }
+}
+
+function Remove-UpdateTasksAndRoot {
+    param(
+        [string[]]$TaskNames,
+        [string]$RootPath
+    )
+    $schtasks = Join-Path $script:SystemDir 'schtasks.exe'
+    foreach ($taskName in $TaskNames) {
+        if (Test-TaskExists -TaskName $taskName) {
+            $res = Invoke-Native -Exe $schtasks -Arguments @('/delete', '/tn', $taskName, '/f')
+            if ($res.ExitCode -ne 0) {
+                throw "schtasks /delete failed for '$taskName' (exit $($res.ExitCode)): $($res.Output)"
+            }
+        }
+    }
+    Remove-PathWithRd -Path $RootPath
+}
+
 function Test-TaskExists {
     param([string]$TaskName)
     $schtasks = Join-Path $script:SystemDir 'schtasks.exe'
@@ -522,16 +543,7 @@ try {
     }
 
     if ($Action -eq 'Remove') {
-        $schtasks = Join-Path $script:SystemDir 'schtasks.exe'
-        foreach ($taskName in @($serviceTask, $reminderTask)) {
-            if (Test-TaskExists -TaskName $taskName) {
-                $res = Invoke-Native -Exe $schtasks -Arguments @('/delete', '/tn', $taskName, '/f')
-                if ($res.ExitCode -ne 0) {
-                    throw "schtasks /delete failed for '$taskName' (exit $($res.ExitCode)): $($res.Output)"
-                }
-            }
-        }
-        Remove-PathWithRd -Path $Root
+        Remove-UpdateTasksAndRoot -TaskNames @($serviceTask, $reminderTask) -RootPath $Root
         exit 0
     }
 
@@ -558,19 +570,7 @@ try {
                 Set-StateFolder -Path $requests -Sddl $script:RequestsDirSddl
             }
             if (-not $KeepExisting) {
-                foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($updates)) {
-                    Remove-OrRelockEntry -Path $entry
-                }
-                foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($requests)) {
-                    $name = [IO.Path]::GetFileName($entry)
-                    $ea = Get-RawAttributes -Path $entry
-                    $isPlainAutoOff = ($name -ieq 'auto-off') -and ($null -ne $ea) `
-                        -and (($ea -band [IO.FileAttributes]::Directory) -eq 0) `
-                        -and (($ea -band [IO.FileAttributes]::ReparsePoint) -eq 0)
-                    if (-not $isPlainAutoOff) {
-                        Remove-OrRelockEntry -Path $entry
-                    }
-                }
+                Clear-SubdirContents -UpdatesPath $updates -RequestsPath $requests
             }
         } else {
             # Missing or untrusted: unlink any junction/file at Root, then atomically lock Root
@@ -598,19 +598,7 @@ try {
                 }
                 Remove-OrRelockEntry -Path $entry
             }
-            foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($updates)) {
-                Remove-OrRelockEntry -Path $entry
-            }
-            foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($requests)) {
-                $name = [IO.Path]::GetFileName($entry)
-                $ea = Get-RawAttributes -Path $entry
-                $isPlainAutoOff = ($name -ieq 'auto-off') -and ($null -ne $ea) `
-                    -and (($ea -band [IO.FileAttributes]::Directory) -eq 0) `
-                    -and (($ea -band [IO.FileAttributes]::ReparsePoint) -eq 0)
-                if (-not $isPlainAutoOff) {
-                    Remove-OrRelockEntry -Path $entry
-                }
-            }
+            Clear-SubdirContents -UpdatesPath $updates -RequestsPath $requests
         }
 
         # Verify owner and ACL of Root, updates, requests, and any remaining files before registering tasks.

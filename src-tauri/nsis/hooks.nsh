@@ -393,7 +393,7 @@ FunctionEnd
     ; Remove machine-wide update scheduled tasks and %ProgramData%\RustPDF
     InitPluginsDir
     File "/oname=$PLUGINSDIR\setup-update.ps1" "${TAURIDIR}\nsis\setup-update.ps1"
-    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\setup-update.ps1" -Action Remove -InstallDir "$INSTDIR"'
+    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\setup-update.ps1" -Action Remove'
     Pop $R0
     ${If} $R0 != 0
       DetailPrint "Failed to remove automatic update service (exit $R0)."
