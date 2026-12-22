@@ -139,6 +139,11 @@ pub struct DetachedSessionSnapshot {
     pub password: Option<String>,
 }
 
+struct UndoEntry {
+    bytes: Arc<Vec<u8>>,
+    password: Option<String>,
+}
+
 struct DocSession {
     doc_id: String,
     file_path: Option<String>,
@@ -148,16 +153,19 @@ struct DocSession {
     cached_pages: Vec<PageDimensionInfo>,
     dirty: bool,
     revision: u64,
-    undo_stack: VecDeque<Arc<Vec<u8>>>,
-    redo_stack: VecDeque<Arc<Vec<u8>>>,
+    undo_stack: VecDeque<UndoEntry>,
+    redo_stack: VecDeque<UndoEntry>,
 }
 
 impl DocSession {
-    fn push_undo(&mut self, prev_bytes: Arc<Vec<u8>>) {
+    fn push_undo(&mut self, prev_bytes: Arc<Vec<u8>>, prev_password: Option<String>) {
         self.redo_stack.clear();
-        self.undo_stack.push_back(prev_bytes);
+        self.undo_stack.push_back(UndoEntry {
+            bytes: prev_bytes,
+            password: prev_password,
+        });
         while self.undo_stack.len() > 1 {
-            let total_bytes: usize = self.undo_stack.iter().map(|v| v.len()).sum();
+            let total_bytes: usize = self.undo_stack.iter().map(|e| e.bytes.len()).sum();
             if self.undo_stack.len() > MAX_UNDO_STEPS || total_bytes > MAX_UNDO_BYTES {
                 self.undo_stack.pop_front();
             } else {
@@ -192,6 +200,22 @@ impl DocumentManager {
     pub(crate) fn thumb_cache_stats(&self) -> (usize, usize) {
         let g = self.thumb_cache.lock().unwrap();
         (g.entries.len(), g.total_bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_corrupt_undo_for_test(
+        &self,
+        doc_id: &str,
+        bytes: Vec<u8>,
+        password: Option<String>,
+    ) {
+        let mut guard = self.sessions.lock().unwrap();
+        if let Some(s) = guard.get_mut(doc_id) {
+            s.undo_stack.push_back(UndoEntry {
+                bytes: Arc::new(bytes),
+                password,
+            });
+        }
     }
 
     fn invalidate_doc_caches(&self, doc_id: &str) {
@@ -263,7 +287,12 @@ impl DocumentManager {
 
     pub fn open_pdf(&self, path: &str, password: Option<String>) -> PdfResult<DocInfo> {
         let bytes = std::fs::read(path)?;
-        let cached_pages = Self::compute_pages(&bytes, password.as_deref())?;
+        let effective_password = if security::is_pdf_encrypted(&bytes) {
+            password
+        } else {
+            None
+        };
+        let cached_pages = Self::compute_pages(&bytes, effective_password.as_deref())?;
         let doc_id = Uuid::new_v4().to_string();
         let file_name = PathBuf::from(path)
             .file_name()
@@ -274,7 +303,7 @@ impl DocumentManager {
             file_path: Some(path.to_string()),
             file_name,
             bytes: Arc::new(bytes),
-            password,
+            password: effective_password,
             cached_pages,
             dirty: false,
             revision: 1,
@@ -333,14 +362,19 @@ impl DocumentManager {
         dirty: bool,
         password: Option<String>,
     ) -> PdfResult<DocInfo> {
-        let cached_pages = Self::compute_pages(&bytes, password.as_deref())?;
+        let effective_password = if security::is_pdf_encrypted(&bytes) {
+            password
+        } else {
+            None
+        };
+        let cached_pages = Self::compute_pages(&bytes, effective_password.as_deref())?;
         let doc_id = Uuid::new_v4().to_string();
         let session = DocSession {
             doc_id: doc_id.clone(),
             file_path: original_path,
             file_name,
             bytes: Arc::new(bytes),
-            password,
+            password: effective_password,
             cached_pages,
             dirty,
             revision: 1,
@@ -455,7 +489,8 @@ impl DocumentManager {
             .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
         let old = std::mem::replace(&mut s.bytes, Arc::new(new_bytes));
-        s.push_undo(old);
+        let old_pw = s.password.clone();
+        s.push_undo(old, old_pw);
         if let Some(pages) = updated_pages {
             s.cached_pages = pages;
         }
@@ -512,7 +547,8 @@ impl DocumentManager {
                 .get_mut(doc_id)
                 .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
             let old = std::mem::replace(&mut s.bytes, Arc::new(new_bytes));
-            s.push_undo(old);
+            let old_pw = s.password.clone();
+            s.push_undo(old, old_pw);
             s.dirty = true;
             let old_rev = s.revision;
             s.revision += 1;
@@ -554,7 +590,8 @@ impl DocumentManager {
             .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
         let old = std::mem::replace(&mut s.bytes, Arc::new(new_bytes));
-        s.push_undo(old);
+        let old_pw = s.password.clone();
+        s.push_undo(old, old_pw);
         s.cached_pages = updated_pages;
         s.dirty = true;
         s.revision += 1;
@@ -568,18 +605,24 @@ impl DocumentManager {
         let s = guard
             .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-        if let Some(prev) = s.undo_stack.pop_back() {
-            let cur = std::mem::replace(&mut s.bytes, prev);
-            s.redo_stack.push_back(cur);
-            s.cached_pages = Self::compute_pages(&s.bytes, s.password.as_deref())?;
-            s.dirty = true;
-            s.revision += 1;
-            let info = Self::build_info_cached(s);
-            drop(guard);
-            self.invalidate_doc_caches(doc_id);
-            return Ok(info);
-        }
-        Ok(Self::build_info_cached(s))
+        let Some(prev) = s.undo_stack.back() else {
+            return Ok(Self::build_info_cached(s));
+        };
+        let next_pages = Self::compute_pages(&prev.bytes, prev.password.as_deref())?;
+        let prev = s.undo_stack.pop_back().unwrap();
+        let cur_bytes = std::mem::replace(&mut s.bytes, prev.bytes);
+        let cur_pw = std::mem::replace(&mut s.password, prev.password);
+        s.redo_stack.push_back(UndoEntry {
+            bytes: cur_bytes,
+            password: cur_pw,
+        });
+        s.cached_pages = next_pages;
+        s.dirty = true;
+        s.revision += 1;
+        let info = Self::build_info_cached(s);
+        drop(guard);
+        self.invalidate_doc_caches(doc_id);
+        Ok(info)
     }
 
     pub fn redo(&self, doc_id: &str) -> PdfResult<DocInfo> {
@@ -587,18 +630,24 @@ impl DocumentManager {
         let s = guard
             .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
-        if let Some(next) = s.redo_stack.pop_back() {
-            let cur = std::mem::replace(&mut s.bytes, next);
-            s.undo_stack.push_back(cur);
-            s.cached_pages = Self::compute_pages(&s.bytes, s.password.as_deref())?;
-            s.dirty = true;
-            s.revision += 1;
-            let info = Self::build_info_cached(s);
-            drop(guard);
-            self.invalidate_doc_caches(doc_id);
-            return Ok(info);
-        }
-        Ok(Self::build_info_cached(s))
+        let Some(next) = s.redo_stack.back() else {
+            return Ok(Self::build_info_cached(s));
+        };
+        let next_pages = Self::compute_pages(&next.bytes, next.password.as_deref())?;
+        let next = s.redo_stack.pop_back().unwrap();
+        let cur_bytes = std::mem::replace(&mut s.bytes, next.bytes);
+        let cur_pw = std::mem::replace(&mut s.password, next.password);
+        s.undo_stack.push_back(UndoEntry {
+            bytes: cur_bytes,
+            password: cur_pw,
+        });
+        s.cached_pages = next_pages;
+        s.dirty = true;
+        s.revision += 1;
+        let info = Self::build_info_cached(s);
+        drop(guard);
+        self.invalidate_doc_caches(doc_id);
+        Ok(info)
     }
 
     pub fn list_system_fonts(&self) -> Vec<FontFamilyInfo> {
@@ -1160,7 +1209,8 @@ impl DocumentManager {
                 .get_mut(doc_id)
                 .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
             let old = std::mem::replace(&mut s.bytes, Arc::new(new_bytes));
-            s.push_undo(old);
+            let old_pw = s.password.clone();
+            s.push_undo(old, old_pw);
             s.dirty = true;
             let old_rev = s.revision;
             s.revision += 1;
@@ -1380,13 +1430,18 @@ impl DocumentManager {
         base_name: &str,
     ) -> PdfResult<Vec<String>> {
         let (bytes, pw) = self.read_snapshot(doc_id)?;
+        let prot = security::extract_protection(&bytes, pw.as_deref())?;
         let chunks = with_pdfium(|api| {
             let doc = OwnedDoc::from_bytes(api, bytes, pw.as_deref())?;
             document_ops::split_pdf_by_ranges(api, &doc, ranges)
         })?;
+        let protected_chunks: Vec<Vec<u8>> = chunks
+            .into_iter()
+            .map(|data| security::maybe_reapply_protection(data, prot.as_ref()))
+            .collect::<PdfResult<Vec<_>>>()?;
         std::fs::create_dir_all(output_dir)?;
-        let mut written = Vec::with_capacity(chunks.len());
-        for (i, data) in chunks.into_iter().enumerate() {
+        let mut written = Vec::with_capacity(protected_chunks.len());
+        for (i, data) in protected_chunks.into_iter().enumerate() {
             let out_path = PathBuf::from(output_dir).join(format!("{}_part{}.pdf", base_name, i + 1));
             std::fs::write(&out_path, data)?;
             written.push(out_path.to_string_lossy().to_string());
@@ -1401,11 +1456,13 @@ impl DocumentManager {
         output_path: &str,
     ) -> PdfResult<String> {
         let (bytes, pw) = self.read_snapshot(doc_id)?;
+        let prot = security::extract_protection(&bytes, pw.as_deref())?;
         let out_bytes = with_pdfium(|api| {
             let doc = OwnedDoc::from_bytes(api, bytes, pw.as_deref())?;
             document_ops::extract_pages(api, &doc, pages)
         })?;
-        std::fs::write(output_path, out_bytes)?;
+        let final_bytes = security::maybe_reapply_protection(out_bytes, prot.as_ref())?;
+        std::fs::write(output_path, final_bytes)?;
         Ok(output_path.to_string())
     }
 
@@ -1434,13 +1491,15 @@ impl DocumentManager {
         output_path: &str,
     ) -> PdfResult<String> {
         let (bytes, pw) = self.read_snapshot(doc_id)?;
+        let prot = security::extract_protection(&bytes, pw.as_deref())?;
         let out_bytes = with_pdfium(|api| {
             let doc = OwnedDoc::from_bytes(api, bytes, pw.as_deref())?;
             document_ops::build_nup_pdf(
                 api, &doc, cols, rows, sheet_w_pt, sheet_h_pt, margin_pt, gap_pt, draw_border,
             )
         })?;
-        std::fs::write(output_path, out_bytes)?;
+        let final_bytes = security::maybe_reapply_protection(out_bytes, prot.as_ref())?;
+        std::fs::write(output_path, final_bytes)?;
         Ok(output_path.to_string())
     }
 
@@ -1456,13 +1515,15 @@ impl DocumentManager {
         output_path: &str,
     ) -> PdfResult<String> {
         let (bytes, pw) = self.read_snapshot(doc_id)?;
+        let prot = security::extract_protection(&bytes, pw.as_deref())?;
         let out_bytes = with_pdfium(|api| {
             let doc = OwnedDoc::from_bytes(api, bytes, pw.as_deref())?;
             document_ops::build_booklet_pdf(
                 api, &doc, sheet_w_pt, sheet_h_pt, gutter_pt, draw_fold_line, rtl,
             )
         })?;
-        std::fs::write(output_path, out_bytes)?;
+        let final_bytes = security::maybe_reapply_protection(out_bytes, prot.as_ref())?;
+        std::fs::write(output_path, final_bytes)?;
         Ok(output_path.to_string())
     }
 
@@ -1481,12 +1542,15 @@ impl DocumentManager {
 
     pub fn extract_pages_to_doc(&self, doc_id: &str, pages: &[usize]) -> PdfResult<DocInfo> {
         let (bytes, pw) = self.read_snapshot(doc_id)?;
+        let prot = security::extract_protection(&bytes, pw.as_deref())?;
         let out_bytes = with_pdfium(|api| {
             let doc = OwnedDoc::from_bytes(api, bytes, pw.as_deref())?;
             document_ops::extract_pages(api, &doc, pages)
         })?;
+        let final_bytes = security::maybe_reapply_protection(out_bytes, prot.as_ref())?;
+        let out_pw = if prot.is_some() { pw } else { None };
         let new_name = self.derived_doc_name(doc_id, "extracted");
-        self.open_detached_bytes(out_bytes, new_name, None, true, None)
+        self.open_detached_bytes(final_bytes, new_name, None, true, out_pw)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1502,14 +1566,17 @@ impl DocumentManager {
         draw_border: bool,
     ) -> PdfResult<DocInfo> {
         let (bytes, pw) = self.read_snapshot(doc_id)?;
+        let prot = security::extract_protection(&bytes, pw.as_deref())?;
         let out_bytes = with_pdfium(|api| {
             let doc = OwnedDoc::from_bytes(api, bytes, pw.as_deref())?;
             document_ops::build_nup_pdf(
                 api, &doc, cols, rows, sheet_w_pt, sheet_h_pt, margin_pt, gap_pt, draw_border,
             )
         })?;
+        let final_bytes = security::maybe_reapply_protection(out_bytes, prot.as_ref())?;
+        let out_pw = if prot.is_some() { pw } else { None };
         let new_name = self.derived_doc_name(doc_id, &format!("{}up", cols * rows));
-        self.open_detached_bytes(out_bytes, new_name, None, true, None)
+        self.open_detached_bytes(final_bytes, new_name, None, true, out_pw)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1523,14 +1590,17 @@ impl DocumentManager {
         rtl: bool,
     ) -> PdfResult<DocInfo> {
         let (bytes, pw) = self.read_snapshot(doc_id)?;
+        let prot = security::extract_protection(&bytes, pw.as_deref())?;
         let out_bytes = with_pdfium(|api| {
             let doc = OwnedDoc::from_bytes(api, bytes, pw.as_deref())?;
             document_ops::build_booklet_pdf(
                 api, &doc, sheet_w_pt, sheet_h_pt, gutter_pt, draw_fold_line, rtl,
             )
         })?;
+        let final_bytes = security::maybe_reapply_protection(out_bytes, prot.as_ref())?;
+        let out_pw = if prot.is_some() { pw } else { None };
         let new_name = self.derived_doc_name(doc_id, "booklet");
-        self.open_detached_bytes(out_bytes, new_name, None, true, None)
+        self.open_detached_bytes(final_bytes, new_name, None, true, out_pw)
     }
 
     pub fn read_image_thumb_png(&self, path: &str, max_width: u32) -> PdfResult<Vec<u8>> {
@@ -1636,7 +1706,7 @@ impl DocumentManager {
             (
                 s.revision,
                 s.bytes.len(),
-                s.password.is_some() || security::is_pdf_encrypted(&s.bytes),
+                security::is_pdf_encrypted(&s.bytes),
             )
         };
         with_cached_doc(
@@ -1662,7 +1732,8 @@ impl DocumentManager {
             .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
         let old = std::mem::replace(&mut s.bytes, Arc::new(new_bytes));
-        s.push_undo(old);
+        let old_pw = s.password.clone();
+        s.push_undo(old, old_pw);
         s.dirty = true;
         s.revision += 1;
         let info = Self::build_info_cached(s);
@@ -1693,8 +1764,8 @@ impl DocumentManager {
             .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
         let old = std::mem::replace(&mut s.bytes, Arc::new(final_bytes));
-        s.push_undo(old);
-        s.password = target_pw;
+        let old_pw = std::mem::replace(&mut s.password, target_pw);
+        s.push_undo(old, old_pw);
         s.dirty = true;
         s.revision += 1;
         let info = Self::build_info_cached(s);
@@ -1774,7 +1845,7 @@ impl DocumentManager {
     pub fn audit_pdf_space(&self, doc_id: &str) -> PdfResult<PdfSpaceAudit> {
         let (bytes, pw) = self.read_snapshot(doc_id)?;
         let (clean, was_encrypted) = security::decrypt_for_read(&bytes, pw.as_deref())?;
-        compress::audit_pdf_space(&clean, was_encrypted || pw.is_some())
+        compress::audit_pdf_space(&clean, was_encrypted)
     }
 
     pub fn compress_pdf(&self, doc_id: &str, preset: CompressPreset) -> PdfResult<CompressResult> {
@@ -1846,7 +1917,8 @@ impl DocumentManager {
         let mut compressed = false;
         if compressed_bytes < original_bytes {
             let old = std::mem::replace(&mut s.bytes, Arc::new(final_bytes));
-            s.push_undo(old);
+            let old_pw = s.password.clone();
+            s.push_undo(old, old_pw);
             s.dirty = true;
             s.revision += 1;
             compressed = true;
@@ -1898,8 +1970,8 @@ impl DocumentManager {
             .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
         let old = std::mem::replace(&mut s.bytes, Arc::new(signed_bytes));
-        s.push_undo(old);
-        s.password = new_pw;
+        let old_pw = std::mem::replace(&mut s.password, new_pw);
+        s.push_undo(old, old_pw);
         s.cached_pages = updated_pages;
         s.dirty = true;
         s.revision += 1;
@@ -2004,7 +2076,8 @@ impl DocumentManager {
             .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
         let old = std::mem::replace(&mut s.bytes, Arc::new(final_bytes));
-        s.push_undo(old);
+        let old_pw = s.password.clone();
+        s.push_undo(old, old_pw);
         s.cached_pages = updated_pages;
         s.dirty = true;
         s.revision += 1;
@@ -2082,7 +2155,8 @@ impl DocumentManager {
             .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
         let old = std::mem::replace(&mut s.bytes, Arc::new(new_bytes));
-        s.push_undo(old);
+        let old_pw = s.password.clone();
+        s.push_undo(old, old_pw);
         s.cached_pages = updated_pages;
         s.dirty = true;
         s.revision += 1;
@@ -2208,7 +2282,8 @@ impl DocumentManager {
                 .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
             if let Some(new_bytes) = maybe_new_bytes {
                 let old = std::mem::replace(&mut s.bytes, Arc::new(new_bytes));
-                s.push_undo(old);
+                let old_pw = s.password.clone();
+                s.push_undo(old, old_pw);
                 s.dirty = true;
                 s.revision += 1;
                 did_modify = true;

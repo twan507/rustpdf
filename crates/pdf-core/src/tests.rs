@@ -6184,3 +6184,1048 @@ fn test_redact_a4_a5_a6_a8_top_level_images_transforms_smask_cmyk_imagemask_rota
         }
     }
 }
+
+fn build_multi_page_plain_pdf(num_pages: usize) -> Vec<u8> {
+    let mgr = DocumentManager::new();
+    let info = mgr.create_blank_pdf(595.28, 841.89).unwrap();
+    let base_bytes = mgr.get_raw_bytes(&info.doc_id).unwrap();
+    let mut tmp_paths = Vec::new();
+    let mut inputs = Vec::new();
+    for i in 0..num_pages {
+        let m = DocumentManager::new();
+        let di = m.open_bytes(&format!("p{i}.pdf"), base_bytes.clone()).unwrap();
+        m.add_text_object(
+            &di.doc_id,
+            0,
+            &format!("Page {} Content", i + 1),
+            0.12,
+            0.15,
+            "Arial",
+            false,
+            false,
+            14.0,
+            [0, 0, 0, 255],
+        )
+        .unwrap();
+        let p = std::env::temp_dir().join(format!("rustpdf_b_mp_{}_{i}.pdf", std::process::id()));
+        std::fs::write(&p, m.get_raw_bytes(&di.doc_id).unwrap()).unwrap();
+        inputs.push(crate::MergeInput::Pdf {
+            path: p.to_string_lossy().to_string(),
+        });
+        tmp_paths.push(p);
+    }
+    let merged_path = std::env::temp_dir().join(format!("rustpdf_b_mp_merged_{}.pdf", std::process::id()));
+    mgr.merge_files_to_pdf(&inputs, None, merged_path.to_str().unwrap())
+        .unwrap();
+    let bytes = std::fs::read(&merged_path).unwrap();
+    let _ = std::fs::remove_file(&merged_path);
+    for p in tmp_paths {
+        let _ = std::fs::remove_file(p);
+    }
+    bytes
+}
+
+#[test]
+fn test_b1_derived_ops_preserve_protection() {
+    let plain_4p = build_multi_page_plain_pdf(4);
+    let pid = std::process::id();
+
+    for kind in ProtKind::ALL {
+        let enc = encrypt_for_test(&plain_4p, kind);
+        let src_path = std::env::temp_dir().join(format!("rustpdf_b1_{pid}_{kind:?}.pdf"));
+        std::fs::write(&src_path, &enc).unwrap();
+
+        let mgr = DocumentManager::new();
+        let info = mgr
+            .open_pdf(src_path.to_str().unwrap(), kind.user_pw().map(str::to_string))
+            .unwrap();
+        assert_eq!(info.page_count, 4);
+
+        // 1. split_pdf_to_folder
+        let split_dir = std::env::temp_dir().join(format!("rustpdf_b1_split_{pid}_{kind:?}"));
+        let _ = std::fs::remove_dir_all(&split_dir);
+        let split_files = mgr
+            .split_pdf_to_folder(&info.doc_id, &[vec![0, 1], vec![2, 3]], split_dir.to_str().unwrap(), "chunk")
+            .unwrap();
+        assert_eq!(split_files.len(), 2);
+        for sf in &split_files {
+            let b = std::fs::read(sf).unwrap();
+            assert_protection_preserved(&b, kind, "split_pdf_to_folder");
+            let di = mgr.open_pdf(sf, kind.user_pw().map(str::to_string)).unwrap();
+            assert_eq!(di.page_count, 2);
+        }
+        let _ = std::fs::remove_dir_all(&split_dir);
+
+        // 2. extract_pages_to_file
+        let ext_path = std::env::temp_dir().join(format!("rustpdf_b1_ext_{pid}_{kind:?}.pdf"));
+        mgr.extract_pages_to_file(&info.doc_id, &[0, 2], ext_path.to_str().unwrap())
+            .unwrap();
+        let ext_bytes = std::fs::read(&ext_path).unwrap();
+        assert_protection_preserved(&ext_bytes, kind, "extract_pages_to_file");
+        let _ = std::fs::remove_file(&ext_path);
+
+        // 3. extract_pages_to_doc (detached tab must carry protection + password and remain editable)
+        let ext_doc = mgr.extract_pages_to_doc(&info.doc_id, &[1, 3]).unwrap();
+        assert_eq!(ext_doc.page_count, 2);
+        let ext_doc_bytes = mgr.get_raw_bytes(&ext_doc.doc_id).unwrap();
+        assert_protection_preserved(&ext_doc_bytes, kind, "extract_pages_to_doc");
+        assert!(mgr.get_doc_metadata(&ext_doc.doc_id).unwrap().is_encrypted);
+        mgr.add_page_annotation(
+            &ext_doc.doc_id,
+            0,
+            &crate::CreateAnnotationReq::Note {
+                x: 0.3,
+                y: 0.3,
+                contents: "On extracted tab".into(),
+                color_rgba: [255, 220, 0, 255],
+            },
+        )
+        .unwrap();
+        assert_protection_preserved(
+            &mgr.get_raw_bytes(&ext_doc.doc_id).unwrap(),
+            kind,
+            "extract_pages_to_doc_after_edit",
+        );
+
+        // 4. build_nup_to_file
+        let nup_path = std::env::temp_dir().join(format!("rustpdf_b1_nup_{pid}_{kind:?}.pdf"));
+        mgr.build_nup_to_file(
+            &info.doc_id, 2, 1, 595.28, 841.89, 18.0, 10.0, true, nup_path.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_protection_preserved(&std::fs::read(&nup_path).unwrap(), kind, "build_nup_to_file");
+        let _ = std::fs::remove_file(&nup_path);
+
+        // 5. build_nup_to_doc
+        let nup_doc = mgr
+            .build_nup_to_doc(&info.doc_id, 2, 1, 595.28, 841.89, 18.0, 10.0, false)
+            .unwrap();
+        assert_eq!(nup_doc.page_count, 2);
+        assert_protection_preserved(&mgr.get_raw_bytes(&nup_doc.doc_id).unwrap(), kind, "build_nup_to_doc");
+        mgr.rotate_pages(&nup_doc.doc_id, &[0], 1).unwrap();
+        assert_protection_preserved(
+            &mgr.get_raw_bytes(&nup_doc.doc_id).unwrap(),
+            kind,
+            "build_nup_to_doc_after_edit",
+        );
+
+        // 6. build_booklet_to_file
+        let bk_path = std::env::temp_dir().join(format!("rustpdf_b1_bk_{pid}_{kind:?}.pdf"));
+        mgr.build_booklet_to_file(
+            &info.doc_id, 841.89, 595.28, 12.0, true, false, bk_path.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_protection_preserved(&std::fs::read(&bk_path).unwrap(), kind, "build_booklet_to_file");
+        let _ = std::fs::remove_file(&bk_path);
+
+        // 7. build_booklet_to_doc
+        let bk_doc = mgr
+            .build_booklet_to_doc(&info.doc_id, 841.89, 595.28, 12.0, false, false)
+            .unwrap();
+        assert_protection_preserved(&mgr.get_raw_bytes(&bk_doc.doc_id).unwrap(), kind, "build_booklet_to_doc");
+        mgr.rotate_pages(&bk_doc.doc_id, &[0], 1).unwrap();
+        assert_protection_preserved(
+            &mgr.get_raw_bytes(&bk_doc.doc_id).unwrap(),
+            kind,
+            "build_booklet_to_doc_after_edit",
+        );
+
+        let _ = std::fs::remove_file(&src_path);
+    }
+}
+
+#[test]
+fn test_b2_undo_redo_tracks_password_and_is_atomic_on_error() {
+    let plain = build_plain_text_and_image_pdf();
+
+    // Path 1: set password -> undo -> redo -> edit, AND set password -> undo -> edit -> undo -> redo
+    {
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("plain.pdf", plain.clone()).unwrap();
+        assert!(!mgr.get_doc_metadata(&info.doc_id).unwrap().is_encrypted);
+
+        mgr.set_doc_password(&info.doc_id, Some("SetPw123".into())).unwrap();
+        assert!(mgr.get_doc_metadata(&info.doc_id).unwrap().is_encrypted);
+        assert_eq!(mgr.get_doc_password(&info.doc_id).as_deref(), Some("SetPw123"));
+
+        // Undo setting password -> back to unencrypted with password=None
+        mgr.undo(&info.doc_id).unwrap();
+        assert!(!mgr.get_doc_metadata(&info.doc_id).unwrap().is_encrypted);
+        assert_eq!(mgr.get_doc_password(&info.doc_id), None);
+
+        // Redo setting password -> back to encrypted with password="SetPw123"
+        mgr.redo(&info.doc_id).unwrap();
+        assert!(mgr.get_doc_metadata(&info.doc_id).unwrap().is_encrypted);
+        assert_eq!(mgr.get_doc_password(&info.doc_id).as_deref(), Some("SetPw123"));
+        // Editing after redo must succeed and keep "SetPw123"
+        mgr.rotate_pages(&info.doc_id, &[0], 1).unwrap();
+        let b_enc = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        crate::pdfium_ffi::with_pdfium(|api| {
+            assert!(crate::pdfium_ffi::OwnedDoc::from_bytes(api, b_enc.clone(), None).is_err());
+            let d = crate::pdfium_ffi::OwnedDoc::from_bytes(api, b_enc.clone(), Some("SetPw123"))?;
+            assert_eq!(d.page_count(), 1);
+            Ok(())
+        })
+        .unwrap();
+
+        // Now undo rotate + undo set_password -> edit on plain -> undo -> redo
+        mgr.undo(&info.doc_id).unwrap();
+        mgr.undo(&info.doc_id).unwrap();
+        assert_eq!(mgr.get_doc_password(&info.doc_id), None);
+        assert!(!mgr.get_doc_metadata(&info.doc_id).unwrap().is_encrypted);
+        mgr.rotate_pages(&info.doc_id, &[0], 1)
+            .expect("edit after undoing set_doc_password must succeed");
+        assert_eq!(mgr.get_doc_info(&info.doc_id).unwrap().pages[0].rotation, 1);
+        mgr.undo(&info.doc_id).unwrap();
+        assert_eq!(mgr.get_doc_info(&info.doc_id).unwrap().pages[0].rotation, 0);
+        mgr.redo(&info.doc_id).unwrap();
+        assert_eq!(mgr.get_doc_info(&info.doc_id).unwrap().pages[0].rotation, 1);
+    }
+
+    // Path 2: remove password -> undo -> edit
+    {
+        let enc = encrypt_for_test(&plain, ProtKind::Aes128User);
+        let p = std::env::temp_dir().join(format!("rustpdf_b2_rm_{}.pdf", std::process::id()));
+        std::fs::write(&p, &enc).unwrap();
+        let mgr = DocumentManager::new();
+        let info = mgr
+            .open_pdf(p.to_str().unwrap(), ProtKind::Aes128User.user_pw().map(str::to_string))
+            .unwrap();
+
+        mgr.set_doc_password(&info.doc_id, None).unwrap();
+        assert!(!mgr.get_doc_metadata(&info.doc_id).unwrap().is_encrypted);
+        assert_eq!(mgr.get_doc_password(&info.doc_id), None);
+
+        mgr.undo(&info.doc_id)
+            .expect("undo after removing password must restore password and succeed");
+        assert!(mgr.get_doc_metadata(&info.doc_id).unwrap().is_encrypted);
+        assert_eq!(
+            mgr.get_doc_password(&info.doc_id).as_deref(),
+            ProtKind::Aes128User.user_pw()
+        );
+        mgr.rotate_pages(&info.doc_id, &[0], 1)
+            .expect("edit after undoing remove_password must succeed");
+        assert_protection_preserved(
+            &mgr.get_raw_bytes(&info.doc_id).unwrap(),
+            ProtKind::Aes128User,
+            "undo_remove_pw_then_edit",
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    // Path 3: change password -> undo -> edit
+    {
+        let enc = encrypt_for_test(&plain, ProtKind::Aes128User);
+        let p = std::env::temp_dir().join(format!("rustpdf_b2_chg_{}.pdf", std::process::id()));
+        std::fs::write(&p, &enc).unwrap();
+        let mgr = DocumentManager::new();
+        let info = mgr
+            .open_pdf(p.to_str().unwrap(), ProtKind::Aes128User.user_pw().map(str::to_string))
+            .unwrap();
+
+        mgr.set_doc_password(&info.doc_id, Some("NewPw999".into())).unwrap();
+        assert_eq!(mgr.get_doc_password(&info.doc_id).as_deref(), Some("NewPw999"));
+
+        mgr.undo(&info.doc_id)
+            .expect("undo after changing password must restore old password");
+        assert_eq!(
+            mgr.get_doc_password(&info.doc_id).as_deref(),
+            ProtKind::Aes128User.user_pw()
+        );
+        mgr.rotate_pages(&info.doc_id, &[0], 1)
+            .expect("edit after undoing password change must succeed");
+        assert_protection_preserved(
+            &mgr.get_raw_bytes(&info.doc_id).unwrap(),
+            ProtKind::Aes128User,
+            "undo_change_pw_then_edit",
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    // Path 4: failed undo leaves session completely intact (no partial mutation / corruption)
+    {
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("atomic.pdf", plain.clone()).unwrap();
+        mgr.rotate_pages(&info.doc_id, &[0], 1).unwrap();
+        let bytes_before = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        let rev_before = mgr.get_doc_info(&info.doc_id).unwrap().revision;
+        // Inject a corrupt entry on top of undo_stack to force compute_pages failure.
+        mgr.push_corrupt_undo_for_test(&info.doc_id, b"corrupt non-pdf bytes".to_vec(), None);
+        let err = mgr.undo(&info.doc_id);
+        assert!(err.is_err(), "corrupt undo entry must return Err");
+        assert_eq!(
+            mgr.get_raw_bytes(&info.doc_id).unwrap(),
+            bytes_before,
+            "failed undo must not mutate session bytes"
+        );
+        let after = mgr.get_doc_info(&info.doc_id).unwrap();
+        assert_eq!(after.revision, rev_before, "failed undo must not bump revision");
+        assert!(!after.can_redo, "failed undo must not push onto redo_stack");
+        assert!(after.can_undo, "failed undo must keep undo_stack intact");
+        assert_eq!(after.pages[0].rotation, 1);
+        // Session must still be usable for edits
+        mgr.rotate_pages(&info.doc_id, &[0], 1)
+            .expect("session must remain editable after a failed undo");
+    }
+}
+
+#[test]
+fn test_b3_unencrypted_pdf_opened_with_extra_password_edits_freely() {
+    let plain = build_plain_text_and_image_pdf();
+    let p = std::env::temp_dir().join(format!("rustpdf_b3_{}.pdf", std::process::id()));
+    std::fs::write(&p, &plain).unwrap();
+
+    // Direct decrypt_for_edit with superfluous password on unencrypted PDF must succeed with None protection
+    let (plain_out, prot_out) =
+        crate::security::decrypt_for_edit(&plain, Some("UnneededPassword"))
+            .expect("decrypt_for_edit must treat unencrypted PDF with extra password as normal");
+    assert!(prot_out.is_none(), "unencrypted PDF must produce None protection");
+    assert_eq!(plain_out, plain);
+
+    let mgr = DocumentManager::new();
+    let info = mgr
+        .open_pdf(p.to_str().unwrap(), Some("UnneededPassword".into()))
+        .expect("open unencrypted PDF with extra password");
+    assert_eq!(mgr.get_doc_password(&info.doc_id), None);
+    let meta = mgr.get_doc_metadata(&info.doc_id).unwrap();
+    assert!(!meta.is_encrypted, "unencrypted PDF must report is_encrypted=false");
+
+    // All edit operations must work freely without error
+    mgr.rotate_pages(&info.doc_id, &[0], 1).unwrap();
+    mgr.set_doc_metadata(
+        &info.doc_id,
+        &crate::PdfMetadataUpdate {
+            title: "Normal Title".into(),
+            author: "Author".into(),
+            subject: "".into(),
+            keywords: "".into(),
+        },
+    )
+    .unwrap();
+    mgr.add_page_annotation(
+        &info.doc_id,
+        0,
+        &crate::CreateAnnotationReq::Note {
+            x: 0.2,
+            y: 0.2,
+            contents: "Note".into(),
+            color_rgba: [255, 220, 0, 255],
+        },
+    )
+    .unwrap();
+    mgr.compress_pdf(&info.doc_id, crate::CompressPreset::Balanced).unwrap();
+    mgr.apply_redactions(
+        &info.doc_id,
+        0,
+        &[NormRect { x: 0.08, y: 0.12, w: 0.40, h: 0.08 }],
+        [0, 0, 0, 255],
+    )
+    .unwrap();
+    assert!(!crate::security::is_pdf_encrypted(
+        &mgr.get_raw_bytes(&info.doc_id).unwrap()
+    ));
+
+    let _ = std::fs::remove_file(&p);
+}
+
+/// Rewrite a standard encrypted PDF (with classic xref/trailer) so its trailer `/ID` points to
+/// an indirect object (`<id_obj> 0 R`).
+fn make_indirect_file_id_pdf(enc_bytes: &[u8]) -> Vec<u8> {
+    let xref_pos = enc_bytes
+        .windows(6)
+        .rposition(|w| w == b"\nxref\n" || w == b"\nxref\r" || w == b"\rxref\n" || w == b"\rxref\r")
+        .map(|p| p + 1)
+        .expect("classic xref table");
+    let trailer_rel = enc_bytes[xref_pos..]
+        .windows(7)
+        .position(|w| w == b"trailer")
+        .expect("trailer keyword");
+    let trailer_pos = xref_pos + trailer_rel;
+    let startxref_rel = enc_bytes[trailer_pos..]
+        .windows(9)
+        .position(|w| w == b"startxref")
+        .expect("startxref keyword");
+    let startxref_pos = trailer_pos + startxref_rel;
+
+    let trailer_slice = &enc_bytes[trailer_pos..startxref_pos];
+    let id_key_pos = trailer_slice
+        .windows(3)
+        .position(|w| w == b"/ID")
+        .expect("/ID in trailer");
+    let arr_start = trailer_slice[id_key_pos..]
+        .iter()
+        .position(|&b| b == b'[')
+        .map(|p| id_key_pos + p)
+        .expect("[ in /ID");
+    let arr_end = trailer_slice[arr_start..]
+        .iter()
+        .position(|&b| b == b']')
+        .map(|p| arr_start + p + 1)
+        .expect("] in /ID");
+    let id_array_raw = trailer_slice[arr_start..arr_end].to_vec();
+
+    // Parse /Size from trailer
+    let size_pos = trailer_slice
+        .windows(5)
+        .position(|w| w == b"/Size")
+        .expect("/Size in trailer");
+    let mut p = size_pos + 5;
+    while p < trailer_slice.len() && trailer_slice[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    let num_start = p;
+    while p < trailer_slice.len() && trailer_slice[p].is_ascii_digit() {
+        p += 1;
+    }
+    let old_size: u32 = std::str::from_utf8(&trailer_slice[num_start..p])
+        .unwrap()
+        .parse()
+        .unwrap();
+    let new_obj_num = old_size;
+    let new_size = old_size + 1;
+
+    // Build output: objects before xref + new indirect /ID object + updated xref + updated trailer + startxref
+    let mut out = Vec::with_capacity(enc_bytes.len() + 256);
+    out.extend_from_slice(&enc_bytes[..xref_pos]);
+    let new_obj_offset = out.len();
+    out.extend_from_slice(format!("{new_obj_num} 0 obj\n").as_bytes());
+    out.extend_from_slice(&id_array_raw);
+    out.extend_from_slice(b"\nendobj\n");
+
+    let new_xref_pos = out.len();
+    out.extend_from_slice(&enc_bytes[xref_pos..trailer_pos]);
+    // Add subsection for the new indirect /ID object
+    out.extend_from_slice(
+        format!("{new_obj_num} 1\n{new_obj_offset:010} 00000 n \n").as_bytes(),
+    );
+
+    // Rewrite trailer replacing /ID [...] with /ID <new_obj_num> 0 R and /Size
+    let mut new_trailer = Vec::new();
+    new_trailer.extend_from_slice(&trailer_slice[..arr_start]);
+    new_trailer.extend_from_slice(format!(" {new_obj_num} 0 R").as_bytes());
+    new_trailer.extend_from_slice(&trailer_slice[arr_end..]);
+    let new_trailer_str = String::from_utf8_lossy(&new_trailer).into_owned();
+    let old_size_tok = format!("/Size {old_size}");
+    let new_size_tok = format!("/Size {new_size}");
+    let patched_trailer = new_trailer_str.replace(&old_size_tok, &new_size_tok);
+    out.extend_from_slice(patched_trailer.as_bytes());
+    out.extend_from_slice(format!("startxref\n{new_xref_pos}\n%%EOF").as_bytes());
+    out
+}
+
+#[test]
+fn test_b4_indirect_file_id_in_trailer_preserved_on_edit_and_sign() {
+    let plain = build_plain_text_and_image_pdf();
+    let pid = std::process::id();
+
+    for kind in [ProtKind::Aes128User, ProtKind::Aes256User] {
+        let enc = encrypt_for_test(&plain, kind);
+        let indirect_id_pdf = make_indirect_file_id_pdf(&enc);
+
+        // Sanity: verify trailer /ID is actually an indirect reference and PDFium opens it.
+        let probe = lopdf::Document::load_mem(&indirect_id_pdf).unwrap();
+        assert!(
+            matches!(probe.trailer.get(b"ID"), Ok(lopdf::Object::Reference(_))),
+            "fixture must have indirect /ID reference for {kind:?}"
+        );
+        crate::pdfium_ffi::with_pdfium(|api| {
+            let d = crate::pdfium_ffi::OwnedDoc::from_bytes(
+                api,
+                indirect_id_pdf.clone(),
+                kind.user_pw(),
+            )?;
+            assert_eq!(d.page_count(), 1);
+            Ok(())
+        })
+        .expect("PDFium must open indirect-/ID PDF");
+
+        // 1. Edit + save must resolve /ID and keep file openable with original password & permissions.
+        let path = std::env::temp_dir().join(format!("rustpdf_b4_{pid}_{kind:?}.pdf"));
+        std::fs::write(&path, &indirect_id_pdf).unwrap();
+        let mgr = DocumentManager::new();
+        let info = mgr
+            .open_pdf(path.to_str().unwrap(), kind.user_pw().map(str::to_string))
+            .unwrap();
+        mgr.add_page_annotation(
+            &info.doc_id,
+            0,
+            &crate::CreateAnnotationReq::Note {
+                x: 0.25,
+                y: 0.25,
+                contents: "Indirect ID note".into(),
+                color_rgba: [255, 220, 0, 255],
+            },
+        )
+        .unwrap_or_else(|e| panic!("edit on indirect-/ID {kind:?} failed: {e}"));
+        let edited = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        assert_protection_preserved(&edited, kind, "indirect_id_edit");
+        // Verify saved trailer /ID is direct (not a dangling reference)
+        let check = lopdf::Document::load_mem_with_options(
+            &edited,
+            lopdf::LoadOptions::with_password(kind.user_pw().unwrap()),
+        )
+        .unwrap();
+        assert!(
+            matches!(check.trailer.get(b"ID"), Ok(lopdf::Object::Array(_))),
+            "saved trailer /ID must be a direct array, not a dangling ref ({kind:?})"
+        );
+
+        // 2. Sign on indirect-/ID PDF must preserve encryption + valid signature
+        let info2 = mgr
+            .open_pdf(path.to_str().unwrap(), kind.user_pw().map(str::to_string))
+            .unwrap();
+        mgr.sign_pdf(
+            &info2.doc_id,
+            &crate::SignPdfReq {
+                source: crate::types::SignCertSource::SelfSigned {
+                    common_name: "Indirect ID Signer".into(),
+                },
+                page_index: 0,
+                rect: NormRect { x: 0.6, y: 0.75, w: 0.3, h: 0.12 },
+                signer_label: "Indirect ID Signer".into(),
+                reason: "Test".into(),
+                location: "VN".into(),
+                stamp_png_bytes: None,
+            },
+        )
+        .unwrap_or_else(|e| panic!("sign on indirect-/ID {kind:?} failed: {e}"));
+        let sigs = mgr.verify_pdf_signatures(&info2.doc_id).unwrap();
+        assert_eq!(sigs.len(), 1);
+        assert!(sigs[0].byte_range_valid && sigs[0].crypto_valid);
+        assert_protection_preserved(
+            &mgr.get_raw_bytes(&info2.doc_id).unwrap(),
+            kind,
+            "indirect_id_sign",
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Build an encrypted PDF 1.5+ file with real encrypted `/ObjStm` AND `/XRef` stream.
+fn build_encrypted_objstm_xref_pdf(
+    plain: &[u8],
+    use_v5: bool,
+    user_pw: &str,
+    owner_pw: &str,
+    perms: lopdf::Permissions,
+) -> Vec<u8> {
+    use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
+    use lopdf::{Dictionary, Document, EncryptionState, EncryptionVersion, Object, ObjectStream, Stream, StringFormat};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    let mut doc = Document::load_mem(plain).unwrap();
+    doc.version = if use_v5 { "2.0".into() } else { "1.5".into() };
+    let id_bytes = vec![0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18, 0x29, 0x3A, 0x4B, 0x5C, 0x6D, 0x7E, 0x8F, 0x90];
+    doc.trailer.set(
+        b"ID",
+        Object::Array(vec![
+            Object::String(id_bytes.clone(), StringFormat::Hexadecimal),
+            Object::String(id_bytes, StringFormat::Hexadecimal),
+        ]),
+    );
+
+    let state = if use_v5 {
+        let cf: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
+        let fk = [0x55u8; 32];
+        EncryptionState::try_from(EncryptionVersion::V5 {
+            encrypt_metadata: true,
+            crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), cf)]),
+            file_encryption_key: &fk,
+            stream_filter: b"StdCF".to_vec(),
+            string_filter: b"StdCF".to_vec(),
+            owner_password: owner_pw,
+            user_password: user_pw,
+            permissions: perms,
+        })
+        .unwrap()
+    } else {
+        let cf: Arc<dyn CryptFilter> = Arc::new(Aes128CryptFilter);
+        EncryptionState::try_from(EncryptionVersion::V4 {
+            document: &doc,
+            encrypt_metadata: true,
+            crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), cf)]),
+            stream_filter: b"StdCF".to_vec(),
+            string_filter: b"StdCF".to_vec(),
+            owner_password: owner_pw,
+            user_password: user_pw,
+            permissions: perms,
+        })
+        .unwrap()
+    };
+
+    // Pack compressible non-stream dictionary objects into an ObjectStream
+    let mut obj_stream = ObjectStream::builder().build();
+    let mut compressed_ids = BTreeSet::new();
+    let candidate_ids: Vec<(u32, u16)> = doc
+        .objects
+        .iter()
+        .filter(|(&id, obj)| id.1 == 0 && ObjectStream::can_be_compressed(id, obj, &doc))
+        .map(|(&id, _)| id)
+        .collect();
+    assert!(!candidate_ids.is_empty(), "need compressible objects for ObjStm");
+    for id in candidate_ids {
+        let obj = doc.objects.remove(&id).unwrap();
+        obj_stream.add_object(id, obj).unwrap();
+        compressed_ids.insert(id);
+    }
+    let sorted_compressed: Vec<(u32, u16)> = obj_stream.objects.keys().copied().collect();
+    let objstm_stream = obj_stream.to_stream_object().unwrap();
+    let objstm_id = doc.add_object(Object::Stream(objstm_stream));
+
+    // Encrypt all remaining top-level objects (including the ObjStm stream itself!)
+    for (&id, obj) in doc.objects.iter_mut() {
+        lopdf::encryption::encrypt_object(&state, id, obj).unwrap();
+    }
+    let enc_dict = state.encode().unwrap();
+    let encrypt_id = doc.add_object(Object::Dictionary(enc_dict));
+    doc.trailer.set(b"Encrypt", Object::Reference(encrypt_id));
+
+    // Serialize objects + binary Cross-Reference Stream (/Type /XRef)
+    let mut out = Vec::new();
+    out.extend_from_slice(format!("%PDF-{}\n%\u{00E2}\u{00E3}\u{00CF}\u{00D3}\n", doc.version).as_bytes());
+    let mut xref_entries: BTreeMap<u32, (u8, u32, u16)> = BTreeMap::new();
+    xref_entries.insert(0, (0, 0, 65535));
+
+    // Helper: serialize a single indirect object using a scratch lopdf Document? Better: format via lopdf::Object?
+    // Actually we can serialize each object's exact PDF syntax cleanly via a tiny writer helper:
+    let write_obj = |id: (u32, u16), obj: &Object, buf: &mut Vec<u8>| -> u32 {
+        let off = buf.len() as u32;
+        // Use a minimal 1-object lopdf save? No, we can write directly or use lopdf::Writer?
+        // Actually lopdf's Object doesn't expose write_object directly, so write a small serializer:
+        fn emit(o: &Object, w: &mut Vec<u8>) {
+            match o {
+                Object::Null => w.extend_from_slice(b"null"),
+                Object::Boolean(b) => w.extend_from_slice(if *b { b"true" } else { b"false" }),
+                Object::Integer(i) => w.extend_from_slice(i.to_string().as_bytes()),
+                Object::Real(r) => w.extend_from_slice(format!("{r}").as_bytes()),
+                Object::Name(n) => {
+                    w.push(b'/');
+                    for &b in n {
+                        if b <= 0x20 || b >= 0x7F || b"()<>[]{}/%#".contains(&b) {
+                            w.extend_from_slice(format!("#{b:02X}").as_bytes());
+                        } else {
+                            w.push(b);
+                        }
+                    }
+                }
+                Object::String(bytes, fmt) => match fmt {
+                    StringFormat::Hexadecimal => {
+                        w.push(b'<');
+                        for &b in bytes {
+                            w.extend_from_slice(format!("{b:02X}").as_bytes());
+                        }
+                        w.push(b'>');
+                    }
+                    StringFormat::Literal => {
+                        w.push(b'(');
+                        for &b in bytes {
+                            match b {
+                                b'\\' | b'(' | b')' => { w.push(b'\\'); w.push(b); }
+                                b'\r' => w.extend_from_slice(b"\\r"),
+                                _ => w.push(b),
+                            }
+                        }
+                        w.push(b')');
+                    }
+                },
+                Object::Array(arr) => {
+                    w.push(b'[');
+                    for (i, item) in arr.iter().enumerate() {
+                        if i > 0 { w.push(b' '); }
+                        emit(item, w);
+                    }
+                    w.push(b']');
+                }
+                Object::Dictionary(d) => {
+                    w.extend_from_slice(b"<<");
+                    for (k, v) in d.iter() {
+                        w.push(b' ');
+                        emit(&Object::Name(k.clone()), w);
+                        w.push(b' ');
+                        emit(v, w);
+                    }
+                    w.extend_from_slice(b" >>");
+                }
+                Object::Stream(s) => {
+                    let mut d = s.dict.clone();
+                    d.set(b"Length", Object::Integer(s.content.len() as i64));
+                    emit(&Object::Dictionary(d), w);
+                    w.extend_from_slice(b"\nstream\n");
+                    w.extend_from_slice(&s.content);
+                    w.extend_from_slice(b"\nendstream");
+                }
+                Object::Reference(r) => w.extend_from_slice(format!("{} {} R", r.0, r.1).as_bytes()),
+            }
+        }
+        buf.extend_from_slice(format!("{} {} obj\n", id.0, id.1).as_bytes());
+        emit(obj, buf);
+        buf.extend_from_slice(b"\nendobj\n");
+        off
+    };
+
+    for (&id, obj) in &doc.objects {
+        let off = write_obj(id, obj, &mut out);
+        xref_entries.insert(id.0, (1, off, id.1));
+    }
+    for (idx, cid) in sorted_compressed.iter().enumerate() {
+        xref_entries.insert(cid.0, (2, objstm_id.0, idx as u16));
+    }
+
+    let xref_id = doc.max_id + 1;
+    let xref_start = out.len();
+    xref_entries.insert(xref_id, (1, xref_start as u32, 0));
+
+    let size = xref_id + 1;
+    let mut xref_data = Vec::with_capacity(size as usize * 7);
+    for num in 0..size {
+        let (t, f2, f3) = xref_entries.get(&num).copied().unwrap_or((0, 0, 65535));
+        xref_data.push(t);
+        xref_data.extend_from_slice(&f2.to_be_bytes());
+        xref_data.extend_from_slice(&f3.to_be_bytes());
+    }
+    let mut xref_dict: Dictionary = doc.trailer.clone();
+    xref_dict.set(b"Type", Object::Name(b"XRef".to_vec()));
+    xref_dict.set(b"Size", Object::Integer(size as i64));
+    xref_dict.set(
+        b"W",
+        Object::Array(vec![Object::Integer(1), Object::Integer(4), Object::Integer(2)]),
+    );
+    xref_dict.set(b"Length", Object::Integer(xref_data.len() as i64));
+    let xref_stream = Stream::new(xref_dict, xref_data);
+    write_obj((xref_id, 0), &Object::Stream(xref_stream), &mut out);
+    out.extend_from_slice(format!("startxref\n{xref_start}\n%%EOF").as_bytes());
+    out
+}
+
+#[test]
+fn test_b5_extended_encryption_matrix() {
+    use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
+    use lopdf::{Dictionary, Document, EncryptionState, EncryptionVersion, Object, Permissions, Stream, StringFormat};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let plain = build_plain_text_and_image_pdf();
+    let pid = std::process::id();
+
+    let add_xmp_metadata = |bytes: &[u8]| -> Vec<u8> {
+        let mut doc = Document::load_mem(bytes).unwrap();
+        let xmp = b"<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?><x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><dc:title>UnencryptedMeta</dc:title></rdf:RDF></x:xmpmeta><?xpacket end='w'?>".to_vec();
+        let mut md = Dictionary::new();
+        md.set(b"Type", Object::Name(b"Metadata".to_vec()));
+        md.set(b"Subtype", Object::Name(b"XML".to_vec()));
+        let md_id = doc.add_object(Object::Stream(Stream::new(md, xmp)));
+        let root_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        doc.get_dictionary_mut(root_id).unwrap().set(b"Metadata", Object::Reference(md_id));
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    };
+
+    let make_enc = |base: &[u8], tag: &str, user_pw: &str, owner_pw: &str, perms: Permissions, build_state: fn(&mut Document, &str, &str, Permissions) -> EncryptionState| -> Vec<u8> {
+        let mut doc = Document::load_mem(base).unwrap();
+        if doc.trailer.get(b"ID").is_err() {
+            let id_b = vec![0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40];
+            doc.trailer.set(
+                b"ID",
+                Object::Array(vec![
+                    Object::String(id_b.clone(), StringFormat::Hexadecimal),
+                    Object::String(id_b, StringFormat::Hexadecimal),
+                ]),
+            );
+        }
+        let state = build_state(&mut doc, user_pw, owner_pw, perms);
+        doc.encrypt(&state).unwrap_or_else(|e| panic!("encrypt {tag}: {e}"));
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    };
+
+    let verify_roundtrip = |tag: &str, enc_bytes: Vec<u8>, user_pw: &str, owner_pw: &str, expected_perms: Permissions, expect_enc_meta: Option<bool>| {
+        let p = std::env::temp_dir().join(format!("rustpdf_b5_{pid}_{tag}.pdf"));
+        let saved_p = std::env::temp_dir().join(format!("rustpdf_b5_{pid}_{tag}_saved.pdf"));
+        std::fs::write(&p, &enc_bytes).unwrap();
+
+        let mgr = DocumentManager::new();
+        let info = mgr
+            .open_pdf(p.to_str().unwrap(), Some(user_pw.to_string()))
+            .unwrap_or_else(|e| panic!("{tag}: open_pdf failed: {e}"));
+        let before_annots = mgr.list_page_annotations(&info.doc_id, 0).unwrap().len();
+        mgr.add_page_annotation(
+            &info.doc_id,
+            0,
+            &crate::CreateAnnotationReq::Note {
+                x: 0.4,
+                y: 0.4,
+                contents: format!("Note for {tag}"),
+                color_rgba: [255, 220, 0, 255],
+            },
+        )
+        .unwrap_or_else(|e| panic!("{tag}: add_page_annotation failed: {e}"));
+        mgr.save_doc(&info.doc_id, Some(saved_p.to_str().unwrap()))
+            .unwrap_or_else(|e| panic!("{tag}: save_doc failed: {e}"));
+
+        let saved = std::fs::read(&saved_p).unwrap();
+
+        // Reopen with PDFium: correct pw opens, wrong pw & empty pw fail
+        crate::pdfium_ffi::with_pdfium(|api| {
+            assert!(
+                crate::pdfium_ffi::OwnedDoc::from_bytes(api, saved.clone(), None).is_err(),
+                "{tag}: PDFium opened without password!"
+            );
+            assert!(
+                crate::pdfium_ffi::OwnedDoc::from_bytes(api, saved.clone(), Some("WrongPw_XYZ")).is_err(),
+                "{tag}: PDFium opened with wrong password!"
+            );
+            let d = crate::pdfium_ffi::OwnedDoc::from_bytes(api, saved.clone(), Some(user_pw))?;
+            assert_eq!(d.page_count(), 1);
+            let annots = crate::annotations::list_page_annotations(api, &d, 0)?;
+            assert_eq!(annots.len(), before_annots + 1, "{tag}: added annotation missing");
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{tag}: PDFium reopen failed: {e}"));
+
+        // Verify permissions, owner password, and EncryptMetadata flag preserved
+        let dec = Document::load_mem_with_options(&saved, lopdf::LoadOptions::with_password(user_pw))
+            .unwrap_or_else(|e| panic!("{tag}: lopdf reopen with user pw failed: {e}"));
+        let state = dec
+            .encryption_state
+            .as_ref()
+            .unwrap_or_else(|| panic!("{tag}: encryption state missing after save!"));
+        let enc_dict = state.encode().unwrap();
+        let actual_p = enc_dict.get(b"P").unwrap().as_i64().unwrap() as u64;
+        assert_eq!(
+            actual_p & Permissions::all().bits(),
+            expected_perms.bits(),
+            "{tag}: permissions changed!"
+        );
+        if let Some(em) = expect_enc_meta {
+            assert_eq!(
+                state.encrypt_metadata(),
+                em,
+                "{tag}: EncryptMetadata changed from {em}!"
+            );
+        }
+        // Owner password distinct from user password must still authenticate
+        assert!(
+            Document::load_mem_with_options(&saved, lopdf::LoadOptions::with_password(owner_pw)).is_ok(),
+            "{tag}: owner password no longer opens file!"
+        );
+
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&saved_p);
+    };
+
+    // 1. RC4 40-bit (V1), distinct user/owner
+    let rc4_40 = make_enc(
+        &plain,
+        "rc4_40",
+        "UserRc40",
+        "OwnerRc40",
+        Permissions::PRINTABLE,
+        |_doc, u, o, p| {
+            EncryptionState::try_from(EncryptionVersion::V1 {
+                document: _doc,
+                owner_password: o,
+                user_password: u,
+                permissions: p,
+            })
+            .unwrap()
+        },
+    );
+    verify_roundtrip("rc4_40", rc4_40, "UserRc40", "OwnerRc40", Permissions::PRINTABLE, None);
+
+    // 2. RC4 128-bit (V2), distinct user/owner
+    let rc4_128 = make_enc(
+        &plain,
+        "rc4_128",
+        "UserRc128",
+        "OwnerRc128",
+        Permissions::PRINTABLE | Permissions::COPYABLE,
+        |_doc, u, o, p| {
+            EncryptionState::try_from(EncryptionVersion::V2 {
+                document: _doc,
+                owner_password: o,
+                user_password: u,
+                key_length: 128,
+                permissions: p,
+            })
+            .unwrap()
+        },
+    );
+    verify_roundtrip(
+        "rc4_128",
+        rc4_128,
+        "UserRc128",
+        "OwnerRc128",
+        Permissions::PRINTABLE | Permissions::COPYABLE,
+        None,
+    );
+
+    // 3. AES-128 (V4) with EncryptMetadata = false + real XMP Metadata stream
+    let plain_with_xmp = add_xmp_metadata(&plain);
+    let aes128_nometa = make_enc(
+        &plain_with_xmp,
+        "aes128_nometa",
+        "UserAes128NM",
+        "OwnerAes128NM",
+        Permissions::PRINTABLE | Permissions::ANNOTABLE,
+        |_doc, u, o, p| {
+            let cf: Arc<dyn CryptFilter> = Arc::new(Aes128CryptFilter);
+            EncryptionState::try_from(EncryptionVersion::V4 {
+                document: _doc,
+                encrypt_metadata: false,
+                crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), cf)]),
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password: o,
+                user_password: u,
+                permissions: p,
+            })
+            .unwrap()
+        },
+    );
+    verify_roundtrip(
+        "aes128_nometa",
+        aes128_nometa,
+        "UserAes128NM",
+        "OwnerAes128NM",
+        Permissions::PRINTABLE | Permissions::ANNOTABLE,
+        Some(false),
+    );
+
+    // 4. AES-256 (V5) with EncryptMetadata = false + real XMP Metadata stream
+    let aes256_nometa = make_enc(
+        &plain_with_xmp,
+        "aes256_nometa",
+        "UserAes256NM",
+        "OwnerAes256NM",
+        Permissions::PRINTABLE | Permissions::COPYABLE,
+        |doc, u, o, p| {
+            doc.version = "2.0".into();
+            let cf: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
+            let fk = [0x77u8; 32];
+            EncryptionState::try_from(EncryptionVersion::V5 {
+                encrypt_metadata: false,
+                crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), cf)]),
+                file_encryption_key: &fk,
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password: o,
+                user_password: u,
+                permissions: p,
+            })
+            .unwrap()
+        },
+    );
+    verify_roundtrip(
+        "aes256_nometa",
+        aes256_nometa,
+        "UserAes256NM",
+        "OwnerAes256NM",
+        Permissions::PRINTABLE | Permissions::COPYABLE,
+        Some(false),
+    );
+
+    // 5. Encrypted PDF with /ObjStm + /XRef stream (both AES-128 and AES-256)
+    for (tag, use_v5) in [("objstm_aes128", false), ("objstm_aes256", true)] {
+        let bytes = build_encrypted_objstm_xref_pdf(
+            &plain,
+            use_v5,
+            "ObjStmUser1",
+            "ObjStmOwner1",
+            Permissions::PRINTABLE,
+        );
+        assert!(bytes.windows(7).any(|w| w == b"/ObjStm"), "{tag} missing /ObjStm");
+        assert!(bytes.windows(5).any(|w| w == b"/XRef"), "{tag} missing /XRef");
+        verify_roundtrip(tag, bytes, "ObjStmUser1", "ObjStmOwner1", Permissions::PRINTABLE, None);
+    }
+
+    // 6. Vietnamese password with diacritics (AES-256 / V5 + set_doc_password)
+    let vn_user = "MậtKhẩu123!";
+    let vn_owner = "ChủSởHữu99!";
+    let aes256_vn = make_enc(
+        &plain,
+        "aes256_vn",
+        vn_user,
+        vn_owner,
+        Permissions::PRINTABLE | Permissions::COPYABLE,
+        |doc, u, o, p| {
+            doc.version = "2.0".into();
+            let cf: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
+            let fk = [0x99u8; 32];
+            EncryptionState::try_from(EncryptionVersion::V5 {
+                encrypt_metadata: true,
+                crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), cf)]),
+                file_encryption_key: &fk,
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password: o,
+                user_password: u,
+                permissions: p,
+            })
+            .unwrap()
+        },
+    );
+    verify_roundtrip(
+        "aes256_vn",
+        aes256_vn,
+        vn_user,
+        vn_owner,
+        Permissions::PRINTABLE | Permissions::COPYABLE,
+        Some(true),
+    );
+
+    // Also test setting a Vietnamese password via set_doc_password -> must succeed and reopen with PDFium!
+    {
+        let mgr = DocumentManager::new();
+        let info = mgr.open_bytes("vn_set.pdf", plain.clone()).unwrap();
+        mgr.set_doc_password(&info.doc_id, Some("MậtKhẩuTiếngViệt99!".into()))
+            .expect("set_doc_password must support Vietnamese diacritics");
+        mgr.add_page_annotation(
+            &info.doc_id,
+            0,
+            &crate::CreateAnnotationReq::Note {
+                x: 0.3,
+                y: 0.3,
+                contents: "VN pw note".into(),
+                color_rgba: [255, 220, 0, 255],
+            },
+        )
+        .expect("editing PDF with Vietnamese password must succeed");
+        let saved = mgr.get_raw_bytes(&info.doc_id).unwrap();
+        crate::pdfium_ffi::with_pdfium(|api| {
+            assert!(
+                crate::pdfium_ffi::OwnedDoc::from_bytes(api, saved.clone(), Some("MatKhauTiengViet99!")).is_err(),
+                "ASCII fallback must NOT open Vietnamese password PDF!"
+            );
+            let d = crate::pdfium_ffi::OwnedDoc::from_bytes(
+                api,
+                saved.clone(),
+                Some("MậtKhẩuTiếngViệt99!"),
+            )?;
+            assert_eq!(d.page_count(), 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    // 7. Unpreservable encryption (e.g. non-Standard security handler): must return Err and NOT modify doc
+    {
+        let mut doc = Document::load_mem(&plain).unwrap();
+        let mut bad_enc = Dictionary::new();
+        bad_enc.set(b"Filter", Object::Name(b"Adobe.PubSec".to_vec()));
+        bad_enc.set(b"V", Object::Integer(4));
+        bad_enc.set(b"R", Object::Integer(4));
+        let eid = doc.add_object(Object::Dictionary(bad_enc));
+        doc.trailer.set(b"Encrypt", Object::Reference(eid));
+        let mut fake_pubsec = Vec::new();
+        doc.save_to(&mut fake_pubsec).unwrap();
+        let err = crate::security::decrypt_for_edit(&fake_pubsec, None);
+        assert!(
+            err.is_err(),
+            "unsupported security handler must return Err instead of stripping protection"
+        );
+    }
+}

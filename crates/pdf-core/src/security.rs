@@ -2,7 +2,7 @@ use crate::pdfium_ffi::{with_pdfium, OwnedDoc, PdfiumApi};
 use crate::render;
 use crate::search;
 use crate::types::{PdfError, PdfMetadataInfo, PdfMetadataUpdate, PdfResult};
-use lopdf::encryption::crypt_filters::{Aes128CryptFilter, CryptFilter};
+use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
 use lopdf::{
     Dictionary, Document, EncryptionState, EncryptionVersion, LoadOptions, Object, ObjectId,
     Permissions, StringFormat,
@@ -40,11 +40,299 @@ pub fn is_pdf_encrypted(bytes: &[u8]) -> bool {
     }
     match Document::load_mem(bytes) {
         Ok(doc) => doc.was_encrypted() || doc.is_encrypted(),
-        Err(lopdf::Error::Decryption(_)) => true,
+        Err(lopdf::Error::Decryption(_))
+        | Err(lopdf::Error::InvalidPassword)
+        | Err(lopdf::Error::UnsupportedSecurityHandler(_)) => true,
         Err(_) => {
             // If lopdf failed to parse while `/Encrypt` appears in the trailer area, treat as encrypted.
-            let tail_start = bytes.len().saturating_sub(4096);
+            let tail_start = bytes.len().saturating_sub(16384);
             has_encrypt_marker(&bytes[tail_start..])
+        }
+    }
+}
+
+/// Resolves the trailer's `/ID` entry into a direct `Object::Array` of direct `Object::String`
+/// values, dereferencing any top-level or element-level indirect `Object::Reference`.
+pub(crate) fn resolve_file_id(doc: &Document) -> Option<Object> {
+    let raw = doc.trailer.get(b"ID").ok()?;
+    let (_, deref) = doc.dereference(raw).ok()?;
+    match deref {
+        Object::Array(items) => {
+            let mut resolved = Vec::with_capacity(items.len());
+            for item in items {
+                let (_, elem) = doc.dereference(item).ok()?;
+                resolved.push(elem.clone());
+            }
+            Some(Object::Array(resolved))
+        }
+        other => Some(other.clone()),
+    }
+}
+
+/// Applies the captured resolved `/ID` (if any) onto `doc.trailer`, ensuring we never write a
+/// dangling indirect reference into a re-serialized document.
+pub(crate) fn apply_protection_file_id(doc: &mut Document, prot: &PdfProtection) {
+    if let Some(ref id) = prot.file_id {
+        if !matches!(id, Object::Reference(_)) {
+            doc.trailer.set(b"ID", id.clone());
+            return;
+        }
+    }
+    if let Some(resolved) = resolve_file_id(doc) {
+        doc.trailer.set(b"ID", resolved);
+    }
+}
+
+/// Extract the raw token body of an indirect object (`N G obj <body> endobj`) from `bytes` using
+/// `probe`'s cross-reference table.
+fn extract_raw_indirect_body<'a>(
+    bytes: &'a [u8],
+    probe: &Document,
+    id: ObjectId,
+) -> Option<&'a [u8]> {
+    let entry = probe.reference_table.get(id.0)?;
+    let offset = match *entry {
+        lopdf::xref::XrefEntry::Normal { offset, generation } if generation == id.1 => {
+            offset as usize
+        }
+        _ => return None,
+    };
+    if offset >= bytes.len() {
+        return None;
+    }
+    let slice = &bytes[offset..];
+    let obj_kw = slice.windows(3).position(|w| w == b"obj")?;
+    let body_start = obj_kw + 3;
+    let endobj_rel = slice[body_start..]
+        .windows(6)
+        .position(|w| w == b"endobj")?;
+    let mut body = &slice[body_start..body_start + endobj_rel];
+    while let Some(&first) = body.first() {
+        if first.is_ascii_whitespace() {
+            body = &body[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = body.last() {
+        if last.is_ascii_whitespace() {
+            body = &body[..body.len() - 1];
+        } else {
+            break;
+        }
+    }
+    Some(body)
+}
+
+/// Parses an indirect reference `N G R` at the start of `s` (skipping leading whitespace),
+/// returning `((N, G), bytes_consumed)`.
+fn parse_leading_ref(s: &[u8]) -> Option<(ObjectId, usize)> {
+    let mut i = 0;
+    while i < s.len() && s[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let n_start = i;
+    while i < s.len() && s[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == n_start {
+        return None;
+    }
+    let obj_num: u32 = std::str::from_utf8(&s[n_start..i]).ok()?.parse().ok()?;
+    let ws1 = i;
+    while i < s.len() && s[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i == ws1 {
+        return None;
+    }
+    let g_start = i;
+    while i < s.len() && s[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == g_start {
+        return None;
+    }
+    let obj_gen: u16 = std::str::from_utf8(&s[g_start..i]).ok()?.parse().ok()?;
+    let ws2 = i;
+    while i < s.len() && s[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i == ws2 || i >= s.len() || s[i] != b'R' {
+        return None;
+    }
+    i += 1;
+    if i < s.len() && !s[i].is_ascii_whitespace() && !b"[]/<>()".contains(&s[i]) {
+        return None;
+    }
+    Some(((obj_num, obj_gen), i))
+}
+
+/// If a PDF's trailer `/ID` is an indirect reference (e.g. `/ID 12 0 R`), `lopdf`'s R2-R4 key
+/// derivation (`first_file_id`) fails because it calls `trailer.get(b"ID")?.as_array()` directly.
+/// Inline the referenced `/ID` array into the final trailer dictionary in a temporary copy of the
+/// bytes (placed after `xref_start`, so no earlier object offset or `startxref` moves).
+fn inline_indirect_file_id_in_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let probe = Document::load_mem(bytes).ok()?;
+    let id_obj = probe.trailer.get(b"ID").ok()?;
+    let needs_inline = match id_obj {
+        Object::Reference(_) => true,
+        Object::Array(arr) => arr.iter().any(|o| matches!(o, Object::Reference(_))),
+        _ => false,
+    };
+    if !needs_inline {
+        return None;
+    }
+
+    // Resolve the raw `/ID` replacement bytes (direct `[ ... ]` with any nested refs resolved).
+    let raw_replacement: Vec<u8> = match id_obj {
+        Object::Reference(id_ref) => {
+            let body = extract_raw_indirect_body(bytes, &probe, *id_ref)?;
+            // If the indirect array itself contains indirect string refs, resolve them too.
+            let mut resolved = Vec::with_capacity(body.len());
+            let mut pos = 0;
+            while pos < body.len() {
+                if let Some((elem_ref, consumed)) = parse_leading_ref(&body[pos..]) {
+                    if let Some(elem_body) = extract_raw_indirect_body(bytes, &probe, elem_ref) {
+                        resolved.push(b' ');
+                        resolved.extend_from_slice(elem_body);
+                        pos += consumed;
+                        continue;
+                    }
+                }
+                resolved.push(body[pos]);
+                pos += 1;
+            }
+            resolved
+        }
+        Object::Array(items) => {
+            let mut resolved = Vec::new();
+            resolved.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    resolved.push(b' ');
+                }
+                match item {
+                    Object::Reference(elem_ref) => {
+                        let elem_body = extract_raw_indirect_body(bytes, &probe, *elem_ref)?;
+                        resolved.extend_from_slice(elem_body);
+                    }
+                    Object::String(s, _) => {
+                        resolved.push(b'<');
+                        for &b in s {
+                            resolved.extend_from_slice(format!("{b:02X}").as_bytes());
+                        }
+                        resolved.push(b'>');
+                    }
+                    _ => return None,
+                }
+            }
+            resolved.push(b']');
+            resolved
+        }
+        _ => return None,
+    };
+
+    // Locate the final trailer dict span (at or after probe.xref_start so no earlier offsets shift).
+    let xref_start = probe.xref_start;
+    if xref_start >= bytes.len() {
+        return None;
+    }
+    let tail = &bytes[xref_start..];
+    let dict_region_end = if let Some(trailer_pos) = tail.windows(7).position(|w| w == b"trailer") {
+        // Classic xref table + trailer << ... >> startxref
+        let after_trailer = &tail[trailer_pos..];
+        let sx = after_trailer
+            .windows(9)
+            .position(|w| w == b"startxref")
+            .unwrap_or(after_trailer.len());
+        (xref_start + trailer_pos, xref_start + trailer_pos + sx)
+    } else {
+        // Cross-reference stream: << /Type /XRef ... >> stream
+        let stm = tail.windows(6).position(|w| w == b"stream")?;
+        (xref_start, xref_start + stm)
+    };
+
+    let region = &bytes[dict_region_end.0..dict_region_end.1];
+    let id_key_rel = region.windows(3).position(|w| w == b"/ID")?;
+    let val_start_rel = id_key_rel + 3;
+    let val_tail = &region[val_start_rel..];
+
+    let val_len = match id_obj {
+        Object::Reference(_) => parse_leading_ref(val_tail)?.1,
+        Object::Array(_) => {
+            let open = val_tail.iter().position(|&b| b == b'[')?;
+            let close = val_tail[open..].iter().position(|&b| b == b']')?;
+            open + close + 1
+        }
+        _ => return None,
+    };
+
+    let abs_val_start = dict_region_end.0 + val_start_rel;
+    let abs_val_end = abs_val_start + val_len;
+    let mut patched = Vec::with_capacity(bytes.len() + raw_replacement.len());
+    patched.extend_from_slice(&bytes[..abs_val_start]);
+    patched.push(b' ');
+    patched.extend_from_slice(&raw_replacement);
+    patched.extend_from_slice(&bytes[abs_val_end..]);
+    Some(patched)
+}
+
+fn load_lopdf_decrypted(bytes: &[u8], pw_str: &str) -> Result<Document, lopdf::Error> {
+    match Document::load_mem_with_options(bytes, LoadOptions::with_password(pw_str)) {
+        Ok(doc) => Ok(doc),
+        Err(first_err) => {
+            if let Some(patched) = inline_indirect_file_id_in_bytes(bytes) {
+                if let Ok(doc) =
+                    Document::load_mem_with_options(&patched, LoadOptions::with_password(pw_str))
+                {
+                    return Ok(doc);
+                }
+            }
+            Err(first_err)
+        }
+    }
+}
+
+/// Extracts the full `PdfProtection` from an encrypted (or permission-locked) PDF without
+/// serializing decrypted bytes. Returns `Ok(None)` for genuinely unencrypted PDFs (even if an
+/// unnecessary password was passed), and returns `Err` if the PDF is encrypted and its protection
+/// cannot be preserved.
+pub fn extract_protection(
+    bytes: &[u8],
+    password: Option<&str>,
+) -> PdfResult<Option<PdfProtection>> {
+    if password.is_none() && !has_encrypt_marker(bytes) {
+        return Ok(None);
+    }
+
+    let pw_str = password.unwrap_or("");
+    match load_lopdf_decrypted(bytes, pw_str) {
+        Ok(mut doc) => {
+            if let Some(state) = doc.encryption_state.take() {
+                let file_id = resolve_file_id(&doc);
+                let pdf_version = doc.version.clone();
+                Ok(Some(PdfProtection {
+                    state,
+                    file_id,
+                    pdf_version,
+                }))
+            } else if !doc.is_encrypted() && !doc.was_encrypted() {
+                Ok(None)
+            } else {
+                Err(PdfError::Other(
+                    "Cannot preserve original PDF encryption state for this file".into(),
+                ))
+            }
+        }
+        Err(e) => {
+            if is_pdf_encrypted(bytes) {
+                Err(PdfError::Other(format!(
+                    "Cannot preserve original PDF encryption or permissions: {e}"
+                )))
+            } else {
+                Ok(None)
+            }
         }
     }
 }
@@ -52,7 +340,8 @@ pub fn is_pdf_encrypted(bytes: &[u8]) -> bool {
 /// Decrypts a PDF for editing while preserving its full `PdfProtection` (user password, owner
 /// password, permissions, cipher version, and original `/ID`).
 ///
-/// For unprotected PDFs, returns the original bytes untouched with `None`.
+/// For unprotected PDFs, returns the original bytes untouched with `None` (even if a superfluous
+/// password was supplied).
 /// If the PDF is encrypted or permission-locked and lopdf cannot extract its encryption state,
 /// returns an error rather than silently stripping security.
 pub fn decrypt_for_edit(
@@ -64,10 +353,13 @@ pub fn decrypt_for_edit(
     }
 
     let pw_str = password.unwrap_or("");
-    match Document::load_mem_with_options(bytes, LoadOptions::with_password(pw_str)) {
+    match load_lopdf_decrypted(bytes, pw_str) {
         Ok(mut doc) => {
             if let Some(state) = doc.encryption_state.take() {
-                let file_id = doc.trailer.get(b"ID").ok().cloned();
+                let file_id = resolve_file_id(&doc);
+                if let Some(ref id) = file_id {
+                    doc.trailer.set(b"ID", id.clone());
+                }
                 let pdf_version = doc.version.clone();
                 let mut plain = Vec::with_capacity(bytes.len());
                 doc.save_to(&mut plain)
@@ -80,16 +372,16 @@ pub fn decrypt_for_edit(
                         pdf_version,
                     }),
                 ))
-            } else if password.is_some() {
+            } else if !doc.is_encrypted() && !doc.was_encrypted() {
+                Ok((bytes.to_vec(), None))
+            } else {
                 Err(PdfError::Other(
                     "Cannot preserve original PDF encryption state for this file".into(),
                 ))
-            } else {
-                Ok((bytes.to_vec(), None))
             }
         }
         Err(e) => {
-            if password.is_some() || is_pdf_encrypted(bytes) {
+            if is_pdf_encrypted(bytes) {
                 Err(PdfError::Other(format!(
                     "Cannot preserve original PDF encryption or permissions: {e}"
                 )))
@@ -122,9 +414,7 @@ pub fn decrypt_for_read(bytes: &[u8], password: Option<&str>) -> PdfResult<(Vec<
 pub fn reapply_protection(plain_pdf_bytes: &[u8], prot: &PdfProtection) -> PdfResult<Vec<u8>> {
     let mut doc = Document::load_mem(plain_pdf_bytes)
         .map_err(|e| PdfError::Other(format!("lopdf load_mem failed while re-encrypting: {e}")))?;
-    if let Some(ref id) = prot.file_id {
-        doc.trailer.set(b"ID", id.clone());
-    }
+    apply_protection_file_id(&mut doc, prot);
     if parse_pdf_version(&prot.pdf_version) > parse_pdf_version(&doc.version) {
         doc.version = prot.pdf_version.clone();
     }
@@ -257,7 +547,9 @@ pub fn encrypt_pdf_bytes(
     let mut doc = Document::load_mem(clean_pdf_bytes)
         .map_err(|e| PdfError::Other(format!("lopdf load_mem failed: {e}")))?;
 
-    if doc.trailer.get(b"ID").is_err() {
+    if let Some(resolved_id) = resolve_file_id(&doc) {
+        doc.trailer.set(b"ID", resolved_id);
+    } else {
         let mut id1 = [0u8; 16];
         let mut rng = rand::rng();
         rng.fill(&mut id1);
@@ -281,20 +573,43 @@ pub fn encrypt_pdf_bytes(
         | Permissions::COPYABLE_FOR_ACCESSIBILITY
         | Permissions::PRINTABLE_IN_HIGH_QUALITY;
 
-    let crypt_filter: Arc<dyn CryptFilter> = Arc::new(Aes128CryptFilter);
-    let version = EncryptionVersion::V4 {
-        document: &doc,
-        encrypt_metadata: true,
-        crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), crypt_filter)]),
-        stream_filter: b"StdCF".to_vec(),
-        string_filter: b"StdCF".to_vec(),
-        owner_password: owner,
-        user_password,
-        permissions,
+    // PDF 1.4-1.7 (V4/AES-128) uses PDFDocEncoding, which drops non-Latin-1 characters such as
+    // Vietnamese diacritics. Use PDF 2.0 V5/AES-256 (UTF-8 + SASLprep) whenever either password
+    // contains non-ASCII characters so Vietnamese passwords round-trip reliably across readers.
+    let state = if !user_password.is_ascii() || !owner.is_ascii() {
+        if parse_pdf_version(&doc.version) < (2, 0) {
+            doc.version = "2.0".to_string();
+        }
+        let mut file_encryption_key = [0u8; 32];
+        let mut rng = rand::rng();
+        rng.fill(&mut file_encryption_key);
+        let crypt_filter: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
+        EncryptionState::try_from(EncryptionVersion::V5 {
+            encrypt_metadata: true,
+            crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), crypt_filter)]),
+            file_encryption_key: &file_encryption_key,
+            stream_filter: b"StdCF".to_vec(),
+            string_filter: b"StdCF".to_vec(),
+            owner_password: owner,
+            user_password,
+            permissions,
+        })
+        .map_err(|e| PdfError::Other(format!("EncryptionState error: {e}")))?
+    } else {
+        let crypt_filter: Arc<dyn CryptFilter> = Arc::new(Aes128CryptFilter);
+        EncryptionState::try_from(EncryptionVersion::V4 {
+            document: &doc,
+            encrypt_metadata: true,
+            crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), crypt_filter)]),
+            stream_filter: b"StdCF".to_vec(),
+            string_filter: b"StdCF".to_vec(),
+            owner_password: owner,
+            user_password,
+            permissions,
+        })
+        .map_err(|e| PdfError::Other(format!("EncryptionState error: {e}")))?
     };
 
-    let state = EncryptionState::try_from(version)
-        .map_err(|e| PdfError::Other(format!("EncryptionState error: {e}")))?;
     doc.encrypt(&state)
         .map_err(|e| PdfError::Other(format!("lopdf encrypt error: {e}")))?;
 

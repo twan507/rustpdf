@@ -1947,9 +1947,7 @@ pub fn sign_pdf_bytes_with_protection(
     // Re-apply original encryption before saving and signing: lopdf keeps `/Contents` of
     // `/Type /Sig` unencrypted per ISO 32000-1 §7.6.2 while encrypting all other strings/streams.
     if let Some(prot) = protection {
-        if let Some(ref id) = prot.file_id {
-            lo_doc.trailer.set(b"ID", id.clone());
-        }
+        crate::security::apply_protection_file_id(&mut lo_doc, prot);
         if crate::security::parse_pdf_version(&prot.pdf_version)
             > crate::security::parse_pdf_version(&lo_doc.version)
         {
