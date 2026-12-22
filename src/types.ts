@@ -615,6 +615,7 @@ export interface ResumeTab {
   password: string | null;
   page: number;
   zoom: number;
+  md_view?: MdViewMode | null;
 }
 
 export interface ResumeTabsPayload {
@@ -628,6 +629,7 @@ export interface SwitchTabInput {
   password?: string | null;
   page: number;
   zoom: number;
+  md_view?: MdViewMode | null;
 }
 
 export type HandoffStatus =

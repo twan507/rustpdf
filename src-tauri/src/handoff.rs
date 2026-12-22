@@ -66,6 +66,8 @@ pub struct ResumeTab {
     pub password: Option<String>,
     pub page: usize,
     pub zoom: f64,
+    #[serde(default)]
+    pub md_view: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -86,6 +88,8 @@ pub struct SwitchTabInput {
     pub password: Option<String>,
     pub page: usize,
     pub zoom: f64,
+    #[serde(default)]
+    pub md_view: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -794,6 +798,7 @@ pub async fn switch_to_new_version(
                 password,
                 page: tab.page,
                 zoom: tab.zoom,
+                md_view: tab.md_view,
             })
             .collect();
         let dir = resume_dir().ok_or_else(|| "missing_localappdata".to_string())?;
@@ -890,12 +895,14 @@ mod tests {
                     password: None,
                     page: 3,
                     zoom: 1.25,
+                    md_view: None,
                 },
                 ResumeTab {
                     path: r"C:\Docs\secret.pdf".into(),
                     password: Some("s3cr3t".into()),
                     page: 0,
                     zoom: 1.0,
+                    md_view: None,
                 },
             ],
             active: 1,
@@ -1185,6 +1192,7 @@ mod tests {
             password: None,
             page: 0,
             zoom: 1.0,
+            md_view: None,
         }];
         assert_eq!(validate_tab_files_exist(&ok_tabs), Ok(()));
 
@@ -1194,6 +1202,7 @@ mod tests {
             password: None,
             page: 0,
             zoom: 1.0,
+            md_view: None,
         }];
         assert_eq!(
             validate_tab_files_exist(&missing_tabs),
@@ -1206,11 +1215,36 @@ mod tests {
             password: None,
             page: 0,
             zoom: 1.0,
+            md_view: None,
         }];
         assert_eq!(
             validate_tab_files_exist(&dir_tabs),
             Err("missing_file".to_string())
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_tab_preserves_optional_md_view() {
+        let dir = temp_dir("md-view");
+        let mut s = sample(1000);
+        s.tabs.push(ResumeTab {
+            path: r"C:\Docs\notes.md".into(),
+            password: None,
+            page: 0,
+            zoom: 1.0,
+            md_view: Some("split".into()),
+        });
+        let file = write_resume(&dir, &s).unwrap();
+        let taken = take_resume(&file, 1005).unwrap();
+        assert_eq!(taken.tabs[0].md_view, None);
+        assert_eq!(taken.tabs[2].md_view.as_deref(), Some("split"));
+
+        // Legacy JSON without md_view still deserializes cleanly with md_view: None
+        let legacy = r#"{"path":"C:\\Docs\\old.md","password":null,"page":0,"zoom":1.0}"#;
+        let parsed: ResumeTab = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.md_view, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

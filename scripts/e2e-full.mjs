@@ -462,6 +462,25 @@ async function main() {
               const st = createDocState("doc-" + docCounter, "Untitled_" + docCounter + ".pdf", null, docCounter === 1 ? 20 : 2);
               return toDocInfo(st);
             }
+            if (cmd === "open_markdown") {
+              docCounter += 1;
+              const p = String(args.path || "C:\\\\Docs\\\\Notes.md");
+              const fileName = p.split(/[\\\\/]/).pop() || "Notes.md";
+              return {
+                doc_id: "md-" + docCounter,
+                file_path: p,
+                file_name: fileName,
+                content: "# Notes\\n\\nResumed markdown content.",
+                dirty: false,
+                revision: 1,
+                disk_mtime_ms: 1700000000000,
+                size_bytes: 34,
+              };
+            }
+            if (cmd === "check_markdown_disk_changed") {
+              return { changed: false, disk_mtime_ms: 1700000000000 };
+            }
+            if (cmd === "close_markdown") return null;
             if (cmd === "open_pdf") {
               let holdPath = null;
               try { holdPath = localStorage.getItem("__e2e_hold_open_path__"); } catch {}
@@ -4391,7 +4410,21 @@ async function main() {
         startupDrainCheck.title === "FromExplorer.pdf",
       `Suite 32: startup drain order mismatch: ${JSON.stringify(startupDrainCheck)}`
     );
-    console.log("SUITE 32 PASS: Seamless Version Handoff (unsaved/modal/busy guards, switching lock, non-destructive resume merge, Explorer drain)");
+
+    // 9. Resume preserves Markdown view mode (md_view: "split")
+    const mdResumeSpec = {
+      active: 0,
+      tabs: [
+        { path: "C:\\Docs\\Design.md", password: null, page: 0, zoom: 1.0, md_view: "split" },
+      ],
+    };
+    await evalJs(`localStorage.setItem("__e2e_resume_tabs__", ${JSON.stringify(JSON.stringify(mdResumeSpec))})`);
+    await send("Page.reload", { ignoreCache: true });
+    assert(
+      await waitForCond(`!!document.querySelector('.md-split-wrap.mode-split')`, 5000),
+      "Suite 32: resumed Markdown tab did not restore split view mode"
+    );
+    console.log("SUITE 32 PASS: Seamless Version Handoff (unsaved/modal/busy guards, switching lock, non-destructive resume merge, Explorer drain, Markdown md_view)");
 
     // =========================================================================
     // SUITE 33: Update Reminder Window (update.html: versions, Remind later, progress -> done, error link, EN/VI)

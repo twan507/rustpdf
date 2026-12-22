@@ -814,6 +814,7 @@ export const App: React.FC = () => {
       dirty: tb.doc.dirty,
       currentPage: tb.currentPage,
       zoom: tb.zoom,
+      mdViewMode: tb.kind === "markdown" ? (tb.mdViewMode ?? "reader") : null,
     })),
     activeDocId,
     hasOpenDialog: Boolean(
@@ -1513,6 +1514,10 @@ export const App: React.FC = () => {
           const mdInfo = await mdApi.openMarkdown(item.path);
           const shim = mdInfoToDocShim(mdInfo);
           const safeZoom = Number.isFinite(item.zoom) && item.zoom >= 0.6 ? item.zoom : 1.0;
+          const restoredMdView: MdViewMode =
+            item.md_view === "split" || item.md_view === "source" || item.md_view === "reader"
+              ? item.md_view
+              : "reader";
           return {
             kind: "markdown",
             doc: shim,
@@ -1525,7 +1530,7 @@ export const App: React.FC = () => {
             searchQuery: "",
             searchMatches: [],
             md: mdInfo,
-            mdViewMode: "reader",
+            mdViewMode: restoredMdView,
             mdHeadings: [],
             mdDiskChanged: false,
             mdActiveHeadingId: null,

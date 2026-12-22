@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { pdfApi } from "../api/pdfApi";
-import type { HandoffStatus, SwitchTabInput, UpdateInfo } from "../types";
+import type { HandoffStatus, MdViewMode, SwitchTabInput, UpdateInfo } from "../types";
 import { isBusy, subscribeBusy } from "../utils/busy";
 
 const IDLE_MS = 2000;
@@ -12,6 +12,7 @@ export interface HandoffTabSnapshot {
   dirty: boolean;
   currentPage: number;
   zoom: number;
+  mdViewMode?: MdViewMode | null;
 }
 
 export interface HandoffSnapshot {
@@ -150,6 +151,7 @@ export function useHandoff(
       path: tb.filePath as string,
       page: tb.currentPage,
       zoom: tb.zoom,
+      md_view: tb.mdViewMode ?? null,
     }));
     const activeIdx = Math.max(
       0,
