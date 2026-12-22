@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Folder address (trailing `/`) that serves `status.json` and the installer it points to.
-const UPDATE_URL: Option<&str> = option_env!("RUSTPDF_UPDATE_URL");
+pub(crate) const UPDATE_URL: Option<&str> = option_env!("RUSTPDF_UPDATE_URL");
 
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(5);
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -346,6 +346,12 @@ impl Updater {
         }
         Ok((path, file))
     }
+
+    /// Removes downloaded installers, `.part` files, and the pending record.
+    pub(crate) fn clear_pending(&self) {
+        let _lock = self.try_lock().ok().flatten();
+        self.clean(None);
+    }
 }
 
 /// What the UI shows. `state`: `idle`, `checking`, `up_to_date`, `ready` or `error`.
@@ -594,88 +600,8 @@ fn other_instance_running() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha2::{Digest, Sha256};
-    use std::collections::HashMap;
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
+    use crate::test_site::{status_json, Site};
     use std::path::Path;
-    use std::sync::{Arc, Mutex};
-
-    type Routes = Arc<Mutex<HashMap<String, (u16, String, Vec<u8>)>>>;
-
-    /// Minimal static HTTP server on 127.0.0.1: path -> (status, extra header line, body).
-    struct Site {
-        url: String,
-        routes: Routes,
-        hits: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl Site {
-        fn start() -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!("http://{}/", listener.local_addr().unwrap());
-            let routes: Routes = Arc::default();
-            let hits: Arc<Mutex<Vec<String>>> = Arc::default();
-            let (r, h) = (Arc::clone(&routes), Arc::clone(&hits));
-            std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let Ok(mut stream) = stream else { break };
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut first = String::new();
-                    let _ = reader.read_line(&mut first);
-                    let mut line = String::new();
-                    while reader.read_line(&mut line).unwrap_or(0) > 2 {
-                        line.clear();
-                    }
-                    let path = first.split(' ').nth(1).unwrap_or("/").to_string();
-                    h.lock().unwrap().push(path.clone());
-                    let (code, extra, body) = r
-                        .lock()
-                        .unwrap()
-                        .get(&path)
-                        .cloned()
-                        .unwrap_or((404, String::new(), Vec::new()));
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(&body);
-                }
-            });
-            Site { url, routes, hits }
-        }
-
-        fn put(&self, path: &str, body: &[u8]) {
-            self.routes
-                .lock()
-                .unwrap()
-                .insert(path.into(), (200, String::new(), body.to_vec()));
-        }
-
-        /// Publishes an installer and points `status.json` at it.
-        fn publish(&self, version: &str, body: &[u8]) -> String {
-            let file = format!("RustPDF_{version}_x64-setup.exe");
-            self.put(&format!("/{file}"), body);
-            self.put("/status.json", &status_json(version, &file, &sha(body), body.len()));
-            file
-        }
-
-        fn hits(&self) -> Vec<String> {
-            self.hits.lock().unwrap().clone()
-        }
-    }
-
-    fn sha(body: &[u8]) -> String {
-        Sha256::digest(body).iter().map(|b| format!("{b:02x}")).collect()
-    }
-
-    fn status_json(version: &str, file: &str, sha256: &str, size: usize) -> Vec<u8> {
-        format!(
-            r#"{{"active": true, "app": {{"version": "{version}", "file": "{file}", "sha256": "{sha256}", "size": {size}}}}}"#
-        )
-        .into_bytes()
-    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rustpdf-upd-{name}-{}", uuid::Uuid::new_v4()));

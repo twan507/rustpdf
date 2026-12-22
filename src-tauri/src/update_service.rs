@@ -1,0 +1,858 @@
+//! Machine-wide update service (`rustpdf.exe update-service`), run as SYSTEM by Task Scheduler.
+
+use crate::update_state::{
+    clear_marker, has_marker, is_trusted_dir, read_state, write_state, InstallOutcome, MachineDirs,
+    Marker, REMINDER_TASK,
+};
+use crate::updater::{UpdateError, Updater, UPDATE_URL};
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const CLEAN_SETTLE_AGE: Duration = Duration::from_secs(10 * 60);
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_LOG_BYTES: usize = 256 * 1024;
+const MAX_VERSION_STDOUT_BYTES: u64 = 4096;
+
+pub struct ServiceOpts {
+    pub dirs: MachineDirs,
+    pub base_url: String,
+    pub install_dir: PathBuf,
+    pub current: String,
+    pub now: i64,
+    pub trusted: fn(&Path) -> bool,
+}
+
+pub trait Installer {
+    fn install(&self, setup: &Path, version: &str) -> bool;
+}
+
+pub struct NsisInstaller {
+    pub install_dir: PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Report {
+    pub remind: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ServiceError {
+    UntrustedDir(PathBuf),
+    Disk(String),
+}
+
+fn hidden_cmd(mut cmd: Command) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+impl Installer for NsisInstaller {
+    fn install(&self, setup: &Path, version: &str) -> bool {
+        let mut cmd = hidden_cmd(Command::new(setup));
+        cmd.args(["/S", "/UPDATE"])
+            .env("RUSTPDF_KEEP_RUNNING", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let Ok(mut child) = cmd.spawn() else {
+            return false;
+        };
+        let Some(status) = wait_with_timeout(&mut child, INSTALL_TIMEOUT) else {
+            return false;
+        };
+        if !status.success() {
+            return false;
+        }
+
+        let exe = self.install_dir.join("rustpdf.exe");
+        let mut ver_cmd = hidden_cmd(Command::new(exe));
+        ver_cmd
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let Ok(mut ver_child) = ver_cmd.spawn() else {
+            return false;
+        };
+        let reader = ver_child.stdout.take().map(|stdout| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stdout.take(MAX_VERSION_STDOUT_BYTES).read_to_end(&mut buf);
+                buf
+            })
+        });
+        let Some(ver_status) = wait_with_timeout(&mut ver_child, VERSION_TIMEOUT) else {
+            if let Some(handle) = reader {
+                let _ = handle.join();
+            }
+            return false;
+        };
+        let stdout = reader
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        ver_status.success() && String::from_utf8_lossy(&stdout).trim() == format!("rustpdf {version}")
+    }
+}
+
+fn is_plain_file(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let attrs = meta.file_attributes();
+        meta.file_type().is_file()
+            && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
+            && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_file()
+    }
+}
+
+/// Removes `rustpdf.exe.old*` and `bin\*.dll.old*` once `rustpdf.exe` has settled for `min_age`.
+pub fn clean_replaced(install_dir: &Path, min_age: Duration) {
+    let exe_path = install_dir.join("rustpdf.exe");
+    let Ok(meta) = fs::symlink_metadata(&exe_path) else {
+        return;
+    };
+    if !is_plain_file(&exe_path) {
+        return;
+    }
+    let settled = if min_age.is_zero() {
+        true
+    } else {
+        meta.modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= min_age)
+    };
+    if !settled {
+        return;
+    }
+
+    if let Ok(entries) = fs::read_dir(install_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !is_plain_file(&path) {
+                continue;
+            }
+            let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if lower.starts_with("rustpdf.exe.old") {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+
+    let bin_dir = install_dir.join("bin");
+    if let Ok(entries) = fs::read_dir(&bin_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !is_plain_file(&path) {
+                continue;
+            }
+            let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if let Some(pos) = lower.find(".dll.old") {
+                if pos > 0 {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
+fn backup_rank(path: &Path, suffix: &str) -> (SystemTime, u64, String) {
+    let mtime = fs::symlink_metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or(UNIX_EPOCH);
+    let num = suffix.parse::<u64>().unwrap_or(0);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    (mtime, num, name)
+}
+
+/// Restores `rustpdf.exe` or any missing `bin\*.dll` from its newest `.old*` backup.
+pub fn restore_missing(install_dir: &Path) {
+    let exe_target = install_dir.join("rustpdf.exe");
+    if !exe_target.exists() {
+        if let Ok(entries) = fs::read_dir(install_dir) {
+            let mut backups: Vec<((SystemTime, u64, String), PathBuf)> = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let path = entry.path();
+                    if !is_plain_file(&path) {
+                        return None;
+                    }
+                    let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    let suffix = lower.strip_prefix("rustpdf.exe.old")?;
+                    Some((backup_rank(&path, suffix), path))
+                })
+                .collect();
+            backups.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, backup) in backups {
+                if fs::rename(&backup, &exe_target).is_ok() {
+                    break;
+                }
+            }
+        }
+    }
+
+    let bin_dir = install_dir.join("bin");
+    if let Ok(entries) = fs::read_dir(&bin_dir) {
+        let mut grouped: HashMap<String, (String, Vec<((SystemTime, u64, String), PathBuf)>)> =
+            HashMap::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !is_plain_file(&path) {
+                continue;
+            }
+            let orig_name = entry.file_name().to_string_lossy().into_owned();
+            let lower = orig_name.to_ascii_lowercase();
+            let Some(pos) = lower.find(".dll.old") else {
+                continue;
+            };
+            if pos == 0 {
+                continue;
+            }
+            let base_len = pos + ".dll".len();
+            let base_name = orig_name[..base_len].to_string();
+            let key = lower[..base_len].to_string();
+            let suffix = &lower[pos + ".dll.old".len()..];
+            let rank = backup_rank(&path, suffix);
+            grouped
+                .entry(key)
+                .or_insert_with(|| (base_name, Vec::new()))
+                .1
+                .push((rank, path));
+        }
+
+        for (_, (base_name, mut backups)) in grouped {
+            let target = bin_dir.join(&base_name);
+            if target.exists() {
+                continue;
+            }
+            backups.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, backup) in backups {
+                if fs::rename(&backup, &target).is_ok() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn error_kind_label(e: &UpdateError) -> &'static str {
+    match e {
+        UpdateError::Network(_) => "network",
+        UpdateError::BadData(_) => "bad_data",
+        UpdateError::Disk(_) => "disk",
+    }
+}
+
+fn append_log(dirs: &MachineDirs, now: i64, event: &str) {
+    let log_path = dirs.root().join("update.log");
+    if fs::symlink_metadata(&log_path).is_ok() && !is_plain_file(&log_path) {
+        return;
+    }
+    let clean: String = event
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect();
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        let _ = writeln!(f, "[{now}] {clean}");
+    }
+
+    let Ok(meta) = fs::symlink_metadata(&log_path) else {
+        return;
+    };
+    if (meta.len() as usize) <= MAX_LOG_BYTES {
+        return;
+    }
+    let Ok(bytes) = fs::read(&log_path) else {
+        return;
+    };
+    let half = bytes.len() / 2;
+    let slice = &bytes[half..];
+    let trimmed = match slice.iter().position(|&b| b == b'\n') {
+        Some(pos) if pos + 1 < slice.len() => &slice[pos + 1..],
+        _ => slice,
+    };
+    let tmp = dirs.root().join(format!(
+        "update.log.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let write_ok = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(trimmed))
+        .is_ok();
+    if write_ok {
+        if fs::rename(&tmp, &log_path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+pub fn run_once(opts: &ServiceOpts, installer: &dyn Installer) -> Result<Report, ServiceError> {
+    for dir in [
+        opts.dirs.root().to_path_buf(),
+        opts.dirs.updates(),
+        opts.dirs.requests(),
+    ] {
+        if !(opts.trusted)(&dir) {
+            return Err(ServiceError::UntrustedDir(dir));
+        }
+    }
+
+    clean_replaced(&opts.install_dir, CLEAN_SETTLE_AGE);
+
+    let Some(updater) = Updater::new(&opts.base_url, opts.dirs.updates(), &opts.current) else {
+        append_log(&opts.dirs, opts.now, "invalid update url");
+        return Ok(Report { remind: false });
+    };
+
+    let mut state = read_state(&opts.dirs);
+    let mut ready = updater.pending();
+    let mut state_dirty = state.ready != ready;
+    state.ready = ready.clone();
+
+    let skip_network = has_marker(&opts.dirs, Marker::Install) && ready.is_some();
+
+    if !skip_network {
+        let manual_check = has_marker(&opts.dirs, Marker::Check);
+        let auto_off = has_marker(&opts.dirs, Marker::AutoOff);
+        if !auto_off || manual_check {
+            if manual_check {
+                clear_marker(&opts.dirs, Marker::Check);
+            }
+            match updater.check() {
+                Ok(found) => {
+                    state.last_ok = Some(opts.now);
+                    ready = found;
+                    state.ready = ready.clone();
+                    match &ready {
+                        Some(rel) => {
+                            append_log(&opts.dirs, opts.now, &format!("ready {}", rel.version))
+                        }
+                        None => append_log(&opts.dirs, opts.now, "up to date"),
+                    }
+                }
+                Err(e) => {
+                    append_log(
+                        &opts.dirs,
+                        opts.now,
+                        &format!("check failed: {}", error_kind_label(&e)),
+                    );
+                }
+            }
+            state.last_check = Some(opts.now);
+            write_state(&opts.dirs, &state).map_err(|e| ServiceError::Disk(e.to_string()))?;
+            state_dirty = false;
+        }
+    }
+
+    let mut attempted_install = false;
+    if has_marker(&opts.dirs, Marker::Install) {
+        clear_marker(&opts.dirs, Marker::Install);
+        if let Some(rel) = ready.clone() {
+            attempted_install = true;
+            match updater.open_verified(&rel) {
+                Ok((setup_path, held_file)) => {
+                    let ok = installer.install(&setup_path, &rel.version);
+                    drop(held_file);
+                    state.installed = Some(InstallOutcome {
+                        at: opts.now,
+                        version: rel.version.clone(),
+                        ok,
+                    });
+                    if ok {
+                        ready = None;
+                        state.ready = None;
+                        updater.clear_pending();
+                        append_log(&opts.dirs, opts.now, &format!("installed {}", rel.version));
+                    } else {
+                        restore_missing(&opts.install_dir);
+                        append_log(
+                            &opts.dirs,
+                            opts.now,
+                            &format!("install failed {}", rel.version),
+                        );
+                    }
+                    write_state(&opts.dirs, &state)
+                        .map_err(|e| ServiceError::Disk(e.to_string()))?;
+                    state_dirty = false;
+                }
+                Err(e) => {
+                    state.installed = Some(InstallOutcome {
+                        at: opts.now,
+                        version: rel.version.clone(),
+                        ok: false,
+                    });
+                    ready = None;
+                    state.ready = None;
+                    updater.clear_pending();
+                    append_log(
+                        &opts.dirs,
+                        opts.now,
+                        &format!("verify failed: {}", error_kind_label(&e)),
+                    );
+                    write_state(&opts.dirs, &state)
+                        .map_err(|e| ServiceError::Disk(e.to_string()))?;
+                    state_dirty = false;
+                }
+            }
+        } else {
+            append_log(
+                &opts.dirs,
+                opts.now,
+                "install requested without ready release",
+            );
+        }
+    }
+
+    if state_dirty {
+        write_state(&opts.dirs, &state).map_err(|e| ServiceError::Disk(e.to_string()))?;
+    }
+
+    Ok(Report {
+        remind: ready.is_some() && !attempted_install,
+    })
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn trigger_reminder_task() {
+    let _ = hidden_cmd(Command::new("schtasks"))
+        .args(["/run", "/tn", REMINDER_TASK])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Entry point for `rustpdf.exe update-service`.
+/// Exit codes: `0` done, `3` untrusted directory, `4` disk error.
+pub fn main_service() -> i32 {
+    let Some(base_url) = UPDATE_URL else {
+        return 0;
+    };
+    let Some(dirs) = MachineDirs::system() else {
+        return 3;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return 4;
+    };
+    let Some(install_dir) = exe.parent().map(Path::to_path_buf) else {
+        return 4;
+    };
+    let opts = ServiceOpts {
+        dirs,
+        base_url: base_url.to_string(),
+        install_dir: install_dir.clone(),
+        current: env!("CARGO_PKG_VERSION").to_string(),
+        now: unix_now(),
+        trusted: is_trusted_dir,
+    };
+    let installer = NsisInstaller { install_dir };
+    match run_once(&opts, &installer) {
+        Ok(report) => {
+            if report.remind {
+                trigger_reminder_task();
+            }
+            0
+        }
+        Err(ServiceError::UntrustedDir(_)) => 3,
+        Err(ServiceError::Disk(_)) => 4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_site::Site;
+    use crate::update_state::{has_marker, put_marker, read_state, Marker};
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    struct TempEnv {
+        base: PathBuf,
+        dirs: MachineDirs,
+        install_dir: PathBuf,
+    }
+
+    impl TempEnv {
+        fn new(name: &str) -> Self {
+            let base = std::env::temp_dir()
+                .join(format!("rustpdf-svc-{name}-{}", uuid::Uuid::new_v4()));
+            let root = base.join("data");
+            let dirs = MachineDirs::at(root);
+            let install_dir = base.join("app");
+            fs::create_dir_all(dirs.updates()).unwrap();
+            fs::create_dir_all(dirs.requests()).unwrap();
+            fs::create_dir_all(install_dir.join("bin")).unwrap();
+            fs::write(install_dir.join("rustpdf.exe"), b"old-app-exe").unwrap();
+            fs::write(install_dir.join("bin").join("pdfium.dll"), b"old-pdfium").unwrap();
+            Self {
+                base,
+                dirs,
+                install_dir,
+            }
+        }
+
+        fn opts(&self, base_url: &str, now: i64) -> ServiceOpts {
+            ServiceOpts {
+                dirs: self.dirs.clone(),
+                base_url: base_url.to_string(),
+                install_dir: self.install_dir.clone(),
+                current: "1.0.0".to_string(),
+                now,
+                trusted: |_| true,
+            }
+        }
+    }
+
+    impl Drop for TempEnv {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    struct FakeInstaller {
+        calls: AtomicUsize,
+        action: Mutex<Box<dyn FnMut(&Path, &str) -> bool + Send>>,
+    }
+
+    impl FakeInstaller {
+        fn returning(ok: bool) -> Self {
+            Self::with_fn(move |_, _| ok)
+        }
+
+        fn with_fn<F: FnMut(&Path, &str) -> bool + Send + 'static>(f: F) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                action: Mutex::new(Box::new(f)),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Installer for FakeInstaller {
+        fn install(&self, setup: &Path, version: &str) -> bool {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            (self.action.lock().unwrap())(setup, version)
+        }
+    }
+
+    fn exes_in(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.ends_with(".exe"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn downloads_and_asks_to_remind() {
+        let env = TempEnv::new("download");
+        let site = Site::start();
+        site.publish("1.0.1", b"installer-1.0.1");
+        let installer = FakeInstaller::returning(true);
+
+        let report = run_once(&env.opts(&site.url, 1_700_000_100), &installer).unwrap();
+        assert_eq!(report, Report { remind: true });
+        assert_eq!(installer.calls(), 0);
+
+        let state = read_state(&env.dirs);
+        assert_eq!(state.ready.as_ref().map(|r| r.version.as_str()), Some("1.0.1"));
+        assert_eq!(state.last_ok, Some(1_700_000_100));
+        assert_eq!(state.last_check, Some(1_700_000_100));
+        assert!(state.installed.is_none());
+    }
+
+    #[test]
+    fn installs_only_on_request_without_network() {
+        let env = TempEnv::new("install-offline");
+        let site = Site::start();
+        site.publish("1.0.1", b"installer-1.0.1");
+        let url = site.url.clone();
+        let noop = FakeInstaller::returning(true);
+
+        run_once(&env.opts(&url, 1_700_000_100), &noop).unwrap();
+        assert_eq!(noop.calls(), 0);
+
+        // Shut down the server completely before requesting install.
+        site.stop();
+        put_marker(&env.dirs, Marker::Install).unwrap();
+
+        let installer = FakeInstaller::returning(true);
+        let report = run_once(&env.opts(&url, 1_700_000_200), &installer).unwrap();
+        assert_eq!(report, Report { remind: false });
+        assert_eq!(installer.calls(), 1);
+        assert!(!has_marker(&env.dirs, Marker::Install));
+        assert!(exes_in(&env.dirs.updates()).is_empty());
+
+        let state = read_state(&env.dirs);
+        assert_eq!(state.ready, None);
+        let outcome = state.installed.expect("installed outcome");
+        assert!(outcome.ok);
+        assert_eq!(outcome.version, "1.0.1");
+        assert_eq!(outcome.at, 1_700_000_200);
+    }
+
+    #[test]
+    fn failed_install_keeps_app_and_installer() {
+        let env = TempEnv::new("failed-install");
+        let site = Site::start();
+        site.publish("1.0.1", b"installer-1.0.1");
+        let noop = FakeInstaller::returning(true);
+        run_once(&env.opts(&site.url, 1_700_000_100), &noop).unwrap();
+
+        put_marker(&env.dirs, Marker::Install).unwrap();
+        let install_dir = env.install_dir.clone();
+        let broken = FakeInstaller::with_fn(move |_setup, _version| {
+            fs::rename(
+                install_dir.join("rustpdf.exe"),
+                install_dir.join("rustpdf.exe.old1"),
+            )
+            .unwrap();
+            fs::rename(
+                install_dir.join("bin").join("pdfium.dll"),
+                install_dir.join("bin").join("pdfium.dll.old1"),
+            )
+            .unwrap();
+            false
+        });
+
+        let report = run_once(&env.opts(&site.url, 1_700_000_200), &broken).unwrap();
+        assert_eq!(report, Report { remind: false });
+        assert_eq!(broken.calls(), 1);
+
+        // Original app and DLL are restored from .old1.
+        assert_eq!(
+            fs::read(env.install_dir.join("rustpdf.exe")).unwrap(),
+            b"old-app-exe"
+        );
+        assert_eq!(
+            fs::read(env.install_dir.join("bin").join("pdfium.dll")).unwrap(),
+            b"old-pdfium"
+        );
+
+        let state = read_state(&env.dirs);
+        let outcome = state.installed.expect("installed outcome");
+        assert!(!outcome.ok);
+        assert_eq!(outcome.version, "1.0.1");
+        assert_eq!(state.ready.as_ref().map(|r| r.version.as_str()), Some("1.0.1"));
+        assert!(!exes_in(&env.dirs.updates()).is_empty());
+    }
+
+    #[test]
+    fn install_request_without_download_does_nothing() {
+        let env = TempEnv::new("install-no-ready");
+        let site = Site::start();
+        site.publish("1.0.0", b"same-version");
+        put_marker(&env.dirs, Marker::Install).unwrap();
+
+        let installer = FakeInstaller::returning(true);
+        let report = run_once(&env.opts(&site.url, 1_700_000_100), &installer).unwrap();
+        assert_eq!(report, Report { remind: false });
+        assert_eq!(installer.calls(), 0);
+        assert!(!has_marker(&env.dirs, Marker::Install));
+    }
+
+    #[test]
+    fn offline_keeps_ready_and_last_ok() {
+        let env = TempEnv::new("offline");
+        let site = Site::start();
+        site.publish("1.0.1", b"installer-1.0.1");
+        let url = site.url.clone();
+        let installer = FakeInstaller::returning(true);
+
+        run_once(&env.opts(&url, 1_700_000_100), &installer).unwrap();
+        site.stop();
+
+        let report = run_once(&env.opts(&url, 1_700_000_500), &installer).unwrap();
+        assert_eq!(report, Report { remind: true });
+
+        let state = read_state(&env.dirs);
+        assert_eq!(state.last_ok, Some(1_700_000_100));
+        assert_eq!(state.last_check, Some(1_700_000_500));
+        assert_eq!(state.ready.as_ref().map(|r| r.version.as_str()), Some("1.0.1"));
+    }
+
+    #[test]
+    fn auto_off_skips_network_unless_asked() {
+        let env = TempEnv::new("auto-off");
+        let site = Site::start();
+        site.publish("1.0.1", b"installer-1.0.1");
+        let installer = FakeInstaller::returning(true);
+
+        put_marker(&env.dirs, Marker::AutoOff).unwrap();
+        let report = run_once(&env.opts(&site.url, 1_700_000_100), &installer).unwrap();
+        assert_eq!(report, Report { remind: false });
+        assert!(site.hits().is_empty());
+
+        // Explicit manual check overrides AutoOff and clears Check marker.
+        put_marker(&env.dirs, Marker::Check).unwrap();
+        let report = run_once(&env.opts(&site.url, 1_700_000_200), &installer).unwrap();
+        assert_eq!(report, Report { remind: true });
+        assert!(!site.hits().is_empty());
+        assert!(!has_marker(&env.dirs, Marker::Check));
+        assert!(has_marker(&env.dirs, Marker::AutoOff));
+    }
+
+    #[test]
+    fn untrusted_dir_is_refused() {
+        let base = std::env::temp_dir()
+            .join(format!("rustpdf-svc-untrusted-{}", uuid::Uuid::new_v4()));
+        let dirs = MachineDirs::at(base.join("data"));
+        let install_dir = base.join("app");
+        let site = Site::start();
+        site.publish("1.0.1", b"installer-1.0.1");
+        let installer = FakeInstaller::returning(true);
+
+        let opts = ServiceOpts {
+            dirs: dirs.clone(),
+            base_url: site.url.clone(),
+            install_dir,
+            current: "1.0.0".to_string(),
+            now: 1_700_000_100,
+            trusted: |_| false,
+        };
+        let err = run_once(&opts, &installer).unwrap_err();
+        assert_eq!(err, ServiceError::UntrustedDir(dirs.root().to_path_buf()));
+        assert!(!base.exists());
+        assert_eq!(installer.calls(), 0);
+        assert!(site.hits().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installer_cannot_be_swapped_while_running() {
+        let env = TempEnv::new("no-swap");
+        let site = Site::start();
+        site.publish("1.0.1", b"installer-1.0.1");
+        let noop = FakeInstaller::returning(true);
+        run_once(&env.opts(&site.url, 1_700_000_100), &noop).unwrap();
+
+        put_marker(&env.dirs, Marker::Install).unwrap();
+        let swap_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&swap_failed);
+        let installer = FakeInstaller::with_fn(move |setup, _version| {
+            let write_err = fs::write(setup, b"tampered-installer").is_err();
+            let rename_err = fs::rename(setup, setup.with_extension("evil")).is_err();
+            let remove_err = fs::remove_file(setup).is_err();
+            flag.store(write_err && rename_err && remove_err, Ordering::SeqCst);
+            true
+        });
+
+        run_once(&env.opts(&site.url, 1_700_000_200), &installer).unwrap();
+        assert_eq!(installer.calls(), 1);
+        assert!(swap_failed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn replaced_files_are_cleaned_after_settling() {
+        let env = TempEnv::new("clean-replaced");
+        let old_exe = env.install_dir.join("rustpdf.exe.old1");
+        let old_dll = env.install_dir.join("bin").join("pdfium.dll.old1");
+        let active_dll = env.install_dir.join("bin").join("pdfium.dll");
+        fs::write(&old_exe, b"old-exe").unwrap();
+        fs::write(&old_dll, b"old-dll").unwrap();
+
+        // Exe was just written, so a 10-minute settle window keeps .old1 files.
+        clean_replaced(&env.install_dir, Duration::from_secs(10 * 60));
+        assert!(old_exe.exists());
+        assert!(old_dll.exists());
+        assert!(active_dll.exists());
+
+        // With min_age == 0, .old1 files are removed while active files stay.
+        clean_replaced(&env.install_dir, Duration::ZERO);
+        assert!(!old_exe.exists());
+        assert!(!old_dll.exists());
+        assert!(env.install_dir.join("rustpdf.exe").exists());
+        assert!(active_dll.exists());
+    }
+
+    #[test]
+    fn log_is_truncated_to_second_half_over_256kb() {
+        let env = TempEnv::new("log-trim");
+        let log_path = env.dirs.root().join("update.log");
+        let line = "[1] event-line-padding-0123456789\n";
+        let mut seed = Vec::with_capacity(MAX_LOG_BYTES + 1024);
+        while seed.len() <= MAX_LOG_BYTES {
+            seed.extend_from_slice(line.as_bytes());
+        }
+        fs::write(&log_path, &seed).unwrap();
+
+        append_log(&env.dirs, 42, "latest-event");
+        let after = fs::read_to_string(&log_path).unwrap();
+        assert!(after.len() <= MAX_LOG_BYTES);
+        assert!(after.ends_with("[42] latest-event\n"));
+        assert!(after.starts_with('['));
+    }
+
+    #[test]
+    fn restore_missing_picks_newest_backup() {
+        let env = TempEnv::new("restore-newest");
+        fs::remove_file(env.install_dir.join("rustpdf.exe")).unwrap();
+        fs::write(env.install_dir.join("rustpdf.exe.old1"), b"older-version").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(env.install_dir.join("rustpdf.exe.old2"), b"newer-version").unwrap();
+
+        restore_missing(&env.install_dir);
+        assert_eq!(
+            fs::read(env.install_dir.join("rustpdf.exe")).unwrap(),
+            b"newer-version"
+        );
+    }
+}

@@ -10,7 +10,6 @@ use std::time::Duration;
 
 #[allow(dead_code)] // Used by the app UI commands in package 2.
 pub const SERVICE_TASK: &str = "RustPDF Update";
-#[allow(dead_code)] // Used by update_service in task 2.
 pub const REMINDER_TASK: &str = "RustPDF Update Reminder";
 
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
@@ -20,7 +19,6 @@ pub struct MachineDirs {
     root: PathBuf,
 }
 
-#[allow(dead_code)] // Used by update_service in task 2 and app commands in package 2.
 impl MachineDirs {
     pub fn system() -> Option<Self> {
         let base = std::env::var_os("ProgramData").filter(|v| !v.is_empty())?;
@@ -29,6 +27,7 @@ impl MachineDirs {
         })
     }
 
+    #[allow(dead_code)] // Used by tests and future callers with custom roots.
     pub fn at(root: PathBuf) -> Self {
         Self { root }
     }
@@ -115,7 +114,6 @@ fn strip_trailing_seps(path: &Path) -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_wide(&wide))
 }
 
-#[allow(dead_code)] // Used by update_service in task 2 and app commands in package 2.
 pub fn read_state(dirs: &MachineDirs) -> MachineState {
     let path = dirs.state_file();
     let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -130,7 +128,6 @@ pub fn read_state(dirs: &MachineDirs) -> MachineState {
     serde_json::from_slice(&raw).unwrap_or_default()
 }
 
-#[allow(dead_code)] // Used by update_service in task 2.
 pub fn write_state(dirs: &MachineDirs, s: &MachineState) -> io::Result<()> {
     let bytes = serde_json::to_vec_pretty(s)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -168,7 +165,6 @@ pub fn write_state(dirs: &MachineDirs, s: &MachineState) -> io::Result<()> {
     Err(last_err.unwrap_or_else(|| io::Error::other("rename failed")))
 }
 
-#[allow(dead_code)] // Used by update_service in task 2 and app commands in package 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Marker {
     Check,
@@ -190,7 +186,6 @@ fn marker_path(dirs: &MachineDirs, m: Marker) -> PathBuf {
     dirs.requests().join(m.file_name())
 }
 
-#[allow(dead_code)] // Used by update_service in task 2.
 pub fn has_marker(dirs: &MachineDirs, m: Marker) -> bool {
     fs::symlink_metadata(marker_path(dirs, m)).is_ok_and(|meta| is_plain_file(&meta))
 }
@@ -214,7 +209,6 @@ pub fn put_marker(dirs: &MachineDirs, m: Marker) -> io::Result<()> {
     }
 }
 
-#[allow(dead_code)] // Used by update_service in task 2.
 pub fn clear_marker(dirs: &MachineDirs, m: Marker) {
     let path = marker_path(dirs, m);
     if fs::symlink_metadata(&path).is_ok_and(|meta| is_plain_file(&meta)) {
@@ -224,7 +218,6 @@ pub fn clear_marker(dirs: &MachineDirs, m: Marker) {
 
 /// Real directory (not a junction/symlink/reparse point) owned by SYSTEM or Administrators.
 #[cfg(windows)]
-#[allow(dead_code)] // Used by update_service in task 2.
 pub fn is_trusted_dir(path: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;

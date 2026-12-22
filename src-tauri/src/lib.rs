@@ -2,6 +2,9 @@ mod commands;
 mod markdown;
 mod md_export;
 mod single_instance;
+#[cfg(test)]
+mod test_site;
+mod update_service;
 mod update_state;
 mod updater;
 mod window_ipc;
@@ -52,6 +55,22 @@ fn build_mdlocal_response(status: u16, content_type: &str, body: Vec<u8>) -> htt
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = raw_args.first().map(String::as_str) {
+        if first == "--version" && raw_args.len() == 1 {
+            println!("rustpdf {}", env!("CARGO_PKG_VERSION"));
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            return;
+        }
+        if first == "update-service" {
+            // Reject any extra arguments so callers cannot pass paths, URLs, or flags.
+            let code = if raw_args.len() == 1 {
+                update_service::main_service()
+            } else {
+                2
+            };
+            std::process::exit(code);
+        }
+    }
     let cli = single_instance::parse_cli_args(&raw_args);
 
     let startup_files = Arc::new(Mutex::new(cli.files.clone()));

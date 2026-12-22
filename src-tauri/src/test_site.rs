@@ -1,0 +1,129 @@
+//! Minimal local HTTP server on `127.0.0.1` for updater and update-service tests.
+
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+pub type Routes = Arc<Mutex<HashMap<String, (u16, String, Vec<u8>)>>>;
+
+/// Minimal static HTTP server on 127.0.0.1: path -> (status, extra header line, body).
+pub struct Site {
+    pub url: String,
+    pub routes: Routes,
+    hits: Arc<Mutex<Vec<String>>>,
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Site {
+    pub fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/");
+        let routes: Routes = Arc::default();
+        let hits: Arc<Mutex<Vec<String>>> = Arc::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (r, h, s) = (Arc::clone(&routes), Arc::clone(&hits), Arc::clone(&stop));
+        let thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if s.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    line.clear();
+                }
+                if first.is_empty() {
+                    continue;
+                }
+                let path = first.split(' ').nth(1).unwrap_or("/").to_string();
+                h.lock().unwrap().push(path.clone());
+                let (code, extra, body) = r
+                    .lock()
+                    .unwrap()
+                    .get(&path)
+                    .cloned()
+                    .unwrap_or((404, String::new(), Vec::new()));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            }
+        });
+        Site {
+            url,
+            routes,
+            hits,
+            addr,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    pub fn put(&self, path: &str, body: &[u8]) {
+        self.routes
+            .lock()
+            .unwrap()
+            .insert(path.into(), (200, String::new(), body.to_vec()));
+    }
+
+    /// Publishes an installer and points `status.json` at it.
+    pub fn publish(&self, version: &str, body: &[u8]) -> String {
+        let file = format!("RustPDF_{version}_x64-setup.exe");
+        self.put(&format!("/{file}"), body);
+        self.put(
+            "/status.json",
+            &status_json(version, &file, &sha(body), body.len()),
+        );
+        file
+    }
+
+    pub fn hits(&self) -> Vec<String> {
+        self.hits.lock().unwrap().clone()
+    }
+
+    /// Stops accepting connections and closes the listening socket.
+    pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        if !self.stop.swap(true, Ordering::SeqCst) {
+            let _ = TcpStream::connect(self.addr);
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for Site {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+pub fn sha(body: &[u8]) -> String {
+    Sha256::digest(body)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+pub fn status_json(version: &str, file: &str, sha256: &str, size: usize) -> Vec<u8> {
+    format!(
+        r#"{{"active": true, "app": {{"version": "{version}", "file": "{file}", "sha256": "{sha256}", "size": {size}}}}}"#
+    )
+    .into_bytes()
+}
