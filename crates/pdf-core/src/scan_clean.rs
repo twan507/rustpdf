@@ -271,11 +271,17 @@ pub(crate) fn find_scan_candidates(doc: &Document) -> Vec<ScanCandidate> {
         let d = &stream.dict;
         let w = d.get(b"Width").and_then(|o| o.as_i64()).unwrap_or(0);
         let h = d.get(b"Height").and_then(|o| o.as_i64()).unwrap_or(0);
-        if w <= 0
-            || h <= 0
-            || w > u32::MAX as i64
-            || h > u32::MAX as i64
-            || w.saturating_mul(h) < MIN_SCAN_PIXELS
+        let px_ok = w > 0
+            && h > 0
+            && w <= u32::MAX as i64
+            && h <= u32::MAX as i64
+            && (w as usize)
+                .checked_mul(h as usize)
+                .is_some_and(|px| {
+                    px as u64 >= MIN_SCAN_PIXELS as u64
+                        && px.checked_mul(3).is_some_and(|b| b <= MAX_DECOMPRESS_BYTES)
+                });
+        if !px_ok
             || d.get(b"ImageMask").and_then(|o| o.as_bool()).unwrap_or(false)
             || d.has(b"SMask")
             || d.has(b"Mask")
@@ -469,11 +475,26 @@ fn detect_scanned_pages_bounded(
 
 /// Inspect `photo_like` directly from the PDF image stream using a reusable scratch buffer,
 /// avoiding `stream.content.clone()`, intermediate `DynamicImage` copies, and Gray->RGB expansion.
+/// Only uses the fast path when the PDF `/ColorSpace` matches the stream pixel layout; all other
+/// cases fall back to `decode_candidate` so detection and cleaning always agree.
 fn is_photo_like_candidate(doc: &Document, c: &ScanCandidate, scratch: &mut Vec<u8>) -> PdfResult<bool> {
+    use crate::compress::ResolvedColorSpace;
     use image::ImageDecoder;
+    const SCRATCH_RETAIN_CAP: usize = 32 * 1024 * 1024;
+
     let Ok(Object::Stream(stream)) = doc.get_object(c.image_id) else {
         return Err(PdfError::Other("scan image missing".into()));
     };
+    let (w, h) = (c.width, c.height);
+    let px_count = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or_else(|| PdfError::Other("scan image dimensions overflow".into()))?;
+    let rgb_bytes = px_count
+        .checked_mul(3)
+        .ok_or_else(|| PdfError::Other("scan image size overflow".into()))?;
+    if px_count == 0 || rgb_bytes > MAX_DECOMPRESS_BYTES {
+        return Err(PdfError::Other("scan image exceeds memory limit".into()));
+    }
     let cs = resolve_colorspace(doc, &stream.dict)
         .ok_or_else(|| PdfError::Other("unsupported colour space".into()))?;
     let single_filter: Option<&[u8]> = match stream.dict.get(b"Filter").ok() {
@@ -483,27 +504,49 @@ fn is_photo_like_candidate(doc: &Document, c: &ScanCandidate, scratch: &mut Vec<
         Some(Object::Array(arr)) if arr.len() == 1 => arr[0].as_name().ok(),
         _ => None,
     };
-    let (w, h) = (c.width, c.height);
-    let px_count = (w as usize).checked_mul(h as usize).unwrap_or(0);
     if single_filter == Some(b"DCTDecode") {
-        if let Ok(dec) = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(&stream.content)) {
-            let (dw, dh) = dec.dimensions();
-            let ct = dec.color_type();
-            let total = dec.total_bytes() as usize;
-            if dw == w && dh == h && matches!(ct, image::ColorType::Rgb8 | image::ColorType::L8) {
-                scratch.resize(total, 0);
-                if dec.read_image(scratch.as_mut_slice()).is_ok() {
-                    let channels = if ct == image::ColorType::L8 { 1 } else { 3 };
-                    return Ok(is_photo_like_raw(scratch, w, h, channels));
+        let expected_ct = match cs {
+            ResolvedColorSpace::Rgb { .. } => Some((image::ColorType::Rgb8, 3usize)),
+            ResolvedColorSpace::Gray { .. } => Some((image::ColorType::L8, 1usize)),
+            ResolvedColorSpace::IndexedRgb(_) | ResolvedColorSpace::IndexedGray(_) => None,
+        };
+        if let Some((want_ct, channels)) = expected_ct {
+            if let Ok(dec) = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(&stream.content)) {
+                let (dw, dh) = dec.dimensions();
+                let ct = dec.color_type();
+                let expected_bytes = px_count.checked_mul(channels);
+                let total = usize::try_from(dec.total_bytes()).ok();
+                if dw == w
+                    && dh == h
+                    && ct == want_ct
+                    && total.is_some()
+                    && total == expected_bytes
+                    && total.unwrap() <= MAX_DECOMPRESS_BYTES
+                {
+                    let total = total.unwrap();
+                    scratch.resize(total, 0);
+                    let res = dec.read_image(scratch.as_mut_slice()).is_ok();
+                    if res {
+                        let photo = is_photo_like_raw(scratch, w, h, channels);
+                        if scratch.capacity() > SCRATCH_RETAIN_CAP {
+                            scratch.clear();
+                            scratch.shrink_to(16 * 1024 * 1024);
+                        }
+                        return Ok(photo);
+                    }
+                    if scratch.capacity() > SCRATCH_RETAIN_CAP {
+                        scratch.clear();
+                        scratch.shrink_to(16 * 1024 * 1024);
+                    }
                 }
             }
         }
     } else if single_filter == Some(b"") {
         match cs {
-            crate::compress::ResolvedColorSpace::Rgb { .. } if stream.content.len() == px_count * 3 => {
+            ResolvedColorSpace::Rgb { .. } if px_count.checked_mul(3) == Some(stream.content.len()) => {
                 return Ok(is_photo_like_raw(&stream.content, w, h, 3));
             }
-            crate::compress::ResolvedColorSpace::Gray { .. } if stream.content.len() == px_count => {
+            ResolvedColorSpace::Gray { .. } if stream.content.len() == px_count => {
                 return Ok(is_photo_like_raw(&stream.content, w, h, 1));
             }
             _ => {}
@@ -516,6 +559,13 @@ fn decode_candidate(doc: &Document, c: &ScanCandidate) -> PdfResult<RgbImage> {
     let Ok(Object::Stream(stream)) = doc.get_object(c.image_id) else {
         return Err(PdfError::Other("scan image missing".into()));
     };
+    let ok_size = (c.width as usize)
+        .checked_mul(c.height as usize)
+        .and_then(|n| n.checked_mul(3))
+        .is_some_and(|b| b > 0 && b <= MAX_DECOMPRESS_BYTES);
+    if !ok_size {
+        return Err(PdfError::Other("scan image exceeds memory limit".into()));
+    }
     let cs = resolve_colorspace(doc, &stream.dict).ok_or_else(|| PdfError::Other("unsupported colour space".into()))?;
     let px = decode_image_stream(doc, stream, c.width, c.height, &cs)
         .ok_or_else(|| PdfError::Other(format!("cannot decode scan image on page {}", c.page_index + 1)))?;
@@ -602,6 +652,12 @@ fn is_photo_like_raw(raw: &[u8], w: u32, h: u32, channels: usize) -> bool {
     if w < 16 || h < 16 || (channels != 1 && channels != 3) {
         return false;
     }
+    let needed = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(channels));
+    if needed.is_none_or(|n| raw.len() < n) {
+        return false;
+    }
     let wu = w as usize;
     let x0 = w / 20;
     let x1 = (w - x0).max(x0 + 1);
@@ -616,10 +672,10 @@ fn is_photo_like_raw(raw: &[u8], w: u32, h: u32, channels: usize) -> bool {
     let mut photo_tone_px = 0usize;
     let total = sw * sh;
     for sy in 0..sh {
-        let y = (y0 + ((sy as u32 * ch) / sh as u32).min(ch - 1)) as usize;
+        let y = (y0 as u64 + ((sy as u64 * ch as u64) / sh as u64).min((ch - 1) as u64)) as usize;
         let row_off = y * wu * channels;
         for sx in 0..sw {
-            let x = (x0 + ((sx as u32 * cw) / sw as u32).min(cw - 1)) as usize;
+            let x = (x0 as u64 + ((sx as u64 * cw as u64) / sw as u64).min((cw - 1) as u64)) as usize;
             let off = row_off + x * channels;
             let cf = if channels == 3 {
                 [raw[off] as f32, raw[off + 1] as f32, raw[off + 2] as f32]
@@ -3037,8 +3093,21 @@ pub(crate) fn clean_page_with_overlays(
     has_overlays: bool,
 ) -> CleanedPage {
     let (ow, oh) = src.dimensions();
-    let k = WORK_DPI / src_dpi;
-    let (sw, sh) = (((ow as f32 * k).round() as u32).max(1), ((oh as f32 * k).round() as u32).max(1));
+    let safe_dpi = if src_dpi.is_finite() && src_dpi > 1.0 { src_dpi } else { WORK_DPI };
+    let k = (WORK_DPI / safe_dpi).clamp(0.05, 8.0);
+    let (mut sw, mut sh) = (
+        ((ow as f64 * k as f64).round().clamp(1.0, u32::MAX as f64)) as u32,
+        ((oh as f64 * k as f64).round().clamp(1.0, u32::MAX as f64)) as u32,
+    );
+    // Cap resized working dimensions BEFORE any allocation or `resize` so corrupted DPI metadata
+    // cannot trigger huge working buffers exceeding `MAX_DECOMPRESS_BYTES`.
+    let max_work_px = (MAX_DECOMPRESS_BYTES / 3) as f64;
+    let work_px = (sw as f64) * (sh as f64);
+    if work_px > max_work_px {
+        let shrink = (max_work_px / work_px).sqrt();
+        sw = ((sw as f64 * shrink).floor() as u32).max(1);
+        sh = ((sh as f64 * shrink).floor() as u32).max(1);
+    }
     let mut norm = src;
 
     let straighten_skipped = opts.straighten && has_overlays;
@@ -3584,7 +3653,7 @@ pub(crate) fn clean_page_with_overlays(
 
 pub(crate) fn encode_mask_g4(mask: &GrayImage) -> PdfResult<Vec<u8>> {
     let (w, h) = mask.dimensions();
-    if w > u16::MAX as u32 || h == 0 {
+    if w == 0 || w > u16::MAX as u32 || h == 0 {
         return Err(PdfError::Other("text layer too large for CCITT".into()));
     }
     let cap = ((w as u64).saturating_mul(h as u64) / 64).min(usize::MAX as u64) as usize;
@@ -6702,5 +6771,185 @@ mod tests {
             crease_table_ink > 5000,
             "table line over horizontal fold crease lost (ink={crease_table_ink})"
         );
+    }
+
+    #[test]
+    fn malformed_overflow_and_oversized_scan_images_are_rejected_without_panic_or_oom() {
+        // A.12: w == 0 in encode_mask_g4 must return Err instead of panicking in chunks_exact(0)
+        assert!(
+            encode_mask_g4(&GrayImage::new(0, 10)).is_err(),
+            "encode_mask_g4 must reject w == 0"
+        );
+
+        // A.3: uncompressed DeviceRGB with w * h * 3 wrapping u64 to match stream len (352193 bytes)
+        let overflow_stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => 4_294_874_617i64, "Height" => 1_431_686_659i64,
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+            },
+            vec![0u8; 352_193],
+        );
+        let pdf_overflow = scan_pdf(vec![overflow_stream], &[(0, false)]);
+        let doc_overflow = Document::load_mem(&pdf_overflow).unwrap();
+        assert!(
+            find_scan_candidates(&doc_overflow).is_empty(),
+            "huge overflowing image dimensions must be skipped by find_scan_candidates"
+        );
+        let overflow_cand = ScanCandidate {
+            page_index: 0,
+            image_id: (1, 0),
+            width: 4_294_874_617u32.min(u32::MAX),
+            height: 1_431_686_659u32,
+            dpi: 300.0,
+            display_quarter_turns: 0,
+            has_overlays: false,
+        };
+        let mut scratch = Vec::new();
+        assert!(
+            is_photo_like_candidate(&doc_overflow, &overflow_cand, &mut scratch).is_err(),
+            "is_photo_like_candidate must reject overflowing raw dimensions without panicking"
+        );
+
+        // B.1: crafted minimal JPEG SOF0 header claiming 65000x65000 RGB (~12.6 GB) and 16000x16000 RGB (~768 MB)
+        let make_sof0_jpeg = |w: u16, h: u16| -> Vec<u8> {
+            vec![
+                0xFF, 0xD8, // SOI
+                0xFF, 0xC0, 0x00, 0x11, // SOF0, length 17 (3 components)
+                0x08, // 8-bit precision
+                (h >> 8) as u8, (h & 0xFF) as u8,
+                (w >> 8) as u8, (w & 0xFF) as u8,
+                0x03, // 3 components (RGB/YCbCr)
+                0x01, 0x11, 0x00,
+                0x02, 0x11, 0x01,
+                0x03, 0x11, 0x01,
+                0xFF, 0xD9, // EOI
+            ]
+        };
+        for &(bw, bh) in &[(65_000u16, 65_000u16), (16_000, 16_000)] {
+            let s = Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => bw as i64, "Height" => bh as i64,
+                    "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+                    "Filter" => "DCTDecode",
+                },
+                make_sof0_jpeg(bw, bh),
+            );
+            let pdf = scan_pdf(vec![s], &[(0, false)]);
+            assert!(
+                detect_scanned_pages(&pdf).unwrap().is_empty(),
+                "oversized {bw}x{bh} JPEG must be skipped without OOM"
+            );
+            let doc = Document::load_mem(&pdf).unwrap();
+            let cand = ScanCandidate {
+                page_index: 0,
+                image_id: (1, 0),
+                width: bw as u32,
+                height: bh as u32,
+                dpi: 300.0,
+                display_quarter_turns: 0,
+                has_overlays: false,
+            };
+            let mut sc = Vec::new();
+            assert!(
+                is_photo_like_candidate(&doc, &cand, &mut sc).is_err(),
+                "is_photo_like_candidate must reject {bw}x{bh} JPEG before allocating scratch"
+            );
+            assert_eq!(sc.capacity(), 0, "scratch must not be allocated for oversized {bw}x{bh} JPEG");
+        }
+    }
+
+    #[test]
+    fn is_photo_like_candidate_matches_decode_candidate_across_colorspaces() {
+        // Build a colourful image whose luminance looks like bright grey paper (luma ~ 195),
+        // so in RGB it is `photo_like = true` (high saturation), while in DeviceGray it is `photo_like = false`!
+        let (w, h) = (1200u32, 1200u32);
+        let mut color_img = RgbImage::from_pixel(w, h, Rgb([255, 175, 145])); // luma=196, sat=110 -> NOT paper in RGB, IS paper in Gray!
+        for line in 0..8 {
+            let y0 = 150 + line * 100;
+            for x in 150..1050 {
+                if (x / 30) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..12 {
+                    color_img.put_pixel(x, y0 + dy, Rgb([30, 30, 30]));
+                }
+            }
+        }
+        let mut rgb_jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut rgb_jpeg, 85)
+            .encode_image(&color_img)
+            .unwrap();
+
+        // Case A: RGB JPEG declared with /ColorSpace /DeviceGray in PDF
+        let mismatched_gray = Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => w as i64, "Height" => h as i64,
+                "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            rgb_jpeg.clone(),
+        );
+        // Case B: DCTDecode with /ColorSpace [/Indexed /DeviceRGB 255 <lookup>]
+        let mut gray_jpeg = Vec::new();
+        let gray_img = image::DynamicImage::ImageRgb8(color_img.clone()).to_luma8();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut gray_jpeg, 85)
+            .encode_image(&gray_img)
+            .unwrap();
+        let palette: Vec<u8> = (0..=255u8).flat_map(|i| [i, i, i]).collect();
+        let indexed_dct = Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => w as i64, "Height" => h as i64,
+                "ColorSpace" => vec![
+                    Object::Name(b"Indexed".to_vec()),
+                    Object::Name(b"DeviceRGB".to_vec()),
+                    255i64.into(),
+                    Object::String(palette, lopdf::StringFormat::Literal),
+                ],
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            gray_jpeg.clone(),
+        );
+        // Case C: Matching RGB JPEG & Matching Gray JPEG
+        let matched_rgb = Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => w as i64, "Height" => h as i64,
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            rgb_jpeg,
+        );
+        let matched_gray = Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => w as i64, "Height" => h as i64,
+                "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            gray_jpeg,
+        );
+
+        let pdf = scan_pdf(
+            vec![mismatched_gray, indexed_dct, matched_rgb, matched_gray],
+            &[(0, false), (1, false), (2, false), (3, false)],
+        );
+        let doc = Document::load_mem(&pdf).unwrap();
+        let cands = find_scan_candidates(&doc);
+        assert_eq!(cands.len(), 4);
+        let mut scratch = Vec::new();
+        for c in &cands {
+            let fast = is_photo_like_candidate(&doc, c, &mut scratch).ok();
+            let slow = decode_candidate(&doc, c).ok().map(|img| is_photo_like(&img));
+            assert_eq!(
+                fast, slow,
+                "page {}: is_photo_like_candidate ({fast:?}) disagreed with decode_candidate ({slow:?})",
+                c.page_index
+            );
+        }
     }
 }
