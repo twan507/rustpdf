@@ -667,8 +667,9 @@ fn is_photo_like_raw(raw: &[u8], w: u32, h: u32, channels: usize) -> bool {
     let sw = cw.min(160) as usize;
     let sh = ch.min(220) as usize;
     let mut grid_l = vec![0u8; sw * sh];
-    let mut grid_paper = vec![false; sw * sh];
+    let mut grid_sat = vec![0u8; sw * sh];
     let mut paper_px = 0usize;
+    let mut bright_paper_px = 0usize;
     let mut photo_tone_px = 0usize;
     let total = sw * sh;
     for sy in 0..sh {
@@ -705,9 +706,12 @@ fn is_photo_like_raw(raw: &[u8], w: u32, h: u32, channels: usize) -> bool {
             let sat = sat_of(cf);
             let idx = sy * sw + sx;
             grid_l[idx] = l.round().clamp(0.0, 255.0) as u8;
-            grid_paper[idx] = is_p;
+            grid_sat[idx] = sat.round().clamp(0.0, 255.0) as u8;
             if is_p {
                 paper_px += 1;
+            }
+            if is_bright_p {
+                bright_paper_px += 1;
             }
             if !is_bright_p && (l > 65.0 || sat > 35.0) {
                 photo_tone_px += 1;
@@ -715,40 +719,58 @@ fn is_photo_like_raw(raw: &[u8], w: u32, h: u32, channels: usize) -> bool {
         }
     }
     let paper_frac = paper_px as f32 / total as f32;
-    if paper_frac < 0.22 {
-        return true;
-    }
+    let bright_paper_frac = bright_paper_px as f32 / total as f32;
     let photo_tone_frac = photo_tone_px as f32 / total as f32;
-    if photo_tone_frac > 0.78 {
-        let mut bins = [0usize; 16];
-        for sy in 0..sh.saturating_sub(1) {
-            for sx in 0..sw.saturating_sub(1) {
-                let idx = sy * sw + sx;
-                if !grid_paper[idx] {
-                    continue;
-                }
-                let l0 = grid_l[idx] as i32;
-                let gx = (l0 - grid_l[idx + 1] as i32).abs();
-                let gy = (l0 - grid_l[idx + sw] as i32).abs();
-                if gx + gy < 24 {
-                    bins[(grid_l[idx] as usize) >> 4] += 1;
-                }
+
+    // Pages with substantial bright/pastel paper and non-dominant photo tones are documents.
+    if paper_frac >= 0.22 && bright_paper_frac >= 0.25 && photo_tone_frac <= 0.78 {
+        return false;
+    }
+
+    // Điểm 10 + B.4: Pages without bright paper (dark photocopy sheets down to ~luma 90, dark
+    // noisy recycled paper 135..165, or heavily photo-dominated pages) are documents iff a single
+    // flat neutral paper tone (luma >= 88) occupies a clear plurality/majority of the page and
+    // ink is distinctly darker than that background (or the dark paper is blank).
+    let mut flat_bins = [0usize; 16];
+    let mut flat_sum = [0u64; 16];
+    for sy in 0..sh.saturating_sub(1) {
+        for sx in 0..sw.saturating_sub(1) {
+            let idx = sy * sw + sx;
+            let l0 = grid_l[idx];
+            if l0 < 84 || grid_sat[idx] > 28 {
+                continue;
+            }
+            let gx = (l0 as i32 - grid_l[idx + 1] as i32).abs();
+            let gy = (l0 as i32 - grid_l[idx + sw] as i32).abs();
+            if gx + gy < 24 {
+                let b = (l0 as usize) >> 4;
+                flat_bins[b] += 1;
+                flat_sum[b] += l0 as u64;
             }
         }
-        let max_3bin = (0usize..16)
-            .map(|b| {
-                let lo = b.saturating_sub(1);
-                let hi = (b + 1).min(15);
-                bins[lo..=hi].iter().sum::<usize>()
-            })
-            .max()
-            .unwrap_or(0);
-        let paper_mode_frac = max_3bin as f32 / total as f32;
-        if paper_mode_frac < 0.18 {
-            return true;
+    }
+    let mut best_2bin = 0usize;
+    let mut best_b = 5usize;
+    for b in 5usize..15 {
+        let s = flat_bins[b] + flat_bins[b + 1];
+        if s > best_2bin {
+            best_2bin = s;
+            best_b = b;
         }
     }
-    false
+    let dom_flat_frac = best_2bin as f32 / total as f32;
+    if dom_flat_frac >= 0.42 && best_2bin > 0 {
+        let mode_l = (flat_sum[best_b] + flat_sum[best_b + 1]) as f32 / best_2bin as f32;
+        if mode_l >= 88.0 {
+            let ink_thr = (mode_l - 30.0).max(0.0);
+            let ink_px = grid_l.iter().filter(|&&v| (v as f32) <= ink_thr).count();
+            let ink_frac = ink_px as f32 / total as f32;
+            if ink_frac >= 0.003 || dom_flat_frac >= 0.82 {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Normalized colour -> cleaned colour: paper white, neutral ink crisp, coloured ink kept.
@@ -776,35 +798,103 @@ fn tone_px(c: [f32; 3], t: &Tone, keep_color: bool) -> [u8; 3] {
     o
 }
 
-/// Estimate an adaptive white threshold from the normalized paper noise floor so heavily noisy
-/// grey paper does not leave mottled grey clouds, while clean paper keeps `TONE.white` unchanged.
+/// Estimate an adaptive white threshold strictly from flat, stroke-free 16x16 paper tiles
+/// (excluding tiles touching text, anti-aliased text fringes, ruled grids, table rules, or
+/// content regions) so heavily noisy grey paper turns clean white while ruled grids and light
+/// pencil strokes on clean paper keep `TONE.white` unchanged.
 fn estimate_paper_tone(norm: &RgbImage, nlum: &[u8], bg: &Background) -> Tone {
     let (w, h) = norm.dimensions();
-    let wu = w as usize;
+    let (wu, hu) = (w as usize, h as usize);
+    if wu < 64 || hu < 64 {
+        return TONE;
+    }
     let raw = norm.as_raw();
     let has_content = bg.has_content;
+    let margin_x = (wu * 3 / 100).max(8);
+    let margin_y = (hu * 3 / 100).max(8);
     let mut hist = [0usize; 256];
     let mut total_hi = 0usize;
-    for y in (0..h as usize).step_by(4) {
-        let row = y * wu;
-        for x in (0..wu).step_by(4) {
-            let l = nlum[row + x] as usize;
-            if l < 150 {
+    let mut flat_tiles = 0usize;
+    let mut tile_vals = [0u8; 64];
+
+    let mut ty = margin_y;
+    while ty + 16 <= hu.saturating_sub(margin_y) {
+        let mut tx = margin_x;
+        while tx + 16 <= wu.saturating_sub(margin_x) {
+            if has_content
+                && (bg.is_content(tx as f32, ty as f32)
+                    || bg.is_content((tx + 15) as f32, ty as f32)
+                    || bg.is_content(tx as f32, (ty + 15) as f32)
+                    || bg.is_content((tx + 15) as f32, (ty + 15) as f32)
+                    || bg.is_content((tx + 8) as f32, (ty + 8) as f32))
+            {
+                tx += 16;
                 continue;
             }
-            let o = (row + x) * 3;
-            let (r, g, b) = (raw[o], raw[o + 1], raw[o + 2]);
-            if r.max(g).max(b) - r.min(g).min(b) > 30 {
-                continue;
+            let mut row_sum = [0u32; 8];
+            let mut col_sum = [0u32; 8];
+            let mut min_l = 255u8;
+            let mut low_cnt = 0usize;
+            let mut reject = false;
+            let mut k = 0usize;
+            'tile: for dy in 0..8usize {
+                let row = (ty + dy * 2) * wu;
+                for dx in 0..8usize {
+                    let idx = row + tx + dx * 2;
+                    let l = nlum[idx];
+                    if l < 150 {
+                        reject = true;
+                        break 'tile;
+                    }
+                    let o = idx * 3;
+                    let (r, g, b) = (raw[o], raw[o + 1], raw[o + 2]);
+                    if r.max(g).max(b) - r.min(g).min(b) > 30 {
+                        reject = true;
+                        break 'tile;
+                    }
+                    if l < 175 {
+                        low_cnt += 1;
+                        if low_cnt > 1 {
+                            reject = true;
+                            break 'tile;
+                        }
+                    }
+                    if l < min_l {
+                        min_l = l;
+                    }
+                    row_sum[dy] += l as u32;
+                    col_sum[dx] += l as u32;
+                    tile_vals[k] = l;
+                    k += 1;
+                }
             }
-            if has_content && bg.is_content(x as f32, y as f32) {
-                continue;
+            if !reject {
+                let (mut rmin, mut rmax) = (255u32, 0u32);
+                let (mut cmin, mut cmax) = (255u32, 0u32);
+                for i in 0..8 {
+                    let rm = row_sum[i] / 8;
+                    let cm = col_sum[i] / 8;
+                    rmin = rmin.min(rm);
+                    rmax = rmax.max(rm);
+                    cmin = cmin.min(cm);
+                    cmax = cmax.max(cm);
+                }
+                // Structured lines (ruled 5 mm grids, table rules, text AA edges) depress specific
+                // rows/columns across the tile, whereas flat grain noise averages out along 8 taps.
+                if rmax - rmin <= 14 && cmax - cmin <= 14 {
+                    flat_tiles += 1;
+                    for &v in &tile_vals {
+                        hist[v as usize] += 1;
+                    }
+                    total_hi += 64;
+                }
             }
-            hist[l] += 1;
-            total_hi += 1;
+            tx += 16;
         }
+        ty += 16;
     }
-    if total_hi < 200 {
+
+    if flat_tiles < 10 || total_hi < 500 {
         return TONE;
     }
     // Locate paper luminance peak in [175..=255] via a 5-bin sliding window.
@@ -821,10 +911,10 @@ fn estimate_paper_tone(norm: &RgbImage, nlum: &[u8], bg: &Background) -> Tone {
     }
     let lo_cut = best_bin.saturating_sub(48).max(150);
     let band_tot: usize = hist[lo_cut..=255].iter().sum();
-    if band_tot < 200 {
+    if band_tot < 400 {
         return TONE;
     }
-    let target = (band_tot * 4) / 100; // 4th percentile lower tail of paper noise
+    let target = (band_tot * 4) / 100; // 4th percentile lower tail of flat paper noise
     let mut acc = 0usize;
     let mut p04 = lo_cut;
     for b in lo_cut..=255 {
@@ -843,10 +933,12 @@ fn estimate_paper_tone(norm: &RgbImage, nlum: &[u8], bg: &Background) -> Tone {
 }
 
 /// Colour handling inside large solid/continuous-tone regions (photos, grey/colour fills):
-/// white paper border stays pure white, while interior tones keep their paper-normalized values.
-fn content_tone_px(c: [f32; 3], keep_color: bool) -> [u8; 3] {
+/// boundary halo snaps white paper cleanly at `l >= 235`, while strict interior `core` blocks
+/// only snap near-pure white (`l >= 248`) so light grey fills never develop white mottling.
+fn content_tone_px(c: [f32; 3], keep_color: bool, in_core: bool) -> [u8; 3] {
     let l = luma_f(c);
-    if l >= 235.0 && sat_of(c) <= 28.0 {
+    let white_snap = if in_core { 248.0 } else { 235.0 };
+    if l >= white_snap && sat_of(c) <= 28.0 {
         return [255, 255, 255];
     }
     if keep_color {
@@ -1006,6 +1098,8 @@ struct Background {
     gh: usize,
     block: f32,
     cells: Vec<[f32; 3]>,
+    /// Strict interior blocks of accepted content regions (before 1-block boundary dilation).
+    core: Vec<bool>,
     /// True for coarse blocks belonging to large continuous-tone fills/photos (not paper+text).
     content: Vec<bool>,
     has_content: bool,
@@ -1098,6 +1192,49 @@ impl Background {
             .filter(|&c| looks_like_paper_rgb(c, PAPER_MIN_LUMA))
             .map(|c| (luma_f(c), c))
             .collect();
+        let mut using_dark_paper = false;
+        if paper_cands.len() < (n / 100).max(1) {
+            // Điểm 10: Check for a dominant flat neutral dark-photocopy paper tone down to ~luma 90.
+            let mut dark_bins = [0usize; 16];
+            let mut dark_sum = [0f64; 16];
+            for &c in &mx {
+                let l = luma_f(c);
+                if l >= 84.0 && sat_of(c) <= 26.0 {
+                    let b = ((l as usize) >> 4).min(15);
+                    dark_bins[b] += 1;
+                    dark_sum[b] += l as f64;
+                }
+            }
+            let mut best_2bin = 0usize;
+            let mut best_b = 5usize;
+            for b in 5usize..15 {
+                let s = dark_bins[b] + dark_bins[b + 1];
+                if s > best_2bin {
+                    best_2bin = s;
+                    best_b = b;
+                }
+            }
+            if best_2bin * 100 >= n * 45 && best_2bin > 0 {
+                let mode_l = ((dark_sum[best_b] + dark_sum[best_b + 1]) / best_2bin as f64) as f32;
+                if mode_l >= 88.0 {
+                    let dark_ink_blocks = g.iter().filter(|&&c| luma_f(c) <= mode_l - 28.0).count();
+                    if dark_ink_blocks >= (n / 200).max(2) || best_2bin * 100 >= n * 85 {
+                        using_dark_paper = true;
+                        let lo_l = (mode_l - 20.0).max(76.0);
+                        let hi_l = mode_l + 24.0;
+                        paper_cands = mx
+                            .iter()
+                            .copied()
+                            .filter(|&c| {
+                                let l = luma_f(c);
+                                l >= lo_l && l <= hi_l && sat_of(c) <= 28.0
+                            })
+                            .map(|c| (luma_f(c), c))
+                            .collect();
+                    }
+                }
+            }
+        }
         if paper_cands.len() < (n / 100).max(1) {
             // No real paper on the page (e.g. full-bleed coloured cover cleaned explicitly).
             return Self {
@@ -1105,6 +1242,7 @@ impl Background {
                 gh,
                 block: block as f32,
                 cells: vec![[255.0; 3]; n],
+                core: vec![true; n],
                 content: vec![true; n],
                 has_content: true,
             };
@@ -1120,7 +1258,12 @@ impl Background {
             paper_ref[k] = ch[ch.len() / 2];
         }
         let ref_l = luma_f(paper_ref);
-        let min_shadow_l = (ref_l * 0.38).max(75.0);
+        let min_paper_l = if using_dark_paper {
+            (ref_l - 20.0).max(70.0)
+        } else {
+            (PAPER_MIN_LUMA - 20.0).max(115.0)
+        };
+        let min_shadow_l = (ref_l * 0.38).max(if using_dark_paper { 45.0 } else { 75.0 });
 
         // Use the 2D max surface `mx` (radius r=2, 40x40 px at 300 dpi) for paper vs non-paper
         // detection so thick vertical/horizontal bold letter stems (18-36+ pt) always bridge to
@@ -1134,12 +1277,12 @@ impl Background {
 
         // Stage 1: seed bright paper cells close to `paper_ref` in luma and chroma.
         let mut is_paper = vec![false; n];
-        let seed_l_min = (ref_l - 14.0).max(115.0);
+        let seed_l_min = (ref_l - 14.0).max(min_paper_l);
         let mut seed_cnt = 0usize;
         for i in 0..n {
             if surf_l[i] >= seed_l_min
                 && chroma_diff(surf[i], paper_ref) <= 22.0
-                && looks_like_paper_rgb(surf[i], (PAPER_MIN_LUMA - 20.0).max(115.0))
+                && looks_like_paper_rgb(surf[i], min_paper_l)
             {
                 is_paper[i] = true;
                 seed_cnt += 1;
@@ -1151,6 +1294,7 @@ impl Background {
                 gh,
                 block: block as f32,
                 cells: vec![[255.0; 3]; n],
+                core: vec![true; n],
                 content: vec![true; n],
                 has_content: true,
             };
@@ -1159,7 +1303,7 @@ impl Background {
         // Stage 2: classify darkened / tinted regions (`shadow_cand`) into real illumination
         // shadows (gentle page-wide lighting or steep 1D book-spine shadows) and soft, low-contrast
         // paper stains vs bounded grey fills, greyscale gradients, and B&W photographs.
-        let min_stain_l = (ref_l * 0.62).max(130.0);
+        let min_stain_l = (ref_l * 0.62).max(if using_dark_paper { 60.0 } else { 130.0 });
         let shadow_cand: Vec<bool> = (0..n)
             .map(|i| {
                 if is_paper[i] {
@@ -1340,6 +1484,26 @@ impl Background {
             if is_soft_stain {
                 for &u in &cells {
                     is_paper[u] = true;
+                }
+                continue;
+            }
+
+            // Rule (e): ultra-pale uniform neutral tint (normalized >= 220, e.g. RGB(226) form box
+            // right next to TONE.white=232) would oscillate randomly across white/grey thresholds
+            // under scan noise and JPEG compression; decide uniformly for the whole component and
+            // whiten it evenly while keeping darker grey/tinted fills (< 220) evenly shaded.
+            let mut comp_g_l: Vec<f32> = cells.iter().map(|&u| luma_f(g[u])).collect();
+            let med_g_l = percentile(&mut comp_g_l, 50, 100);
+            let norm_med_l = med_g_l * 255.0 / ref_l.max(60.0);
+            let is_pale_neutral_box =
+                norm_med_l >= 220.0 && p90_cd <= 14.0 && internal_drop <= 18.0;
+            if is_pale_neutral_box {
+                for &u in &cells {
+                    is_paper[u] = true;
+                    let gl = luma_f(g[u]);
+                    if gl <= luma_f(surf[u]) && gl >= ref_l * 0.78 {
+                        surf[u] = g[u];
+                    }
                 }
                 continue;
             }
@@ -1546,7 +1710,11 @@ impl Background {
                 }
                 let mut dipped_cols = 0usize;
                 let mut valid_cols = 0usize;
+                let mut dipped_left_margin = false;
+                let mut dipped_right_margin = false;
+                let margin_gx = (gw * 12 / 100).max(2);
                 let mut h_steps = Vec::new();
+                let mut dipped_x_list = Vec::new();
                 for yy in gy0..=gy1 {
                     let base = yy * gw;
                     for gx in 0..gw {
@@ -1556,6 +1724,15 @@ impl Background {
                             let lh = luma_f(mh[i]);
                             if surf_l[i] - lh >= 5.0 {
                                 dipped_cols += 1;
+                                if gx < margin_gx {
+                                    dipped_left_margin = true;
+                                }
+                                if gx + margin_gx >= gw {
+                                    dipped_right_margin = true;
+                                }
+                                if yy == gy0 {
+                                    dipped_x_list.push(gx);
+                                }
                             }
                             if gx + 1 < gw && is_paper[i + 1] && is_plausible_paper(mh[i + 1]) {
                                 h_steps.push((lh - luma_f(mh[i + 1])).abs());
@@ -1564,7 +1741,66 @@ impl Background {
                     }
                 }
                 let med_hstep = percentile(&mut h_steps, 50, 100);
-                if valid_cols > 0 && dipped_cols * 100 >= valid_cols * 55 && med_hstep <= 6.5 {
+                // Điểm 9: A physical fold crease crosses the full sheet (including both outer
+                // margins) with gentle depth and soft pixel-level shoulders on BOTH sides on the
+                // raw image; sharp drawn grey divider bars have a steep 2-px cliff and are kept.
+                let soft_raw_profile = if valid_cols > 0
+                    && dipped_cols * 100 >= valid_cols * 75
+                    && dipped_left_margin
+                    && dipped_right_margin
+                    && med_hstep <= 6.5
+                    && !dipped_x_list.is_empty()
+                {
+                    let step_c = (dipped_x_list.len() / 64).max(1);
+                    let py0 = (gy0 as u32 * block).saturating_sub(12);
+                    let py1 = (((gy1 + 1) as u32 * block) + 12).min(h);
+                    let mut prof = Vec::with_capacity((py1 - py0) as usize);
+                    let mut col_vals = Vec::with_capacity(64);
+                    let text_cut = ref_l * 0.50;
+                    for py in py0..py1 {
+                        col_vals.clear();
+                        let row_off = py as usize * wu * 3;
+                        for &gx in dipped_x_list.iter().step_by(step_c) {
+                            let px = ((gx as u32 * block + block / 2).min(w - 1)) as usize;
+                            let o = row_off + px * 3;
+                            let l = luma_f([raw[o] as f32, raw[o + 1] as f32, raw[o + 2] as f32]);
+                            if l >= text_cut {
+                                col_vals.push(l);
+                            }
+                        }
+                        prof.push(if col_vals.is_empty() {
+                            ref_l
+                        } else {
+                            // 85th percentile ignores a narrow horizontal table rule lying on top
+                            // of the crease across the middle of the page while still capturing
+                            // the full sharp step edge of a drawn grey divider bar.
+                            percentile(&mut col_vals, 85, 100)
+                        });
+                    }
+                    if prof.len() >= 10 {
+                        let top_l = (prof[0] + prof[1] + prof[2] + prof[3]) * 0.25;
+                        let bot_l = (prof[prof.len() - 4]
+                            + prof[prof.len() - 3]
+                            + prof[prof.len() - 2]
+                            + prof[prof.len() - 1])
+                            * 0.25;
+                        let outer_l = top_l.max(bot_l);
+                        let min_l = prof.iter().copied().fold(f32::INFINITY, f32::min);
+                        let depth = (outer_l - min_l).max(1.0);
+                        let mut max_step2 = 0.0f32;
+                        for k in 0..prof.len().saturating_sub(2) {
+                            max_step2 = max_step2.max((prof[k + 2] - prof[k]).abs());
+                        }
+                        min_l >= ref_l * 0.65
+                            && max_step2 <= 16.0
+                            && max_step2 <= depth * 0.42
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if soft_raw_profile {
                     for yy in y_lo..=y_hi {
                         crease_h_row[yy] = true;
                         let base = yy * gw;
@@ -1636,7 +1872,11 @@ impl Background {
                 }
                 let mut dipped_rows = 0usize;
                 let mut valid_rows = 0usize;
+                let mut dipped_top_margin = false;
+                let mut dipped_bot_margin = false;
+                let margin_gy = (gh * 12 / 100).max(2);
                 let mut v_steps = Vec::new();
+                let mut dipped_y_list = Vec::new();
                 for xx in gx0..=gx1 {
                     for gy in 0..gh {
                         let i = gy * gw + xx;
@@ -1645,6 +1885,15 @@ impl Background {
                             let lv = luma_f(mv_g[i]);
                             if surf_l[i] - lv >= 5.0 {
                                 dipped_rows += 1;
+                                if gy < margin_gy {
+                                    dipped_top_margin = true;
+                                }
+                                if gy + margin_gy >= gh {
+                                    dipped_bot_margin = true;
+                                }
+                                if xx == gx0 {
+                                    dipped_y_list.push(gy);
+                                }
                             }
                             if gy + 1 < gh && is_paper[i + gw] && is_plausible_paper(mv_g[i + gw]) {
                                 v_steps.push((lv - luma_f(mv_g[i + gw])).abs());
@@ -1653,7 +1902,60 @@ impl Background {
                     }
                 }
                 let med_vstep = percentile(&mut v_steps, 50, 100);
-                if valid_rows > 0 && dipped_rows * 100 >= valid_rows * 55 && med_vstep <= 6.5 {
+                let soft_raw_vprofile = if valid_rows > 0
+                    && dipped_rows * 100 >= valid_rows * 75
+                    && dipped_top_margin
+                    && dipped_bot_margin
+                    && med_vstep <= 6.5
+                    && !dipped_y_list.is_empty()
+                {
+                    let step_r = (dipped_y_list.len() / 64).max(1);
+                    let px0 = (gx0 as u32 * block).saturating_sub(12);
+                    let px1 = (((gx1 + 1) as u32 * block) + 12).min(w);
+                    let mut prof = Vec::with_capacity((px1 - px0) as usize);
+                    let mut row_vals = Vec::with_capacity(64);
+                    let text_cut = ref_l * 0.50;
+                    for px in px0..px1 {
+                        row_vals.clear();
+                        let px_us = px as usize;
+                        for &gy in dipped_y_list.iter().step_by(step_r) {
+                            let py = ((gy as u32 * block + block / 2).min(h - 1)) as usize;
+                            let o = (py * wu + px_us) * 3;
+                            let l = luma_f([raw[o] as f32, raw[o + 1] as f32, raw[o + 2] as f32]);
+                            if l >= text_cut {
+                                row_vals.push(l);
+                            }
+                        }
+                        prof.push(if row_vals.is_empty() {
+                            ref_l
+                        } else {
+                            percentile(&mut row_vals, 85, 100)
+                        });
+                    }
+                    if prof.len() >= 10 {
+                        let left_l = (prof[0] + prof[1] + prof[2] + prof[3]) * 0.25;
+                        let right_l = (prof[prof.len() - 4]
+                            + prof[prof.len() - 3]
+                            + prof[prof.len() - 2]
+                            + prof[prof.len() - 1])
+                            * 0.25;
+                        let outer_l = left_l.max(right_l);
+                        let min_l = prof.iter().copied().fold(f32::INFINITY, f32::min);
+                        let depth = (outer_l - min_l).max(1.0);
+                        let mut max_step2 = 0.0f32;
+                        for k in 0..prof.len().saturating_sub(2) {
+                            max_step2 = max_step2.max((prof[k + 2] - prof[k]).abs());
+                        }
+                        min_l >= ref_l * 0.65
+                            && max_step2 <= 16.0
+                            && max_step2 <= depth * 0.42
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if soft_raw_vprofile {
                     for xx in x_lo..=x_hi {
                         crease_v_col[xx] = true;
                         let cref = col_med_mv[xx];
@@ -1718,6 +2020,7 @@ impl Background {
 
         // Build precise content mask extending from `!is_paper` cores out to the exact boundary
         // of solid fills/photos without swallowing nearby text lines or narrow dark edge borders.
+        let mut core = vec![false; n];
         let mut content = vec![false; n];
         if has_non_paper {
             let mut solid = vec![false; n];
@@ -1805,7 +2108,6 @@ impl Background {
             // a seal's central star), linework, and pure binary black-and-white banners stay out
             // of `content` so they render cleanly via the 600-dpi text/colour path while still
             // benefiting from paper-interpolated `surf` illumination.
-            let mut core = vec![false; n];
             let mut c_vis = vec![false; n];
             let mut c_stack = Vec::new();
             for start in 0..n {
@@ -1971,7 +2273,7 @@ impl Background {
         }
 
         let has_content = content.iter().any(|&c| c);
-        Self { gw, gh, block: block as f32, cells: surf, content, has_content }
+        Self { gw, gh, block: block as f32, cells: surf, core, content, has_content }
     }
 
     fn at(&self, x: f32, y: f32) -> [f32; 3] {
@@ -2005,6 +2307,23 @@ impl Background {
         let gx = ((x.max(0.0) / self.block) as usize).min(self.gw - 1);
         let gy = ((y.max(0.0) / self.block) as usize).min(self.gh - 1);
         self.content[gy * self.gw + gx]
+    }
+
+    #[inline]
+    fn is_core(&self, x: f32, y: f32) -> bool {
+        if !self.has_content {
+            return false;
+        }
+        if x < -0.5
+            || y < -0.5
+            || x >= self.gw as f32 * self.block + 0.5
+            || y >= self.gh as f32 * self.block + 0.5
+        {
+            return false;
+        }
+        let gx = ((x.max(0.0) / self.block) as usize).min(self.gw - 1);
+        let gy = ((y.max(0.0) / self.block) as usize).min(self.gh - 1);
+        self.core[gy * self.gw + gx]
     }
 }
 
@@ -3563,7 +3882,7 @@ pub(crate) fn clean_page_with_overlays(
             let (x, y) = geo.map_row(u as f32, vf, a0, a1);
             let px = bicubic_rgb(&norm, x, y);
             let out = if bg_has_content && bg.is_content(x, y) {
-                content_tone_px(px, opts.keep_color)
+                content_tone_px(px, opts.keep_color, bg.is_core(x, y))
             } else {
                 tone_px(px, &page_tone, opts.keep_color)
             };
@@ -7674,5 +7993,308 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pale_gray_form_box_cleans_uniformly_without_mottling() {
+        // Reproduces dpi-thap/mau2.pdf ("Phần dành cho kế toán"): 200 dpi pale gray box (226)
+        // on (240,240,238) paper with text on left half, ±9 noise, JPEG Q=70.
+        let (w, h) = (1653u32, 2339u32);
+        let mut img = RgbImage::from_pixel(w, h, Rgb([240, 240, 238]));
+        // Pale grey box: x = 200..1447, y = 1167..1300 (multiplied by paper -> ~213)
+        for y in 1167..1300 {
+            for x in 200..1447 {
+                img.put_pixel(x, y, Rgb([212, 212, 211]));
+            }
+        }
+        // Dark text strokes ONLY on the left half of the box (x = 220..820, y = 1210..1245)
+        for x in 220..820 {
+            if (x / 18) % 5 == 4 {
+                continue;
+            }
+            let gx = x % 9;
+            if gx >= 6 {
+                continue;
+            }
+            for dy in 0..24 {
+                if gx < 2 || dy < 3 || dy >= 21 || (dy >= 10 && dy < 13) {
+                    img.put_pixel(x, 1210 + dy, Rgb([38, 38, 38]));
+                }
+            }
+        }
+        // Body text lines above so page has normal document context
+        for line in 0..10u32 {
+            let y0 = 200 + line * 75;
+            for x in 200..1400 {
+                if (x / 20) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..12 {
+                    img.put_pixel(x, y0 + dy, Rgb([30, 30, 30]));
+                }
+            }
+        }
+        // Add Gaussian-like noise (sigma ~ 9, matching Pillow Image.effect_noise) + slight blur + JPEG Q=70
+        let mut rng: u64 = 0xCAFE_BABE_1234;
+        let mut next_u = || -> i32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((rng >> 33) % 19) as i32 - 9
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let n = next_u() + next_u() + next_u(); // approximate Gaussian with tails +-27, std ~ 9.5
+                let p = img.get_pixel(x, y).0;
+                img.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        (p[0] as i32 + n).clamp(0, 255) as u8,
+                        (p[1] as i32 + n).clamp(0, 255) as u8,
+                        (p[2] as i32 + n).clamp(0, 255) as u8,
+                    ]),
+                );
+            }
+        }
+        img = image::imageops::blur(&img, 0.5);
+        let mut jpg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 70)
+            .encode_image(&img)
+            .unwrap();
+        let src = image::load_from_memory(&jpg).unwrap().to_rgb8();
+
+        let opts = ScanCleanOptions {
+            straighten: false,
+            remove_borders: true,
+            despeckle: true,
+            ..Default::default()
+        };
+        let page = clean_page(src, 200.0, 0, &opts);
+        let comp = composite_for_display(&page, 0);
+        // Work coordinates are 300 dpi (1.5x of 200 dpi): box is x=300..2170, y=1750..1950.
+        // Check BOTH left/right parity AND whole-box interior uniformity (no mottled half-white half-gray!).
+        let left_mean = mean_rgb_in(&comp, 360, 1890, 1100, 1935);
+        let right_mean = mean_rgb_in(&comp, 1350, 1785, 2100, 1920);
+        let left_white = pixel_match_frac(&comp, 360, 1890, 1100, 1935, |p| luma(&Rgb(p)) >= 242);
+        let right_white = pixel_match_frac(&comp, 1350, 1785, 2100, 1920, |p| luma(&Rgb(p)) >= 242);
+        let left_gray = pixel_match_frac(&comp, 360, 1890, 1100, 1935, |p| {
+            let l = luma(&Rgb(p));
+            (195..=236).contains(&l)
+        });
+        let right_gray = pixel_match_frac(&comp, 1350, 1785, 2100, 1920, |p| {
+            let l = luma(&Rgb(p));
+            (195..=236).contains(&l)
+        });
+        let uniformly_white = left_white >= 0.94 && right_white >= 0.94;
+        let uniformly_gray = left_gray >= 0.94 && right_gray >= 0.94 && (left_mean[0] - right_mean[0]).abs() <= 8.0;
+        assert!(
+            uniformly_white || uniformly_gray,
+            "pale gray box became mottled: left_mean={left_mean:?} (white={left_white:.2}, gray={left_gray:.2}), right_mean={right_mean:?} (white={right_white:.2}, gray={right_gray:.2})"
+        );
+        // Text inside the box must still be crisp in the mask
+        assert!(
+            mask_ink_in(&page.mask, 330, 1810, 1230, 1875) > 5_000,
+            "text inside pale gray box was lost"
+        );
+    }
+
+    #[test]
+    fn estimate_paper_tone_ignores_ruled_grid_and_dense_aa_text_edges() {
+        // Điểm 1: 5 mm ruled grid (59 px spacing, 2 px lines at l=182 + 1 px AA halo at l=218)
+        // on clean paper (242) must NOT pull page_tone.white down to ~196 and erase the grid!
+        let (w, h) = (1200u32, 1200u32);
+        let mut src = RgbImage::from_pixel(w, h, Rgb([242, 242, 242]));
+        // Draw 5 mm grid lines with 1 px anti-aliased fringe across the whole page
+        for k in (59..w).step_by(59) {
+            for y in 40..(h - 40) {
+                src.put_pixel(k - 1, y, Rgb([218, 218, 218]));
+                src.put_pixel(k, y, Rgb([182, 182, 182]));
+                src.put_pixel(k + 1, y, Rgb([182, 182, 182]));
+                src.put_pixel(k + 2, y, Rgb([218, 218, 218]));
+            }
+        }
+        for k in (59..h).step_by(59) {
+            for x in 40..(w - 40) {
+                if luma(src.get_pixel(x, k)) > 182 {
+                    src.put_pixel(x, k, Rgb([182, 182, 182]));
+                }
+                if luma(src.get_pixel(x, k + 1)) > 182 {
+                    src.put_pixel(x, k + 1, Rgb([182, 182, 182]));
+                }
+                if luma(src.get_pixel(x, k - 1)) > 218 {
+                    src.put_pixel(x, k - 1, Rgb([218, 218, 218]));
+                }
+                if luma(src.get_pixel(x, k + 2)) > 218 {
+                    src.put_pixel(x, k + 2, Rgb([218, 218, 218]));
+                }
+            }
+        }
+        let opts = ScanCleanOptions {
+            straighten: false,
+            remove_borders: false,
+            despeckle: true,
+            ..Default::default()
+        };
+        let page = clean_page(src, 300.0, 0, &opts);
+        let comp = composite_for_display(&page, 0);
+        // Check a vertical grid line (x=590..592) and horizontal grid line (y=590..592) survive
+        let v_kept = pixel_match_frac(&comp, 590, 120, 592, 1080, |p| luma(&Rgb(p)) < 215);
+        let h_kept = pixel_match_frac(&comp, 120, 590, 1080, 592, |p| luma(&Rgb(p)) < 215);
+        assert!(
+            v_kept >= 0.85 && h_kept >= 0.85,
+            "5 mm ruled grid was erased by adaptive paper tone (v_kept={v_kept:.3}, h_kept={h_kept:.3})"
+        );
+    }
+
+    #[test]
+    fn stage_2b_crease_detection_preserves_sharp_gray_divider_bars() {
+        // Điểm 9: sharp horizontal grey divider bars (l=175, h=16px, 70% width AND 100% width)
+        // must NOT be bleached by Stage 2b, while a genuine soft fold crease MUST still whiten.
+        let (w, h) = (1600u32, 1200u32);
+        let mut src = RgbImage::from_pixel(w, h, Rgb([245, 245, 245]));
+        // Body text lines
+        for line in 0..4u32 {
+            let y0 = 80 + line * 48;
+            for x in 120..1480 {
+                if (x / 24) % 4 == 3 {
+                    continue;
+                }
+                for dy in 0..10 {
+                    src.put_pixel(x, y0 + dy, Rgb([28, 28, 30]));
+                }
+            }
+        }
+        // (a) Sharp grey divider bar l=175, height 16px, 70% width (x=240..1360, y=380..396) with 4px AA/edge transition
+        for y in 376..400 {
+            let v = if (380..396).contains(&y) { 175u8 } else { 212u8 };
+            for x in 240..1360 {
+                src.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+        // (b) Sharp lighter grey divider bar l=206, height 16px, 80% width (x=160..1440, y=596..612) connected to black table frame
+        for y in 596..612 {
+            for x in 160..1440 {
+                src.put_pixel(x, y, Rgb([206, 206, 206]));
+            }
+        }
+        for y in 560..660 {
+            for dx in 0..4 {
+                src.put_pixel(160 + dx, y, Rgb([25, 25, 25]));
+                src.put_pixel(1436 + dx, y, Rgb([25, 25, 25]));
+            }
+        }
+        // Mild scan blur (0.7 px) on the bars
+        src = image::imageops::blur(&src, 0.7);
+        // (c) Genuine soft full-width horizontal fold crease centered at y = 920 (exp(-|y-920|/14), 16% dip)
+        for y in 860..980 {
+            let f = 1.0 - 0.16 * (-((y as f32 - 920.0).abs()) / 14.0).exp();
+            for x in 0..w {
+                let p = src.get_pixel(x, y).0;
+                src.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        (p[0] as f32 * f).round() as u8,
+                        (p[1] as f32 * f).round() as u8,
+                        (p[2] as f32 * f).round() as u8,
+                    ]),
+                );
+            }
+        }
+
+        let opts = ScanCleanOptions {
+            straighten: false,
+            remove_borders: false,
+            despeckle: true,
+            ..Default::default()
+        };
+        let page = clean_page(src, 300.0, 0, &opts);
+        let comp = composite_for_display(&page, 0);
+        let bar_a_mean = mean_rgb_in(&comp, 300, 383, 1300, 393);
+        let bar_b_mean = mean_rgb_in(&comp, 220, 600, 1380, 608);
+        let crease_mean = mean_rgb_in(&comp, 100, 912, 1500, 928);
+        assert!(
+            bar_a_mean[0] <= 195.0,
+            "70%-width sharp grey divider bar l=175 was bleached by Stage 2b (mean={bar_a_mean:?})"
+        );
+        assert!(
+            bar_b_mean[0] <= 228.0,
+            "80%-width table-connected grey bar l=206 was bleached by Stage 2b (mean={bar_b_mean:?})"
+        );
+        assert!(
+            crease_mean[0] >= 248.0,
+            "genuine soft horizontal fold crease was NOT whitened (mean={crease_mean:?})"
+        );
+    }
+
+    #[test]
+    fn very_dark_photocopy_paper_down_to_luma_90_cleans_text_while_photos_stay_photo_like() {
+        // Điểm 10: dark photocopy pages with uniform flat paper luma 92..128 and dark black text
+        // must NOT be flagged photo_like AND must clean to white paper + crisp 600-dpi mask.
+        let (w, h) = (1200u32, 1200u32);
+        for &paper_l in &[92u8, 110, 128] {
+            let mut img = RgbImage::new(w, h);
+            let mut rng: u64 = 0x1234_5678 ^ paper_l as u64;
+            for y in 0..h {
+                for x in 0..w {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let n = ((rng >> 33) % 13) as i32 - 6;
+                    let v = (paper_l as i32 + n).clamp(0, 255) as u8;
+                    img.put_pixel(x, y, Rgb([v, v, v]));
+                }
+            }
+            for line in 0..14u32 {
+                let y0 = 100 + line * 72;
+                for x in 100..1100 {
+                    if (x / 26) % 4 == 3 {
+                        continue;
+                    }
+                    for dy in 0..14 {
+                        img.put_pixel(x, y0 + dy, Rgb([18, 18, 20]));
+                    }
+                }
+            }
+            assert!(
+                !is_photo_like(&img),
+                "dark photocopy paper luma={paper_l} with black text was wrongly flagged photo_like"
+            );
+            let opts = ScanCleanOptions {
+                straighten: false,
+                remove_borders: false,
+                ..Default::default()
+            };
+            let page = clean_page(img, 300.0, 0, &opts);
+            let comp = composite_for_display(&page, 0);
+            let paper_mean = mean_rgb_in(&comp, 150, 125, 1050, 165);
+            assert!(
+                paper_mean[0] >= 245.0 && paper_mean[1] >= 245.0 && paper_mean[2] >= 245.0,
+                "dark photocopy paper luma={paper_l} did not turn white (mean={paper_mean:?})"
+            );
+            assert!(
+                mask_ink_in(&page.mask, 100, 96, 1100, 1120) > 40_000,
+                "dark photocopy paper luma={paper_l} lost crisp 600-dpi text mask"
+            );
+        }
+
+        // Guard: full-page B&W photo and dark charcoal cover with white text MUST remain photo_like!
+        let mut bw_photo = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let v = (35.0
+                    + 95.0 * (x as f32 / w as f32)
+                    + 80.0 * (y as f32 / h as f32)
+                    + 25.0 * ((x as f32 / 45.0).sin() * (y as f32 / 50.0).cos()))
+                .clamp(0.0, 255.0) as u8;
+                bw_photo.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+        assert!(is_photo_like(&bw_photo), "full-page B&W photo must remain photo_like");
+
+        let mut dark_cover = RgbImage::from_pixel(w, h, Rgb([55, 55, 55]));
+        for y in 400..440 {
+            for x in 250..950 {
+                dark_cover.put_pixel(x, y, Rgb([240, 240, 240]));
+            }
+        }
+        assert!(is_photo_like(&dark_cover), "dark charcoal cover (luma=55) must remain photo_like");
     }
 }
