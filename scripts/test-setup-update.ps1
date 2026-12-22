@@ -151,6 +151,7 @@ try {
     # Source must never use icacls /reset (which briefly re-enables inherited ProgramData write ACLs).
     $scriptText = [IO.File]::ReadAllText($setupScript)
     Assert-True (-not ($scriptText -imatch '/reset')) "setup-update.ps1 source does not contain /reset"
+    Assert-True (-not ($scriptText -imatch '\$env:(ProgramData|SystemRoot|WINDIR)\b')) "setup-update.ps1 resolves ProgramData and SystemDirectory via .NET APIs, not env vars"
 
     if (-not $isAdmin) {
         Write-Host "SKIP: admin tests require Administrator privileges (pre-created root ACL reset, junction replacement, task SDDL ACE)."

@@ -509,8 +509,46 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(windows)]
+fn system_directory() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    }
+
+    let mut buf = vec![0u16; 260];
+    loop {
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len == 0 {
+            return None;
+        }
+        if len < buf.len() {
+            buf.truncate(len);
+            return Some(PathBuf::from(OsString::from_wide(&buf)));
+        }
+        buf.resize(len + 1, 0);
+    }
+}
+
+fn schtasks_exe() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        Some(system_directory()?.join("schtasks.exe"))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 fn trigger_reminder_task() {
-    let _ = hidden_cmd(Command::new("schtasks"))
+    let Some(exe) = schtasks_exe() else {
+        return;
+    };
+    let _ = hidden_cmd(Command::new(exe))
         .args(["/run", "/tn", REMINDER_TASK])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1029,5 +1067,17 @@ mod tests {
             fs::read(env.install_dir.join("rustpdf.exe")).unwrap(),
             b"newer-version"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn schtasks_path_is_absolute_in_system_directory() {
+        let exe = schtasks_exe().expect("system schtasks.exe path");
+        assert!(exe.is_absolute(), "expected absolute path, got {exe:?}");
+        assert_eq!(
+            exe.file_name().and_then(|n| n.to_str()).map(str::to_ascii_lowercase),
+            Some("schtasks.exe".to_string())
+        );
+        assert!(exe.is_file(), "expected existing file at {exe:?}");
     }
 }

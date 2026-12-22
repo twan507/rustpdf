@@ -30,6 +30,7 @@ $ErrorActionPreference = 'Stop'
 $script:AdminSid = 'S-1-5-32-544'
 $script:TrustedSids = @('S-1-5-18', $script:AdminSid)
 $script:UsersSid = 'S-1-5-32-545'
+$script:SystemDir = [Environment]::SystemDirectory
 $script:ReadExecuteMask = [int64]0x1200A9
 $script:RequestMarkerMask = [int64]0x1200EB  # RX | WD (CreateFiles) | DC (DeleteChild), no AD
 $script:BaseDirSddl = "O:$($script:AdminSid)G:$($script:AdminSid)D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;$($script:AdminSid))(A;OICI;0x1200a9;;;BU)"
@@ -118,7 +119,7 @@ function Remove-PathWithRd {
     # Use cmd /d /c rd /s /q rather than Remove-Item -Recurse so nested junctions are unlinked
     # without traversing into or deleting their targets.
     $psi = New-Object Diagnostics.ProcessStartInfo
-    $psi.FileName = (Join-Path $env:SystemRoot 'System32\cmd.exe')
+    $psi.FileName = (Join-Path $script:SystemDir 'cmd.exe')
     $psi.Arguments = "/d /c rd /s /q `"$Path`""
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
@@ -171,7 +172,7 @@ function New-FileSecurity {
 # Take ownership of a single object (icacls enables SeTakeOwnershipPrivilege even if Administrators is denied).
 function Set-ObjectOwner {
     param([string]$Path)
-    $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+    $icacls = Join-Path $script:SystemDir 'icacls.exe'
     $res = Invoke-Native -Exe $icacls -Arguments @($Path, '/setowner', "*$($script:AdminSid)", '/L', '/Q')
     if ($res.ExitCode -ne 0) {
         throw "icacls /setowner failed on '$Path' (exit $($res.ExitCode)): $($res.Output)"
@@ -329,7 +330,7 @@ function Remove-OrRelockEntry {
 
 function Test-TaskExists {
     param([string]$TaskName)
-    $schtasks = Join-Path $env:SystemRoot 'System32\schtasks.exe'
+    $schtasks = Join-Path $script:SystemDir 'schtasks.exe'
     $res = Invoke-Native -Exe $schtasks -Arguments @('/query', '/tn', $TaskName)
     return ($res.ExitCode -eq 0)
 }
@@ -445,7 +446,7 @@ function Register-TaskFromXml {
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("rustpdf-task-" + [guid]::NewGuid().ToString('N') + '.xml')
     try {
         [IO.File]::WriteAllText($tmp, $XmlContent, [Text.Encoding]::Unicode)
-        $schtasks = Join-Path $env:SystemRoot 'System32\schtasks.exe'
+        $schtasks = Join-Path $script:SystemDir 'schtasks.exe'
         $res = Invoke-Native -Exe $schtasks -Arguments @('/create', '/tn', $TaskName, '/xml', $tmp, '/f')
         if ($res.ExitCode -ne 0) {
             throw "schtasks /create failed for '$TaskName' (exit $($res.ExitCode)): $($res.Output)"
@@ -486,10 +487,13 @@ function Grant-AuthenticatedUsersRun {
 }
 
 try {
+    if ([string]::IsNullOrWhiteSpace($script:SystemDir)) {
+        throw "Could not determine Windows system directory"
+    }
     if ([string]::IsNullOrWhiteSpace($Root)) {
-        $progData = $env:ProgramData
+        $progData = [Environment]::GetFolderPath('CommonApplicationData')
         if ([string]::IsNullOrWhiteSpace($progData)) {
-            $progData = 'C:\ProgramData'
+            throw "Could not determine CommonApplicationData folder"
         }
         $Root = Join-Path $progData 'RustPDF'
     }
@@ -518,7 +522,7 @@ try {
     }
 
     if ($Action -eq 'Remove') {
-        $schtasks = Join-Path $env:SystemRoot 'System32\schtasks.exe'
+        $schtasks = Join-Path $script:SystemDir 'schtasks.exe'
         foreach ($taskName in @($serviceTask, $reminderTask)) {
             if (Test-TaskExists -TaskName $taskName) {
                 $res = Invoke-Native -Exe $schtasks -Arguments @('/delete', '/tn', $taskName, '/f')
