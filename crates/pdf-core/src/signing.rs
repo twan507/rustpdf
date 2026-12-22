@@ -1936,7 +1936,7 @@ pub fn sign_pdf_bytes_incremental(
     };
 
     // 2. Open as IncrementalDocument (preserves encryption_state + encrypt_object_id when encrypted)
-    let mut inc = crate::security::load_incremental_doc(orig_bytes, password)?;
+    let mut inc = crate::security::load_incremental_doc_with_api(api, orig_bytes, password)?;
 
     let pages_map = inc.get_prev_documents().get_pages();
     let page_num = (req.page_index + 1) as u32;
@@ -2221,7 +2221,7 @@ pub fn sign_pdf_bytes_incremental(
     }
 
     // 11. Verify PDFium can reopen the result cleanly with the original password
-    let open_pw = if crate::security::is_pdf_encrypted(&pdf_bytes) {
+    let open_pw = if crate::security::is_pdf_encrypted_with_api(api, &pdf_bytes) {
         password
     } else {
         None

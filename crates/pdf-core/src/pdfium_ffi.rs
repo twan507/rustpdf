@@ -424,6 +424,8 @@ pub struct PdfiumApi {
     pub fpdf_get_meta_text:
         unsafe extern "C" fn(FpdfDocument, *const c_char, *mut c_void, c_ulong) -> c_ulong,
     pub fpdf_get_file_version: unsafe extern "C" fn(FpdfDocument, *mut c_int) -> FpdfBool,
+    pub fpdf_get_security_handler_revision: Option<unsafe extern "C" fn(FpdfDocument) -> c_int>,
+    pub fpdf_get_doc_permissions: Option<unsafe extern "C" fn(FpdfDocument) -> c_ulong>,
     pub fpdf_text_get_loose_char_box:
         unsafe extern "C" fn(FpdfTextPage, c_int, *mut FsRectF) -> FpdfBool,
 
@@ -780,6 +782,14 @@ impl PdfiumApi {
                 fpdf_render_page: load_sym!(lib, b"FPDF_RenderPage\0"),
                 fpdf_get_meta_text: load_sym!(lib, b"FPDF_GetMetaText\0"),
                 fpdf_get_file_version: load_sym!(lib, b"FPDF_GetFileVersion\0"),
+                fpdf_get_security_handler_revision: lib
+                    .get(b"FPDF_GetSecurityHandlerRevision\0")
+                    .ok()
+                    .map(|s| *s),
+                fpdf_get_doc_permissions: lib
+                    .get(b"FPDF_GetDocPermissions\0")
+                    .ok()
+                    .map(|s| *s),
                 fpdf_text_get_loose_char_box: load_sym!(lib, b"FPDFText_GetLooseCharBox\0"),
 
                 fpdf_page_create_annot: load_sym!(lib, b"FPDFPage_CreateAnnot\0"),
@@ -1101,7 +1111,15 @@ impl<'a> OwnedDoc<'a> {
         bytes: Arc<Vec<u8>>,
         password: Option<&str>,
     ) -> PdfResult<Self> {
-        let c_pw = password.map(|s| std::ffi::CString::new(s).unwrap_or_default());
+        let c_pw = match password {
+            Some(s) => match std::ffi::CString::new(s) {
+                Ok(c) => Some(c),
+                // NUL bytes cannot be represented in PDFium C-string passwords; reject as invalid
+                // password instead of truncating to empty string `""` (which opens owner-only PDFs).
+                Err(_) => return Err(PdfError::LoadFailed(4)),
+            },
+            None => None,
+        };
         let pw_ptr = c_pw.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
         let doc = unsafe {
             (api.fpdf_load_mem_document)(
@@ -1164,6 +1182,25 @@ impl<'a> OwnedDoc<'a> {
             .fpdf_get_signature_count
             .map(|f| unsafe { f(self.doc) > 0 })
             .unwrap_or(false)
+    }
+
+    /// Returns the PDF security handler revision (>= 0 if encrypted, -1 if unencrypted).
+    pub fn security_handler_revision(&self) -> i32 {
+        self.api
+            .fpdf_get_security_handler_revision
+            .map(|f| unsafe { f(self.doc) })
+            .unwrap_or(-1)
+    }
+
+    pub fn is_encrypted(&self) -> bool {
+        self.security_handler_revision() >= 0
+    }
+
+    pub fn doc_permissions(&self) -> u32 {
+        self.api
+            .fpdf_get_doc_permissions
+            .map(|f| unsafe { f(self.doc) as u32 })
+            .unwrap_or(0xFFFF_FFFF)
     }
 
     pub fn save_to_bytes_with_flags(&self, flags: c_ulong) -> PdfResult<Vec<u8>> {
