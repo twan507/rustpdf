@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+---
+
+## [1.0.1] - 2026-12-22
+
 ### Added
 - **System Update Service (`src-tauri/src/update_state.rs`, `src-tauri/src/update_service.rs`, `src-tauri/nsis/setup-update.ps1`):** Added the machine-wide `rustpdf.exe update-service` mode, `--version` CLI flag, trusted `%ProgramData%\RustPDF` state and marker handling, and Windows scheduled tasks (`RustPDF Update` running as SYSTEM and `RustPDF Update Reminder`) with hardened ownership, ACL, and junction/reparse-point protections.
 - **Service-Backed In-App Updates (`src-tauri/src/updater.rs`, `src-tauri/src/commands.rs`, `src/components/UpdateUi.tsx`):** Added dual-mode updates (`mode: "service" | "self"`), `set_auto_update` / `set_update_reminders` controls in **File → Updates**, silent status-bar installation progress without closing the app, offline error handling that keeps already-downloaded installers usable, and legacy `%LOCALAPPDATA%\RustPDF\updates` cleanup when using the system task.
@@ -18,6 +22,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Notification Copy, Error Formatting & Dialog Alignment (`src/i18n/vi.ts`, `src/styles/app.css`, `src/App.tsx`, `src/components/UpdateUi.tsx`, `src/update-prompt.tsx`, `update.html`, `src/components/ScanCleanModal.tsx`, `src/markdown/MarkdownWorkspace.tsx`):** Standardized Vietnamese/English notification copy to concise, neutral phrasing aligned with shared app conventions, replaced raw technical backend errors with user-facing messages plus Windows OS error hints (logging raw details to `console.error`), trimmed file-path toasts to basenames, and centered toasts, confirmation dialogs, and the 440 × 190 update reminder window with balanced line wrapping.
 - **Delayed Unified Tooltips (`src/utils/tooltip.ts`, `src/styles/app.css`, `src/App.tsx`):** Tooltips now appear only after the pointer rests on a control for 0.7 s (including disabled buttons), hide immediately on click, scroll, keypress, drag, or blur, stay within window bounds, and preserve live `title` updates.
 - **In-Place NSIS File Replacement (`src-tauri/nsis/hooks.nsh`):** The installer now renames existing binaries and DLLs (`pdfium.dll`, `rustpdf_shell_preview.dll`, `tesseract55.dll`, `leptonica-1.87.0.dll`, and `rustpdf.exe` when `RUSTPDF_KEEP_RUNNING=1`) to `.old1`–`.old99` instead of deleting them, allowing silent updates while RustPDF keeps running and enabling rollback if an update fails mid-way.
+
+### Fixed
+- **Cancelling an installation started by hand (`src-tauri/nsis/hooks.nsh`):** Answering **Cancel** while RustPDF was running could leave its DLLs renamed, so the app no longer opened. The question now comes before any file is touched.
+- **Tooltip returning after a click (`src/utils/tooltip.ts`):** When a click redraws the button under the pointer, its tooltip no longer pops up again until the pointer leaves and comes back.
 
 ---
 

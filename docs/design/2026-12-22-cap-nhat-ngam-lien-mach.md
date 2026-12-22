@@ -1,6 +1,6 @@
 # Cập nhật ngầm, liền mạch và cửa sổ nhắc có bản mới
 
-Trạng thái: **chờ duyệt** (22/12/2026). Áp dụng cho bản kế tiếp sau 1.0.0.
+Trạng thái: **đã duyệt và làm xong** (22/12/2026), có từ bản 1.0.1.
 
 ## Mục tiêu
 

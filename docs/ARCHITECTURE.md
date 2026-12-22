@@ -200,7 +200,7 @@ Unlike editors that paint white masking rectangles over existing text, RustPDF e
 RustPDF uses a custom updater (`updater.rs`, `update_state.rs`, `update_service.rs`, `handoff.rs`, `update_prompt.rs`) using the same `status.json` format shared across the download server instead of the Tauri updater plugin:
 
 ```json
-{ "active": true, "app": { "version": "1.0.0", "file": "RustPDF_1.0.0_x64-setup.exe", "sha256": "<64 hex>", "size": 19306447 } }
+{ "active": true, "app": { "version": "1.0.1", "file": "RustPDF_1.0.1_x64-setup.exe", "sha256": "<64 hex>", "size": 19306447 } }
 ```
 
 - **Build-time address:** `RUSTPDF_UPDATE_URL` is embedded at build time (`https://rustpdf.twan.io.vn/` in release builds). Builds without it, such as `pnpm tauri dev`, never contact the network, do not create scheduled tasks, and display *"This build has no automatic updates."* Only `https://` folders (plus `http://127.0.0.1:<port>/` in tests) are accepted, and HTTP redirects are never followed.
