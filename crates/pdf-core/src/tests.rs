@@ -15717,3 +15717,409 @@ fn build_two_color_stamp_png() -> Vec<u8> {
             sigs[0]
         );
     }
+
+    #[test]
+    fn test_l7_1_shared_contents_duplicate_stream_and_three_page_isolation() {
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        fn render_page_exact(mgr: &DocumentManager, doc_id: &str, page_idx: usize) -> (u32, u32, Vec<u8>) {
+            let bytes = mgr.get_raw_bytes(doc_id).unwrap();
+            crate::with_pdfium(|api| {
+                let d = crate::pdfium_ffi::OwnedDoc::from_bytes(api, bytes, None)?;
+                crate::render::render_page_bgra(api, &d, page_idx, 1.0, 16384)
+            })
+            .unwrap()
+        }
+
+        fn make_solid_rgb(w: usize, h: usize, rgb: [u8; 3]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(w * h * 3);
+            for _ in 0..(w * h) {
+                out.extend_from_slice(&rgb);
+            }
+            out
+        }
+
+        // --- (1a) Two pages sharing content stream `5 0 R` that draws `/Im1` twice ---
+        {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let im1 = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => 32i64, "Height" => 32i64,
+                    "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8i64,
+                },
+                make_solid_rgb(32, 32, [220, 40, 40]),
+            )));
+            let im2 = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => 32i64, "Height" => 32i64,
+                    "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8i64,
+                },
+                make_solid_rgb(32, 32, [30, 90, 220]),
+            )));
+            // Shared content stream drawing clipped `/Im1` twice
+            let shared_c = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                concat!(
+                    "q 55 605 90 90 re W n 100 0 0 100 50 600 cm /Im1 Do Q\n",
+                    "q 355 605 90 90 re W n 100 0 0 100 350 600 cm /Im1 Do Q\n",
+                )
+                .as_bytes()
+                .to_vec(),
+            ));
+            let c_p1_extra = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                b"q 100 0 0 100 50 200 cm /Im2 Do Q\n".to_vec(),
+            ));
+            let c_p2_extra = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                b"q 100 0 0 100 350 200 cm /Im2 Do Q\n".to_vec(),
+            ));
+            let p1 = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "Im1" => im1, "Im2" => im2 },
+                },
+                "Contents" => vec![shared_c.into(), c_p1_extra.into()],
+            });
+            let p2 = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "Im1" => im1, "Im2" => im2 },
+                },
+                "Contents" => vec![shared_c.into(), c_p2_extra.into()],
+            });
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![p1.into(), p2.into()], "Count" => 2,
+            }));
+            let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set(b"Root", root);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("l7_1a.pdf", bytes).unwrap();
+            let p2_before = render_page_exact(&mgr, &info.doc_id, 1);
+
+            // Redact BOTH over `/Im2` (in `c_p1_extra`) AND over draw #1 of `/Im1` (in `shared_c`) on page 1
+            let r_im2 = NormRect {
+                x: 50.0 / 595.0,
+                y: (842.0 - 260.0) / 842.0,
+                w: 50.0 / 595.0,
+                h: 50.0 / 842.0,
+            };
+            let r_im1 = NormRect {
+                x: 50.0 / 595.0,
+                y: (842.0 - 650.0) / 842.0,
+                w: 50.0 / 595.0,
+                h: 50.0 / 842.0,
+            };
+            mgr.apply_redactions(&info.doc_id, 0, &[r_im2, r_im1], [0, 0, 0, 255])
+                .expect("L7.1a redaction must succeed");
+
+            let p2_after = render_page_exact(&mgr, &info.doc_id, 1);
+            assert!(
+                p2_before == p2_after,
+                "L7.1a: page 2 sharing content stream `5 0 R` MUST remain pixel-identical!"
+            );
+        }
+
+        // --- (1b) Same page repeating `/Contents [5 0 R 5 0 R]` via an indirect shared array ---
+        {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let im1 = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => 32i64, "Height" => 32i64,
+                    "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8i64,
+                },
+                make_solid_rgb(32, 32, [220, 30, 30]),
+            )));
+            // Draws clipped `/Im1` at [50..150, 500..600], then shifts CTM +250pt right so a 2nd
+            // invocation of the SAME stream draws `/Im1` at [300..400, 500..600].
+            let dup_c = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                b"q 55 505 90 90 re W n 100 0 0 100 50 500 cm /Im1 Do Q 1 0 0 1 250 0 cm\n"
+                    .to_vec(),
+            ));
+            let shared_contents_arr =
+                doc.add_object(Object::Array(vec![dup_c.into(), dup_c.into()]));
+            let p1 = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! { "XObject" => dictionary! { "Im1" => im1 } },
+                "Contents" => shared_contents_arr,
+            });
+            let p2 = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! { "XObject" => dictionary! { "Im1" => im1 } },
+                "Contents" => shared_contents_arr,
+            });
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![p1.into(), p2.into()], "Count" => 2,
+            }));
+            let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set(b"Root", root);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("l7_1b.pdf", bytes).unwrap();
+            let p2_before = render_page_exact(&mgr, &info.doc_id, 1);
+
+            // Redact bottom-left quadrant of draw #1 on page 1: [50..100, 500..550]
+            let r1 = NormRect {
+                x: 50.0 / 595.0,
+                y: (842.0 - 550.0) / 842.0,
+                w: 50.0 / 595.0,
+                h: 50.0 / 842.0,
+            };
+            mgr.apply_redactions(&info.doc_id, 0, &[r1], [0, 0, 0, 255])
+                .expect("L7.1b redaction on /Contents [5 0 R 5 0 R] must succeed");
+
+            // Draw #2 on page 1 at (325, 525) MUST stay bright red (NOT blackened)!
+            let (w1, h1, bgra1) = render_page_exact(&mgr, &info.doc_id, 0);
+            let px = ((325.0 / 595.0) * w1 as f32).round() as usize;
+            let py = (((842.0 - 525.0) / 842.0) * h1 as f32).round() as usize;
+            let off = (py * w1 as usize + px) * 4;
+            let (r, g, b) = (bgra1[off + 2], bgra1[off + 1], bgra1[off]);
+            assert!(
+                r > 180 && g < 80 && b < 80,
+                "L7.1b: 2nd draw in /Contents [5 0 R 5 0 R] was blackened! rgb=({r},{g},{b})"
+            );
+
+            // Page 2 sharing the indirect `/Contents` array MUST remain pixel-identical!
+            let p2_after = render_page_exact(&mgr, &info.doc_id, 1);
+            assert!(
+                p2_before == p2_after,
+                "L7.1b: page 2 sharing indirect /Contents [5 0 R 5 0 R] array changed!"
+            );
+        }
+
+        // --- (1c) Full 3-page shared-everything test: redact page 2 -> pages 1 & 3 pixel-identical & text unchanged ---
+        {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+
+            let font_id = doc.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            });
+            let shared_font_dict = doc.add_object(dictionary! { "F1" => font_id });
+
+            // Shared /SMask used BOTH by `im_shared` (drawn twice) AND by two distinct images (`im_a`, `im_b`)
+            let mut alpha_px = Vec::with_capacity(32 * 32);
+            for _y in 0..32 {
+                for x in 0..32 {
+                    alpha_px.push(if x < 16 { 255u8 } else { 80u8 });
+                }
+            }
+            let shared_smask = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => 32i64, "Height" => 32i64,
+                    "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8i64,
+                },
+                alpha_px,
+            )));
+            let im_shared = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => 32i64, "Height" => 32i64,
+                    "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8i64,
+                    "SMask" => shared_smask,
+                },
+                make_solid_rgb(32, 32, [20, 180, 60]),
+            )));
+            // Distinct Image XObject sharing `shared_smask` with `im_shared`
+            let im_mask_only = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => 32i64, "Height" => 32i64,
+                    "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8i64,
+                    "SMask" => shared_smask,
+                },
+                make_solid_rgb(32, 32, [230, 120, 20]),
+            )));
+            // Shared Form XObject referencing `im_shared`
+            let fm_shared = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Form", "FormType" => 1i64,
+                    "BBox" => vec![0.into(), 0.into(), 80.into(), 80.into()],
+                    "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => im_shared } },
+                },
+                b"q 80 0 0 80 0 0 cm /Im0 Do Q\n".to_vec(),
+            )));
+            let shared_xobj_dict = doc.add_object(dictionary! {
+                "ImShared" => im_shared,
+                "ImMaskOnly" => im_mask_only,
+                "FmShared" => fm_shared,
+            });
+
+            // Shared indirect `/Properties` dict + indirect property entry
+            let prop_entry_id = doc.add_object(dictionary! {
+                "MCID" => 0i64,
+                "ActualText" => Object::string_literal("SHARED_PROP_SECRET_XYZ"),
+            });
+            let shared_props_dict = doc.add_object(dictionary! { "P0" => prop_entry_id });
+
+            // Shared indirect `/Pattern` and `/Shading` dicts
+            let pat_id = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "Pattern", "PatternType" => 1i64, "PaintType" => 1i64, "TilingType" => 1i64,
+                    "BBox" => vec![0.into(), 0.into(), 60.into(), 20.into()],
+                    "XStep" => 60i64, "YStep" => 20i64,
+                    "Resources" => dictionary! { "Font" => shared_font_dict },
+                },
+                b"BT /F1 10 Tf 2 4 Td (PAT_SHARED) Tj ET\n".to_vec(),
+            )));
+            let shared_pat_dict = doc.add_object(dictionary! { "Pat1" => pat_id });
+
+            let sh_fn = doc.add_object(dictionary! {
+                "FunctionType" => 2i64, "Domain" => vec![0.into(), 1.into()],
+                "C0" => vec![1.into(), 0.into(), 0.into()],
+                "C1" => vec![0.into(), 0.into(), 1.into()],
+                "N" => 1i64,
+            });
+            let sh_id = doc.add_object(dictionary! {
+                "ShadingType" => 2i64, "ColorSpace" => "DeviceRGB",
+                "Coords" => vec![50.into(), 320.into(), 150.into(), 380.into()],
+                "BBox" => vec![50.into(), 320.into(), 150.into(), 380.into()],
+                "Function" => sh_fn,
+            });
+            let shared_sh_dict = doc.add_object(dictionary! { "Sh1" => sh_id });
+
+            // Indirect `/Resources` inherited from `/Pages` by ALL 3 pages!
+            let shared_res_id = doc.add_object(dictionary! {
+                "Font" => shared_font_dict,
+                "XObject" => shared_xobj_dict,
+                "Properties" => shared_props_dict,
+                "Pattern" => shared_pat_dict,
+                "Shading" => shared_sh_dict,
+            });
+
+            // Shared `/Contents` indirect array + shared streams used by ALL 3 pages
+            let c_top = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                concat!(
+                    "/Span /P0 BDC BT /F1 14 Tf 50 760 Td (Shared Top Secret Line) Tj ET EMC\n",
+                    "q 55 605 70 70 re W n 80 0 0 80 50 600 cm /ImShared Do Q\n",
+                    "q 355 605 70 70 re W n 80 0 0 80 350 600 cm /ImShared Do Q\n",
+                    "q 80 0 0 80 200 600 cm /ImMaskOnly Do Q\n",
+                    "q 1 0 0 1 460 600 cm /FmShared Do Q\n",
+                )
+                .as_bytes()
+                .to_vec(),
+            ));
+            let c_mid = doc.add_object(Stream::new(
+                lopdf::Dictionary::new(),
+                concat!(
+                    "q /Pattern cs /Pat1 scn 50 440 100 50 re f Q\n",
+                    "q 50 320 100 60 re W n /Sh1 sh Q\n",
+                    "BT /F1 14 Tf 50 120 Td (Shared Footer Safe Text) Tj ET\n",
+                )
+                .as_bytes()
+                .to_vec(),
+            ));
+            let shared_contents_arr = doc.add_object(Object::Array(vec![c_top.into(), c_mid.into()]));
+
+            // Shared indirect `/Annots` array + shared annotation with `/AP`
+            let annot_ap = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Form", "FormType" => 1i64,
+                    "BBox" => vec![0.into(), 0.into(), 60.into(), 30.into()],
+                },
+                b"1 0.8 0 rg 0 0 60 30 re f\n".to_vec(),
+            )));
+            let shared_annot = doc.add_object(dictionary! {
+                "Type" => "Annot", "Subtype" => "Stamp",
+                "Rect" => vec![50.into(), 520.into(), 110.into(), 550.into()],
+                "Contents" => Object::string_literal("Shared Stamp Note"),
+                "AP" => dictionary! { "N" => annot_ap },
+            });
+            let shared_annots_arr = doc.add_object(Object::Array(vec![shared_annot.into()]));
+
+            // Shared `/Thumb` image stream
+            let shared_thumb = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject", "Subtype" => "Image",
+                    "Width" => 4i64, "Height" => 4i64,
+                    "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8i64,
+                },
+                make_solid_rgb(4, 4, [100, 100, 100]),
+            )));
+
+            // 3 pages inheriting `/Resources` from `/Pages` and sharing `/Contents`, `/Annots`, `/Thumb`
+            let mut kids = Vec::new();
+            for _ in 0..3 {
+                let pid = doc.add_object(dictionary! {
+                    "Type" => "Page", "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                    "Contents" => shared_contents_arr,
+                    "Annots" => shared_annots_arr,
+                    "Thumb" => shared_thumb,
+                });
+                kids.push(pid.into());
+            }
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Resources" => shared_res_id,
+                "Kids" => kids,
+                "Count" => 3,
+            }));
+            let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set(b"Root", root);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+
+            let mgr = DocumentManager::new();
+            let info = mgr.open_bytes("l7_1c_3pages.pdf", bytes).unwrap();
+            assert_eq!(info.page_count, 3);
+
+            let p1_before = render_page_exact(&mgr, &info.doc_id, 0);
+            let p3_before = render_page_exact(&mgr, &info.doc_id, 2);
+            let t1_before = mgr.extract_page_text(&info.doc_id, 0).unwrap();
+            let t3_before = mgr.extract_page_text(&info.doc_id, 2).unwrap();
+
+            // Redact page 2 (index 1): text+Properties, draw #1 of ImShared, ImMaskOnly, Annot, Pattern, Shading
+            let rects = vec![
+                // Top text y=750..785
+                NormRect { x: 40.0 / 595.0, y: (842.0 - 785.0) / 842.0, w: 260.0 / 595.0, h: 40.0 / 842.0 },
+                // Draw #1 of ImShared + ImMaskOnly y=600..685, x=45..285 (leaves draw #2 at x=350 and FmShared at x=460)
+                NormRect { x: 45.0 / 595.0, y: (842.0 - 685.0) / 842.0, w: 240.0 / 595.0, h: 85.0 / 842.0 },
+                // Stamp annot y=515..555
+                NormRect { x: 45.0 / 595.0, y: (842.0 - 555.0) / 842.0, w: 75.0 / 595.0, h: 40.0 / 842.0 },
+                // Pattern + Shading y=315..495
+                NormRect { x: 45.0 / 595.0, y: (842.0 - 495.0) / 842.0, w: 120.0 / 595.0, h: 180.0 / 842.0 },
+            ];
+            mgr.apply_redactions(&info.doc_id, 1, &rects, [0, 0, 0, 255])
+                .expect("L7.1c: redacting page 2 of 3-page shared-everything doc must succeed");
+
+            let p1_after = render_page_exact(&mgr, &info.doc_id, 0);
+            let p3_after = render_page_exact(&mgr, &info.doc_id, 2);
+            let t1_after = mgr.extract_page_text(&info.doc_id, 0).unwrap();
+            let t3_after = mgr.extract_page_text(&info.doc_id, 2).unwrap();
+
+            assert!(p1_before == p1_after, "L7.1c: page 1 render changed after redacting page 2!");
+            assert!(p3_before == p3_after, "L7.1c: page 3 render changed after redacting page 2!");
+            assert_eq!(t1_before, t1_after, "L7.1c: page 1 text changed after redacting page 2!");
+            assert_eq!(t3_before, t3_after, "L7.1c: page 3 text changed after redacting page 2!");
+
+            // Page 2's own text must have redacted top line and kept footer
+            let t2_after = mgr.extract_page_text(&info.doc_id, 1).unwrap();
+            assert!(!t2_after.contains("Shared Top Secret Line"), "L7.1c: page 2 secret text survived!");
+            assert!(t2_after.contains("Shared Footer Safe Text"), "L7.1c: page 2 footer lost!");
+
+            // Page 2 lost `/Thumb`, while pages 1 & 3 kept `/Thumb`
+            let out_doc = Document::load_mem(&mgr.get_raw_bytes(&info.doc_id).unwrap()).unwrap();
+            let out_pages = out_doc.get_pages();
+            assert!(out_doc.get_dictionary(out_pages[&1]).unwrap().has(b"Thumb"));
+            assert!(!out_doc.get_dictionary(out_pages[&2]).unwrap().has(b"Thumb"));
+            assert!(out_doc.get_dictionary(out_pages[&3]).unwrap().has(b"Thumb"));
+        }
+    }

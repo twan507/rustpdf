@@ -715,8 +715,9 @@ pub(crate) fn isolate_shared_page_images_in_bytes(
         return Ok(None);
     }
 
-    // Collect all XObject IDs referenced by OTHER pages and by any Form XObject / appearance
-    // stream's own `/Resources`.
+    // Collect all XObject IDs (and indirect `/SMask` / `/Mask` stream IDs) referenced by OTHER
+    // pages and by any stream carrying its own `/Resources` (Form XObject, `/AP`, Tiling Pattern,
+    // ExtGState `/SMask` group).
     let mut other_refs: HashSet<ObjectId> = HashSet::new();
     for (&pnum, &other_pid) in &pages {
         if pnum == (page_index + 1) as u32 {
@@ -728,14 +729,7 @@ pub(crate) fn isolate_shared_page_images_in_bytes(
     }
     for obj in doc.objects.values() {
         if let Ok(stream) = obj.as_stream() {
-            let is_form_like = stream
-                .dict
-                .get(b"Subtype")
-                .and_then(|o| o.as_name())
-                .ok()
-                == Some(b"Form".as_slice())
-                || (stream.dict.has(b"BBox") && stream.dict.has(b"Resources"));
-            if is_form_like {
+            if stream.dict.has(b"Resources") {
                 if let Some(res_d) = stream
                     .dict
                     .get(b"Resources")
@@ -754,18 +748,36 @@ pub(crate) fn isolate_shared_page_images_in_bytes(
             }
         }
     }
+    let mut other_mask_refs: HashSet<ObjectId> = HashSet::new();
+    for &xid in &other_refs {
+        if let Ok(Object::Stream(s)) = doc.get_object(xid) {
+            for mask_key in [b"SMask".as_slice(), b"Mask".as_slice()] {
+                if let Ok(mid) = s.dict.get(mask_key).and_then(|o| o.as_reference()) {
+                    other_mask_refs.insert(mid);
+                }
+            }
+        }
+    }
 
     let shared_imgs: Vec<(Vec<u8>, ObjectId)> = my_xobjs
         .into_iter()
         .filter(|(_, xid)| {
-            other_refs.contains(xid)
-                && doc
-                    .get_object(*xid)
+            let Some(s) = doc.get_object(*xid).ok().and_then(|o| o.as_stream().ok()) else {
+                return false;
+            };
+            if s.dict.get(b"Subtype").and_then(|o| o.as_name()).ok() != Some(b"Image".as_slice()) {
+                return false;
+            }
+            if other_refs.contains(xid) {
+                return true;
+            }
+            [b"SMask".as_slice(), b"Mask".as_slice()].iter().any(|k| {
+                s.dict
+                    .get(k)
+                    .and_then(|o| o.as_reference())
                     .ok()
-                    .and_then(|o| o.as_stream().ok())
-                    .and_then(|s| s.dict.get(b"Subtype").ok())
-                    .and_then(|o| o.as_name().ok())
-                    == Some(b"Image".as_slice())
+                    .is_some_and(|mid| other_mask_refs.contains(&mid))
+            })
         })
         .collect();
 
@@ -1047,35 +1059,63 @@ pub(crate) fn split_same_page_multi_draw_images_byte_level(
         return Ok(None);
     }
 
-    // Apply byte-level splices in reverse offset order on each touched content stream.
+    // Apply byte-level splices into BRAND-NEW content stream objects (`doc.add_object`) — NEVER
+    // mutate existing content streams in-place, because another page may reference the same stream
+    // or the same page may repeat it (`/Contents [5 0 R 5 0 R]`). Unpatched entries keep their
+    // original `ObjectId`, and `/Contents` on `page_id` is replaced with an unshared direct array
+    // (or single reference) so a shared indirect `/Contents` array is never modified either.
+    let mut new_content_ids: Vec<ObjectId> = content_ids.clone();
     for (s_idx, mut patches) in patches_by_stream {
         patches.sort_by(|a, b| b.0.cmp(&a.0));
-        let (cid, ref mut raw, was_flate) = streams_raw[s_idx];
+        let (orig_cid, ref mut raw, was_flate) = streams_raw[s_idx];
         for (ns, ne, replacement) in patches {
             raw.splice(ns..ne, replacement);
         }
-        if let Ok(Object::Stream(ref mut s)) = doc.get_object_mut(cid) {
-            if was_flate {
-                let mut enc = flate2::write::ZlibEncoder::new(
-                    Vec::new(),
-                    flate2::Compression::default(),
-                );
-                if std::io::Write::write_all(&mut enc, raw).is_err() {
-                    return Ok(None);
-                }
-                let Ok(compressed) = enc.finish() else {
-                    return Ok(None);
-                };
-                s.content = compressed;
-                s.dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
-                s.dict.remove(b"DecodeParms");
-                s.dict.set("Length", Object::Integer(s.content.len() as i64));
-            } else {
-                s.content = raw.clone();
-                s.dict.remove(b"Filter");
-                s.dict.remove(b"DecodeParms");
-                s.dict.set("Length", Object::Integer(s.content.len() as i64));
+        let Ok(Object::Stream(orig_stream)) = doc.get_object(orig_cid) else {
+            return Ok(None);
+        };
+        let mut new_dict = orig_stream.dict.clone();
+        let new_content = if was_flate {
+            let mut enc =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            if std::io::Write::write_all(&mut enc, raw).is_err() {
+                return Ok(None);
             }
+            let Ok(compressed) = enc.finish() else {
+                return Ok(None);
+            };
+            new_dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+            new_dict.remove(b"DecodeParms");
+            compressed
+        } else {
+            new_dict.remove(b"Filter");
+            new_dict.remove(b"DecodeParms");
+            raw.clone()
+        };
+        new_dict.set("Length", Object::Integer(new_content.len() as i64));
+        let mut new_stream = lopdf::Stream::new(new_dict, new_content);
+        new_stream.allows_compression = false;
+        let new_cid = doc.add_object(Object::Stream(new_stream));
+        new_content_ids[s_idx] = new_cid;
+    }
+
+    let orig_contents_was_array = doc
+        .get_dictionary(page_id)
+        .ok()
+        .and_then(|pd| pd.get(b"Contents").ok())
+        .is_some_and(|o| match o {
+            Object::Array(_) => true,
+            Object::Reference(r) => matches!(doc.get_object(*r), Ok(Object::Array(_))),
+            _ => false,
+        });
+    if let Ok(pd) = doc.get_dictionary_mut(page_id) {
+        if new_content_ids.len() == 1 && !orig_contents_was_array {
+            pd.set("Contents", Object::Reference(new_content_ids[0]));
+        } else {
+            pd.set(
+                "Contents",
+                Object::Array(new_content_ids.into_iter().map(Object::Reference).collect()),
+            );
         }
     }
 
@@ -2736,7 +2776,10 @@ fn redact_page_annotations_and_acroform(
         return Ok((HashSet::new(), false));
     }
 
+    let page_annot_id_set: HashSet<ObjectId> =
+        annots_list.iter().filter_map(|(_, id_opt, _)| *id_opt).collect();
     let mut removed_ids: HashSet<ObjectId> = HashSet::new();
+    let mut external_linked_ids: HashSet<ObjectId> = HashSet::new();
     let mut removed_direct_indices: HashSet<usize> = HashSet::new();
 
     for (idx, id_opt, dict_opt) in &annots_list {
@@ -2758,11 +2801,17 @@ fn redact_page_annotations_and_acroform(
         // Linked `/Popup` child of a redacted markup annotation must also be removed.
         if let Ok(popup_id) = d.get(b"Popup").and_then(|o| o.as_reference()) {
             removed_ids.insert(popup_id);
+            if !page_annot_id_set.contains(&popup_id) {
+                external_linked_ids.insert(popup_id);
+            }
         }
         // If a `/Popup` itself was redacted, also redact its `/Parent` markup annotation.
         if d.get(b"Subtype").and_then(|o| o.as_name()).ok() == Some(b"Popup".as_slice()) {
             if let Ok(parent_id) = d.get(b"Parent").and_then(|o| o.as_reference()) {
                 removed_ids.insert(parent_id);
+                if !page_annot_id_set.contains(&parent_id) {
+                    external_linked_ids.insert(parent_id);
+                }
             }
         }
     }
@@ -2771,27 +2820,8 @@ fn redact_page_annotations_and_acroform(
         return Ok((HashSet::new(), false));
     }
 
-    // Collect full field names and parent chains of all removed widget/annotations BEFORE detaching.
-    // Only clear a parent's shared value when the removed widget has NO `/T` of its own (i.e. it
-    // belongs to the same terminal field as its parent, rather than being an independent named
-    // sibling under a non-terminal field group).
-    let mut affected_field_names: HashSet<Vec<u8>> = HashSet::new();
-    let mut parent_updates: std::collections::BTreeMap<ObjectId, bool> =
-        std::collections::BTreeMap::new();
-    for &aid in &removed_ids {
-        if let Some(fname) = full_field_name(doc, aid) {
-            affected_field_names.insert(fname);
-        }
-        if let Ok(d) = doc.get_dictionary(aid) {
-            if let Ok(pid) = d.get(b"Parent").and_then(|o| o.as_reference()) {
-                let shares_parent_field = !field_has_own_name(doc, aid);
-                let entry = parent_updates.entry(pid).or_insert(false);
-                *entry |= shares_parent_field;
-            }
-        }
-    }
-
-    // 1. Rebuild `page_id /Annots` as an unshared direct array excluding removed entries.
+    // 1. Rebuild `page_id /Annots` as an unshared direct array excluding removed entries
+    //    (never mutating a shared indirect `/Annots` array used by other pages).
     let kept_annots: Vec<Object> = {
         let pd = doc.get_dictionary(page_id).unwrap();
         let arr = match pd.get(b"Annots").unwrap() {
@@ -2816,13 +2846,62 @@ fn redact_page_annotations_and_acroform(
         }
     }
 
-    // Also remove any linked popup/parent from OTHER pages' `/Annots` just in case a popup lived elsewhere.
+    // Remove ONLY externally linked popup/parent IDs (not shared `/Annots` entries belonging to
+    // other pages!) from other pages' `/Annots`, and collect every annotation ID still referenced
+    // by another page so we never mutate or detach shared annotation objects out from under them.
     let all_page_ids: Vec<ObjectId> = doc.get_pages().into_values().collect();
-    for other_pid in all_page_ids {
+    if !external_linked_ids.is_empty() {
+        for &other_pid in &all_page_ids {
+            if other_pid == page_id {
+                continue;
+            }
+            let has_hit = doc
+                .get_dictionary(other_pid)
+                .ok()
+                .and_then(|d| d.get(b"Annots").ok())
+                .and_then(|a| match a {
+                    Object::Reference(r) => doc.get_object(*r).ok().and_then(|o| o.as_array().ok()),
+                    Object::Array(arr) => Some(arr),
+                    _ => None,
+                })
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|o| o.as_reference().ok().is_some_and(|id| external_linked_ids.contains(&id)))
+                });
+            if has_hit {
+                let kept: Vec<Object> = {
+                    let d = doc.get_dictionary(other_pid).unwrap();
+                    let arr = match d.get(b"Annots").unwrap() {
+                        Object::Reference(r) => doc.get_object(*r).unwrap().as_array().unwrap(),
+                        Object::Array(arr) => arr,
+                        _ => unreachable!(),
+                    };
+                    arr.iter()
+                        .filter(|o| {
+                            !o.as_reference()
+                                .ok()
+                                .is_some_and(|id| external_linked_ids.contains(&id))
+                        })
+                        .cloned()
+                        .collect()
+                };
+                if let Ok(d) = doc.get_dictionary_mut(other_pid) {
+                    if kept.is_empty() {
+                        d.remove(b"Annots");
+                    } else {
+                        d.set("Annots", Object::Array(kept));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut still_referenced_elsewhere: HashSet<ObjectId> = HashSet::new();
+    for &other_pid in &all_page_ids {
         if other_pid == page_id {
             continue;
         }
-        let has_hit = doc
+        if let Some(arr) = doc
             .get_dictionary(other_pid)
             .ok()
             .and_then(|d| d.get(b"Annots").ok())
@@ -2831,29 +2910,37 @@ fn redact_page_annotations_and_acroform(
                 Object::Array(arr) => Some(arr),
                 _ => None,
             })
-            .is_some_and(|arr| {
-                arr.iter()
-                    .any(|o| o.as_reference().ok().is_some_and(|id| removed_ids.contains(&id)))
-            });
-        if has_hit {
-            let kept: Vec<Object> = {
-                let d = doc.get_dictionary(other_pid).unwrap();
-                let arr = match d.get(b"Annots").unwrap() {
-                    Object::Reference(r) => doc.get_object(*r).unwrap().as_array().unwrap(),
-                    Object::Array(arr) => arr,
-                    _ => unreachable!(),
-                };
-                arr.iter()
-                    .filter(|o| !o.as_reference().ok().is_some_and(|id| removed_ids.contains(&id)))
-                    .cloned()
-                    .collect()
-            };
-            if let Ok(d) = doc.get_dictionary_mut(other_pid) {
-                if kept.is_empty() {
-                    d.remove(b"Annots");
-                } else {
-                    d.set("Annots", Object::Array(kept));
+        {
+            for item in arr {
+                if let Ok(id) = item.as_reference() {
+                    still_referenced_elsewhere.insert(id);
                 }
+            }
+        }
+    }
+
+    // Only treat annotation IDs that are NO LONGER referenced on any other page as globally
+    // removed (preventing in-place scrubbing or AcroForm detachment from corrupting other pages
+    // that share the same annotation object or indirect `/Annots` array).
+    let exclusive_removed_ids: HashSet<ObjectId> = removed_ids
+        .iter()
+        .copied()
+        .filter(|id| !still_referenced_elsewhere.contains(id))
+        .collect();
+
+    // Collect full field names and parent chains of exclusively removed widget/annotations.
+    let mut affected_field_names: HashSet<Vec<u8>> = HashSet::new();
+    let mut parent_updates: std::collections::BTreeMap<ObjectId, bool> =
+        std::collections::BTreeMap::new();
+    for &aid in &exclusive_removed_ids {
+        if let Some(fname) = full_field_name(doc, aid) {
+            affected_field_names.insert(fname);
+        }
+        if let Ok(d) = doc.get_dictionary(aid) {
+            if let Ok(pid) = d.get(b"Parent").and_then(|o| o.as_reference()) {
+                let shares_parent_field = !field_has_own_name(doc, aid);
+                let entry = parent_updates.entry(pid).or_insert(false);
+                *entry |= shares_parent_field;
             }
         }
     }
@@ -2861,9 +2948,10 @@ fn redact_page_annotations_and_acroform(
     // 2. Detach removed widgets from their `/Parent /Kids`, clear shared values ONLY when the
     //    removed widget belonged to the parent's own field (no `/T` of its own), and detach
     //    now-empty parent groups without touching sibling fields' values.
-    let mut fields_to_prune_from_acroform: HashSet<ObjectId> = removed_ids.clone();
+    let mut fields_to_prune_from_acroform: HashSet<ObjectId> = exclusive_removed_ids.clone();
     for (pid, shares_parent_field) in parent_updates {
-        let (_, empty_after) = remove_ref_from_dict_array(doc, pid, b"Kids", &removed_ids);
+        let (_, empty_after) =
+            remove_ref_from_dict_array(doc, pid, b"Kids", &exclusive_removed_ids);
         if shares_parent_field {
             let mut visited = HashSet::new();
             clear_same_field_values(doc, pid, &mut visited);
@@ -3045,8 +3133,9 @@ fn redact_page_annotations_and_acroform(
         }
     }
 
-    // 4. Scrub secret keys directly inside removed annotation dicts as defense-in-depth before prune.
-    for &aid in &removed_ids {
+    // 4. Scrub secret keys directly inside exclusively removed annotation dicts as
+    //    defense-in-depth before prune (never mutating dicts still referenced by other pages).
+    for &aid in &exclusive_removed_ids {
         if let Ok(d) = doc.get_dictionary_mut(aid) {
             strip_field_value_keys(d);
             d.remove(b"T");
@@ -3054,7 +3143,7 @@ fn redact_page_annotations_and_acroform(
         }
     }
 
-    Ok((removed_ids, true))
+    Ok((exclusive_removed_ids, true))
 }
 
 /// Strictly decompresses all `/Contents` streams of `page_id` without swallowing decompression
