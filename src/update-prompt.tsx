@@ -102,6 +102,16 @@ const UpdatePromptApp: React.FC = () => {
     };
   }, [closeWindow, followInAppInstall]);
 
+  // The window stays hidden until the text and the logo are drawn
+  const drawn = phase.kind !== "loading";
+  useEffect(() => {
+    if (!drawn) return;
+    const logo = document.querySelector<HTMLImageElement>(".prompt-logo");
+    void Promise.race([logo?.decode().catch(() => {}), sleep(300)]).then(() =>
+      invoke("prompt_ready").catch(() => {})
+    );
+  }, [drawn]);
+
   const handleLater = () => {
     void invoke("prompt_later").catch(() => closeWindow());
   };

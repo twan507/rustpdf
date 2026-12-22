@@ -295,6 +295,7 @@ pub fn run() {
             handoff::resume_window_ready,
             update_prompt::prompt_info,
             update_prompt::prompt_update,
+            update_prompt::prompt_ready,
             update_prompt::prompt_later,
             update_prompt::prompt_open_app,
             update_prompt::prompt_close,

@@ -28,6 +28,8 @@ const FIRST_LOOK: Duration = Duration::from_secs(20);
 const LOOK_EVERY: Duration = Duration::from_secs(3);
 const SCREEN_POLL: Duration = Duration::from_secs(60);
 const WAIT_FOR_SCREEN: Duration = Duration::from_secs(6 * 60 * 60);
+/// The window stays hidden until its page is drawn. A page that never gets there is closed again.
+const PAGE_LOAD_LIMIT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Remind {
@@ -236,7 +238,13 @@ fn open_window(app: &tauri::AppHandle) {
     if app.get_webview_window(WINDOW_LABEL).is_some() {
         return;
     }
-    let _ = tauri::WebviewWindowBuilder::new(
+    // Same colours as `--bg` in update.html
+    let background = if commands::load_user_preferences().theme == "dark" {
+        tauri::window::Color(0x1e, 0x22, 0x2b, 0xff)
+    } else {
+        tauri::window::Color(0xff, 0xff, 0xff, 0xff)
+    };
+    let built = tauri::WebviewWindowBuilder::new(
         app,
         WINDOW_LABEL,
         tauri::WebviewUrl::App("update.html".into()),
@@ -248,9 +256,42 @@ fn open_window(app: &tauri::AppHandle) {
     .minimizable(false)
     .decorations(false)
     .always_on_top(true)
+    .background_color(background)
+    .visible(false)
     .focused(false)
     .center()
     .build();
+    if built.is_err() {
+        return;
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(PAGE_LOAD_LIMIT);
+        let stuck = handle
+            .get_webview_window(WINDOW_LABEL)
+            .is_some_and(|w| !w.is_visible().unwrap_or(true));
+        if stuck {
+            close_window(&handle);
+        }
+    });
+}
+
+/// Called by the page once its text is drawn, so the window never appears as an empty panel.
+#[tauri::command]
+pub fn prompt_ready(app: tauri::AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(win) = handle.get_webview_window(WINDOW_LABEL) else {
+            return;
+        };
+        if win.is_visible().unwrap_or(false) {
+            return;
+        }
+        // Showing a window also activates it. The reminder must not take the keyboard.
+        let _ = win.set_focusable(false);
+        let _ = win.show();
+        let _ = win.set_focusable(true);
+    });
 }
 
 fn close_window(app: &tauri::AppHandle) {
@@ -504,6 +545,7 @@ pub fn main_prompt() -> i32 {
         })
         .invoke_handler(tauri::generate_handler![
             prompt_info,
+            prompt_ready,
             prompt_update,
             prompt_later,
             prompt_open_app,

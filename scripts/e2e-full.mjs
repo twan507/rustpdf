@@ -391,6 +391,10 @@ async function main() {
               return cfg;
             }
             if (cmd === "prompt_later") return null;
+            if (cmd === "prompt_ready") {
+              window.__E2E_READY_TITLE__ = document.querySelector('[data-tool="prompt-title"]')?.innerText || "";
+              return null;
+            }
             if (cmd === "prompt_close") return null;
             if (cmd === "prompt_open_app") return null;
             if (cmd === "prompt_update") {
@@ -4453,6 +4457,10 @@ async function main() {
         enOffer.theme === "light" &&
         !new RegExp(viRe).test(enOffer.body),
       `Suite 33: EN offer mismatch: ${JSON.stringify(enOffer)}`
+    );
+    assert(
+      await waitForCond(`(window.__E2E_READY_TITLE__ || "").includes("9.8.7")`, 2000),
+      "Suite 33: the window must be shown only after its title is drawn (prompt_ready)"
     );
     await evalJs(`window.__E2E_CALLS__ = []; document.querySelector('[data-tool="prompt-later"]').click()`);
     assert(
