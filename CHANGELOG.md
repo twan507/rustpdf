@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Changed
+### Fixed
 - **Install the latest release on "Update now" (`src-tauri/src/update_service.rs`, `src-tauri/src/updater.rs`, `src/components/UpdateUi.tsx`, `src/update-prompt.tsx`):** Choosing **Update now** now checks the download site (within a 2-minute total limit) and installs the newest release in one step instead of an older cached installer, falling back to the cached file on network or download errors. This takes effect from the update after this release, because the running build performs the install.
 
 ---

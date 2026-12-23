@@ -2087,7 +2087,7 @@ export const App: React.FC = () => {
         } else if (modal) {
           setModal(null);
         } else if (updates.confirming) {
-          // Handled inside UpdateConfirmModal so Escape cannot bypass the busy lock.
+          // Escape must not reach the document behind the update confirmation dialog.
         } else if (isFullscreen) {
           e.preventDefault();
           void exitFullscreen();
