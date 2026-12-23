@@ -1146,9 +1146,25 @@ pub fn get_update_info(service: State<'_, UpdateService>) -> UpdateInfo {
 #[tauri::command]
 pub async fn check_for_update(app: AppHandle) -> Result<UpdateInfo, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let manual = crate::update_prompt::ManualCheck::begin(&app);
         let service = app.state::<UpdateService>();
         service.check(&app);
-        service.info()
+        let info = service.info();
+        if service.checking.load(Ordering::SeqCst) {
+            // An automatic check was already running and reports through events. The user is
+            // waiting for that one now, so it counts as theirs until it ends.
+            let app = app.clone();
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                while app.state::<UpdateService>().checking.load(Ordering::SeqCst)
+                    && started.elapsed() < DOWNLOAD_TIMEOUT
+                {
+                    std::thread::sleep(SERVICE_POLL_INTERVAL);
+                }
+                drop(manual);
+            });
+        }
+        info
     })
     .await
     .map_err(|e| e.to_string())

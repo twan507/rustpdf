@@ -6,6 +6,8 @@
 //!   snooze has expired, and no RustPDF window is open.
 //! - When RustPDF is open, the primary window polls `update.json` every 3 seconds (starting 20s
 //!   after launch) and opens the same `update.html` window.
+//! - The reminder is for automatic checks only. While the user checks by hand ([`ManualCheck`]) it
+//!   stays shut, and the version they then see on screen is put off for a day.
 
 use crate::commands::{self, AppState};
 use crate::update_state::{read_state, MachineDirs, MachineState};
@@ -22,6 +24,8 @@ use tauri::{Emitter, Manager};
 
 pub const WINDOW_LABEL: &str = "update-prompt";
 pub const PROMPT_MUTEX: &str = r"Local\RustPDF_UpdatePrompt";
+/// Held by whichever RustPDF window is running a check the user started.
+const MANUAL_CHECK_MUTEX: &str = r"Local\RustPDF_ManualUpdateCheck";
 const REMIND_FILE: &str = "update_remind.json";
 pub const REMIND_EVERY_SECS: i64 = 24 * 60 * 60;
 const FIRST_LOOK: Duration = Duration::from_secs(20);
@@ -59,6 +63,7 @@ pub struct InAppReminderCheck<'a> {
     pub service_installing: bool,
     pub window_open: bool,
     pub standalone_held: bool,
+    pub manual_check: bool,
     pub ready_version: Option<&'a str>,
     pub remind: Option<&'a Remind>,
     pub screen_free: bool,
@@ -72,6 +77,7 @@ pub fn should_show_in_app_reminder(c: &InAppReminderCheck<'_>) -> bool {
         || c.service_installing
         || c.window_open
         || c.standalone_held
+        || c.manual_check
         || !c.screen_free
     {
         return false;
@@ -326,6 +332,36 @@ pub fn snooze_current(app: &tauri::AppHandle) {
     }
 }
 
+/// Keeps the reminder shut for as long as a check started by the user is running, in every RustPDF
+/// window (each one is its own process, and only the primary shows the reminder).
+pub struct ManualCheck {
+    app: tauri::AppHandle,
+    _held: Option<single_instance::InstanceMutexGuard>,
+}
+
+impl ManualCheck {
+    pub fn begin(app: &tauri::AppHandle) -> Self {
+        let held = single_instance::try_hold_mutex(MANUAL_CHECK_MUTEX);
+        close_idle_reminder(app);
+        Self { app: app.clone(), _held: held }
+    }
+}
+
+impl Drop for ManualCheck {
+    /// Runs before the mutex is released, so the watcher never sees the new version as due.
+    fn drop(&mut self) {
+        snooze_current(&self.app);
+    }
+}
+
+/// Closes the in-app reminder unless an update is already under way in it.
+fn close_idle_reminder(app: &tauri::AppHandle) {
+    let ctx = app.state::<PromptCtx>();
+    if ctx.in_app && !ctx.is_busy() && app.get_webview_window(WINDOW_LABEL).is_some() {
+        close_window(app);
+    }
+}
+
 /// Primary window background watcher: checks `update.json` every 3s (first check after 20s)
 /// and opens the reminder window when a newer version is ready and due.
 pub fn spawn_reminder(app: tauri::AppHandle) {
@@ -347,6 +383,11 @@ pub fn spawn_reminder(app: tauri::AppHandle) {
             std::thread::sleep(FIRST_LOOK);
             loop {
                 let ctx = app.state::<PromptCtx>();
+                // Read before the snooze file: a manual check writes that file, then lets go
+                let manual_check = single_instance::is_mutex_held(MANUAL_CHECK_MUTEX);
+                if manual_check {
+                    close_idle_reminder(&app);
+                }
                 let prefs = commands::load_user_preferences();
                 let info = app.state::<UpdateService>().info();
                 let ready_ver = if info.state == "ready" {
@@ -361,6 +402,7 @@ pub fn spawn_reminder(app: tauri::AppHandle) {
                     service_installing: app.state::<UpdateService>().is_installing(),
                     window_open: app.get_webview_window(WINDOW_LABEL).is_some(),
                     standalone_held: single_instance::is_mutex_held(PROMPT_MUTEX),
+                    manual_check,
                     ready_version: ready_ver.as_deref(),
                     remind: remind.as_ref(),
                     screen_free: screen_free(),
@@ -687,6 +729,7 @@ mod tests {
             service_installing: false,
             window_open: false,
             standalone_held: false,
+            manual_check: false,
             ready_version: Some("1.0.1"),
             remind: None,
             screen_free: true,
@@ -698,6 +741,7 @@ mod tests {
         assert!(!should_show_in_app_reminder(&InAppReminderCheck { service_installing: true, ..base }));
         assert!(!should_show_in_app_reminder(&InAppReminderCheck { window_open: true, ..base }));
         assert!(!should_show_in_app_reminder(&InAppReminderCheck { standalone_held: true, ..base }));
+        assert!(!should_show_in_app_reminder(&InAppReminderCheck { manual_check: true, ..base }));
         assert!(!should_show_in_app_reminder(&InAppReminderCheck { ready_version: None, ..base }));
         assert!(!should_show_in_app_reminder(&InAppReminderCheck { screen_free: false, ..base }));
 
@@ -718,6 +762,42 @@ mod tests {
             ..base
         }));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The watcher looks at the mutex, then at the snooze file. A manual check writes the file, then
+    /// releases the mutex, so at no point does the version it found look due.
+    #[test]
+    fn a_manual_check_never_opens_the_reminder() {
+        let dir = std::env::temp_dir().join(format!("rustpdf-manual-{}", uuid::Uuid::new_v4()));
+        let name = format!(r"Local\RustPDF_Test_{}", uuid::Uuid::new_v4());
+        let shows = |version: &str, now: i64| {
+            let manual_check = single_instance::is_mutex_held(&name);
+            let remind = read_remind(&dir);
+            should_show_in_app_reminder(&InAppReminderCheck {
+                reminders_enabled: true,
+                prompt_busy: false,
+                service_installing: false,
+                window_open: false,
+                standalone_held: false,
+                manual_check,
+                ready_version: Some(version),
+                remind: remind.as_ref(),
+                screen_free: true,
+                now,
+            })
+        };
+        assert!(shows("1.0.3", NOW), "an automatic check reminds at once");
+
+        let held = single_instance::try_hold_mutex(&name);
+        assert!(held.is_some());
+        assert!(!shows("1.0.3", NOW), "found while the user is checking");
+        save_remind(&dir, "1.0.3", NOW).unwrap();
+        assert!(!shows("1.0.3", NOW));
+        drop(held);
+        assert!(!shows("1.0.3", NOW + 3), "right after the manual check");
+        assert!(shows("1.0.3", NOW + REMIND_EVERY_SECS), "a day later");
+        assert!(shows("1.0.4", NOW + 3), "a newer version found automatically");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
