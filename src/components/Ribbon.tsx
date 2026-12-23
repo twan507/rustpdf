@@ -446,6 +446,16 @@ export const Ribbon: React.FC<RibbonProps> = React.memo((p) => {
               </button>
               <button
                 type="button"
+                data-tool="split-text"
+                className={`tool-btn ${p.mode === "split_text" ? "active" : ""}`}
+                disabled={!hasDoc}
+                onClick={() => toggleMode("split_text")}
+              >
+                <Scissors size={17} />
+                <span>{t.modeSplitText}</span>
+              </button>
+              <button
+                type="button"
                 data-tool="edit-paragraph"
                 className={`tool-btn ${p.mode === "edit_paragraph" ? "active" : ""}`}
                 disabled={!hasDoc}

@@ -464,9 +464,11 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((p) => {
         ? t.inspectorHandHint
         : mode === "view"
         ? t.inspectorViewHint
-        : mode === "edit_text"
+        : mode === "edit_text" || mode === "split_text"
         ? (p.editableTextCount ?? 1) === 0
           ? t.scannedPageNoTextBanner
+          : mode === "split_text"
+          ? t.inspectorSplitHint
           : t.inspectorTextModeHint
         : mode === "add_text"
         ? t.inspectorTextModeHint

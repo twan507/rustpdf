@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { pdfApi } from "../api/pdfApi";
 import { InlineTextOverlay, type InlineTextApplyPayload } from "./InlineTextOverlay";
+import { TextCutLayer } from "./TextCutLayer";
 import {
   computeAspectLockedRect,
   computeGroupBounds,
@@ -944,6 +945,8 @@ interface PageSlotProps {
   onCommitInlineText: (payload: InlineTextApplyPayload) => void;
   onSplitInlinePara: (payload: InlineTextApplyPayload, charsBefore: number) => void;
   onSplitPara: (pageIdx: number, para: ParagraphInfo, charsBefore: number) => void;
+  /** Character positions of the active page, loaded in Split Text mode. */
+  cutTextMap: PageTextMap | null;
   onCancelInlineText: () => void;
   onSelectAnnot?: (idx: number | null) => void;
   onDeleteMeasurement?: (id: string) => void;
@@ -1032,6 +1035,7 @@ const PageSlot: React.FC<PageSlotProps> = memo(
     onClearParaSelect,
     onJoinSelectedParas,
     onSplitPara,
+    cutTextMap,
     onCommitInlineText,
     onSplitInlinePara,
     onCancelInlineText,
@@ -2103,6 +2107,16 @@ const PageSlot: React.FC<PageSlotProps> = memo(
               </div>
             );
           })}
+
+        {/* Split Text mode: the cut line follows the pointer */}
+        {isActive && mode === "split_text" && (
+          <TextCutLayer
+            paragraphs={paragraphs}
+            textMap={cutTextMap}
+            tip={strings[lang].splitHereTip}
+            onCut={(para, charsBefore) => onSplitPara(pageMeta.index, para, charsBefore)}
+          />
+        )}
 
         {/* Coherent Line & Paragraph Text Overlays in Edit Text mode */}
         {isActive &&
@@ -3305,6 +3319,19 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
     },
     [doc.doc_id, globalRenderRev, pageRevisions]
   );
+
+  const [cutTextMap, setCutTextMap] = useState<PageTextMap | null>(null);
+  useEffect(() => {
+    if (mode !== "split_text") return;
+    let alive = true;
+    void ensureTextMap(pageIndex).then((tm) => {
+      if (alive) setCutTextMap(tm);
+    });
+    return () => {
+      alive = false;
+      setCutTextMap(null);
+    };
+  }, [mode, pageIndex, ensureTextMap]);
 
   // Preload current page text map in view / text-markup modes so first drag selects immediately
   useEffect(() => {
@@ -5216,7 +5243,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
           onScroll={handleScroll}
           onMouseDownCapture={handleViewportMouseDownCapture}
         >
-      {!reflowView && mode === "edit_text" && editableTextCount === 0 && (
+      {!reflowView && (mode === "edit_text" || mode === "split_text") && editableTextCount === 0 && (
         <div className="canvas-mode-banner">
           <span>{t.scannedPageNoTextBanner}</span>
           {onOpenOcr && (
@@ -5386,6 +5413,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
               onClearParaSelect={handleClearParaSelect}
               onJoinSelectedParas={handleJoinSelectedParas}
               onSplitPara={handleSplitPara}
+              cutTextMap={isActive ? cutTextMap : null}
               onCommitInlineText={handleCommitInlineText}
               onSplitInlinePara={handleSplitInlinePara}
               onCancelInlineText={handleCancelInlineText}

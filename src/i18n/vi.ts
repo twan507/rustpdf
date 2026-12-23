@@ -115,6 +115,7 @@ export const strings = {
 
     // Edit ribbon
     modeEditText: "Sửa văn bản",
+    modeSplitText: "Cắt khối",
     modeAddText: "Thêm văn bản",
     modeEditObject: "Sửa đối tượng",
     insertImage: "Chèn ảnh",
@@ -227,6 +228,8 @@ export const strings = {
       "Chuyển sang chế độ Sửa đối tượng rồi nhấp vào văn bản, hình ảnh hoặc hình vẽ trên trang để di chuyển và chỉnh sửa thuộc tính.",
     inspectorViewHint:
       "Kéo chuột qua văn bản trên trang để chọn và sao chép (Ctrl+C), hoặc chuyển sang thẻ Chỉnh sửa hay Đánh dấu để biên tập tài liệu.",
+    inspectorSplitHint:
+      "Rê chuột vào giữa hai dòng hoặc hai chữ rồi bấm để cắt khối.",
     inspectorTextModeHint:
       "Nhấp vào bất kỳ đoạn văn bản nào trên trang để chỉnh sửa trực tiếp.",
     scannedPageNoTextBanner:
@@ -690,7 +693,7 @@ export const strings = {
     alignJustify: "Đều 2 bên",
     lineSpacingLabel: "Giãn dòng",
     splitTextBoxBtn: "Tách khung chữ tại con trỏ",
-    splitHereTip: "Tách tại đây",
+    splitHereTip: "Cắt tại đây",
     joinTextBoxesBtn: "Gộp khung chữ",
     inlineEdgeDragTip: "Kéo viền để di chuyển khung chữ",
     inlineResizeBoxTip: "Kéo để đổi rộng/cao khung chữ (tự xuống dòng)",
@@ -1081,6 +1084,7 @@ export const strings = {
 
     // Edit ribbon
     modeEditText: "Edit Text",
+    modeSplitText: "Split Text",
     modeAddText: "Add Text",
     modeEditObject: "Edit Objects",
     insertImage: "Insert Image",
@@ -1193,6 +1197,8 @@ export const strings = {
       "Switch to Edit Objects mode and click text, images, or graphics on the page to move and adjust their properties.",
     inspectorViewHint:
       "Drag across text on the page to select and copy (Ctrl+C), or switch to the Edit or Comment tab to modify the document.",
+    inspectorSplitHint:
+      "Point between two lines or two characters, then click to split the block.",
     inspectorTextModeHint:
       "Click any text block on the page to edit it directly.",
     scannedPageNoTextBanner:

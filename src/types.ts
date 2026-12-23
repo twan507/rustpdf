@@ -167,6 +167,7 @@ export type InteractionMode =
   | "view"
   | "edit_object"
   | "edit_text"
+  | "split_text"
   | "edit_paragraph"
   | "add_text"
   | "crop"

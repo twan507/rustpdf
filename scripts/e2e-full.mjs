@@ -991,6 +991,12 @@ async function main() {
             if (cmd === "remove_recent_file") return [];
             if (cmd === "clear_recent_files") return null;
             if (cmd === "get_page_text_map") {
+              if (window.__E2E_LETTERHEAD__) {
+                // Second line only, first word squeezed into the left tenth: cuts must follow real positions
+                const text = "CỤC QUẢN LÝ ĐẤU THẦU";
+                const rects = [...text].map((ch, i) => i < 3 ? [0.14 + i * 0.01, 0.181, 0.01, 0.015] : ch === " " ? [0, 0, 0, 0] : [0.18 + (i - 4) * 0.01625, 0.181, 0.015, 0.015]);
+                return { text, rects };
+              }
               const txt = "Hello RustPDF CAD";
               const rects = Array.from(txt).map((_, i) => [0.14 + i * 0.015, 0.16, 0.013, 0.03]);
               return { text: txt, rects };
@@ -4271,6 +4277,40 @@ async function main() {
       await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'split_text_block' && c.args.charsBefore === 10) && !document.querySelector('.inline-on-page-editor')`),
       "Suite 30: clicking the cut line must split after the first line without opening the editor"
     );
+    // Split Text mode: one button, horizontal cuts between lines and vertical cuts between characters
+    await evalJs(`document.querySelector('[data-tool="split-text"]').click()`);
+    await s30Wait(`!!document.querySelector('[data-tool="text-cut-block"]')`, 3000);
+    await sleep(150);
+    const cutBox = await evalJs(`(() => { const r = document.querySelector('[data-tool="text-cut-block"]').getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; })()`);
+    const guideAt = async (fx, fy) => {
+      await mouseMove(cutBox.x + cutBox.w * fx, cutBox.y + cutBox.h * fy, 0);
+      await sleep(80);
+      return evalJs(`(() => {
+        const g = document.querySelector('[data-tool="text-cut-guide"]');
+        if (!g) return null;
+        const r = g.getBoundingClientRect();
+        return { kind: g.classList.contains('line') ? 'line' : 'word', n: Number(g.dataset.charsBefore), x: r.left, y: r.top, w: r.width, h: r.height };
+      })()`);
+    };
+    const between = await guideAt(0.7, 0.5);
+    assert(between?.kind === "line" && between.n === 10 && between.w > cutBox.w * 0.95, `Suite 30: cut between lines: ${JSON.stringify(between)}`);
+    // The blank after "CỤC" sits at 0.17..0.18 of the page, (0.175 - 0.14) / 0.3 of the block
+    const word = await guideAt(0.13, 0.8);
+    assert(
+      word?.kind === "word" && word.n === 13 && Math.abs(word.x - (cutBox.x + (cutBox.w * 0.035) / 0.3)) < 3 && word.h > cutBox.h * 0.4,
+      `Suite 30: cut between words must sit in the real gap: ${JSON.stringify([word, cutBox])}`
+    );
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await mouseDown(cutBox.x + cutBox.w * 0.13, cutBox.y + cutBox.h * 0.8);
+    await mouseUp(cutBox.x + cutBox.w * 0.13, cutBox.y + cutBox.h * 0.8);
+    await sleep(200);
+    assert(
+      await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'split_text_block' && c.args.charsBefore === 13) && document.querySelector('[data-tool="split-text"]').classList.contains('active') && !document.querySelector('.inline-on-page-editor')`),
+      "Suite 30: clicking must split at the shown cut and keep Split Text on for the next one"
+    );
+    await evalJs(`document.querySelector('[data-tool="split-text"]').click()`);
+    await sleep(80);
+    assert(await evalJs(`!document.querySelector('[data-tool="text-cut-block"]')`), "Suite 30: Split Text did not turn off");
     await evalJs(`window.__E2E_LETTERHEAD__ = false`);
 
     assert(!(await evalJs(`new RegExp("${viRe}").test(document.body.innerText)`)), "Suite 30: VI leak detected in EN mode");

@@ -5099,6 +5099,57 @@ html[data-theme="dark"] .sig-status-badge.invalid {
   transform: translate(-50%, -50%);
 }
 
+/* Split Text mode */
+.text-cut-block {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1px dashed rgba(217, 74, 39, 0.24);
+  cursor: crosshair;
+  z-index: 400;
+}
+
+.text-cut-block.is-hovered {
+  border-color: rgba(217, 74, 39, 0.78);
+  background: rgba(217, 74, 39, 0.045);
+}
+
+.text-cut-guide {
+  position: absolute;
+  color: var(--accent);
+  pointer-events: none;
+  z-index: 410;
+}
+
+.text-cut-guide.line {
+  border-top: 1.5px dashed currentColor;
+  transform: translateY(-50%);
+}
+
+.text-cut-guide.word {
+  border-left: 1.5px dashed currentColor;
+  transform: translateX(-50%);
+}
+
+.text-cut-guide svg {
+  position: absolute;
+  box-sizing: content-box;
+  padding: 3px;
+  border-radius: 999px;
+  background: #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3);
+}
+
+.text-cut-guide.line svg {
+  top: 0;
+  transform: translate(-50%, -50%);
+}
+
+.text-cut-guide.word svg {
+  left: 0;
+  bottom: 100%;
+  transform: translate(-50%, 0) rotate(90deg);
+}
+
 .inline-rich-textarea::selection {
   background: rgba(37, 99, 235, 0.24);
   color: transparent;

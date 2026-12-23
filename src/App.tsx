@@ -1895,7 +1895,7 @@ export const App: React.FC = () => {
       setObjects([]);
       return;
     }
-    if (mode === "edit_object" || mode === "edit_text") {
+    if (mode === "edit_object" || mode === "edit_text" || mode === "split_text") {
       pdfApi
         .listPageObjects(activeDocId, activeCurrentPage)
         .then((list) => {
@@ -1947,7 +1947,7 @@ export const App: React.FC = () => {
       setParagraphs([]);
       return;
     }
-    if (mode === "edit_text" || mode === "edit_paragraph" || reflowView) {
+    if (mode === "edit_text" || mode === "split_text" || mode === "edit_paragraph" || reflowView) {
       pdfApi
         .listPageParagraphs(activeDocId, activeCurrentPage)
         .then((list) => {

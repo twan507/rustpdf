@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
-- **Cut and join text blocks (`src/components/PageCanvas.tsx`, `src/App.tsx`, `crates/pdf-core/src/reflow.rs`):** In **Edit Text** and **Edit Paragraphs**, hovering between two lines of a text block shows a dashed cut line; clicking it splits the block there. Splitting at the cursor also works inside a single line. Splitting and joining no longer move or redraw any text, and the result is stored in the PDF, so it is still there after saving and reopening.
+- **Split Text and joining text blocks (`src/components/TextCutLayer.tsx`, `src/utils/textCuts.ts`, `src/components/PageCanvas.tsx`, `crates/pdf-core/src/reflow.rs`):** The new **Split Text** button in the **Edit** tab shows a cut line under the pointer: horizontal between two lines, vertical between two characters of a line. Each click splits the block there, and the mode stays on for the next cut. In **Edit Text** and **Edit Paragraphs**, hovering between two lines of a text block shows a dashed cut line; clicking it splits the block there. Splitting at the cursor also works inside a single line. Splitting and joining no longer move or redraw any text, and the result is stored in the PDF, so it is still there after saving and reopening.
 
 ### Changed
 - **Shared update reminder window (`update.html`, `src/styles/cua-so.css`, `src/update-prompt.tsx`, `src-tauri/src/update_prompt.rs`):** Adopted the shared 380 × 188 update reminder layout with native Windows 11 border and shadow, RustPDF brand header (`#cf4322`), Escape shortcut handling, and a dedicated message when reopening the app fails.
