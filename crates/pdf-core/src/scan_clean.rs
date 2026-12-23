@@ -1490,12 +1490,12 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
         if slopes.is_empty() {
             return None;
         }
-        let k = median_f(&mut slopes);
+        let mut k = median_f(&mut slopes);
         if k.abs() > 0.088 {
             return None; // > ~5 deg is not a scanned paper edge
         }
         let mut intercepts: Vec<f32> = pts.iter().map(|&(x, y)| y - k * x).collect();
-        let c = median_f(&mut intercepts);
+        let mut c = median_f(&mut intercepts);
         let mut resids: Vec<f32> = pts.iter().map(|&(x, y)| (y - (k * x + c)).abs()).collect();
         let inlier_tol = (0.65 * mm).max(2.5);
         let inliers = resids.iter().filter(|&&r| r <= inlier_tol).count();
@@ -1506,9 +1506,9 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
 
         let d0 = c;
         let d1 = k * par_len as f32 + c;
-        let d_max = d0.max(d1);
+        let mut d_max = d0.max(d1);
         let d_min = d0.min(d1);
-        let d_mid = (d0 + d1) * 0.5;
+        let mut d_mid = (d0 + d1) * 0.5;
         if d_max <= 0.5 || d_min < -(0.8 * mm) || d_max > max_border_px as f32 + 0.5 * mm {
             return None;
         }
@@ -1844,7 +1844,7 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
                 dip_segs += 1;
             }
         }
-        let cue_edge_shadow = dip_valid >= 20 && dip_segs * 100 >= dip_valid * 45;
+        let mut cue_edge_shadow = dip_valid >= 20 && dip_segs * 100 >= dip_valid * 45;
 
         // (c) Tilted paper edge relative to image border.
         let span_delta = (d1 - d0).abs();
@@ -1903,8 +1903,11 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
             let back_1mm = (1.0 * mm).round().max(2.0) as usize;
             let step_rad = (0.65 * mm).ceil().max(2.0) as usize;
             let step_span = (0.35 * mm).round().max(2.0) as usize;
+            let trough_off = (0.65 * mm).round().max(2.0) as usize;
+            let trough_step = (0.25 * mm).ceil().max(1.0) as usize;
             let mut ramp_segs = 0usize;
             let mut ramp_valid = 0usize;
+            let mut trough_pts: Vec<(f32, f32)> = Vec::new();
             for j in 2..N_SEG.saturating_sub(2) {
                 let pos = (j as f32 + 0.5) * par_len as f32 / N_SEG as f32;
                 let dl = (k * pos + c).round().max(0.0) as usize;
@@ -1930,10 +1933,74 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
                 }
                 if same_hue && mono_rise && mx_rgb_step < 14.0 {
                     ramp_segs += 1;
+                    // If `first_paper` walked past an actual backing-to-paper shadow trough into a
+                    // gentle edge shadow (unlike a plain black-border + book-spine ramp), locate the
+                    // trough so we can snap the crop line right back to the real paper edge.
+                    let dt_hi = dl.saturating_sub(back_1mm);
+                    let dt_lo = fnp + trough_off + 1;
+                    if dt_hi > dt_lo {
+                        let mut best_dt = None;
+                        let mut best_tl = f32::INFINITY;
+                        for dt in (dt_lo..=dt_hi).rev() {
+                            let tl = seg_l[base + dt];
+                            if tl <= seg_l[base + dt - 1] && tl <= seg_l[base + dt + 1] {
+                                let l_out = seg_l[base + dt - trough_off];
+                                let in_idx = (dt + trough_off).min(dl);
+                                let l_in = seg_l[base + in_idx];
+                                if l_out >= tl + 18.0
+                                    && l_in >= tl + 22.0
+                                    && l_in >= paper_l - 28.0
+                                    && chroma_diff(seg_rgb[base + in_idx], paper_rgb) <= 16.0
+                                    && tl < best_tl
+                                {
+                                    best_tl = tl;
+                                    best_dt = Some(dt);
+                                }
+                            }
+                        }
+                        if let Some(dt) = best_dt {
+                            trough_pts.push((pos, (dt + trough_step) as f32));
+                        }
+                    }
                 }
             }
             if ramp_valid >= 20 && ramp_segs * 100 >= ramp_valid * 50 {
-                is_smooth_shadow = true;
+                let mut snapped = false;
+                if trough_pts.len() >= 18 && trough_pts.len() * 100 >= ramp_segs * 50 {
+                    let mut t_slopes = Vec::with_capacity(trough_pts.len() * trough_pts.len() / 2);
+                    for a in 0..trough_pts.len() {
+                        for b in (a + 1)..trough_pts.len() {
+                            let dx = trough_pts[b].0 - trough_pts[a].0;
+                            if dx > min_dx {
+                                t_slopes.push((trough_pts[b].1 - trough_pts[a].1) / dx);
+                            }
+                        }
+                    }
+                    if !t_slopes.is_empty() {
+                        let kt = median_f(&mut t_slopes);
+                        if kt.abs() <= 0.088 {
+                            let mut t_cs: Vec<f32> = trough_pts.iter().map(|&(x, y)| y - kt * x).collect();
+                            let ct = median_f(&mut t_cs);
+                            let mut t_res: Vec<f32> =
+                                trough_pts.iter().map(|&(x, y)| (y - (kt * x + ct)).abs()).collect();
+                            let t_mad = median_f(&mut t_res);
+                            let td0 = ct;
+                            let td1 = kt * par_len as f32 + ct;
+                            let td_max = td0.max(td1);
+                            if t_mad <= (0.35 * mm).max(1.5) && td_max >= 0.8 * mm && td0.min(td1) >= -(0.8 * mm) {
+                                k = kt;
+                                c = ct;
+                                d_max = td_max;
+                                d_mid = (td0 + td1) * 0.5;
+                                cue_edge_shadow = true;
+                                snapped = true;
+                            }
+                        }
+                    }
+                }
+                if !snapped {
+                    is_smooth_shadow = true;
+                }
             }
         }
         if !is_smooth_shadow && !cue_weave_or_noise && !cue_edge_shadow && !cue_tilted && !cue_multi_layer {
@@ -14501,6 +14568,36 @@ mod tests {
                 .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 80)
                 .count();
             assert!(kept_black > 5000, "remove_borders=false must not crop scanner backing");
+        }
+
+        // 6. Multi-layer off-white woven backing + paper-edge shadow trough followed by a mild
+        //    left-edge illumination shadow ramp (must snap to the trough and clean completely)
+        {
+            let mut img = RgbImage::from_pixel(w, h, Rgb([250, 250, 250]));
+            draw_text_block(&mut img, 240, 260, w - 240, h - 260, 72, 12);
+            let edge_d = 5.0 * mm;
+            // Apply mild left shadow on paper (10% dip decaying over 3.5 mm past edge_d)
+            for y in 0..h {
+                for x in (edge_d as u32)..w {
+                    let dx = (x as f32 - edge_d).max(0.0);
+                    let k = 1.0 - 0.08 * (-dx / (3.0 * mm)).exp();
+                    let p = img.get_pixel(x, y).0;
+                    img.put_pixel(
+                        x,
+                        y,
+                        Rgb([(p[0] as f32 * k) as u8, (p[1] as f32 * k) as u8, (p[2] as f32 * k) as u8]),
+                    );
+                }
+            }
+            paint_scanner_backing(&mut img, 0, edge_d, edge_d + 0.4 * mm, BackingStyle::OffWhiteWeave, 0.25, true, true, 0);
+            let page = clean_page(img, dpi, 0, &opts);
+            let comp = composite_for_display(&page, 0);
+            let band = (edge_d + 1.5 * mm) as u32;
+            let dark = (0..band)
+                .flat_map(|x| (220..h - 220).map(move |y| (x, y)))
+                .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 245)
+                .count();
+            assert_eq!(dark, 0, "multi-layer backing with mild edge shadow left {dark} dark px");
         }
     }
 
