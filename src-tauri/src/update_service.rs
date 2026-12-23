@@ -25,6 +25,7 @@ pub struct ServiceOpts {
     pub current: String,
     pub now: i64,
     pub trusted: fn(&Path) -> bool,
+    pub install_check_timeout: Duration,
 }
 
 pub trait Installer {
@@ -380,35 +381,50 @@ pub fn run_once(opts: &ServiceOpts, installer: &dyn Installer) -> Result<Report,
     let mut state_dirty = state.ready != ready;
     state.ready = ready.clone();
 
-    let skip_network = has_marker(&opts.dirs, Marker::Install) && ready.is_some();
+    let install_at_start = has_marker(&opts.dirs, Marker::Install);
+    let manual_check = has_marker(&opts.dirs, Marker::Check);
+    let auto_off = has_marker(&opts.dirs, Marker::AutoOff);
+    let mut checked = false;
 
-    if !skip_network {
-        let manual_check = has_marker(&opts.dirs, Marker::Check);
-        let auto_off = has_marker(&opts.dirs, Marker::AutoOff);
-        if !auto_off || manual_check {
-            if manual_check {
-                clear_marker(&opts.dirs, Marker::Check);
-            }
-            match updater.check() {
-                Ok(found) => {
-                    state.last_ok = Some(opts.now);
-                    ready = found;
-                    state.ready = ready.clone();
-                    match &ready {
-                        Some(rel) => {
-                            append_log(&opts.dirs, opts.now, &format!("ready {}", rel.version))
-                        }
-                        None => append_log(&opts.dirs, opts.now, "up to date"),
+    if !auto_off || manual_check || install_at_start {
+        if manual_check {
+            clear_marker(&opts.dirs, Marker::Check);
+        }
+        let check_res = if install_at_start {
+            updater.check_within(opts.install_check_timeout)
+        } else {
+            updater.check()
+        };
+        checked = true;
+        match check_res {
+            Ok(found) => {
+                state.last_ok = Some(opts.now);
+                ready = found;
+                state.ready = ready.clone();
+                match &ready {
+                    Some(rel) => {
+                        append_log(&opts.dirs, opts.now, &format!("ready {}", rel.version))
                     }
-                }
-                Err(e) => {
-                    append_log(
-                        &opts.dirs,
-                        opts.now,
-                        &format!("check failed: {}", error_kind_label(&e)),
-                    );
+                    None => append_log(&opts.dirs, opts.now, "up to date"),
                 }
             }
+            Err(e) => {
+                append_log(
+                    &opts.dirs,
+                    opts.now,
+                    &format!("check failed: {}", error_kind_label(&e)),
+                );
+            }
+        }
+        if has_marker(&opts.dirs, Marker::Install) {
+            // Publish the updated `ready` version for the UI immediately while keeping `last_check`
+            // unchanged until the install outcome is written, so `wait_service_install` does not
+            // mistake this intermediate state write for a finished turn.
+            if ready.is_some() {
+                write_state(&opts.dirs, &state).map_err(|e| ServiceError::Disk(e.to_string()))?;
+                state_dirty = false;
+            }
+        } else {
             state.last_check = Some(opts.now);
             write_state(&opts.dirs, &state).map_err(|e| ServiceError::Disk(e.to_string()))?;
             state_dirty = false;
@@ -417,7 +433,6 @@ pub fn run_once(opts: &ServiceOpts, installer: &dyn Installer) -> Result<Report,
 
     let mut attempted_install = false;
     if has_marker(&opts.dirs, Marker::Install) {
-        clear_marker(&opts.dirs, Marker::Install);
         if let Some(rel) = ready.clone() {
             attempted_install = true;
             match updater.open_verified(&rel) {
@@ -445,8 +460,12 @@ pub fn run_once(opts: &ServiceOpts, installer: &dyn Installer) -> Result<Report,
                             &format!("install failed {}", rel.version),
                         );
                     }
+                    if checked {
+                        state.last_check = Some(opts.now);
+                    }
                     write_state(&opts.dirs, &state)
                         .map_err(|e| ServiceError::Disk(e.to_string()))?;
+                    clear_marker(&opts.dirs, Marker::Install);
                     state_dirty = false;
                 }
                 Err(e) => {
@@ -463,8 +482,12 @@ pub fn run_once(opts: &ServiceOpts, installer: &dyn Installer) -> Result<Report,
                         opts.now,
                         &format!("verify failed: {}", error_kind_label(&e)),
                     );
+                    if checked {
+                        state.last_check = Some(opts.now);
+                    }
                     write_state(&opts.dirs, &state)
                         .map_err(|e| ServiceError::Disk(e.to_string()))?;
+                    clear_marker(&opts.dirs, Marker::Install);
                     state_dirty = false;
                 }
             }
@@ -474,6 +497,12 @@ pub fn run_once(opts: &ServiceOpts, installer: &dyn Installer) -> Result<Report,
                 opts.now,
                 "install requested without ready release",
             );
+            if checked {
+                state.last_check = Some(opts.now);
+            }
+            write_state(&opts.dirs, &state).map_err(|e| ServiceError::Disk(e.to_string()))?;
+            clear_marker(&opts.dirs, Marker::Install);
+            state_dirty = false;
         }
     }
 
@@ -562,6 +591,7 @@ pub fn main_service() -> i32 {
         current: env!("CARGO_PKG_VERSION").to_string(),
         now: unix_now(),
         trusted: is_trusted_dir,
+        install_check_timeout: crate::updater::INSTALL_CHECK_TIMEOUT,
     };
     let installer = NsisInstaller { install_dir };
     match run_once(&opts, &installer) {
@@ -618,6 +648,7 @@ mod tests {
                 current: "1.0.0".to_string(),
                 now,
                 trusted: |_| true,
+                install_check_timeout: crate::updater::INSTALL_CHECK_TIMEOUT,
             }
         }
     }
@@ -947,6 +978,7 @@ mod tests {
             current: "1.0.0".to_string(),
             now: 1_700_000_100,
             trusted: |_| false,
+            install_check_timeout: crate::updater::INSTALL_CHECK_TIMEOUT,
         };
         let err = run_once(&opts, &installer).unwrap_err();
         assert_eq!(err, ServiceError::UntrustedDir(dirs.root().to_path_buf()));
@@ -1063,5 +1095,399 @@ mod tests {
             Some("schtasks.exe".to_string())
         );
         assert!(exe.is_file(), "expected existing file at {exe:?}");
+    }
+
+    fn update_artifacts_in(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.ends_with(".exe") || n.ends_with(".part") || n == "ready.json")
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn install_request_upgrades_straight_to_latest_release() {
+        let env = TempEnv::new("install-latest");
+        let site = Site::start();
+        site.publish("1.0.1", b"installer-1.0.1");
+        let now = unix_now();
+        let prev = now - 60;
+        let noop = FakeInstaller::returning(true);
+        run_once(&env.opts(&site.url, prev), &noop).unwrap();
+
+        site.publish("1.0.2", b"installer-1.0.2");
+        put_marker(&env.dirs, Marker::Install).unwrap();
+
+        let dirs_check = env.dirs.clone();
+        let observed = std::sync::Arc::new(Mutex::new(None));
+        let observed_ref = std::sync::Arc::clone(&observed);
+        let installer = FakeInstaller::with_fn(move |setup, version| {
+            let st = read_state(&dirs_check);
+            let marker_present = has_marker(&dirs_check, Marker::Install);
+            let bytes = fs::read(setup).unwrap();
+            *observed_ref.lock().unwrap() = Some((version.to_string(), st, marker_present, bytes));
+            true
+        });
+
+        let report = run_once(&env.opts(&site.url, now), &installer).unwrap();
+        assert_eq!(report, Report { remind: false });
+        assert_eq!(installer.calls(), 1);
+
+        let (ver, st_during, marker_during, bytes) =
+            observed.lock().unwrap().take().expect("installer called");
+        assert_eq!(ver, "1.0.2");
+        assert_eq!(bytes, b"installer-1.0.2");
+        assert_eq!(
+            st_during.ready.as_ref().map(|r| r.version.as_str()),
+            Some("1.0.2"),
+            "update.json must already show ready=1.0.2 when installer starts"
+        );
+        assert_eq!(
+            st_during.last_check,
+            Some(prev),
+            "last_check must stay unchanged while installer is running"
+        );
+        assert!(
+            marker_during,
+            "install marker must remain until outcome is written"
+        );
+
+        assert!(!has_marker(&env.dirs, Marker::Install));
+        assert!(
+            update_artifacts_in(&env.dirs.updates()).is_empty(),
+            "leftovers: {:?}",
+            update_artifacts_in(&env.dirs.updates())
+        );
+        let after = read_state(&env.dirs);
+        assert_eq!(after.ready, None);
+        assert_eq!(after.last_check, Some(now));
+        let outcome = after.installed.expect("installed outcome");
+        assert!(outcome.ok);
+        assert_eq!(outcome.version, "1.0.2");
+        assert_eq!(outcome.at, now);
+    }
+
+    #[test]
+    fn install_falls_back_to_cached_when_latest_download_fails() {
+        enum Mode {
+            NotFound,
+            BadSha,
+            Truncated,
+            TrickleTimeout,
+        }
+
+        for (label, mode) in [
+            ("404", Mode::NotFound),
+            ("bad-sha", Mode::BadSha),
+            ("truncated", Mode::Truncated),
+            ("trickle", Mode::TrickleTimeout),
+        ] {
+            let env = TempEnv::new(&format!("fallback-{label}"));
+            let site = Site::start();
+            site.publish("1.0.1", b"installer-1.0.1");
+            let now = unix_now();
+            let noop = FakeInstaller::returning(true);
+            run_once(&env.opts(&site.url, now - 60), &noop).unwrap();
+
+            let body_102 = vec![b'Z'; 400];
+            let file_102 = site.publish("1.0.2", &body_102);
+            let path_102 = format!("/{file_102}");
+            match mode {
+                Mode::NotFound => {
+                    site.routes.lock().unwrap().remove(&path_102);
+                }
+                Mode::BadSha => {
+                    site.put(&path_102, b"corrupted-1.0.2");
+                }
+                Mode::Truncated => {
+                    let full_len = body_102.len();
+                    let partial = body_102[..120].to_vec();
+                    site.put_handler(&path_102, move |stream, _| {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {full_len}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(&partial);
+                        let _ = stream.flush();
+                    });
+                }
+                Mode::TrickleTimeout => {
+                    let body_clone = body_102.clone();
+                    site.put_handler(&path_102, move |stream, stop| {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body_clone.len()
+                        );
+                        let _ = stream.flush();
+                        for chunk in body_clone.chunks(16) {
+                            if stop.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            if stream.write_all(chunk).is_err() || stream.flush().is_err() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(40));
+                        }
+                    });
+                }
+            }
+
+            let hits_before = site.hits().len();
+            put_marker(&env.dirs, Marker::Install).unwrap();
+            let mut opts = env.opts(&site.url, now);
+            opts.install_check_timeout = Duration::from_millis(250);
+
+            let installed_ver = std::sync::Arc::new(Mutex::new(String::new()));
+            let installed_ver_ref = std::sync::Arc::clone(&installed_ver);
+            let installer = FakeInstaller::with_fn(move |setup, version| {
+                assert_eq!(fs::read(setup).unwrap(), b"installer-1.0.1");
+                *installed_ver_ref.lock().unwrap() = version.to_string();
+                true
+            });
+
+            let started = Instant::now();
+            let report = run_once(&opts, &installer).unwrap();
+            assert_eq!(report, Report { remind: false }, "{label}");
+            assert!(
+                site.hits().len() > hits_before,
+                "{label}: must query download site before installing"
+            );
+            assert_eq!(installer.calls(), 1, "{label}");
+            assert_eq!(*installed_ver.lock().unwrap(), "1.0.1", "{label}");
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "{label}: took {:?}",
+                started.elapsed()
+            );
+            assert!(!has_marker(&env.dirs, Marker::Install), "{label}");
+            assert!(
+                update_artifacts_in(&env.dirs.updates()).is_empty(),
+                "{label}: leftovers {:?}",
+                update_artifacts_in(&env.dirs.updates())
+            );
+            let st = read_state(&env.dirs);
+            assert_eq!(st.installed.as_ref().map(|i| (i.ok, i.version.as_str())), Some((true, "1.0.1")));
+        }
+    }
+
+    #[test]
+    fn auto_off_still_upgrades_to_latest_on_install_request() {
+        let env = TempEnv::new("auto-off-install");
+        let site = Site::start();
+        site.publish("1.0.1", b"installer-1.0.1");
+        let now = unix_now();
+        let noop = FakeInstaller::returning(true);
+        run_once(&env.opts(&site.url, now - 60), &noop).unwrap();
+
+        site.publish("1.0.2", b"installer-1.0.2");
+        put_marker(&env.dirs, Marker::AutoOff).unwrap();
+
+        // Without install request, auto-off must not touch the network.
+        let hits_before = site.hits().len();
+        let report_idle = run_once(&env.opts(&site.url, now - 30), &noop).unwrap();
+        assert_eq!(report_idle, Report { remind: true });
+        assert_eq!(site.hits().len(), hits_before);
+        assert_eq!(noop.calls(), 0);
+
+        // With install request, auto-off still queries site and installs 1.0.2, keeping auto-off.
+        put_marker(&env.dirs, Marker::Install).unwrap();
+        let installed_ver = std::sync::Arc::new(Mutex::new(String::new()));
+        let ver_ref = std::sync::Arc::clone(&installed_ver);
+        let installer = FakeInstaller::with_fn(move |_, version| {
+            *ver_ref.lock().unwrap() = version.to_string();
+            true
+        });
+        let report = run_once(&env.opts(&site.url, now), &installer).unwrap();
+        assert_eq!(report, Report { remind: false });
+        assert_eq!(installer.calls(), 1);
+        assert_eq!(*installed_ver.lock().unwrap(), "1.0.2");
+        assert!(has_marker(&env.dirs, Marker::AutoOff));
+        assert!(!has_marker(&env.dirs, Marker::Install));
+    }
+
+    #[test]
+    fn withdrawn_release_aborts_install_and_notifies_waiter_quickly() {
+        let env = TempEnv::new("withdrawn-install");
+        let site = Site::start();
+        site.publish("1.0.1", b"installer-1.0.1");
+        let now = unix_now();
+        let prev = now - 60;
+        let noop = FakeInstaller::returning(true);
+        run_once(&env.opts(&site.url, prev), &noop).unwrap();
+
+        // Site withdraws 1.0.1 by serving current version 1.0.0.
+        site.publish("1.0.0", b"same-version");
+        let before = read_state(&env.dirs);
+        put_marker(&env.dirs, Marker::Install).unwrap();
+
+        let opts = env.opts(&site.url, now);
+        let svc_thread = std::thread::spawn(move || {
+            let installer = FakeInstaller::returning(true);
+            let report = run_once(&opts, &installer).unwrap();
+            (report, installer.calls())
+        });
+
+        let started = Instant::now();
+        let waited = crate::updater::wait_service_install(
+            &env.dirs,
+            &before,
+            "1.0.0",
+            Duration::from_secs(10),
+            Duration::from_millis(20),
+            || Ok(()),
+        );
+        let elapsed = started.elapsed();
+        let (report, calls) = svc_thread.join().unwrap();
+
+        assert_eq!(report, Report { remind: false });
+        assert_eq!(calls, 0, "withdrawn release must not be installed");
+        assert_eq!(waited, Err("install"));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "app must get error quickly, took {elapsed:?}"
+        );
+        assert!(!has_marker(&env.dirs, Marker::Install));
+        assert!(update_artifacts_in(&env.dirs.updates()).is_empty());
+        assert_eq!(read_state(&env.dirs).ready, None);
+
+        // Same-second withdrawal (now == before.last_check) must also fail fast, not wait for timeout.
+        let env2 = TempEnv::new("withdrawn-same-sec");
+        let site2 = Site::start();
+        site2.publish("1.0.1", b"installer-1.0.1");
+        let ts = unix_now();
+        run_once(&env2.opts(&site2.url, ts), &FakeInstaller::returning(true)).unwrap();
+        site2.publish("1.0.0", b"same-version");
+        let before2 = read_state(&env2.dirs);
+        assert_eq!(before2.last_check, Some(ts));
+        put_marker(&env2.dirs, Marker::Install).unwrap();
+        let opts2 = env2.opts(&site2.url, ts);
+        let svc2 = std::thread::spawn(move || {
+            let inst = FakeInstaller::returning(true);
+            run_once(&opts2, &inst).unwrap();
+            inst.calls()
+        });
+        let s2 = Instant::now();
+        let waited2 = crate::updater::wait_service_install(
+            &env2.dirs,
+            &before2,
+            "1.0.0",
+            Duration::from_secs(10),
+            Duration::from_millis(20),
+            || Ok(()),
+        );
+        assert_eq!(svc2.join().unwrap(), 0);
+        assert_eq!(waited2, Err("install"));
+        assert!(s2.elapsed() < Duration::from_secs(2), "took {:?}", s2.elapsed());
+    }
+
+    #[test]
+    fn wait_service_install_receives_latest_version_with_slow_installer() {
+        let env = TempEnv::new("wait-slow-install");
+        let site = Site::start();
+        site.publish("1.0.1", b"installer-1.0.1");
+        let now = unix_now();
+        let prev = now - 60;
+        run_once(&env.opts(&site.url, prev), &FakeInstaller::returning(true)).unwrap();
+
+        site.publish("1.0.2", b"installer-1.0.2");
+        let before = read_state(&env.dirs);
+        put_marker(&env.dirs, Marker::Install).unwrap();
+
+        let opts = env.opts(&site.url, now);
+        let dirs_chk = env.dirs.clone();
+        let svc_thread = std::thread::spawn(move || {
+            let installer = FakeInstaller::with_fn(move |_, version| {
+                assert_eq!(version, "1.0.2");
+                let st = read_state(&dirs_chk);
+                assert_eq!(st.ready.as_ref().map(|r| r.version.as_str()), Some("1.0.2"));
+                assert_eq!(st.last_check, Some(prev));
+                std::thread::sleep(Duration::from_millis(250));
+                true
+            });
+            run_once(&opts, &installer).unwrap();
+            installer.calls()
+        });
+
+        let waited = crate::updater::wait_service_install(
+            &env.dirs,
+            &before,
+            "1.0.0",
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            || Ok(()),
+        );
+        let calls = svc_thread.join().unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(waited, Ok("1.0.2".to_string()));
+    }
+
+    #[test]
+    fn wait_service_install_succeeds_when_requested_during_periodic_download() {
+        let env = TempEnv::new("wait-during-periodic");
+        let site = Site::start();
+        site.publish("1.0.1", b"installer-1.0.1");
+        let now = unix_now();
+        let prev = now - 60;
+        run_once(&env.opts(&site.url, prev), &FakeInstaller::returning(true)).unwrap();
+
+        let body_102 = b"installer-1.0.2".to_vec();
+        let file_102 = site.publish("1.0.2", &body_102);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+        let proceed_rx = Mutex::new(proceed_rx);
+        let body_clone = body_102.clone();
+        site.put_handler(&format!("/{file_102}"), move |stream, _| {
+            let _ = started_tx.send(());
+            let _ = proceed_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_clone.len()
+            );
+            let _ = stream.write_all(&body_clone);
+            let _ = stream.flush();
+        });
+
+        // Start a periodic check (no Marker::Install yet) with a slow installer.
+        let opts = env.opts(&site.url, now);
+        let svc_thread = std::thread::spawn(move || {
+            let installer = FakeInstaller::with_fn(move |_, version| {
+                assert_eq!(version, "1.0.2");
+                std::thread::sleep(Duration::from_millis(250));
+                true
+            });
+            run_once(&opts, &installer).unwrap();
+            installer.calls()
+        });
+
+        // Wait until periodic run is mid-download of 1.0.2, then request install from the app.
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("periodic download started");
+        let before = read_state(&env.dirs);
+        assert_eq!(before.last_check, Some(prev));
+        put_marker(&env.dirs, Marker::Install).unwrap();
+        proceed_tx.send(()).unwrap();
+
+        let reruns = AtomicUsize::new(0);
+        let waited = crate::updater::wait_service_install(
+            &env.dirs,
+            &before,
+            "1.0.0",
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            || {
+                reruns.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        let calls = svc_thread.join().unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(waited, Ok("1.0.2".to_string()));
+        assert_eq!(reruns.load(Ordering::SeqCst), 0);
     }
 }

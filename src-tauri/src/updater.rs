@@ -27,6 +27,8 @@ const FIRST_CHECK_DELAY: Duration = Duration::from_secs(5);
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Total budget (lock wait + status check + download) when a user is waiting for an install.
+pub(crate) const INSTALL_CHECK_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 const SERVICE_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 const SERVICE_INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const SERVICE_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -170,6 +172,13 @@ pub struct Updater {
     current: String,
 }
 
+fn remaining(deadline: Instant) -> Result<Duration, UpdateError> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| UpdateError::Network("timed out".into()))
+}
+
 impl Updater {
     /// `None` unless the address is an `https://` folder (or `http://127.0.0.1` for tests).
     pub fn new(base_url: &str, dir: PathBuf, current: &str) -> Option<Self> {
@@ -182,11 +191,11 @@ impl Updater {
         })
     }
 
-    fn client(&self) -> Result<reqwest::blocking::Client, UpdateError> {
+    fn client(&self, connect_limit: Duration) -> Result<reqwest::blocking::Client, UpdateError> {
         reqwest::blocking::Client::builder()
             .https_only(!is_loopback(&self.base_url))
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(STATUS_TIMEOUT)
+            .connect_timeout(connect_limit)
             .user_agent("RustPDF")
             .build()
             .map_err(network)
@@ -225,16 +234,18 @@ impl Updater {
         options.open(self.dir.join(LOCK_FILE)).map(Some)
     }
 
-    fn lock(&self) -> Result<File, UpdateError> {
-        let start = Instant::now();
+    fn lock_until(&self, deadline: Instant) -> Result<File, UpdateError> {
         loop {
             if let Some(lock) = self.try_lock().map_err(disk)? {
                 return Ok(lock);
             }
-            if start.elapsed() > DOWNLOAD_TIMEOUT {
+            let Some(rem) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
                 return Err(UpdateError::Disk("update folder is busy".into()));
-            }
-            std::thread::sleep(Duration::from_millis(250));
+            };
+            std::thread::sleep(rem.min(Duration::from_millis(250)));
         }
     }
 
@@ -276,16 +287,35 @@ impl Updater {
 
     /// Asks the site for the newest release and downloads it when it is newer than this build.
     pub fn check(&self) -> Result<Option<Release>, UpdateError> {
-        let _lock = self.lock()?;
-        let client = self.client()?;
+        self.check_within(DOWNLOAD_TIMEOUT)
+    }
 
+    /// Like `check`, bounded by a single wall-clock deadline across lock wait, status query, and download.
+    pub fn check_within(&self, timeout: Duration) -> Result<Option<Release>, UpdateError> {
+        let deadline = Instant::now() + timeout;
+        let _lock = self.lock_until(deadline)?;
+        let rem = remaining(deadline)?;
+        let client = self.client(STATUS_TIMEOUT.min(rem))?;
+
+        let status_limit = STATUS_TIMEOUT.min(remaining(deadline)?);
+        let mut res = self.get(&client, "status.json", status_limit)?;
         let mut body = Vec::new();
-        self.get(&client, "status.json", STATUS_TIMEOUT)?
-            .take(MAX_STATUS_BYTES + 1)
-            .read_to_end(&mut body)
-            .map_err(network)?;
-        if body.len() as u64 > MAX_STATUS_BYTES {
-            return Err(UpdateError::BadData("status.json is too large".into()));
+        let mut buf = [0u8; 8192];
+        loop {
+            if Instant::now() >= deadline {
+                return Err(UpdateError::Network("timed out".into()));
+            }
+            let n = res.read(&mut buf).map_err(network)?;
+            if n == 0 {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(UpdateError::Network("timed out".into()));
+            }
+            if (body.len() + n) as u64 > MAX_STATUS_BYTES {
+                return Err(UpdateError::BadData("status.json is too large".into()));
+            }
+            body.extend_from_slice(&buf[..n]);
         }
         let release = parse_status(&body)?;
 
@@ -294,7 +324,7 @@ impl Updater {
             return Ok(None);
         }
         if self.open_verified(&release).is_err() {
-            self.download(&client, &release)?;
+            self.download(&client, &release, deadline)?;
         }
         let record = serde_json::to_vec(&release).map_err(disk)?;
         std::fs::write(self.dir.join(RECORD_FILE), record).map_err(disk)?;
@@ -306,9 +336,10 @@ impl Updater {
         &self,
         client: &reqwest::blocking::Client,
         release: &Release,
+        deadline: Instant,
     ) -> Result<(), UpdateError> {
         let part = self.dir.join(format!("{}.part", release.file));
-        let result = self.download_to(client, release, &part);
+        let result = self.download_to(client, release, &part, deadline);
         if result.is_err() {
             let _ = std::fs::remove_file(&part);
         }
@@ -320,16 +351,24 @@ impl Updater {
         client: &reqwest::blocking::Client,
         release: &Release,
         part: &Path,
+        deadline: Instant,
     ) -> Result<(), UpdateError> {
-        let mut res = self.get(client, &release.file, DOWNLOAD_TIMEOUT)?;
+        let dl_limit = remaining(deadline)?;
+        let mut res = self.get(client, &release.file, dl_limit)?;
         let mut out = File::create(part).map_err(disk)?;
         let mut hasher = Sha256::new();
         let mut written = 0u64;
         let mut buf = vec![0u8; 128 * 1024];
         loop {
+            if Instant::now() >= deadline {
+                return Err(UpdateError::Network("download timed out".into()));
+            }
             let n = res.read(&mut buf).map_err(network)?;
             if n == 0 {
                 break;
+            }
+            if Instant::now() >= deadline {
+                return Err(UpdateError::Network("download timed out".into()));
             }
             written += n as u64;
             if written > release.size {
@@ -665,6 +704,7 @@ fn wait_service_check(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn wait_service_install(
     dirs: &MachineDirs,
     before: &MachineState,
@@ -673,8 +713,22 @@ pub(crate) fn wait_service_install(
     poll: Duration,
     rerun: impl Fn() -> Result<(), &'static str>,
 ) -> Result<String, &'static str> {
+    wait_service_install_watching(dirs, before, current, timeout, poll, rerun, |_| {})
+}
+
+fn wait_service_install_watching(
+    dirs: &MachineDirs,
+    before: &MachineState,
+    current: &str,
+    timeout: Duration,
+    poll: Duration,
+    rerun: impl Fn() -> Result<(), &'static str>,
+    mut on_ready_change: impl FnMut(&MachineState),
+) -> Result<String, &'static str> {
     let started = Instant::now();
     let mut seen_check = before.last_check;
+    let mut seen_ready = before.ready.as_ref().map(|r| r.version.clone());
+    let mut marker_gone_once = false;
     loop {
         let s = read_state(dirs);
         if s.installed != before.installed {
@@ -684,15 +738,29 @@ pub(crate) fn wait_service_install(
                 _ => Err("install"),
             };
         }
+        let cur_ready = s.ready.as_ref().map(|r| r.version.clone());
+        if cur_ready != seen_ready {
+            seen_ready = cur_ready;
+            on_ready_change(&s);
+        }
+        let marker_present = has_marker(dirs, Marker::Install);
         if s.last_check != seen_check {
-            if !has_marker(dirs, Marker::Install) {
+            if !marker_present {
                 return Err("install");
             }
             seen_check = s.last_check;
+            marker_gone_once = false;
             if let Err(e) = rerun() {
                 clear_marker(dirs, Marker::Install);
                 return Err(e);
             }
+        } else if !marker_present {
+            if marker_gone_once {
+                return Err("install");
+            }
+            marker_gone_once = true;
+        } else {
+            marker_gone_once = false;
         }
         if started.elapsed() >= timeout {
             clear_marker(dirs, Marker::Install);
@@ -705,6 +773,14 @@ pub(crate) fn wait_service_install(
 pub(crate) fn run_service_install_blocking(
     dirs: &MachineDirs,
     current: &str,
+) -> Result<String, &'static str> {
+    run_service_install_blocking_watching(dirs, current, |_| {})
+}
+
+fn run_service_install_blocking_watching(
+    dirs: &MachineDirs,
+    current: &str,
+    on_ready_change: impl FnMut(&MachineState),
 ) -> Result<String, &'static str> {
     let before = read_state(dirs);
     if let Some(inst) = before
@@ -727,13 +803,14 @@ pub(crate) fn run_service_install_blocking(
         clear_marker(dirs, Marker::Install);
         return Err(e);
     }
-    let result = wait_service_install(
+    let result = wait_service_install_watching(
         dirs,
         &before,
         current,
         SERVICE_INSTALL_TIMEOUT,
         SERVICE_POLL_INTERVAL,
         run_service_task,
+        on_ready_change,
     );
     if result.is_err() {
         clear_marker(dirs, Marker::Install);
@@ -888,7 +965,9 @@ impl UpdateService {
             BackendMode::Disabled
         );
         let last = self.last.lock().unwrap_or_else(|p| p.into_inner());
-        let (state, error) = if self.checking.load(Ordering::SeqCst) {
+        let (state, error) = if self.installing.load(Ordering::SeqCst) {
+            ("installing", None)
+        } else if self.checking.load(Ordering::SeqCst) {
             ("checking", None)
         } else if last.0.is_some() {
             ("ready", None)
@@ -987,7 +1066,15 @@ impl UpdateService {
         let _ = std::thread::Builder::new()
             .name("update-install".into())
             .spawn(move || {
-                let err = run_service_install_blocking(&dirs, env!("CARGO_PKG_VERSION")).err();
+                let err = run_service_install_blocking_watching(
+                    &dirs,
+                    env!("CARGO_PKG_VERSION"),
+                    |_| {
+                        let service = app.state::<UpdateService>();
+                        let _ = app.emit("update-info", service.info());
+                    },
+                )
+                .err();
                 let service = app.state::<UpdateService>();
                 *service.service_error.lock().unwrap_or_else(|p| p.into_inner()) = err;
                 service.installing.store(false, Ordering::SeqCst);
@@ -1067,9 +1154,70 @@ pub async fn check_for_update(app: AppHandle) -> Result<UpdateInfo, String> {
     .map_err(|e| e.to_string())
 }
 
+/// Refreshes against the download site within `timeout` before installing in `self` mode.
+/// Falls back to the cached installer on network/download/timeout errors, and drops the cached
+/// installer when the site withdrew the release (`Ok(None)`).
+fn resolve_self_install_release(
+    updater: &Updater,
+    cached: Option<Release>,
+    timeout: Duration,
+) -> Option<Release> {
+    match updater.check_within(timeout) {
+        Ok(found) => found,
+        Err(e) => {
+            eprintln!("update refresh before install failed: {e:?}");
+            cached.or_else(|| updater.pending())
+        }
+    }
+}
+
+fn run_self_install_with<FUnsaved, FOther, FOnRelease, FLaunch>(
+    updater: &Updater,
+    cached: Option<Release>,
+    timeout: Duration,
+    has_unsaved: FUnsaved,
+    has_other_windows: FOther,
+    mut on_resolved: FOnRelease,
+    launch: FLaunch,
+) -> Result<Release, &'static str>
+where
+    FUnsaved: Fn() -> bool,
+    FOther: Fn() -> bool,
+    FOnRelease: FnMut(Option<&Release>),
+    FLaunch: FnOnce(&Path) -> Result<(), &'static str>,
+{
+    if has_unsaved() {
+        return Err("unsaved");
+    }
+    if has_other_windows() {
+        return Err("other_windows");
+    }
+    let resolved = resolve_self_install_release(updater, cached, timeout);
+    on_resolved(resolved.as_ref());
+    let Some(release) = resolved else {
+        return Err("not_ready");
+    };
+    let (path, _held) = updater.open_verified(&release).map_err(|e| {
+        eprintln!("installer rejected: {e:?}");
+        on_resolved(None);
+        "bad_data"
+    })?;
+    // Re-check immediately before launching because refreshing/downloading can take up to 2 minutes
+    // while the user may edit a document or open another window.
+    if has_unsaved() {
+        return Err("unsaved");
+    }
+    if has_other_windows() {
+        return Err("other_windows");
+    }
+    launch(&path)?;
+    Ok(release)
+}
+
 /// In `service` mode: starts the silent install in the background and returns immediately;
 /// progress and result arrive through `update-info` events.
-/// In `self` mode: runs the verified installer and quits (1.0.0 path).
+/// In `self` mode: refreshes to the latest release within 2 minutes, re-checks unsaved work and
+/// other windows immediately before launching, runs the verified installer, and quits.
 #[tauri::command]
 pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let handle = app.clone();
@@ -1093,16 +1241,28 @@ pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Resul
     if pdf_dirty || md_dirty {
         return Err("unsaved".into());
     }
+    let service = app.state::<UpdateService>();
+    if service.installing.swap(true, Ordering::SeqCst) {
+        return Err("busy".into());
+    }
+    let _ = app.emit("update-info", service.info());
+
     let handle = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        // The installer closes every running RustPDF, so other windows must be closed first.
-        if other_instance_running() {
-            return Err("other_windows");
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        struct ResetInstalling<'a>(&'a AppHandle);
+        impl Drop for ResetInstalling<'_> {
+            fn drop(&mut self) {
+                let svc = self.0.state::<UpdateService>();
+                svc.installing.store(false, Ordering::SeqCst);
+                let _ = self.0.emit("update-info", svc.info());
+            }
         }
+        let _reset = ResetInstalling(&handle);
+
         let service = handle.state::<UpdateService>();
-        let release = {
+        let cached = {
             let last = service.last.lock().unwrap_or_else(|p| p.into_inner());
-            last.0.clone().ok_or("not_ready")?
+            last.0.clone()
         };
         let updater = {
             let guard = service.mode.lock().unwrap_or_else(|p| p.into_inner());
@@ -1115,17 +1275,49 @@ pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Resul
                 _ => return Err("not_ready"),
             }
         };
-        let (path, _held) = updater.open_verified(&release).map_err(|e| {
-            eprintln!("installer rejected: {e:?}");
-            service.last.lock().unwrap_or_else(|p| p.into_inner()).0 = None;
-            "bad_data"
-        })?;
-        launch_installer(&path)
+        let has_unsaved = || {
+            let app_state = handle.state::<AppState>();
+            let (_, pdf_dirty) = app_state.manager.open_summary();
+            let (_, md_dirty) = app_state.md_manager.open_summary();
+            pdf_dirty || md_dirty
+        };
+        let on_resolved = |rel: Option<&Release>| {
+            let svc = handle.state::<UpdateService>();
+            {
+                let mut last = svc.last.lock().unwrap_or_else(|p| p.into_inner());
+                last.0 = rel.cloned();
+                if rel.is_some() {
+                    last.1 = Some(Ok(()));
+                }
+            }
+            let _ = handle.emit("update-info", svc.info());
+        };
+        run_self_install_with(
+            &updater,
+            cached,
+            INSTALL_CHECK_TIMEOUT,
+            has_unsaved,
+            other_instance_running,
+            on_resolved,
+            launch_installer,
+        )
+        .map(|_| ())
     })
-    .await
-    .map_err(|e| e.to_string())??;
-    app.exit(0);
-    Ok(())
+    .await;
+
+    match result {
+        Ok(Ok(())) => {
+            app.exit(0);
+            Ok(())
+        }
+        Ok(Err(code)) => Err(code.into()),
+        Err(e) => {
+            let service = app.state::<UpdateService>();
+            service.installing.store(false, Ordering::SeqCst);
+            let _ = app.emit("update-info", service.info());
+            Err(e.to_string())
+        }
+    }
 }
 
 #[tauri::command]
@@ -1850,5 +2042,198 @@ mod tests {
         );
         assert_eq!(timed_out, Err("service"));
         assert!(!has_marker(&dirs, Marker::Check));
+    }
+
+    #[test]
+    fn check_within_aborts_trickle_download_and_keeps_cached() {
+        let site = Site::start();
+        let dir = temp_dir("trickle-deadline");
+        let up = Updater::new(&site.url, dir.clone(), "1.0.0").unwrap();
+        let file_101 = site.publish("1.0.1", b"installer-1.0.1");
+        assert_eq!(up.check().unwrap().unwrap().version, "1.0.1");
+
+        let body_102 = vec![b'B'; 250];
+        let file_102 = site.publish("1.0.2", &body_102);
+        let body_clone = body_102.clone();
+        site.put_handler(&format!("/{file_102}"), move |stream, stop| {
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_clone.len()
+            );
+            let _ = stream.flush();
+            for chunk in body_clone.chunks(10) {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                if stream.write_all(chunk).is_err() || stream.flush().is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+
+        let started = Instant::now();
+        let err = up
+            .check_within(Duration::from_millis(200))
+            .expect_err("trickle past total deadline must time out");
+        assert!(matches!(err, UpdateError::Network(_)), "got {err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "took too long: {:?}",
+            started.elapsed()
+        );
+        // Partial file must be cleaned and cached 1.0.1 must remain usable.
+        assert_eq!(installers(&dir), vec![file_101]);
+        assert_eq!(up.pending().unwrap().version, "1.0.1");
+    }
+
+    #[test]
+    fn check_within_aborts_stalled_download_and_busy_lock_within_budget() {
+        // 1. Stalled server (headers sent, then stalls with no bytes)
+        let site = Site::start();
+        let dir = temp_dir("stall-deadline");
+        let up = Updater::new(&site.url, dir.clone(), "1.0.0").unwrap();
+        let file_101 = site.publish("1.0.1", b"installer-1.0.1");
+        assert_eq!(up.check().unwrap().unwrap().version, "1.0.1");
+
+        let file_102 = site.publish("1.0.2", b"installer-1.0.2");
+        site.put_handler(&format!("/{file_102}"), move |stream, stop| {
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.flush();
+            let start = Instant::now();
+            while !stop.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+
+        let started = Instant::now();
+        let err = up
+            .check_within(Duration::from_millis(250))
+            .expect_err("stalled download must time out");
+        assert!(matches!(err, UpdateError::Network(_)), "got {err:?}");
+        assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+        assert_eq!(installers(&dir), vec![file_101.clone()]);
+        assert_eq!(up.pending().unwrap().version, "1.0.1");
+
+        // 2. Lock held past budget -> times out quickly without touching network
+        #[cfg(windows)]
+        {
+            let _held_lock = up.try_lock().unwrap().expect("acquire check.lock");
+            let hits_before = site.hits().len();
+            let lock_start = Instant::now();
+            let lock_err = up
+                .check_within(Duration::from_millis(150))
+                .expect_err("held lock must time out");
+            assert!(matches!(lock_err, UpdateError::Disk(_)), "got {lock_err:?}");
+            assert!(lock_start.elapsed() < Duration::from_secs(2));
+            assert_eq!(site.hits().len(), hits_before);
+        }
+    }
+
+    #[test]
+    fn self_install_picks_latest_falls_back_on_error_and_drops_withdrawn() {
+        // 1. Cached 1.0.1, site has 1.0.2 -> picks 1.0.2
+        let site = Site::start();
+        let dir = temp_dir("self-latest");
+        let up = Updater::new(&site.url, dir.clone(), "1.0.0").unwrap();
+        site.publish("1.0.1", b"installer-1.0.1");
+        let rel_101 = up.check().unwrap().unwrap();
+
+        site.publish("1.0.2", b"installer-1.0.2");
+        let chosen = resolve_self_install_release(&up, Some(rel_101.clone()), Duration::from_secs(5));
+        assert_eq!(chosen.as_ref().map(|r| r.version.as_str()), Some("1.0.2"));
+
+        // 2. Cached 1.0.1, site fails (404 on installer) -> falls back to 1.0.1
+        let dir2 = temp_dir("self-fallback");
+        let up2 = Updater::new(&site.url, dir2.clone(), "1.0.0").unwrap();
+        site.publish("1.0.1", b"installer-1.0.1");
+        let cached = up2.check().unwrap().unwrap();
+        let file_102 = site.publish("1.0.2", b"installer-1.0.2");
+        site.routes.lock().unwrap().remove(&format!("/{file_102}"));
+        let fallback = resolve_self_install_release(&up2, Some(cached.clone()), Duration::from_secs(5));
+        assert_eq!(fallback.as_ref().map(|r| r.version.as_str()), Some("1.0.1"));
+
+        // 3. Site withdraws release (publishes current version 1.0.0) -> returns None
+        site.publish("1.0.0", b"same");
+        let withdrawn = resolve_self_install_release(&up2, Some(cached), Duration::from_secs(5));
+        assert_eq!(withdrawn, None);
+        assert_eq!(up2.pending(), None);
+    }
+
+    #[test]
+    fn self_install_rechecks_unsaved_and_other_windows_after_download() {
+        let site = Site::start();
+        let dir = temp_dir("self-recheck");
+        let up = Updater::new(&site.url, dir.clone(), "1.0.0").unwrap();
+        site.publish("1.0.1", b"installer-1.0.1");
+        let cached = up.check().unwrap().unwrap();
+        site.publish("1.0.2", b"installer-1.0.2");
+
+        // Unsaved changes appear during download -> must return "unsaved" and NOT launch.
+        let dirty = AtomicBool::new(false);
+        let launched = AtomicBool::new(false);
+        let mut resolved_ver = None;
+        let err = run_self_install_with(
+            &up,
+            Some(cached.clone()),
+            Duration::from_secs(5),
+            || dirty.load(Ordering::SeqCst),
+            || false,
+            |rel| {
+                resolved_ver = rel.map(|r| r.version.clone());
+                dirty.store(true, Ordering::SeqCst);
+            },
+            |_path| {
+                launched.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert_eq!(err, Err("unsaved"));
+        assert!(!launched.load(Ordering::SeqCst));
+        assert_eq!(resolved_ver.as_deref(), Some("1.0.2"));
+
+        // Another window opens during download -> must return "other_windows" and NOT launch.
+        let other = AtomicBool::new(false);
+        let launched2 = AtomicBool::new(false);
+        let err2 = run_self_install_with(
+            &up,
+            Some(cached.clone()),
+            Duration::from_secs(5),
+            || false,
+            || other.load(Ordering::SeqCst),
+            |_| other.store(true, Ordering::SeqCst),
+            |_path| {
+                launched2.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert_eq!(err2, Err("other_windows"));
+        assert!(!launched2.load(Ordering::SeqCst));
+
+        // Clean state -> launches verified 1.0.2 (held open during launch).
+        let mut launched_path = None;
+        let ok = run_self_install_with(
+            &up,
+            Some(cached),
+            Duration::from_secs(5),
+            || false,
+            || false,
+            |_| {},
+            |path| {
+                #[cfg(windows)]
+                assert!(std::fs::write(path, b"tamper").is_err());
+                launched_path = Some(path.to_path_buf());
+                Ok(())
+            },
+        );
+        assert_eq!(ok.unwrap().version, "1.0.2");
+        assert_eq!(
+            launched_path.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str()),
+            Some("RustPDF_1.0.2_x64-setup.exe")
+        );
     }
 }

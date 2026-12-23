@@ -9,11 +9,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 pub type Routes = Arc<Mutex<HashMap<String, (u16, String, Vec<u8>)>>>;
+pub type Handler = Arc<dyn Fn(&mut TcpStream, &AtomicBool) + Send + Sync>;
+pub type Handlers = Arc<Mutex<HashMap<String, Handler>>>;
 
 /// Minimal static HTTP server on 127.0.0.1: path -> (status, extra header line, body).
 pub struct Site {
     pub url: String,
     pub routes: Routes,
+    handlers: Handlers,
     hits: Arc<Mutex<Vec<String>>>,
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -26,44 +29,69 @@ impl Site {
         let addr = listener.local_addr().unwrap();
         let url = format!("http://{addr}/");
         let routes: Routes = Arc::default();
+        let handlers: Handlers = Arc::default();
         let hits: Arc<Mutex<Vec<String>>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
-        let (r, h, s) = (Arc::clone(&routes), Arc::clone(&hits), Arc::clone(&stop));
+        let (r, hd, h, s) = (
+            Arc::clone(&routes),
+            Arc::clone(&handlers),
+            Arc::clone(&hits),
+            Arc::clone(&stop),
+        );
         let thread = std::thread::spawn(move || {
             for stream in listener.incoming() {
                 if s.load(Ordering::SeqCst) {
                     break;
                 }
-                let Ok(mut stream) = stream else { break };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut first = String::new();
-                let _ = reader.read_line(&mut first);
-                let mut line = String::new();
-                while reader.read_line(&mut line).unwrap_or(0) > 2 {
-                    line.clear();
-                }
-                if first.is_empty() {
-                    continue;
-                }
-                let path = first.split(' ').nth(1).unwrap_or("/").to_string();
-                h.lock().unwrap().push(path.clone());
-                let (code, extra, body) = r
-                    .lock()
-                    .unwrap()
-                    .get(&path)
-                    .cloned()
-                    .unwrap_or((404, String::new(), Vec::new()));
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n",
-                    body.len()
+                let Ok(stream) = stream else { break };
+                let (r, hd, h, s) = (
+                    Arc::clone(&r),
+                    Arc::clone(&hd),
+                    Arc::clone(&h),
+                    Arc::clone(&s),
                 );
-                let _ = stream.write_all(&body);
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let _ = stream.set_nodelay(true);
+                    let Ok(clone) = stream.try_clone() else {
+                        return;
+                    };
+                    let mut reader = BufReader::new(clone);
+                    let mut first = String::new();
+                    let _ = reader.read_line(&mut first);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                        line.clear();
+                    }
+                    if first.is_empty() {
+                        return;
+                    }
+                    let path = first.split(' ').nth(1).unwrap_or("/").to_string();
+                    h.lock().unwrap().push(path.clone());
+                    let custom = hd.lock().unwrap().get(&path).cloned();
+                    if let Some(handler) = custom {
+                        handler(&mut stream, &s);
+                        return;
+                    }
+                    let (code, extra, body) = r
+                        .lock()
+                        .unwrap()
+                        .get(&path)
+                        .cloned()
+                        .unwrap_or((404, String::new(), Vec::new()));
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(&body);
+                });
             }
         });
         Site {
             url,
             routes,
+            handlers,
             hits,
             addr,
             stop,
@@ -72,10 +100,21 @@ impl Site {
     }
 
     pub fn put(&self, path: &str, body: &[u8]) {
+        self.handlers.lock().unwrap().remove(path);
         self.routes
             .lock()
             .unwrap()
             .insert(path.into(), (200, String::new(), body.to_vec()));
+    }
+
+    pub fn put_handler<F>(&self, path: &str, f: F)
+    where
+        F: Fn(&mut TcpStream, &AtomicBool) + Send + Sync + 'static,
+    {
+        self.handlers
+            .lock()
+            .unwrap()
+            .insert(path.into(), Arc::new(f));
     }
 
     /// Publishes an installer and points `status.json` at it.
