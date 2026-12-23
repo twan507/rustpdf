@@ -5,27 +5,48 @@ use crate::pdfium_ffi::{
 };
 use crate::types::{PdfError, PdfResult};
 use std::collections::HashMap;
-use std::ffi::c_uint;
+use std::ffi::{c_uint, CString};
 use std::sync::Arc;
 
 /// A system font embedded in the document, closed when dropped.
 pub(crate) struct DrawFont<'a> {
     api: &'a PdfiumApi,
     pub handle: FpdfFont,
+    /// Set when the text is written with [`TtfMetrics::codes`].
     metrics: Option<Arc<TtfMetrics>>,
 }
 
 impl<'a> DrawFont<'a> {
     pub fn load(api: &'a PdfiumApi, doc: FpdfDocument, family: &str, bold: bool, italic: bool) -> PdfResult<Self> {
         let bytes = fonts::load_font_bytes(family, bold, italic)?;
-        // 1 = CID font with Identity-H, for full Unicode (Vietnamese)
-        let handle = unsafe {
-            (api.fpdf_text_load_font)(doc, bytes.as_ptr(), bytes.len() as c_uint, FPDF_FONT_TRUETYPE, 1)
-        };
+        let metrics = fonts::get_ttf_metrics(family, bold, italic);
+        // The character codes and the ToUnicode map are ours. PDFium's own map turns the hyphen of
+        // common fonts into a soft hyphen, and then no reader finds "12/QĐ-BTC" in the file.
+        let mut handle = std::ptr::null_mut();
+        if let Some(m) = metrics.as_ref() {
+            let to_unicode = CString::new(m.codes().to_unicode()).unwrap_or_default();
+            let glyphs = m.codes().glyph_map();
+            handle = unsafe {
+                (api.fpdf_text_load_cid_type2_font)(
+                    doc,
+                    bytes.as_ptr(),
+                    bytes.len() as c_uint,
+                    to_unicode.as_ptr(),
+                    glyphs.as_ptr(),
+                    glyphs.len() as c_uint,
+                )
+            };
+        }
+        let own_codes = !handle.is_null();
+        if handle.is_null() {
+            handle = unsafe {
+                (api.fpdf_text_load_font)(doc, bytes.as_ptr(), bytes.len() as c_uint, FPDF_FONT_TRUETYPE, 1)
+            };
+        }
         if handle.is_null() {
             return Err(PdfError::Font("FPDFText_LoadFont returned null".into()));
         }
-        Ok(Self { api, handle, metrics: fonts::get_ttf_metrics(family, bold, italic) })
+        Ok(Self { api, handle, metrics: metrics.filter(|_| own_codes) })
     }
 
     /// `family`, or the first installed font that can draw all of `text` when `family` cannot.
@@ -42,14 +63,14 @@ impl<'a> DrawFont<'a> {
 
     /// Sets the text of `obj`, which must have been created with this font.
     ///
-    /// `FPDFText_SetText` finds each character by searching the font's ToUnicode map backwards and
-    /// writes code 0, an empty box, for some characters that share a glyph with others, such as
-    /// the hyphen of Calibri. Codes of these fonts are glyph numbers, so they are written directly.
+    /// `FPDFText_SetText` finds each character by searching a ToUnicode map backwards and writes
+    /// code 0, an empty box, for some characters that share a glyph with others, such as the hyphen
+    /// of Calibri. The codes are known here, so they are written directly.
     pub fn set_text(&self, obj: FpdfPageObject, text: &str) -> bool {
         let codes: Option<Vec<u32>> = self
             .metrics
             .as_ref()
-            .map(|m| text.chars().map(|c| m.glyph_id(if c.is_whitespace() { ' ' } else { c }) as u32).collect());
+            .map(|m| text.chars().map(|c| m.codes().code(if c.is_whitespace() { ' ' } else { c }).into()).collect());
         unsafe {
             match codes {
                 Some(codes) if !codes.is_empty() => {

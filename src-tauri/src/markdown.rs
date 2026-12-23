@@ -418,7 +418,7 @@ impl MarkdownManager {
             };
             let mut matches = Vec::new();
             for (line_idx, line) in s.content.lines().enumerate() {
-                let (folded_chars, _) = fold_text_with_map(line);
+                let (folded_chars, _) = fold_text_with_map(line, folded_q.contains('-'));
                 let folded_line: String = folded_chars.into_iter().collect();
                 if folded_line.contains(&folded_q) {
                     let snippet = line.trim();

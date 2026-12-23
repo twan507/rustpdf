@@ -384,6 +384,14 @@ pub struct PdfiumApi {
         c_int,
         FpdfBool,
     ) -> FpdfFont,
+    pub fpdf_text_load_cid_type2_font: unsafe extern "C" fn(
+        FpdfDocument,
+        *const u8,
+        c_uint,
+        *const c_char,
+        *const u8,
+        c_uint,
+    ) -> FpdfFont,
     pub fpdf_text_load_standard_font:
         unsafe extern "C" fn(FpdfDocument, *const c_char) -> FpdfFont,
     pub fpdf_font_close: unsafe extern "C" fn(FpdfFont),
@@ -779,6 +787,7 @@ impl PdfiumApi {
                     b"FPDFTextObj_SetTextRenderMode\0"
                 ),
                 fpdf_text_load_font: load_sym!(lib, b"FPDFText_LoadFont\0"),
+                fpdf_text_load_cid_type2_font: load_sym!(lib, b"FPDFText_LoadCidType2Font\0"),
                 fpdf_text_load_standard_font: load_sym!(lib, b"FPDFText_LoadStandardFont\0"),
                 fpdf_font_close: load_sym!(lib, b"FPDFFont_Close\0"),
                 fpdf_font_get_base_font_name: load_sym!(lib, b"FPDFFont_GetBaseFontName\0"),

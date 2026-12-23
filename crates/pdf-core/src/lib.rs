@@ -683,7 +683,7 @@ impl DocumentManager {
             )
         };
 
-        let (new_bytes_arc, orig_enc, result) = with_pdfium(|api| {
+        let (mut saved, orig_enc, orig_needs_pw, incremental, lost_spacing, result) = with_pdfium(|api| {
             let doc = OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), password.as_deref())?;
             let orig_enc = doc.is_encrypted();
             let orig_needs_pw = orig_enc
@@ -691,25 +691,34 @@ impl DocumentManager {
                 && OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), None).is_err();
             let extents = text_spacing::text_extents(api, &doc, page_index);
             let result = op(api, &doc)?;
-            let mut saved = if has_signatures || doc.has_signatures() {
+            let incremental = has_signatures || doc.has_signatures();
+            let saved = if incremental {
                 doc.save_to_bytes_incremental()?
             } else {
                 doc.save_to_bytes_full()?
             };
-            if !orig_enc && text_spacing::spacing_was_lost(&extents, &text_spacing::text_extents(api, &doc, page_index)) {
-                if let Some(restored) = text_spacing::restore_text_spacing(&bytes, &saved, page_index) {
-                    saved = restored;
-                }
-            }
-            let saved_arc = Arc::new(saved);
+            let lost = text_spacing::spacing_was_lost(&extents, &text_spacing::text_extents(api, &doc, page_index));
+            Ok((saved, orig_enc, orig_needs_pw, incremental, lost, result))
+        })?;
+        if lost_spacing {
+            let restored = if !orig_enc {
+                text_spacing::restore_text_spacing(&bytes, &saved, page_index)
+            } else if !incremental {
+                text_spacing::restore_in_protected(&bytes, &saved, page_index, password.as_deref())
+            } else {
+                None
+            };
+            saved = restored.unwrap_or(saved);
+        }
+        let new_bytes_arc = Arc::new(saved);
+        with_pdfium(|api| {
             security::verify_pdfium_saved_protection(
                 api,
                 orig_enc,
                 orig_needs_pw,
-                Arc::clone(&saved_arc),
+                Arc::clone(&new_bytes_arc),
                 password.as_deref(),
-            )?;
-            Ok((saved_arc, orig_enc, result))
+            )
         })?;
         security::verify_saved_encrypt_p(orig_enc, orig_encrypt_p, &new_bytes_arc)?;
 

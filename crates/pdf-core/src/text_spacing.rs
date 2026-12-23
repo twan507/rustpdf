@@ -5,6 +5,7 @@
 //! line used to shift the letters of the whole page. After an edit this module finds each
 //! unchanged string in the previous content and gives it its original spacing back.
 use crate::pdfium_ffi::{FsMatrix, OwnedDoc, OwnedPage, PdfiumApi, FPDF_PAGEOBJ_TEXT};
+use crate::security;
 use lopdf::content::{Content, Operation};
 use lopdf::{Document, Object, ObjectId};
 use std::collections::HashMap;
@@ -232,6 +233,19 @@ pub(crate) fn restore_text_spacing(before: &[u8], after: &[u8], page_index: usiz
         return None;
     }
     append_streams(after, &new_doc, updates)
+}
+
+/// [`restore_text_spacing`] for a password-protected file, keeping its protection.
+pub(crate) fn restore_in_protected(
+    before: &[u8],
+    after: &[u8],
+    page_index: usize,
+    password: Option<&str>,
+) -> Option<Vec<u8>> {
+    let (before, _) = security::decrypt_for_read(before, password).ok()?;
+    let (after, protection) = security::decrypt_for_edit(after, password).ok()?;
+    let restored = restore_text_spacing(&before, &after, page_index)?;
+    security::reapply_protection(&restored, protection.as_ref()?).ok()
 }
 
 /// Appends new versions of content streams, leaving every existing byte (and signature) in place.

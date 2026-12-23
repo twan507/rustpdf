@@ -108,10 +108,10 @@ Unlike editors that paint white masking rectangles over existing text, RustPDF e
 - The `split_text` mode (`TextCutLayer.tsx`) finds the cut nearest to the pointer with `findTextCut`, using the real character positions of `get_page_text_map`; blanks are preferred over positions inside a word. A cut is passed on as the number of non-blank characters before it, which the page and the editor always count alike.
 - `split_text_block` and `join_text_blocks` only change tags. A split inside a line redraws that line as two pieces at their original positions.
 - `normalize_editable_text` turns the codes PDFium reports for visible hyphens (U+0002, U+FFFE, U+00AD) into `-`; `family_with_glyph` picks another installed font for characters the chosen font cannot draw.
-- All new text goes through `draw_font.rs`. It writes glyph numbers with `FPDFText_SetCharcodes`, because `FPDFText_SetText` writes code 0 (an empty box) for some characters that share a glyph, such as the hyphen of Calibri. `FontSet::line` draws one line with as many fonts as its characters need.
+- All new text goes through `draw_font.rs`. Fonts are embedded with our own character codes, `/CIDToGIDMap` and `/ToUnicode` (`CharCodes` in `fonts.rs`): PDFium's own map gives characters that share a glyph one common code, so a hyphen in Calibri was drawn as an empty box and one in Times New Roman read back as a soft hyphen. `FontSet::line` draws one line with as many fonts as its characters need.
 
 ### Letter Spacing of Untouched Text (`text_spacing.rs`)
-`FPDFPage_GenerateContent` rewrites every text object of a changed content stream as a plain `Tj`, dropping `TJ` kerning, `Tc` and `Tw`. `mutate_page_in_place` measures the text objects before and after an edit; if any changed width in place, the strings of the regenerated stream are paired with those of the previous one and get their original spacing back, appended as an incremental update. Pages without such spacing cost nothing extra; encrypted files are left as PDFium wrote them.
+`FPDFPage_GenerateContent` rewrites every text object of a changed content stream as a plain `Tj`, dropping `TJ` kerning, `Tc` and `Tw`. `mutate_page_in_place` measures the text objects before and after an edit; if any changed width in place, the strings of the regenerated stream are paired with those of the previous one and get their original spacing back, appended as an incremental update. Pages without such spacing cost nothing extra. Protected files are decrypted in memory for this step and get their original protection back; protected files that are also signed are left as PDFium wrote them.
 
 ---
 
@@ -208,7 +208,7 @@ Unlike editors that paint white masking rectangles over existing text, RustPDF e
 RustPDF uses a custom updater (`updater.rs`, `update_state.rs`, `update_service.rs`, `handoff.rs`, `update_prompt.rs`) using the same `status.json` format shared across the download server instead of the Tauri updater plugin:
 
 ```json
-{ "active": true, "app": { "version": "1.0.2", "file": "RustPDF_1.0.2_x64-setup.exe", "sha256": "<64 hex>", "size": 19306447 } }
+{ "active": true, "app": { "version": "1.0.3", "file": "RustPDF_1.0.3_x64-setup.exe", "sha256": "<64 hex>", "size": 19306447 } }
 ```
 
 - **Build-time address:** `RUSTPDF_UPDATE_URL` is embedded at build time (`https://rustpdf.twan.io.vn/` in release builds). Builds without it, such as `pnpm tauri dev`, never contact the network, do not create scheduled tasks, and display *"This build has no automatic updates."* Only `https://` folders (plus `http://127.0.0.1:<port>/` in tests) are accepted, and HTTP redirects are never followed.

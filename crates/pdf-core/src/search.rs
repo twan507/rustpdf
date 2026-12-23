@@ -15,8 +15,8 @@ pub fn is_combining_mark(c: char) -> bool {
     )
 }
 
-/// Maps any Vietnamese or Latin-Extended character to its lowercase ASCII base letter,
-/// dropping combining diacritical marks and soft hyphens.
+/// Maps any Vietnamese or Latin-Extended character to its lowercase ASCII base letter and any dash
+/// to `-`, dropping combining diacritical marks and soft hyphens.
 #[inline]
 pub fn fold_char(c: char) -> Option<char> {
     if is_combining_mark(c) || c == '\u{00AD}' || c == '\0' {
@@ -31,7 +31,8 @@ pub fn fold_char(c: char) -> Option<char> {
     if c == '\u{00A0}' || c.is_whitespace() {
         return Some(' ');
     }
-    let mapped = match c {
+    let mapped = match crate::fonts::typed_char(c) {
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
         // Vietnamese & Latin 'a' family
         'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ă' | 'ạ' | 'ả' | 'ấ' | 'ầ' | 'ẩ' | 'ẫ' | 'ậ'
         | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' | 'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Ă' | 'Ạ' | 'Ả'
@@ -66,16 +67,25 @@ pub fn fold_char(c: char) -> Option<char> {
 
 /// Folds `text` into lowercase, diacritic-insensitive chars while collapsing consecutive
 /// whitespace into a single `' '` and recording the original char index in `text`.
-pub fn fold_text_with_map(text: &str) -> (Vec<char>, Vec<usize>) {
+///
+/// PDFium reports a hyphen at the end of a line, and in many files every hyphen, as a soft one.
+/// `soft_hyphens` keeps those as `-`, so that "12/QĐ-BTC" is found; without it they are dropped, so
+/// that a word broken over two lines is.
+pub fn fold_text_with_map(text: &str, soft_hyphens: bool) -> (Vec<char>, Vec<usize>) {
     let mut folded = Vec::with_capacity(text.len());
     let mut orig_map = Vec::with_capacity(text.len());
     let mut prev_space = false;
 
     for (orig_idx, ch) in text.chars().enumerate() {
-        let Some(fc) = fold_char(ch) else {
+        let folded_ch = if soft_hyphens && ch == '\u{00AD}' { Some('-') } else { fold_char(ch) };
+        let Some(fc) = folded_ch else {
             continue;
         };
         if fc == ' ' {
+            // A code such as "12/QĐ-BTC" may continue on the next line
+            if matches!(ch, '\r' | '\n') && matches!(folded[..], [.., a, '-'] if a.is_alphanumeric()) {
+                continue;
+            }
             if !prev_space {
                 folded.push(' ');
                 orig_map.push(orig_idx);
@@ -92,7 +102,7 @@ pub fn fold_text_with_map(text: &str) -> (Vec<char>, Vec<usize>) {
 }
 
 pub fn fold_query(query: &str) -> Vec<char> {
-    let (mut chars, _) = fold_text_with_map(query);
+    let (mut chars, _) = fold_text_with_map(query, false);
     while chars.first() == Some(&' ') {
         chars.remove(0);
     }
@@ -324,7 +334,7 @@ pub fn search_page_text_and_collect_vocab(
 
     collect_vocab_from_text(text, q_word_count, vocab);
 
-    let (folded_page, orig_map) = fold_text_with_map(text);
+    let (folded_page, orig_map) = fold_text_with_map(text, folded_q.contains(&'-'));
     let q_len = folded_q.len();
     if folded_page.len() < q_len {
         return;
@@ -513,4 +523,34 @@ pub fn ocr_words_to_text_and_rects(words: &[OcrWordBox]) -> (String, Vec<NormRec
         }
     }
     (text, rects)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(text: &str, query: &str) -> bool {
+        let rects = vec![NormRect { x: 0.1, y: 0.1, w: 0.01, h: 0.01 }; text.chars().count()];
+        let mut out = Vec::new();
+        search_page_text_and_collect_vocab(0, text, &rects, false, &fold_query(query), 1, &mut HashMap::new(), &mut out, 10);
+        !out.is_empty()
+    }
+
+    #[test]
+    fn document_numbers_are_found_however_the_hyphen_is_stored() {
+        for hyphen in ['-', '\u{00AD}', '\u{2010}', '\u{2011}', '–'] {
+            for query in ["441/QĐ-QLĐT", "qd-qldt", "QĐ–QLĐT"] {
+                assert!(found(&format!("Số: 441/QĐ{hyphen}QLĐT"), query), "{hyphen:?} {query}");
+            }
+        }
+        assert!(found("Quyết định số 441/QĐ-\r\nQLĐT", "441/QĐ-QLĐT"));
+        assert!(found("mục 1 -\nngày", "1 - ngày"));
+        assert!(!found("441/QĐ QLĐT", "441/QĐ-QLĐT"));
+    }
+
+    #[test]
+    fn words_broken_over_two_lines_are_still_found() {
+        assert!(found("infor\u{00AD}mation", "information"));
+        assert!(found("a \u{037E} b", "a ; b"));
+    }
 }

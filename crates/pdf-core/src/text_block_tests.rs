@@ -341,10 +341,13 @@ fn typed_characters_never_become_empty_boxes() {
         req.runs.as_mut().unwrap()[0].font_family = font.into();
         p.mgr.replace_paragraph_text(&p.id, &req).unwrap();
         assert_eq!(p.empty_boxes(), 0, "edited with {font}");
-        // Read back as typed, so that a second edit starts from the same text
+        // Read back as typed, so that a second edit starts from the same text and any reader finds it
         for b in p.blocks() {
             assert_eq!(b.text, typed, "{font}");
         }
+        let raw = p.mgr.get_page_text_map(&p.id, 0).unwrap().text;
+        assert_eq!(raw.matches("441/QĐ-QLĐT; (1)").count(), 2, "{font}: {raw:?}");
+        assert_eq!(p.mgr.search_doc(&p.id, "441/qđ-qlđt").unwrap().len(), 2, "{font}");
     }
 }
 
@@ -483,8 +486,19 @@ fn editing_keeps_the_spacing_of_kerned_text_elsewhere() {
     let content = "BT /F1 14 Tf 1 0 0 1 70 700 Tm [(KH) 180 (O) -420 (NG) -900 (CACH)] TJ ET\n\
                    BT /F1 14 Tf 3 Tc 8 Tw 1 0 0 1 70 660 Tm (WIDE LETTERS HERE) Tj ET\n\
                    BT /F1 14 Tf 0 Tc 0 Tw 1 0 0 1 70 600 Tm (Edit me) Tj ET\n";
+    let plain = one_page_pdf(content);
+    let locked = crate::security::encrypt_pdf_bytes(&plain, "mo", "chu").unwrap();
+    for (pdf, password) in [(plain, None), (locked, Some("mo"))] {
+        edit_kerned(pdf, password);
+    }
+}
+
+fn edit_kerned(pdf: Vec<u8>, password: Option<&str>) {
     let mgr = DocumentManager::new();
-    let id = mgr.open_bytes("kerned.pdf", one_page_pdf(content)).expect("open").doc_id;
+    let id = mgr
+        .open_detached_bytes(pdf, "kerned.pdf".into(), None, false, password.map(String::from))
+        .expect("open")
+        .doc_id;
     let before = mgr.render_page_png(&id, 0, 2.0).unwrap();
     let p = Page { mgr, id };
     let block = p.block("Edit me");
@@ -499,7 +513,9 @@ fn editing_keeps_the_spacing_of_kerned_text_elsewhere() {
         .flat_map(|y| (0..a.width()).map(move |x| (x, y)))
         .filter(|&(x, y)| a.get_pixel(x, y)[0].abs_diff(b.get_pixel(x, y)[0]) > 60)
         .count();
-    assert_eq!(diff, 0, "{diff} pixels changed outside the edited line");
+    assert_eq!(diff, 0, "{diff} pixels changed outside the edited line, password {password:?}");
+    let saved = p.mgr.get_raw_bytes(&p.id).unwrap();
+    assert_eq!(crate::security::is_pdf_encrypted(&saved), password.is_some());
 }
 
 fn one_page_pdf(content: &str) -> Vec<u8> {

@@ -1,11 +1,11 @@
-use crate::fonts;
+use crate::draw_font::DrawFont;
 use crate::pdfium_ffi::{
-    to_utf16_null, FsMatrix, OwnedDoc, OwnedPage, PdfiumApi, FPDF_FONT_TRUETYPE,
+    FsMatrix, OwnedDoc, OwnedPage, PdfiumApi,
     FPDF_TEXTRENDERMODE_INVISIBLE,
 };
 use crate::render::render_page_bgra;
 use crate::types::{NormRect, OcrLangInfo, PdfError, PdfResult};
-use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
@@ -712,7 +712,7 @@ pub(crate) fn embed_ocr_words_layer(
     doc: &OwnedDoc,
     page_index: usize,
     words: &[OcrWordBox],
-    font_bytes: &[u8],
+    font: &DrawFont,
 ) -> PdfResult<bool> {
     if words.is_empty() {
         return Ok(false);
@@ -720,18 +720,6 @@ pub(crate) fn embed_ocr_words_layer(
     let page = OwnedPage::load(api, doc.doc, page_index)?;
     let geom = page.geometry();
     let (disp_w, disp_h) = geom.display_size();
-    let fnt = unsafe {
-        (api.fpdf_text_load_font)(
-            doc.doc,
-            font_bytes.as_ptr(),
-            font_bytes.len() as c_uint,
-            FPDF_FONT_TRUETYPE,
-            1,
-        )
-    };
-    if fnt.is_null() {
-        return Ok(false);
-    }
 
     let mut inserted_any = false;
     // Align baselines (including line slope for skewed scans) & font sizes across words on the
@@ -878,7 +866,7 @@ pub(crate) fn embed_ocr_words_layer(
                 ((intercept + slope * word_x_pt) / disp_h).clamp(0.005, 0.995);
 
             unsafe {
-                let tobj = (api.fpdf_page_obj_create_text_obj)(doc.doc, fnt, line_font_size);
+                let tobj = (api.fpdf_page_obj_create_text_obj)(doc.doc, font.handle, line_font_size);
                 if tobj.is_null() {
                     continue;
                 }
@@ -887,8 +875,7 @@ pub(crate) fn embed_ocr_words_layer(
                 } else {
                     format!("{} ", wb.text)
                 };
-                let u16s = to_utf16_null(&word_txt);
-                if (api.fpdf_text_set_text)(tobj, u16s.as_ptr()) == 0 {
+                if !font.set_text(tobj, &word_txt) {
                     (api.fpdf_page_obj_destroy)(tobj);
                     continue;
                 }
@@ -931,7 +918,6 @@ pub(crate) fn embed_ocr_words_layer(
         if inserted_any {
             (api.fpdf_page_generate_content)(page.page);
         }
-        (api.fpdf_font_close)(fnt);
     }
     Ok(inserted_any)
 }
@@ -955,8 +941,8 @@ pub fn ocr_pages(
 
     let max_dim = win_ocr::max_image_dimension();
     let scale_200dpi = 200.0f32 / 72.0f32;
-    let font_bytes = if embed_searchable_layer {
-        fonts::load_font_bytes("Arial", false, false).ok()
+    let font = if embed_searchable_layer {
+        DrawFont::load(api, doc.doc, "Arial", false, false).ok()
     } else {
         None
     };
@@ -990,8 +976,8 @@ pub fn ocr_pages(
         }
 
         if embed_searchable_layer && !words.is_empty() {
-            if let Some(ref fbytes) = font_bytes {
-                if embed_ocr_words_layer(api, doc, p_idx, &words, fbytes)? {
+            if let Some(font) = &font {
+                if embed_ocr_words_layer(api, doc, p_idx, &words, font)? {
                     modified_doc = true;
                 }
             }
@@ -1022,12 +1008,12 @@ mod tests {
         page_h: f32,
         words: &[OcrWordBox],
     ) -> (Vec<EmbeddedTextStats>, crate::types::PageTextMap) {
-        let font_bytes = crate::fonts::load_font_bytes("Arial", false, false).expect("Arial font");
         let saved = crate::pdfium_ffi::with_pdfium(|api| {
             let doc = OwnedDoc::new_empty(api)?;
             let p = unsafe { (api.fpdf_page_new)(doc.doc, 0, page_w as f64, page_h as f64) };
             unsafe { (api.fpdf_close_page)(p) };
-            assert!(embed_ocr_words_layer(api, &doc, 0, words, &font_bytes)?);
+            let font = DrawFont::load(api, doc.doc, "Arial", false, false)?;
+            assert!(embed_ocr_words_layer(api, &doc, 0, words, &font)?);
             doc.save_to_bytes_full()
         })
         .expect("embed OCR layer");

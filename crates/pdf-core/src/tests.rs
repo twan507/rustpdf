@@ -4620,12 +4620,12 @@ fn test_ocr_layer_tracks_skewed_1_5_deg_line_and_reads_as_one_line() {
         })
         .collect();
 
-    let font_bytes = crate::fonts::load_font_bytes("Arial", false, false).expect("Arial font");
     let saved = crate::pdfium_ffi::with_pdfium(|api| {
         let doc = crate::pdfium_ffi::OwnedDoc::new_empty(api)?;
         let p = unsafe { (api.fpdf_page_new)(doc.doc, 0, page_w as f64, page_h as f64) };
         unsafe { (api.fpdf_close_page)(p) };
-        let inserted = crate::ocr::embed_ocr_words_layer(api, &doc, 0, &words, &font_bytes)?;
+        let font = crate::draw_font::DrawFont::load(api, doc.doc, "Arial", false, false)?;
+        let inserted = crate::ocr::embed_ocr_words_layer(api, &doc, 0, &words, &font)?;
         assert!(inserted);
         doc.save_to_bytes_full()
     })
@@ -4699,12 +4699,12 @@ fn test_ocr_layer_straight_line_stays_level_and_continuous() {
         })
         .collect();
 
-    let font_bytes = crate::fonts::load_font_bytes("Arial", false, false).expect("Arial font");
     let saved = crate::pdfium_ffi::with_pdfium(|api| {
         let doc = crate::pdfium_ffi::OwnedDoc::new_empty(api)?;
         let p = unsafe { (api.fpdf_page_new)(doc.doc, 0, page_w as f64, page_h as f64) };
         unsafe { (api.fpdf_close_page)(p) };
-        assert!(crate::ocr::embed_ocr_words_layer(api, &doc, 0, &words, &font_bytes)?);
+        let font = crate::draw_font::DrawFont::load(api, doc.doc, "Arial", false, false)?;
+        assert!(crate::ocr::embed_ocr_words_layer(api, &doc, 0, &words, &font)?);
         doc.save_to_bytes_full()
     })
     .expect("embed straight OCR layer");

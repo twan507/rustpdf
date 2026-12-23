@@ -116,6 +116,23 @@ enum CmapData {
 }
 
 impl CmapData {
+    /// Every character the font maps, in code order.
+    fn chars(&self) -> Vec<char> {
+        let ranges: Vec<(u32, u32)> = match self {
+            CmapData::Format12 { groups } => groups.iter().map(|g| (g.0, g.1.min(0x0010_FFFF))).collect(),
+            CmapData::Format4 { segs, .. } => segs.iter().map(|s| (s.start_code.into(), s.end_code.into())).collect(),
+        };
+        let mut chars: Vec<char> = ranges
+            .into_iter()
+            .flat_map(|(from, to)| from..=to)
+            .filter_map(char::from_u32)
+            .filter(|&c| !c.is_control() && self.glyph_id(c) != 0)
+            .collect();
+        chars.sort_unstable();
+        chars.dedup();
+        chars
+    }
+
     fn glyph_id(&self, ch: char) -> u16 {
         let code = ch as u32;
         match self {
@@ -173,9 +190,74 @@ pub struct TtfMetrics {
     /// `(xMin, xMax)` of every glyph outline, empty when the font has no readable `glyf` table.
     x_extents: Vec<(i16, i16)>,
     cmap: CmapData,
+    codes: OnceLock<CharCodes>,
+}
+
+/// Character codes for text written with a font. A code is the glyph number, except that a
+/// character sharing its glyph with one of a lower code (`µ` and `μ`, or both cases in a small
+/// capitals font) gets a code of its own, so that the text reads back exactly as typed.
+#[derive(Debug, Clone)]
+pub struct CharCodes {
+    by_char: BTreeMap<char, u16>,
+    glyphs: Vec<u16>,
+}
+
+impl CharCodes {
+    fn new(cmap: &CmapData, glyph_count: usize) -> Self {
+        let mut glyphs: Vec<u16> = (0..glyph_count.min(0xFFFF) as u16).collect();
+        let mut taken = vec![false; glyphs.len()];
+        let mut by_char = BTreeMap::new();
+        for ch in cmap.chars() {
+            let gid = cmap.glyph_id(ch);
+            match taken.get_mut(gid as usize) {
+                Some(used) if !*used => {
+                    *used = true;
+                    by_char.insert(ch, gid);
+                }
+                Some(_) if glyphs.len() < 0xFFFF => {
+                    by_char.insert(ch, glyphs.len() as u16);
+                    glyphs.push(gid);
+                }
+                _ => {}
+            }
+        }
+        Self { by_char, glyphs }
+    }
+
+    /// Code of `ch`, 0 when the font cannot draw it.
+    pub fn code(&self, ch: char) -> u16 {
+        self.by_char.get(&ch).copied().unwrap_or(0)
+    }
+
+    /// `/CIDToGIDMap` stream.
+    pub fn glyph_map(&self) -> Vec<u8> {
+        self.glyphs.iter().flat_map(|g| g.to_be_bytes()).collect()
+    }
+
+    /// `/ToUnicode` stream.
+    pub fn to_unicode(&self) -> String {
+        let utf16 = |c: char| c.encode_utf16(&mut [0; 2]).iter().map(|u| format!("{u:04X}")).collect::<String>();
+        let pairs: Vec<String> =
+            self.by_char.iter().map(|(ch, code)| format!("<{code:04X}> <{}>\n", utf16(*ch))).collect();
+        let body: String = pairs
+            .chunks(100)
+            .map(|c| format!("{} beginbfchar\n{}endbfchar\n", c.len(), c.concat()))
+            .collect();
+        format!(
+            "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+             /CIDSystemInfo <</Registry (Adobe) /Ordering (Identity) /Supplement 0>> def\n\
+             /CMapName /Adobe-Identity-H def\n/CMapType 2 def\n\
+             1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n{body}\
+             endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
+        )
+    }
 }
 
 impl TtfMetrics {
+    pub fn codes(&self) -> &CharCodes {
+        self.codes.get_or_init(|| CharCodes::new(&self.cmap, self.x_extents.len().max(self.advances.len())))
+    }
+
     /// Glyph number of `ch`, 0 when the font cannot draw it.
     pub fn glyph_id(&self, ch: char) -> u16 {
         self.cmap.glyph_id(ch)
@@ -675,6 +757,7 @@ fn parse_ttf_metrics_from_bytes(bytes: &[u8]) -> Option<TtfMetrics> {
         advances,
         x_extents,
         cmap: best_cmap?,
+        codes: OnceLock::new(),
     })
 }
 
@@ -951,20 +1034,27 @@ pub fn normalize_editable_text(raw: &str) -> String {
     raw.chars()
         .filter_map(|ch| match ch {
             '\u{0002}' | '\u{FFFE}' | '\u{00AD}' | '\u{2010}' | '\u{2011}' => Some('-'),
-            // Look-alikes PDFium reports because they share a glyph with the character that was typed
-            '\u{037E}' | '\u{FE14}' => Some(';'),
-            '\u{FD3E}' => Some('('),
-            '\u{FD3F}' => Some(')'),
-            '\u{02B9}' => Some('\''),
-            '\u{02BA}' => Some('"'),
-            '\u{A78F}' => Some('·'),
             '\u{00A0}' => Some(' '),
             '\n' | '\t' => Some(ch),
             '\r' | '\u{FEFF}' | '\u{200B}'..='\u{200D}' | '\u{2060}' => None,
             c if c.is_control() => None,
-            c => Some(c),
+            c => Some(typed_char(c)),
         })
         .collect()
+}
+
+/// The character people type for a look-alike that files written by PDFium report instead,
+/// because both share a glyph.
+pub fn typed_char(c: char) -> char {
+    match c {
+        '\u{037E}' | '\u{FE14}' => ';',
+        '\u{FD3E}' => '(',
+        '\u{FD3F}' => ')',
+        '\u{02B9}' => '\'',
+        '\u{02BA}' => '"',
+        '\u{A78F}' => '·',
+        c => c,
+    }
 }
 
 pub fn font_ascent_ratio(family: &str, bold: bool, italic: bool) -> f32 {
