@@ -3,8 +3,6 @@ import ReactDOM from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { strings, type Lang } from "./i18n/vi";
 
-const DOWNLOAD_PAGE_URL = "https://rustpdf.twan.io.vn/";
-
 interface PromptInfo {
   current: string;
   version: string | null;
@@ -22,7 +20,13 @@ type PromptPhase =
   | { kind: "offer"; version: string }
   | { kind: "busy"; version: string }
   | { kind: "done"; version: string }
-  | { kind: "error"; code: string };
+  | { kind: "error"; code: string }
+  | { kind: "noopen" };
+
+const APP_THEME_VARS = {
+  "--mau": "#cf4322",
+  "--mau-dam": "#9c3115",
+} as React.CSSProperties;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -33,10 +37,15 @@ const UpdatePromptApp: React.FC = () => {
 
   const lang: Lang = info?.lang === "vi" ? "vi" : "en";
   const t = strings[lang];
+  const nen = info?.theme === "dark" ? "toi" : "sang";
 
   const closeWindow = useCallback(() => {
     void invoke("prompt_close").catch(() => {});
   }, []);
+
+  const handleLater = useCallback(() => {
+    void invoke("prompt_later").catch(() => closeWindow());
+  }, [closeWindow]);
 
   const followInAppInstall = useCallback(
     async (initialBusy: boolean) => {
@@ -133,19 +142,31 @@ const UpdatePromptApp: React.FC = () => {
     };
   }, [info, phase.kind]);
 
-  // The window stays hidden until the text and the logo are drawn
+  // Escape acts like the left button (or the single button); disabled while installing.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (phase.kind === "offer") {
+        e.preventDefault();
+        handleLater();
+      } else if (phase.kind === "done" || phase.kind === "error" || phase.kind === "noopen") {
+        e.preventDefault();
+        closeWindow();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [phase.kind, handleLater, closeWindow]);
+
+  // The window stays hidden until the text and the logo are drawn.
   const drawn = phase.kind !== "loading";
   useEffect(() => {
     if (!drawn) return;
-    const logo = document.querySelector<HTMLImageElement>(".prompt-logo");
+    const logo = document.querySelector<HTMLImageElement>(".cn-app img");
     void Promise.race([logo?.decode().catch(() => {}), sleep(300)]).then(() =>
       invoke("prompt_ready").catch(() => {})
     );
   }, [drawn]);
-
-  const handleLater = () => {
-    void invoke("prompt_later").catch(() => closeWindow());
-  };
 
   const handleUpdate = async () => {
     if (!info || phase.kind !== "offer") return;
@@ -170,125 +191,104 @@ const UpdatePromptApp: React.FC = () => {
   };
 
   const handleOpenApp = () => {
-    void invoke("prompt_open_app").catch((err) => {
+    void invoke("prompt_open_app").catch(() => {
       if (mountedRef.current) {
-        setPhase({ kind: "error", code: String(err || "install") });
+        setPhase({ kind: "noopen" });
       }
     });
   };
 
-  const handleOpenDownloadPage = (e: React.MouseEvent<HTMLAnchorElement>) => {
-    e.preventDefault();
-    void invoke("open_external_url", { url: DOWNLOAD_PAGE_URL }).catch(() => {});
-  };
-
   if (!info || phase.kind === "loading") {
-    return <main className="prompt" data-tauri-drag-region />;
+    return <main className="cn" data-nen={nen} style={APP_THEME_VARS} data-tauri-drag-region />;
   }
 
   let title = "";
   let body = "";
   let showProgress = false;
-  let showLink = false;
 
   if (phase.kind === "offer") {
     title = t.promptNewTitle(phase.version);
     body = t.promptCurrentDesc(info.current);
   } else if (phase.kind === "busy") {
     title = t.updateInstalling(phase.version);
-    body = info.in_app ? t.promptBusyInApp : t.promptBusyStandalone;
+    body = t.promptBusyDesc;
     showProgress = true;
   } else if (phase.kind === "done") {
     title = t.promptDoneTitle(phase.version);
-    body = t.promptDoneDesc;
+  } else if (phase.kind === "noopen") {
+    title = t.promptNoOpenTitle;
+    body = t.promptNoOpenDesc;
   } else {
     title = t.promptFailedTitle;
-    showLink = true;
   }
 
   return (
-    <main className="prompt" data-tauri-drag-region>
-      <div className="prompt-main" data-tauri-drag-region>
-        <img className="prompt-logo" src="/logo.png" alt="" />
-        <div className="prompt-body" role="status" aria-live="polite" data-tauri-drag-region>
-          <h1 className="prompt-title" data-tool="prompt-title" data-tauri-drag-region>
-            {title}
-          </h1>
-          {body && (
-            <p className="prompt-text" data-tool="prompt-text" data-tauri-drag-region>
-              {body}
-            </p>
-          )}
-          {showLink && (
-            <a
-              href={DOWNLOAD_PAGE_URL}
-              className="prompt-link"
-              data-tool="prompt-download-link"
-              onClick={handleOpenDownloadPage}
-            >
-              {t.updateDownloadLink}
-            </a>
-          )}
-          {showProgress && (
-            <span
-              className="prompt-progress"
-              data-tool="prompt-progress"
-              aria-hidden="true"
-            />
-          )}
-        </div>
+    <main className="cn" data-nen={nen} style={APP_THEME_VARS} data-tauri-drag-region>
+      <div className="cn-app" data-tauri-drag-region>
+        <img src="/rustpdf.png" alt="" draggable={false} data-tauri-drag-region />
+        <span data-tauri-drag-region>RustPDF</span>
       </div>
-
-      <div className="prompt-actions">
-        {phase.kind === "offer" && (
-          <>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              data-tool="prompt-later"
-              onClick={handleLater}
-            >
-              {t.promptLater}
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              data-tool="prompt-update"
-              onClick={() => void handleUpdate()}
-            >
-              {t.updateNow}
-            </button>
-          </>
+      <div className="cn-giua" role="status" aria-live="polite" data-tauri-drag-region>
+        <h1 data-tool="prompt-title" data-tauri-drag-region>
+          {title}
+        </h1>
+        {body && (
+          <p data-tool="prompt-text" data-tauri-drag-region>
+            {body}
+          </p>
         )}
-        {phase.kind === "done" && (
-          <>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              data-tool="prompt-close"
-              onClick={closeWindow}
-            >
-              {t.close}
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              data-tool="prompt-open-app"
-              onClick={handleOpenApp}
-            >
-              {t.promptOpenApp}
-            </button>
-          </>
-        )}
-        {phase.kind === "error" && (
-          <button
-            type="button"
-            className="btn btn-primary"
-            data-tool="prompt-close"
-            onClick={closeWindow}
-          >
-            {t.close}
-          </button>
+      </div>
+      <div className="cn-duoi" data-tauri-drag-region>
+        {showProgress ? (
+          <div
+            className="cn-chay"
+            data-tool="prompt-progress"
+            aria-hidden="true"
+            data-tauri-drag-region
+          />
+        ) : (
+          <div className="cn-nut" data-tauri-drag-region>
+            {phase.kind === "offer" && (
+              <>
+                <button type="button" data-tool="prompt-later" onClick={handleLater}>
+                  {t.promptLater}
+                </button>
+                <button
+                  type="button"
+                  className="chinh"
+                  data-tool="prompt-update"
+                  onClick={() => void handleUpdate()}
+                >
+                  {t.updateNow}
+                </button>
+              </>
+            )}
+            {phase.kind === "done" && (
+              <>
+                <button type="button" data-tool="prompt-close" onClick={closeWindow}>
+                  {t.close}
+                </button>
+                <button
+                  type="button"
+                  className="chinh"
+                  data-tool="prompt-open-app"
+                  onClick={handleOpenApp}
+                >
+                  {t.promptOpenApp}
+                </button>
+              </>
+            )}
+            {(phase.kind === "error" || phase.kind === "noopen") && (
+              <button
+                type="button"
+                className="chinh"
+                data-tool="prompt-close"
+                onClick={closeWindow}
+              >
+                {t.close}
+              </button>
+            )}
+          </div>
         )}
       </div>
     </main>

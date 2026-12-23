@@ -47,16 +47,17 @@ Không làm: công tắc tắt từ xa, khoá app, đếm ngày, gửi dữ li�
 
 - Chạy `rustpdf.exe update-prompt` sau khi đăng nhập 3 phút và khi tác vụ cập nhật gọi.
 - Thoát ngay khi: không có bản mới đã tải, chưa tới giờ nhắc, người dùng đã tắt nhắc, tài khoản chưa từng mở RustPDF, hoặc RustPDF đang mở (khi đó app tự nhắc).
-- Cửa sổ 440 × 190, giữa màn hình, nằm trên cửa sổ khác, không cướp bàn phím. Chờ khi máy khoá, đang trình chiếu hay chạy toàn màn hình.
+- Cửa sổ 380 × 188 theo mẫu chung (`decorations(false)` kèm `shadow(true)`), giữa màn hình, nằm trên cửa sổ khác, không cướp bàn phím. Chờ khi máy khoá, đang trình chiếu hay chạy toàn màn hình.
 - «Nhắc sau» hoặc đóng cửa sổ: 24 giờ sau nhắc lại. Có bản mới hơn thì nhắc ngay.
 
 ```
-┌──────────────────────────────────────────┐
-│ [logo]  Có bản mới 1.0.1                 │
-│         Bạn đang dùng bản 1.0.0.         │
-│                                          │
-│                  [Nhắc sau] [Cập nhật ngay]
-└──────────────────────────────────────────┘
+┌──────────────────────────────────────┐
+│            [logo] RustPDF            │
+├──────────────────────────────────────┤
+│           Có bản mới 1.0.3           │
+│       Phiên bản hiện tại: 1.0.2      │
+│  [   Nhắc sau   ] [ Cập nhật ngay ]  │
+└──────────────────────────────────────┘
 ```
 
 ### 3. Chuyển sang bản mới không ngắt việc

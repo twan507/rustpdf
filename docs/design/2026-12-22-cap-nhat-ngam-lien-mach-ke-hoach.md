@@ -264,12 +264,12 @@ Test:
 - App đang mở: cửa sổ giữ vai chính đọc lại `update.json` mỗi 3 giây (lần đầu sau 20 giây; mỗi phút thì cửa sổ nhắc bật chậm tới 45 giây, cqdt-qn đã gặp) và tự mở cùng cửa sổ này.
 - Giờ nhắc: `%APPDATA%\RustPDF\update_remind.json` `{version, until}`, 24 giờ. Bản khác thì nhắc ngay. `until` xa hơn 24 giờ kể từ bây giờ là do đồng hồ từng sai: coi như tới giờ.
 - `SHQueryUserNotificationState` báo khoá máy, trình chiếu hay toàn màn hình: chờ, xem lại mỗi phút, tối đa 6 giờ.
-- Cửa sổ 440 × 190, không viền, giữa màn hình, luôn ở trên, `focused(false)`, theo ngôn ngữ và giao diện sáng/tối đã lưu.
-- Bấm «Cập nhật ngay»: trong app thì đi theo việc 5 và 6; tiến trình riêng thì hiện tiến độ, xong ghi «Đã cập nhật lên bản x.y.z» với nút «Mở RustPDF» và «Đóng», hỏng thì báo lý do và link trang tải.
+- Cửa sổ 380 × 188 theo mẫu chung (`src/styles/cua-so.css`), `decorations(false)` kèm `shadow(true)` (bo góc và viền của Windows 11), giữa màn hình, luôn ở trên, `focused(false)`, theo ngôn ngữ và giao diện sáng (`#ffffff`) / tối (`#20242c`) đã lưu.
+- Bấm «Cập nhật ngay»: trong app thì đi theo việc 5 và 6; tiến trình riêng thì hiện tiến độ, xong ghi «Đã cập nhật lên bản x.y.z» với nút «Đóng» và «Mở app» (lỗi mở app thì hiện trạng thái «Không mở được app»), hỏng thì báo «Cập nhật không thành công» với nút «Đóng» (không link); phím Esc như nút bên trái.
 
 Test:
 - [ ] Rust, hàm thuần: `is_due(remind: Option<&Remind>, version: &str, now: i64) -> bool` (chưa có, đúng bản chưa tới giờ, tới giờ, bản khác, `until` quá xa) và `should_prompt(...)` cho từng lý do thoát.
-- [ ] E2E suite 33 mở `update.html`: đúng số bản, «Nhắc sau» gọi `prompt_later`, bấm cập nhật hiện tiến độ rồi kết quả, hỏng thì có link, đủ hai thứ tiếng, không lẫn tiếng Việt.
+- [ ] E2E suite 33 mở `update.html` ở khung 380 × 188: đủ 5 trạng thái × VI/EN × sáng/tối, đúng số bản và câu mẫu chung, tiêu đề một dòng, không tràn/cắt chữ, hai nút bằng nhau và thanh chạy kéo hết bề ngang, phím Esc, không có link, đổi số bản giữa chừng.
 - [ ] Commit `feat(update): reminder window`.
 
 ## Việc 8: Tài liệu

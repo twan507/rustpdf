@@ -240,9 +240,9 @@ fn open_window(app: &tauri::AppHandle) {
     if app.get_webview_window(WINDOW_LABEL).is_some() {
         return;
     }
-    // Same colours as `--bg` in update.html
+    // Same colours as `--nen` in cua-so.css (`#20242c` dark, `#ffffff` light)
     let background = if commands::load_user_preferences().theme == "dark" {
-        tauri::window::Color(0x1e, 0x22, 0x2b, 0xff)
+        tauri::window::Color(0x20, 0x24, 0x2c, 0xff)
     } else {
         tauri::window::Color(0xff, 0xff, 0xff, 0xff)
     };
@@ -252,7 +252,8 @@ fn open_window(app: &tauri::AppHandle) {
         tauri::WebviewUrl::App("update.html".into()),
     )
     .title("RustPDF")
-    .inner_size(440.0, 190.0)
+    .inner_size(380.0, 188.0)
+    .shadow(true)
     .resizable(false)
     .maximizable(false)
     .minimizable(false)
@@ -557,7 +558,6 @@ pub fn main_prompt() -> i32 {
             prompt_later,
             prompt_open_app,
             prompt_close,
-            commands::open_external_url,
         ])
         .run(context);
     if let Err(e) = result {

@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Shared update reminder window (`update.html`, `src/styles/cua-so.css`, `src/update-prompt.tsx`, `src-tauri/src/update_prompt.rs`):** Adopted the shared 380 × 188 update reminder layout with native Windows 11 border and shadow, RustPDF brand header (`#cf4322`), Escape shortcut handling, and a dedicated message when reopening the app fails.
+
 ### Fixed
 - **Install the latest release on "Update now" (`src-tauri/src/update_service.rs`, `src-tauri/src/updater.rs`, `src/components/UpdateUi.tsx`, `src/update-prompt.tsx`):** Choosing **Update now** now checks the download site (within a 2-minute total limit) and installs the newest release in one step instead of an older cached installer, falling back to the cached file on network or download errors. This takes effect from the update after this release, because the running build performs the install.
 

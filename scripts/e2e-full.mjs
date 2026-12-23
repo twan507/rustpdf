@@ -455,7 +455,15 @@ async function main() {
               return null;
             }
             if (cmd === "prompt_close") return null;
-            if (cmd === "prompt_open_app") return null;
+            if (cmd === "prompt_open_app") {
+              let cfg = {};
+              try {
+                const raw = localStorage.getItem("__e2e_prompt_cfg__");
+                if (raw) cfg = JSON.parse(raw);
+              } catch {}
+              if (cfg.failOpenApp) throw cfg.failOpenApp;
+              return null;
+            }
             if (cmd === "prompt_update") {
               let cfg = {};
               try {
@@ -4686,150 +4694,368 @@ async function main() {
     console.log("SUITE 32 PASS: Seamless Version Handoff (unsaved/modal/busy guards, switching lock, non-destructive resume merge, Explorer drain, Markdown md_view)");
 
     // =========================================================================
-    // SUITE 33: Update Reminder Window (update.html: versions, Remind later, progress -> done, error link, EN/VI)
+    // SUITE 33: Update Reminder Window (shared 380x188 template: 5 states x VI/EN x Light/Dark, layout metrics, Esc, mid-install version jump)
     // =========================================================================
+    await send("Emulation.setDeviceMetricsOverride", {
+      width: 380,
+      height: 188,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
     const openPromptWith = async (cfg) => {
       await evalJs(`localStorage.setItem("__e2e_prompt_cfg__", ${JSON.stringify(JSON.stringify(cfg))})`);
       assert(await navigateAndWait(`${APP_URL}update.html`, `!!document.querySelector('[data-tool="prompt-title"]')`, 8000), "Suite 33: update.html did not render");
     };
+    const assertPromptLayout = async (label, { lang, theme, title, body, buttons, progress }) => {
+      const m = await evalJs(`(() => {
+        const main = document.querySelector("main.cn");
+        const app = document.querySelector(".cn-app");
+        const img = document.querySelector(".cn-app img");
+        const brand = document.querySelector(".cn-app span");
+        const h1 = document.querySelector('[data-tool="prompt-title"]');
+        const p = document.querySelector('[data-tool="prompt-text"]');
+        const prog = document.querySelector('[data-tool="prompt-progress"]');
+        const btns = Array.from(document.querySelectorAll(".cn-nut button"));
+        const links = document.querySelectorAll("a").length;
+        const dlLink = !!document.querySelector('[data-tool="prompt-download-link"]');
+        const r = (el) => {
+          if (!el) return null;
+          const b = el.getBoundingClientRect();
+          return {
+            left: b.left, top: b.top, right: b.right, bottom: b.bottom, width: b.width, height: b.height,
+            sw: el.scrollWidth, cw: el.clientWidth, sh: el.scrollHeight, ch: el.clientHeight
+          };
+        };
+        const mainCs = main ? getComputedStyle(main) : null;
+        return {
+          hasMain: !!main,
+          nen: main?.getAttribute("data-nen"),
+          themeAttr: document.documentElement.getAttribute("data-theme"),
+          htmlBg: getComputedStyle(document.documentElement).backgroundColor,
+          bodyBg: getComputedStyle(document.body).backgroundColor,
+          borderTop: mainCs?.borderTopWidth,
+          mainRect: r(main),
+          imgOk: !!img && img.complete && img.naturalWidth > 0 && img.getAttribute("src") === "/rustpdf.png",
+          brandText: brand?.innerText || "",
+          dragOk:
+            main?.hasAttribute("data-tauri-drag-region") &&
+            app?.hasAttribute("data-tauri-drag-region") &&
+            img?.hasAttribute("data-tauri-drag-region") &&
+            brand?.hasAttribute("data-tauri-drag-region") &&
+            h1?.hasAttribute("data-tauri-drag-region") &&
+            btns.every((b) => !b.hasAttribute("data-tauri-drag-region")),
+          titleText: h1?.innerText || "",
+          titleRect: r(h1),
+          hasBody: !!p,
+          bodyText: p?.innerText || "",
+          bodyRect: r(p),
+          hasProg: !!prog,
+          progRect: r(prog),
+          btns: btns.map((b) => ({
+            text: b.innerText,
+            primary: b.classList.contains("chinh"),
+            rect: r(b)
+          })),
+          links,
+          dlLink,
+          fullText: document.body.innerText
+        };
+      })()`);
+      const expNen = theme === "dark" ? "toi" : "sang";
+      const expBg = theme === "dark" ? "rgb(32, 36, 44)" : "rgb(255, 255, 255)";
+      assert(m.hasMain && m.nen === expNen && m.themeAttr === theme, `${label}: theme/nen mismatch ${JSON.stringify(m)}`);
+      assert(m.htmlBg === expBg && m.bodyBg === expBg, `${label}: html/body bg mismatch (${m.htmlBg} / ${m.bodyBg})`);
+      assert(m.borderTop === "0px", `${label}: .cn border must be 0px, got ${m.borderTop}`);
+      assert(
+        Math.abs(m.mainRect.width - 380) <= 0.5 &&
+          Math.abs(m.mainRect.height - 188) <= 0.5 &&
+          m.mainRect.sw <= m.mainRect.cw + 0.5 &&
+          m.mainRect.sh <= m.mainRect.ch + 0.5,
+        `${label}: main 380x188 / overflow check failed: ${JSON.stringify(m.mainRect)}`
+      );
+      assert(m.imgOk && m.brandText === "RustPDF" && m.dragOk, `${label}: brand/logo/drag check failed: ${JSON.stringify(m)}`);
+      assert(m.links === 0 && !m.dlLink, `${label}: prompt must not render links`);
+      assert(m.titleText === title, `${label}: title mismatch: got ${JSON.stringify(m.titleText)}, expected ${JSON.stringify(title)}`);
+      assert(
+        m.titleRect.height <= 30 &&
+          m.titleRect.sw <= m.titleRect.cw + 1 &&
+          m.titleRect.left >= 0 &&
+          m.titleRect.right <= 380.5 &&
+          m.titleRect.top >= 0 &&
+          m.titleRect.bottom <= 188.5,
+        `${label}: title must be single-line and unclipped: ${JSON.stringify(m.titleRect)}`
+      );
+      if (body) {
+        assert(
+          m.hasBody &&
+            m.bodyText === body &&
+            m.bodyRect.sw <= m.bodyRect.cw + 1 &&
+            m.bodyRect.sh <= m.bodyRect.ch + 1 &&
+            m.bodyRect.right <= 380.5 &&
+            m.bodyRect.bottom <= 188.5,
+          `${label}: body mismatch or clipped: ${JSON.stringify({ bodyText: m.bodyText, bodyRect: m.bodyRect })}`
+        );
+      } else {
+        assert(!m.hasBody, `${label}: unexpected body paragraph "${m.bodyText}"`);
+      }
+      if (progress) {
+        assert(m.hasProg && m.btns.length === 0, `${label}: busy must show progress bar and no buttons`);
+        assert(
+          Math.abs(m.progRect.width - 344) <= 1.5 && m.progRect.left >= 17 && m.progRect.right <= 363,
+          `${label}: progress bar must span full inner width (344px), got ${JSON.stringify(m.progRect)}`
+        );
+      } else {
+        assert(!m.hasProg && m.btns.length === buttons.length, `${label}: button count mismatch (${m.btns.length} vs ${buttons.length})`);
+        for (let i = 0; i < buttons.length; i++) {
+          const b = m.btns[i];
+          assert(b.text === buttons[i], `${label}: button[${i}] text "${b.text}" !== "${buttons[i]}"`);
+          assert(b.primary === (i === buttons.length - 1), `${label}: button[${i}] primary class mismatch`);
+          assert(
+            b.rect.sw <= b.rect.cw + 1 && b.rect.sh <= b.rect.ch + 1 && b.rect.bottom <= 188.5,
+            `${label}: button[${i}] clipped: ${JSON.stringify(b.rect)}`
+          );
+        }
+        if (buttons.length === 2) {
+          const [b0, b1] = m.btns;
+          assert(
+            Math.abs(b0.rect.width - b1.rect.width) <= 1.0,
+            `${label}: two buttons must have equal width (${b0.rect.width} vs ${b1.rect.width})`
+          );
+          assert(
+            Math.abs(b1.rect.right - b0.rect.left - 344) <= 1.5,
+            `${label}: two buttons must span full inner width (344px), got ${b1.rect.right - b0.rect.left}`
+          );
+        } else {
+          assert(
+            Math.abs(m.btns[0].rect.width - 344) <= 1.5,
+            `${label}: single button must span full inner width (344px), got ${m.btns[0].rect.width}`
+          );
+        }
+      }
+      if (lang === "en") {
+        assert(!new RegExp(viRe).test(m.fullText), `${label}: VI leak in EN prompt: ${m.fullText}`);
+      }
+    };
 
-    // 1. EN offer: correct current & new versions, zero VI leak, Remind later calls prompt_later
-    await openPromptWith({ current: "0.2.3", version: "9.8.7", in_app: false, lang: "en", theme: "light" });
-    const enOffer = await evalJs(`({
-      title: document.querySelector('[data-tool="prompt-title"]')?.innerText || "",
-      text: document.querySelector('[data-tool="prompt-text"]')?.innerText || "",
-      later: document.querySelector('[data-tool="prompt-later"]')?.innerText || "",
-      upd: document.querySelector('[data-tool="prompt-update"]')?.innerText || "",
-      theme: document.documentElement.getAttribute("data-theme"),
-      body: document.body.innerText
-    })`);
-    assert(
-      enOffer.title.includes("9.8.7") &&
-        enOffer.text.includes("0.2.3") &&
-        enOffer.later.includes("Remind later") &&
-        enOffer.upd.includes("Update now") &&
-        enOffer.theme === "light" &&
-        !new RegExp(viRe).test(enOffer.body),
-      `Suite 33: EN offer mismatch: ${JSON.stringify(enOffer)}`
-    );
-    assert(
-      await waitForCond(`(window.__E2E_READY_TITLE__ || "").includes("9.8.7")`, 2000),
-      "Suite 33: the window must be shown only after its title is drawn (prompt_ready)"
-    );
+    // Matrix: all 5 states x VI/EN x light/dark at 380 x 188
+    for (const lang of ["vi", "en"]) {
+      const copy =
+        lang === "vi"
+          ? {
+              offerTitle: "Có bản mới\u00A01.0.3",
+              offerBody: "Phiên bản hiện tại:\u00A01.0.2",
+              offerBtns: ["Nhắc sau", "Cập nhật ngay"],
+              busyTitle: "Đang cập nhật lên bản\u00A01.0.3…",
+              busyBody: "Có thể tiếp tục làm việc trong khi cập nhật.",
+              doneTitle: "Đã cập nhật lên bản\u00A01.0.3",
+              doneBtns: ["Đóng", "Mở app"],
+              errTitle: "Cập nhật không thành công",
+              noOpenTitle: "Không mở được app",
+              noOpenBody: "Mở RustPDF từ Start menu.",
+              closeBtn: ["Đóng"],
+            }
+          : {
+              offerTitle: "New version\u00A01.0.3 available",
+              offerBody: "Current version:\u00A01.0.2",
+              offerBtns: ["Remind later", "Update now"],
+              busyTitle: "Updating to version 1.0.3…",
+              busyBody: "You can keep working while updating.",
+              doneTitle: "Updated to version\u00A01.0.3",
+              doneBtns: ["Close", "Open app"],
+              errTitle: "Update failed",
+              noOpenTitle: "Could not open the app",
+              noOpenBody: "Open RustPDF from the Start menu.",
+              closeBtn: ["Close"],
+            };
+      for (const theme of ["light", "dark"]) {
+        const tag = `Suite 33 (${lang}/${theme})`;
+        // 1) offer
+        await openPromptWith({ current: "1.0.2", version: "1.0.3", in_app: false, lang, theme });
+        await assertPromptLayout(`${tag} offer`, {
+          lang,
+          theme,
+          title: copy.offerTitle,
+          body: copy.offerBody,
+          buttons: copy.offerBtns,
+          progress: false,
+        });
+        assert(
+          await waitForCond(`(window.__E2E_READY_TITLE__ || "").includes("1.0.3")`, 2000),
+          `${tag}: prompt_ready must fire only after title is drawn`
+        );
+        // 2) busy
+        await evalJs(`window.__E2E_HOLD_CMD__ = "prompt_update"; window.__E2E_CALLS__ = []; document.querySelector('[data-tool="prompt-update"]').click()`);
+        assert(
+          await waitForCond(`!!document.querySelector('[data-tool="prompt-progress"]') && typeof window.__E2E_RELEASE_CMD__ === 'function'`, 3000),
+          `${tag}: progress bar did not appear`
+        );
+        await assertPromptLayout(`${tag} busy`, {
+          lang,
+          theme,
+          title: copy.busyTitle,
+          body: copy.busyBody,
+          buttons: [],
+          progress: true,
+        });
+        // 3) done
+        await evalJs(`window.__E2E_RELEASE_CMD__?.()`);
+        assert(
+          await waitForCond(`!!document.querySelector('[data-tool="prompt-open-app"]') && !!document.querySelector('[data-tool="prompt-close"]')`, 3000),
+          `${tag}: done buttons did not appear`
+        );
+        await assertPromptLayout(`${tag} done`, {
+          lang,
+          theme,
+          title: copy.doneTitle,
+          body: "",
+          buttons: copy.doneBtns,
+          progress: false,
+        });
+        // 4) noopen (prompt_open_app fails)
+        await evalJs(`localStorage.setItem("__e2e_prompt_cfg__", ${JSON.stringify(JSON.stringify({ current: "1.0.2", version: "1.0.3", in_app: false, lang, theme, failOpenApp: "spawn_failed" }))}); document.querySelector('[data-tool="prompt-open-app"]').click()`);
+        assert(
+          await waitForCond(`(document.querySelector('[data-tool="prompt-title"]')?.innerText || "") === ${JSON.stringify(copy.noOpenTitle)}`, 3000),
+          `${tag}: failed prompt_open_app must show noopen state`
+        );
+        await assertPromptLayout(`${tag} noopen`, {
+          lang,
+          theme,
+          title: copy.noOpenTitle,
+          body: copy.noOpenBody,
+          buttons: copy.closeBtn,
+          progress: false,
+        });
+        // 5) error (prompt_update fails)
+        await openPromptWith({ current: "1.0.2", version: "1.0.3", in_app: false, lang, theme, failCode: "service" });
+        await evalJs(`document.querySelector('[data-tool="prompt-update"]').click()`);
+        assert(
+          await waitForCond(`(document.querySelector('[data-tool="prompt-title"]')?.innerText || "") === ${JSON.stringify(copy.errTitle)}`, 3000),
+          `${tag}: failed prompt_update must show error state`
+        );
+        await assertPromptLayout(`${tag} error`, {
+          lang,
+          theme,
+          title: copy.errTitle,
+          body: "",
+          buttons: copy.closeBtn,
+          progress: false,
+        });
+      }
+    }
+
+    // Esc behaviour across all 5 states + Remind later click + Open app click
+    await openPromptWith({ current: "1.0.2", version: "1.0.3", in_app: false, lang: "vi", theme: "light" });
     await evalJs(`window.__E2E_CALLS__ = []; document.querySelector('[data-tool="prompt-later"]').click()`);
     assert(
       await waitForCond(`window.__E2E_CALLS__.some(c => c.cmd === 'prompt_later')`, 2000),
       "Suite 33: clicking Remind later must invoke prompt_later"
     );
-
-    // 2. Click Update now -> shows progress indicator -> updates version mid-install -> resolves to Done
-    await openPromptWith({ current: "0.2.3", version: "9.8.7", in_app: false, lang: "en", theme: "light" });
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await keyPress("Escape", "Escape");
+    assert(
+      await waitForCond(`window.__E2E_CALLS__.some(c => c.cmd === 'prompt_later')`, 2000),
+      "Suite 33: Esc on offer must invoke prompt_later"
+    );
     await evalJs(`window.__E2E_HOLD_CMD__ = "prompt_update"; window.__E2E_CALLS__ = []; document.querySelector('[data-tool="prompt-update"]').click()`);
     assert(
       await waitForCond(`!!document.querySelector('[data-tool="prompt-progress"]') && typeof window.__E2E_RELEASE_CMD__ === 'function'`, 3000),
-      "Suite 33: progress bar did not appear while installing"
+      "Suite 33: Esc busy setup failed"
+    );
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await keyPress("Escape", "Escape");
+    await sleep(120);
+    assert(
+      await evalJs(`!window.__E2E_CALLS__.some(c => c.cmd === 'prompt_later' || c.cmd === 'prompt_close')`),
+      "Suite 33: Esc while busy must do nothing"
+    );
+    await evalJs(`window.__E2E_RELEASE_CMD__?.()`);
+    assert(
+      await waitForCond(`!!document.querySelector('[data-tool="prompt-open-app"]')`, 3000),
+      "Suite 33: done state did not appear"
+    );
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await keyPress("Escape", "Escape");
+    assert(
+      await waitForCond(`window.__E2E_CALLS__.some(c => c.cmd === 'prompt_close')`, 2000),
+      "Suite 33: Esc on done must invoke prompt_close"
+    );
+    await evalJs(`window.__E2E_CALLS__ = []; document.querySelector('[data-tool="prompt-open-app"]').click()`);
+    assert(
+      await waitForCond(`window.__E2E_CALLS__.some(c => c.cmd === 'prompt_open_app')`, 2000),
+      "Suite 33: clicking Open app must invoke prompt_open_app"
+    );
+    await evalJs(`localStorage.setItem("__e2e_prompt_cfg__", ${JSON.stringify(JSON.stringify({ current: "1.0.2", version: "1.0.3", in_app: false, lang: "vi", theme: "light", failOpenApp: "spawn_failed" }))}); document.querySelector('[data-tool="prompt-open-app"]').click()`);
+    assert(
+      await waitForCond(`(document.querySelector('[data-tool="prompt-title"]')?.innerText || "") === "Không mở được app"`, 2000),
+      "Suite 33: noopen state did not appear for Esc check"
+    );
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await keyPress("Escape", "Escape");
+    assert(
+      await waitForCond(`window.__E2E_CALLS__.some(c => c.cmd === 'prompt_close')`, 2000),
+      "Suite 33: Esc on noopen must invoke prompt_close"
+    );
+    await openPromptWith({ current: "1.0.2", version: "1.0.3", in_app: false, lang: "vi", theme: "light", failCode: "service" });
+    await evalJs(`document.querySelector('[data-tool="prompt-update"]').click()`);
+    assert(
+      await waitForCond(`(document.querySelector('[data-tool="prompt-title"]')?.innerText || "") === "Cập nhật không thành công"`, 2000),
+      "Suite 33: error state did not appear for Esc check"
+    );
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await keyPress("Escape", "Escape");
+    assert(
+      await waitForCond(`window.__E2E_CALLS__.some(c => c.cmd === 'prompt_close')`, 2000),
+      "Suite 33: Esc on error must invoke prompt_close"
+    );
+
+    // Mid-install version jump: standalone (in_app: false)
+    await openPromptWith({ current: "1.0.2", version: "9.8.7", in_app: false, lang: "en", theme: "light" });
+    await evalJs(`window.__E2E_HOLD_CMD__ = "prompt_update"; window.__E2E_CALLS__ = []; document.querySelector('[data-tool="prompt-update"]').click()`);
+    assert(
+      await waitForCond(`!!document.querySelector('[data-tool="prompt-progress"]') && typeof window.__E2E_RELEASE_CMD__ === 'function'`, 3000),
+      "Suite 33 (standalone): progress bar did not appear"
     );
     assert(
       (await evalJs(`document.querySelector('[data-tool="prompt-title"]')?.innerText || ""`)).includes("Updating to version 9.8.7"),
-      "Suite 33: initial busy title must name 9.8.7"
+      "Suite 33 (standalone): initial busy title must name 9.8.7"
     );
-    assert(!(await evalJs(`new RegExp("${viRe}").test(document.body.innerText)`)), "Suite 33: VI leak in EN progress state");
-    // Standalone mid-install version jump: ready changes to 9.8.8 while prompt_update is still running
-    await evalJs(`localStorage.setItem("__e2e_prompt_cfg__", ${JSON.stringify(JSON.stringify({ current: "0.2.3", version: "9.8.8", in_app: false, lang: "en", theme: "light" }))})`);
+    await evalJs(`localStorage.setItem("__e2e_prompt_cfg__", ${JSON.stringify(JSON.stringify({ current: "1.0.2", version: "9.8.8", in_app: false, lang: "en", theme: "light" }))})`);
     assert(
       await waitForCond(`(document.querySelector('[data-tool="prompt-title"]')?.innerText || "").includes("Updating to version 9.8.8")`, 3000),
       `Suite 33 (standalone): busy title must update to 9.8.8 mid-install, got: ${await evalJs(`document.querySelector('[data-tool="prompt-title"]')?.innerText`)}`
     );
     await evalJs(`window.__E2E_RELEASE_CMD__?.()`);
     assert(
-      await waitForCond(`!!document.querySelector('[data-tool="prompt-open-app"]') && !!document.querySelector('[data-tool="prompt-close"]')`, 3000),
-      "Suite 33: done state with Open RustPDF and Close buttons did not appear"
-    );
-    const enDone = await evalJs(`({
-      title: document.querySelector('[data-tool="prompt-title"]')?.innerText || "",
-      openText: document.querySelector('[data-tool="prompt-open-app"]')?.innerText || "",
-      body: document.body.innerText
-    })`);
-    assert(
-      enDone.title.includes("9.8.8") &&
-        enDone.openText.includes("Open RustPDF") &&
-        !new RegExp(viRe).test(enDone.body),
-      `Suite 33: EN done mismatch: ${JSON.stringify(enDone)}`
-    );
-    await evalJs(`document.querySelector('[data-tool="prompt-open-app"]').click()`);
-    assert(
-      await waitForCond(`window.__E2E_CALLS__.some(c => c.cmd === 'prompt_open_app')`, 2000),
-      "Suite 33: clicking Open RustPDF must invoke prompt_open_app"
+      await waitForCond(`(document.querySelector('[data-tool="prompt-title"]')?.innerText || "").includes("Updated to version\\u00A09.8.8")`, 3000),
+      "Suite 33 (standalone): done title must show 9.8.8"
     );
 
-    // 2b. In-app reminder window: version changes mid-install while following in-app service update
-    await openPromptWith({ current: "0.2.3", version: "9.8.7", mode: "service", in_app: true, busy: false, installed: false, lang: "en", theme: "light" });
-    await evalJs(`window.__E2E_CALLS__ = []; localStorage.setItem("__e2e_prompt_cfg__", ${JSON.stringify(JSON.stringify({ current: "0.2.3", version: "9.8.7", mode: "service", in_app: true, busy: true, installed: false, lang: "en", theme: "light" }))}); document.querySelector('[data-tool="prompt-update"]').click()`);
+    // Mid-install version jump: in-app (in_app: true)
+    await openPromptWith({ current: "1.0.2", version: "9.8.7", mode: "service", in_app: true, busy: false, installed: false, lang: "en", theme: "light" });
+    await evalJs(`window.__E2E_CALLS__ = []; localStorage.setItem("__e2e_prompt_cfg__", ${JSON.stringify(JSON.stringify({ current: "1.0.2", version: "9.8.7", mode: "service", in_app: true, busy: true, installed: false, lang: "en", theme: "light" }))}); document.querySelector('[data-tool="prompt-update"]').click()`);
     assert(
       await waitForCond(`(document.querySelector('[data-tool="prompt-title"]')?.innerText || "").includes("Updating to version 9.8.7")`, 3000),
       "Suite 33 (in-app): initial busy title must name 9.8.7"
     );
-    await evalJs(`localStorage.setItem("__e2e_prompt_cfg__", ${JSON.stringify(JSON.stringify({ current: "0.2.3", version: "9.8.8", mode: "service", in_app: true, busy: true, installed: false, lang: "en", theme: "light" }))})`);
+    await evalJs(`localStorage.setItem("__e2e_prompt_cfg__", ${JSON.stringify(JSON.stringify({ current: "1.0.2", version: "9.8.8", mode: "service", in_app: true, busy: true, installed: false, lang: "en", theme: "light" }))})`);
     assert(
       await waitForCond(`(document.querySelector('[data-tool="prompt-title"]')?.innerText || "").includes("Updating to version 9.8.8")`, 3000),
       `Suite 33 (in-app): busy title must update to 9.8.8 mid-install, got: ${await evalJs(`document.querySelector('[data-tool="prompt-title"]')?.innerText`)}`
     );
-    await evalJs(`localStorage.setItem("__e2e_prompt_cfg__", ${JSON.stringify(JSON.stringify({ current: "0.2.3", version: "9.8.8", mode: "service", in_app: true, busy: false, installed: true, lang: "en", theme: "light" }))})`);
+    await evalJs(`localStorage.setItem("__e2e_prompt_cfg__", ${JSON.stringify(JSON.stringify({ current: "1.0.2", version: "9.8.8", mode: "service", in_app: true, busy: false, installed: true, lang: "en", theme: "light" }))})`);
     assert(
       await waitForCond(`window.__E2E_CALLS__.some(c => c.cmd === 'prompt_close')`, 3000),
       "Suite 33 (in-app): reminder must close once installed becomes true"
     );
 
-    // 3. Failure -> shows error message and download link to https://rustpdf.twan.io.vn/
-    await openPromptWith({ current: "0.2.3", version: "9.8.7", in_app: false, lang: "en", theme: "light", failCode: "service" });
-    await evalJs(`window.__E2E_CALLS__ = []; document.querySelector('[data-tool="prompt-update"]').click()`);
-    assert(
-      await waitForCond(`!!document.querySelector('[data-tool="prompt-download-link"]')`, 3000),
-      "Suite 33: failed update must show download link"
-    );
-    const failInfo = await evalJs(`({
-      href: document.querySelector('[data-tool="prompt-download-link"]')?.getAttribute('href'),
-      body: document.body.innerText
-    })`);
-    assert(
-      failInfo.href === "https://rustpdf.twan.io.vn/" && !new RegExp(viRe).test(failInfo.body),
-      `Suite 33: EN error state mismatch: ${JSON.stringify(failInfo)}`
-    );
-    await evalJs(`document.querySelector('[data-tool="prompt-download-link"]').click()`);
-    assert(
-      await waitForCond(`window.__E2E_CALLS__.some(c => c.cmd === 'open_external_url' && c.args.url === 'https://rustpdf.twan.io.vn/')`, 2000),
-      "Suite 33: clicking download link must invoke open_external_url"
-    );
-
-    // 4. Vietnamese + Dark theme: exact Vietnamese labels for offer and completion
-    await openPromptWith({ current: "1.0.0", version: "1.0.1", in_app: false, lang: "vi", theme: "dark" });
-    const viOffer = await evalJs(`({
-      title: document.querySelector('[data-tool="prompt-title"]')?.innerText || "",
-      text: document.querySelector('[data-tool="prompt-text"]')?.innerText || "",
-      later: document.querySelector('[data-tool="prompt-later"]')?.innerText || "",
-      upd: document.querySelector('[data-tool="prompt-update"]')?.innerText || "",
-      theme: document.documentElement.getAttribute("data-theme")
-    })`);
-    assert(
-      viOffer.title === "Có bản mới\u00A01.0.1" &&
-        viOffer.text === "Phiên bản hiện tại:\u00A01.0.0" &&
-        viOffer.later === "Nhắc sau" &&
-        viOffer.upd === "Cập nhật ngay" &&
-        viOffer.theme === "dark",
-      `Suite 33: VI/Dark offer mismatch: ${JSON.stringify(viOffer)}`
-    );
-    await evalJs(`document.querySelector('[data-tool="prompt-update"]').click()`);
-    assert(
-      await waitForCond(`(document.querySelector('[data-tool="prompt-title"]')?.innerText || "").includes("Đã cập nhật lên bản\\u00A01.0.1")`, 3000),
-      `Suite 33: VI done title mismatch: ${await evalJs(`document.querySelector('[data-tool="prompt-title"]')?.innerText`)}`
-    );
-    assert(
-      (await evalJs(`document.querySelector('[data-tool="prompt-open-app"]')?.innerText || ""`)) === "Mở RustPDF" &&
-        (await evalJs(`document.querySelector('[data-tool="prompt-close"]')?.innerText || ""`)) === "Đóng",
-      "Suite 33: VI done button labels mismatch"
-    );
     await evalJs(`localStorage.removeItem("__e2e_prompt_cfg__")`);
-    console.log("SUITE 33 PASS: Update Reminder Window (EN/VI, Dark/Light, Remind later, progress -> done, error download link)");
+    await send("Emulation.setDeviceMetricsOverride", {
+      width: 1360,
+      height: 860,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    console.log("SUITE 33 PASS: Update Reminder Window (shared 380x188 template: 5 states x VI/EN x Light/Dark, layout/overflow/Esc, mid-install version jump)");
 
     // =========================================================================
     // SUITE 34: Unified Delayed Tooltips (0.7s rest delay, jitter >3px, click/wheel/key hide, disabled, live lang, viewport bounds)

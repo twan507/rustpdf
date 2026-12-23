@@ -1,0 +1,25 @@
+/* Cửa sổ cập nhật dùng chung. Mỗi app chỉ đổi --mau, --mau-dam, logo và tên. */
+.cn{--nen:#fff;--chu:#16181d;--phu:#5b6270;--vien:#dde1e7;--nut:#f3f5f7;--nut-vien:#d9dde3;--nut-re:#e8ebef;--ranh:#e6e9ed;
+  --dau:color-mix(in srgb,var(--mau) 9%,#fff);--dau-vien:color-mix(in srgb,var(--mau) 18%,#fff);--ten:var(--mau-dam);
+  box-sizing:border-box;width:380px;height:188px;display:flex;flex-direction:column;background:var(--nen);color:var(--chu);
+  border:1px solid var(--vien);text-align:center;font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;font-size:13px;
+  overflow:hidden;cursor:default;user-select:none}
+.cn[data-nen=toi]{--nen:#20242c;--chu:#f1f3f6;--phu:#a7afbc;--vien:#3a414e;--nut:#2d333e;--nut-vien:#434b59;--nut-re:#383f4c;--ranh:#383f4c;
+  --dau:color-mix(in srgb,var(--mau) 24%,#20242c);--dau-vien:color-mix(in srgb,var(--mau) 38%,#20242c);--ten:#fff}
+.cn *{box-sizing:border-box;margin:0}
+.cn-app{flex:none;height:54px;display:flex;align-items:center;justify-content:center;gap:10px;background:var(--dau);border-bottom:1px solid var(--dau-vien);
+  font-size:15px;font-weight:700;color:var(--ten)}
+.cn-app img{height:32px;width:auto;display:block}
+.cn-giua{flex:1;min-height:0;padding:1px 18px 0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px}
+.cn h1{font-size:19px;line-height:26px;font-weight:700;text-wrap:balance}
+.cn p{font-size:13.5px;line-height:19px;color:var(--phu);text-wrap:balance}
+.cn-duoi{flex:none;height:54px;padding:0 18px 18px;display:flex;align-items:center}
+.cn-nut{flex:1;display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:10px}
+.cn button{height:36px;padding:0 12px;border:1px solid var(--nut-vien);border-radius:8px;background:var(--nut);color:var(--chu);font-family:inherit;font-size:13.5px;font-weight:600;line-height:1;white-space:nowrap}
+.cn button:hover{background:var(--nut-re)}
+.cn button.chinh{background:var(--mau);border-color:var(--mau);color:#fff}
+.cn button.chinh:hover{background:var(--mau-dam);border-color:var(--mau-dam)}
+.cn button:focus-visible{outline:2px solid var(--mau);outline-offset:2px}
+.cn-chay{flex:1;height:6px;border-radius:99px;background:var(--ranh);overflow:hidden}
+.cn-chay::after{content:"";display:block;width:40%;height:100%;border-radius:99px;background:var(--mau);animation:cn-chay 1.2s ease-in-out infinite}
+@keyframes cn-chay{from{transform:translateX(-100%)}to{transform:translateX(250%)}}
