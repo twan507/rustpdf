@@ -1322,10 +1322,10 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
         let mut seg_rgb = vec![[0.0f32; 3]; N_SEG * scan_depth];
         let mut seg_l = vec![0.0f32; N_SEG * scan_depth];
         let mut seg_ranges = [(0usize, 0usize); N_SEG];
-        for j in 0..N_SEG {
+        for (j, sr_slot) in seg_ranges.iter_mut().enumerate() {
             let p0 = (j * par_len) / N_SEG;
             let p1 = (((j + 1) * par_len) / N_SEG).max(p0 + 1).min(par_len);
-            seg_ranges[j] = (p0, p1);
+            *sr_slot = (p0, p1);
             let p_step = ((p1 - p0) / 16).max(1);
             let mut cnt = 0usize;
             let mut p = p0;
@@ -1379,13 +1379,13 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
             let max_frame_gap = (0.65 * mm).ceil().max(3.0) as usize;
             let max_ink_gap = (2.5 * mm).ceil().max(4.0) as usize;
             let mut is_p = vec![false; scan_depth];
-            for d in 0..scan_depth {
-                is_p[d] = is_paper_rgb_exact(seg_rgb[base + d], 0.0);
+            for (d, slot) in is_p.iter_mut().enumerate() {
+                *slot = is_paper_rgb_exact(seg_rgb[base + d], 0.0);
             }
             let mut ok_run = 0usize;
             let mut full_start = None;
-            for d in 0..scan_depth {
-                if is_p[d] {
+            for (d, &is_ok) in is_p.iter().enumerate() {
+                if is_ok {
                     ok_run += 1;
                     if ok_run >= run_px {
                         full_start = Some(d + 1 - run_px);
@@ -1397,7 +1397,7 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
             }
             let mut found = full_start;
             if let Some(fs) = full_start {
-                if fs >= frame_paper_run + 1 {
+                if fs > frame_paper_run {
                     // Case A: thin drawing/table frame (<= 0.65 mm) separated from the paper edge
                     // by >= 0.25 mm of clean paper (e.g. a 4-px frame 4 px inside a dark border).
                     let mut p_end = fs;
@@ -1415,11 +1415,11 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
                         }
                     }
                     // Case B: wider rule/bar/text (<= 2.5 mm) separated by >= 0.65 mm of clean paper.
-                    if found == full_start && fs >= short_run + 1 {
+                    if found == full_start && fs > short_run {
                         let mut sr = 0usize;
                         let search_lo = fs.saturating_sub(max_ink_gap + short_run + 2).max(1);
-                        for d in search_lo..fs {
-                            if is_p[d] {
+                        for (d, &is_ok) in is_p.iter().enumerate().take(fs).skip(search_lo) {
+                            if is_ok {
                                 sr += 1;
                                 if sr >= short_run {
                                     let cand_d = d + 1 - short_run;
@@ -1568,10 +1568,10 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
         let mut macro_b: Vec<f32> = Vec::with_capacity(N_SEG);
         let shadow_margin = (0.35 * mm).ceil() as usize;
 
-        for j in 0..N_SEG {
+        for (j, &fnp_opt) in first_nonpaper.iter().enumerate() {
             let pos = (j as f32 + 0.5) * par_len as f32 / N_SEG as f32;
             let dl = (k * pos + c).round().max(0.0) as usize;
-            let d_lo = first_nonpaper[j].unwrap_or(0).min(dl);
+            let d_lo = fnp_opt.unwrap_or(0).min(dl);
             let d_hi = dl.saturating_sub(shadow_margin).max(d_lo + 1).min(dl).min(scan_depth);
             if d_hi <= d_lo {
                 continue;
@@ -1813,10 +1813,10 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
         let back_hi_off = (0.55 * mm).ceil().max(2.0) as usize;
         let tr_lo_off = (0.75 * mm).ceil().max(2.0) as usize;
         let tr_hi_off = (0.25 * mm).ceil().max(1.0) as usize;
-        for j in 2..N_SEG.saturating_sub(2) {
+        for (j, &fnp_opt) in first_nonpaper.iter().enumerate().take(N_SEG.saturating_sub(2)).skip(2) {
             let pos = (j as f32 + 0.5) * par_len as f32 / N_SEG as f32;
             let dl = (k * pos + c).round().max(0.0) as usize;
-            let fnp = first_nonpaper[j].unwrap_or(0);
+            let fnp = fnp_opt.unwrap_or(0);
             if dl <= fnp + back_hi_off + 1 || dl + in_off1 >= scan_depth {
                 continue;
             }
@@ -1860,13 +1860,13 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
             const BINS: usize = 24;
             let mut prof = [0.0f32; BINS];
             let mut tmp = Vec::with_capacity(N_SEG);
-            for b in 0..BINS {
+            for (b, prof_slot) in prof.iter_mut().enumerate() {
                 tmp.clear();
                 let frac = (b as f32 + 0.5) / BINS as f32;
-                for j in 2..N_SEG.saturating_sub(2) {
+                for (j, &fnp_opt) in first_nonpaper.iter().enumerate().take(N_SEG.saturating_sub(2)).skip(2) {
                     let pos = (j as f32 + 0.5) * par_len as f32 / N_SEG as f32;
                     let dl = (k * pos + c).round().max(0.0) as usize;
-                    let fnp = first_nonpaper[j].unwrap_or(0);
+                    let fnp = fnp_opt.unwrap_or(0);
                     let hi = dl.saturating_sub(shadow_guard);
                     if hi <= fnp + 4 {
                         continue;
@@ -1876,7 +1876,7 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
                         tmp.push(seg_l[j * scan_depth + d]);
                     }
                 }
-                prof[b] = median_f(&mut tmp);
+                *prof_slot = median_f(&mut tmp);
             }
             for split in 4..=(BINS - 4) {
                 let mut left_v: Vec<f32> = prof[..split].to_vec();
@@ -1908,10 +1908,10 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
             let mut ramp_segs = 0usize;
             let mut ramp_valid = 0usize;
             let mut trough_pts: Vec<(f32, f32)> = Vec::new();
-            for j in 2..N_SEG.saturating_sub(2) {
+            for (j, &fnp_opt) in first_nonpaper.iter().enumerate().take(N_SEG.saturating_sub(2)).skip(2) {
                 let pos = (j as f32 + 0.5) * par_len as f32 / N_SEG as f32;
                 let dl = (k * pos + c).round().max(0.0) as usize;
-                let fnp = first_nonpaper[j].unwrap_or(0);
+                let fnp = fnp_opt.unwrap_or(0);
                 if dl < fnp + back_2mm + 1 || dl + step_rad + 1 >= scan_depth {
                     continue;
                 }
@@ -2134,7 +2134,7 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
         let sample_lo = (0.4 * mm).ceil().max(1.0) as usize;
         let sample_hi = (3.5 * mm).ceil().max(sample_lo as f32 + 3.0) as usize;
         let cur_raw = img.as_raw();
-        for j in 0..N_SEG {
+        for (j, fill_slot) in seg_fill.iter_mut().enumerate() {
             let p0 = (j * par_len) / N_SEG;
             let p1 = (((j + 1) * par_len) / N_SEG).max(p0 + 1).min(par_len);
             let pos = (j as f32 + 0.5) * par_len as f32 / N_SEG as f32;
@@ -2172,7 +2172,7 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
                 pp += p_step;
             }
             if rs.len() >= 6 {
-                seg_fill[j] = Some([median_f(&mut rs), median_f(&mut gs), median_f(&mut bs)]);
+                *fill_slot = Some([median_f(&mut rs), median_f(&mut gs), median_f(&mut bs)]);
             }
         }
         // Fill gaps by nearest neighbor / linear interpolation, falling back to `paper_rgb`.
@@ -3512,7 +3512,7 @@ fn detect_light_gray_boxes(
             let p_step = ((p_end - p_start) / 96).max(1);
             let len = (2 * search_r + 1) as usize;
             let mut prof = vec![f32::NAN; len];
-            for oi in 0..len {
+            for (oi, prof_slot) in prof.iter_mut().enumerate() {
                 let off = (oi as i32 - search_r) as f32 * inward_sign;
                 let mut sum = 0.0f32;
                 let mut cnt = 0usize;
@@ -3531,7 +3531,7 @@ fn detect_light_gray_boxes(
                     p += p_step;
                 }
                 if cnt >= 4 {
-                    prof[oi] = sum / cnt as f32;
+                    *prof_slot = sum / cnt as f32;
                 }
             }
             // Linearly fill any thin border-line NaN gaps.
@@ -15003,6 +15003,7 @@ mod tests {
     /// Paint realistic synthetic ADF scanner backing outside a tilted paper-edge line on `side`
     /// (`0=L, 1=R, 2=T, 3=B`). Includes optional outer black band (+ 2-px white sensor edge),
     /// periodic woven fabric texture with intermittent smooth roller patches, and paper-edge shadow.
+    #[allow(clippy::too_many_arguments)]
     fn paint_scanner_backing(
         img: &mut RgbImage,
         side: usize,
@@ -15140,7 +15141,8 @@ mod tests {
 
         // 2. Combinations: L+B, R+B (multi-layer + smooth beige), 3 sides, 4 sides, deep 7.5% backing,
         //    and all backing styles (gray, off-white, dark, smooth beige)
-        let combos: &[(&str, &[(usize, f32, BackingStyle, f32)])] = &[
+        type BackingSpec = (usize, f32, BackingStyle, f32);
+        let combos: &[(&str, &[BackingSpec])] = &[
             ("L+B-smooth-beige", &[(0, 3.0 * mm, BackingStyle::SmoothBeige, 0.0), (3, 2.5 * mm, BackingStyle::SmoothBeige, 0.0)]),
             ("R+B-multilayer", &[(1, 4.5 * mm, BackingStyle::BeigeWeave, 0.45), (3, 2.2 * mm, BackingStyle::BeigeWeave, 0.0)]),
             ("3-sides-gray", &[(0, 3.0 * mm, BackingStyle::GrayWeave, 0.0), (1, 3.0 * mm, BackingStyle::GrayWeave, 0.0), (3, 2.5 * mm, BackingStyle::GrayWeave, 0.0)]),
@@ -15740,7 +15742,7 @@ mod tests {
                     continue; // wide word spaces
                 }
                 for dy in 0..22u32 {
-                    if (x % 10) < 3 || dy < 3 || dy > 18 {
+                    if (x % 10) < 3 || !(3..=18).contains(&dy) {
                         img.put_pixel(x, y0 + dy, Rgb([24, 24, 28]));
                     }
                 }
