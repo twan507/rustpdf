@@ -1285,6 +1285,7 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
         strip_med_l: f32,
         is_thin: bool,
         is_sensor_edge: bool,
+        is_shadowed_edge: bool,
         cue_strong: bool,
         is_smooth_shadow: bool,
     }
@@ -1378,7 +1379,7 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
             // followed by >= 1.5 mm of uninterrupted paper.
             let short_run = (0.65 * mm).round().max(2.0) as usize;
             let frame_paper_run = (0.25 * mm).round().max(2.0) as usize;
-            let max_frame_gap = (0.65 * mm).ceil().max(3.0) as usize;
+            let max_frame_gap = (0.85 * mm).ceil().max(4.0) as usize;
             let max_ink_gap = (2.5 * mm).ceil().max(4.0) as usize;
             let mut is_p = vec![false; scan_depth];
             for (d, slot) in is_p.iter_mut().enumerate() {
@@ -1490,11 +1491,164 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
 
         // Condition 1: strip touches the outer image edge along at least 85% of the edge, and is
         // genuine backing (not double printed frame lines separated by paper).
-        if touch_cnt * 100 < N_SEG * 85
-            || pts.len() * 100 < N_SEG * 55
-            || interior_paper_segs * 100 >= pts.len() * 30
-        {
+        if touch_cnt * 100 < N_SEG * 85 {
             return None;
+        }
+        // If 28..55% of segments already found normal bright paper (meaning the rest of the edge
+        // may be darkened by a deep perpendicular book-spine shadow, e.g. 58% shadow on an
+        // adjacent edge), augment missing segments with the backing->shadowed-paper boundary.
+        if pts.len() * 100 >= N_SEG * 28
+            && pts.len() * 100 < N_SEG * 55
+            && interior_paper_segs * 100 < pts.len() * 30
+        {
+            let d_start = (0.8 * mm).round().max(3.0) as usize;
+            let out_lo_off = (0.35 * mm).ceil().max(1.0) as usize;
+            let out_hi_off = (1.5 * mm).ceil().max(out_lo_off as f32 + 2.0) as usize;
+            let in_probe = (0.35 * mm).round().max(1.0) as usize;
+            let d_lim = max_border_px.min(scan_depth.saturating_sub(run_px + 1));
+            if d_lim > d_start {
+                for j in 0..N_SEG {
+                    if first_paper[j].is_some() || first_nonpaper[j].is_none() {
+                        continue;
+                    }
+                    let base = j * scan_depth;
+                    for d in d_start..=d_lim {
+                        let o_hi = d.saturating_sub(out_lo_off);
+                        let o_lo = d.saturating_sub(out_hi_off);
+                        if o_hi <= o_lo {
+                            continue;
+                        }
+                        let (mut sr, mut sg, mut sb) = (0.0f32, 0.0f32, 0.0f32);
+                        let inv_o = 1.0 / (o_hi - o_lo) as f32;
+                        for u in o_lo..o_hi {
+                            let c = seg_rgb[base + u];
+                            sr += c[0];
+                            sg += c[1];
+                            sb += c[2];
+                        }
+                        let out_rgb = [sr * inv_o, sg * inv_o, sb * inv_o];
+                        let l_out = luma_f(out_rgb);
+                        if l_out < 115.0 {
+                            continue;
+                        }
+                        let mut sh_ok = true;
+                        for u in d..(d + run_px) {
+                            let lv = seg_l[base + u];
+                            if lv < paper_l * 0.24
+                                || lv >= paper_l - l_tol * 0.5
+                                || chroma_diff(seg_rgb[base + u], paper_rgb) > 13.0
+                            {
+                                sh_ok = false;
+                                break;
+                            }
+                        }
+                        if !sh_ok {
+                            continue;
+                        }
+                        let in_idx = (d + in_probe).min(scan_depth - 1);
+                        let in_rgb = seg_rgb[base + in_idx];
+                        let l_in = seg_l[base + in_idx];
+                        let cd_out = chroma_diff(out_rgb, paper_rgb);
+                        let cd_in = chroma_diff(in_rgb, paper_rgb);
+                        if (cd_out >= 11.0 && cd_in <= 10.0 && cd_out >= cd_in + 5.0)
+                            || (l_out >= l_in + 16.0 && cd_in <= 12.0 && seg_l[base + d] <= l_in + 12.0)
+                        {
+                            first_paper[j] = Some(d);
+                            let pos = (j as f32 + 0.5) * par_len as f32 / N_SEG as f32;
+                            pts.push((pos, d as f32));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let mut is_shadowed_edge = false;
+        if pts.len() * 100 < N_SEG * 55 || interior_paper_segs * 100 >= pts.len() * 30 {
+            // Fallback for real scanner backing (beige / off-white / multi-layer, NOT single-layer
+            // black borders) sitting directly outside a deep monotonic paper-hue book-spine shadow
+            // where shadowed paper immediately inside the sheet edge falls below `paper_l - l_tol`.
+            let d_start = (0.8 * mm).round().max(3.0) as usize;
+            let out_lo_off = (0.35 * mm).ceil().max(1.0) as usize;
+            let out_hi_off = (1.5 * mm).ceil().max(out_lo_off as f32 + 2.0) as usize;
+            let run_sh = (2.0 * mm).round().max(4.0) as usize;
+            let in_probe = (0.35 * mm).round().max(1.0) as usize;
+            let far_off = (5.0 * mm).round().max(12.0) as usize;
+            let mut sh_pts: Vec<(f32, f32)> = Vec::with_capacity(N_SEG);
+            if scan_depth > d_start + run_sh + 2 && max_border_px > d_start {
+                for (j, outside) in first_nonpaper.iter().enumerate() {
+                    if outside.is_none() {
+                        continue;
+                    }
+                    let base = j * scan_depth;
+                    let d_lim = max_border_px.min(scan_depth.saturating_sub(run_sh + 1));
+                    let mut found_sh = None;
+                    for d in d_start..=d_lim {
+                        let o_hi = d.saturating_sub(out_lo_off);
+                        let o_lo = d.saturating_sub(out_hi_off);
+                        if o_hi <= o_lo {
+                            continue;
+                        }
+                        let (mut sr, mut sg, mut sb) = (0.0f32, 0.0f32, 0.0f32);
+                        let inv_o = 1.0 / (o_hi - o_lo) as f32;
+                        for u in o_lo..o_hi {
+                            let c = seg_rgb[base + u];
+                            sr += c[0];
+                            sg += c[1];
+                            sb += c[2];
+                        }
+                        let out_rgb = [sr * inv_o, sg * inv_o, sb * inv_o];
+                        let l_out = luma_f(out_rgb);
+                        // Outer layer immediately before the paper edge must be bright backing
+                        // (beige / off-white / gray >= 115), NEVER a single-layer black border.
+                        if l_out < 115.0 {
+                            continue;
+                        }
+                        let mut sh_ok = true;
+                        for u in d..(d + run_sh) {
+                            let c = seg_rgb[base + u];
+                            let lv = seg_l[base + u];
+                            if lv < paper_l * 0.24
+                                || lv > paper_l + l_hi_tol
+                                || chroma_diff(c, paper_rgb) > 13.0
+                            {
+                                sh_ok = false;
+                                break;
+                            }
+                        }
+                        if !sh_ok {
+                            continue;
+                        }
+                        let in_idx = (d + in_probe).min(scan_depth - 1);
+                        let in_rgb = seg_rgb[base + in_idx];
+                        let l_in = seg_l[base + in_idx];
+                        // Require a sharp backing->shadowed-paper boundary: either a clear chroma
+                        // jump from warm backing to paper hue, or a bright-to-shadow luma drop.
+                        let cd_out = chroma_diff(out_rgb, paper_rgb);
+                        let cd_in = chroma_diff(in_rgb, paper_rgb);
+                        let has_boundary = (cd_out >= 11.0 && cd_in <= 10.0 && cd_out >= cd_in + 5.0)
+                            || (l_out >= l_in + 16.0 && cd_in <= 12.0 && seg_l[base + d] <= l_in + 12.0);
+                        if !has_boundary {
+                            continue;
+                        }
+                        // Confirm genuine monotonically brightening book-spine shadow inward.
+                        let near_idx = (d + run_sh / 2).min(scan_depth - 1);
+                        let far_idx = (d + far_off).min(scan_depth - 1);
+                        if far_idx > near_idx + 2 && seg_l[base + far_idx] >= seg_l[base + near_idx] + 5.0 {
+                            found_sh = Some(d);
+                            break;
+                        }
+                    }
+                    if let Some(d) = found_sh {
+                        let pos = (j as f32 + 0.5) * par_len as f32 / N_SEG as f32;
+                        sh_pts.push((pos, d as f32));
+                    }
+                }
+            }
+            if sh_pts.len() * 100 < N_SEG * 55 {
+                return None;
+            }
+            pts = sh_pts;
+            is_shadowed_edge = true;
         }
 
         // Condition 2: robust Theil–Sen line fit & strict linearity.
@@ -1535,6 +1689,9 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
             return None;
         }
         let is_thin = d_max < 0.8 * mm;
+        if is_shadowed_edge && is_thin {
+            return None;
+        }
         // Thin secondary slivers (< 0.8 mm) must start directly at d=0 (no white frame margin).
         if is_thin && touch_d0_cnt * 100 < N_SEG * 85 {
             return None;
@@ -1547,19 +1704,24 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
         } else {
             d_max
         };
-        let mut is_sensor_edge = is_thin
+        let mut is_sensor_edge = !is_shadowed_edge
+            && is_thin
             && luma_med_d <= sensor_max_px
             && d_max <= (0.45 * mm).max(sensor_max_px)
             && pts.len() * 100 >= N_SEG * 80
             && mad <= (0.15 * mm).max(1.2)
             && k.abs() <= 0.01;
 
-        // Condition 3: inside the fitted line must be clean paper across >= 70% of segments.
+        // Condition 3: inside the fitted line must be clean paper (or monotonically rising
+        // paper-hue book-spine shadow for `is_shadowed_edge`) across >= 70% of segments.
         // Use the 75th-percentile RGB in [dl + 0.5 mm .. dl + 2.5 mm] so a thin rule or text line
         // 0.85-1.0 mm inside the paper edge does not darken the inner-paper check.
         let mut inner_paper_segs = 0usize;
+        let mut inner_perp_shadow_segs = 0usize;
         let in_off0 = (0.5 * mm).ceil().max(1.0) as usize;
         let in_off1 = (2.5 * mm).ceil().max(in_off0 as f32 + 2.0) as usize;
+        let far_rise_off = (5.0 * mm).round().max(12.0) as usize;
+        let mut sh_rises: Vec<f32> = Vec::with_capacity(N_SEG);
         let mut irs = Vec::with_capacity(in_off1);
         let mut igs = Vec::with_capacity(in_off1);
         let mut ibs = Vec::with_capacity(in_off1);
@@ -1586,12 +1748,43 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
                 percentile_f(&mut igs, 75, 100),
                 percentile_f(&mut ibs, 75, 100),
             ];
-            if is_paper_rgb_exact(p75_rgb, 5.0) {
+            if is_shadowed_edge {
+                let p75_l = luma_f(p75_rgb);
+                if p75_l >= paper_l * 0.24
+                    && p75_l <= paper_l + l_hi_tol + 5.0
+                    && chroma_diff(p75_rgb, paper_rgb) <= 16.0
+                {
+                    inner_paper_segs += 1;
+                }
+                let far_idx = (dl + far_rise_off).min(scan_depth - 1);
+                if far_idx > lo + 2 {
+                    sh_rises.push(seg_l[base + far_idx] - seg_l[base + lo]);
+                }
+            } else if is_paper_rgb_exact(p75_rgb, 5.0) {
                 inner_paper_segs += 1;
+            } else if !is_sensor_edge {
+                // Allow paper-hue shadowed paper where a deep perpendicular book-spine shadow
+                // darkens one end of this edge.
+                let p75_l = luma_f(p75_rgb);
+                if p75_l >= paper_l * 0.24
+                    && p75_l < paper_l - l_tol * 0.5
+                    && chroma_diff(p75_rgb, paper_rgb) <= 13.0
+                {
+                    inner_perp_shadow_segs += 1;
+                }
             }
         }
         let min_inner_pct = if is_sensor_edge { 80 } else { 70 };
-        if inner_paper_segs * 100 < N_SEG * min_inner_pct {
+        let inner_ok = if is_shadowed_edge || is_sensor_edge {
+            inner_paper_segs * 100 >= N_SEG * min_inner_pct
+        } else {
+            inner_paper_segs * 100 >= N_SEG * 35
+                && (inner_paper_segs + inner_perp_shadow_segs) * 100 >= N_SEG * min_inner_pct
+        };
+        if !inner_ok {
+            return None;
+        }
+        if is_shadowed_edge && (sh_rises.len() * 100 < N_SEG * 55 || median_f(&mut sh_rises) < 6.0) {
             return None;
         }
 
@@ -1601,10 +1794,20 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
         let mut sensor_colored_segs = 0usize;
         let mut valid_color_segs = 0usize;
         let mut strip_med_ls: Vec<f32> = Vec::with_capacity(N_SEG);
+        let mut strip_p85_ls: Vec<f32> = Vec::with_capacity(N_SEG);
         let mut macro_r: Vec<f32> = Vec::with_capacity(N_SEG);
         let mut macro_g: Vec<f32> = Vec::with_capacity(N_SEG);
         let mut macro_b: Vec<f32> = Vec::with_capacity(N_SEG);
         let shadow_margin = (0.35 * mm).ceil() as usize;
+        let paper_sat = sat_of(paper_rgb);
+        let looks_like_backing_rgb = |rgb: [f32; 3]| -> bool {
+            let s = sat_of(rgb);
+            s <= 38.0
+                && (s <= 22.0
+                    || (rgb[2] <= rgb[0] + 5.0
+                        && rgb[1] <= rgb[0] + 6.0
+                        && rgb[0] - rgb[1] <= 18.0))
+        };
 
         for (j, &fnp_opt) in first_nonpaper.iter().enumerate() {
             let pos = (j as f32 + 0.5) * par_len as f32 / N_SEG as f32;
@@ -1629,9 +1832,12 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
             }
             let mrgb = [median_f(&mut rs), median_f(&mut gs), median_f(&mut bs)];
             let ml = median_f(&mut ls);
+            let p85l = percentile_f(&mut ls, 85, 100);
             strip_med_ls.push(ml);
+            strip_p85_ls.push(p85l);
             let sat = sat_of(mrgb);
-            // Scanner backings are neutral or warm beige (R >= B - 6, G >= B - 6, sat <= 34).
+            // Scanner backings are neutral or warm beige (R >= B - 6, G >= B - 6, sat <= 38),
+            // either in raw RGB or white-balanced relative to tinted (e.g. light-blue) paper.
             // Ultra-thin 1–2 px CIS sensor edges often carry pinkish/magenta chromatic aberration
             // (`R ~ B > G`, `sat ~ 20..40`), so allow neutral/pinkish sensor edges while still
             // rejecting printed blue/green/vivid lines (e.g. a blue notebook grid line at x=0/y=0).
@@ -1640,12 +1846,19 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
             }
             let is_non_backing_color = if is_thin {
                 sat > 55.0
+            } else if looks_like_backing_rgb(mrgb) {
+                false
+            } else if sat <= 44.0 && paper_sat >= 12.0 {
+                let wb_raw = [
+                    mrgb[0] * (paper_l / paper_rgb[0].max(60.0)),
+                    mrgb[1] * (paper_l / paper_rgb[1].max(60.0)),
+                    mrgb[2] * (paper_l / paper_rgb[2].max(60.0)),
+                ];
+                let wb_s = ml / luma_f(wb_raw).max(1.0);
+                let wb = [wb_raw[0] * wb_s, wb_raw[1] * wb_s, wb_raw[2] * wb_s];
+                !looks_like_backing_rgb(wb)
             } else {
-                sat > 38.0
-                    || (sat > 22.0
-                        && (mrgb[2] > mrgb[0] + 5.0
-                            || mrgb[1] > mrgb[0] + 6.0
-                            || mrgb[0] - mrgb[1] > 18.0))
+                true
             };
             if is_non_backing_color {
                 colored_segs += 1;
@@ -1784,6 +1997,7 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
         }
 
         let strip_med_l = median_f(&mut strip_med_ls);
+        let strip_p85_l = median_f(&mut strip_p85_ls);
 
         // Thin secondary candidates do not need per-edge texture/tilt/shadow cues (they are gated
         // on another confident primary edge in Pass 2, except ultra-thin 1–2 px sensor columns
@@ -1797,6 +2011,7 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
                 strip_med_l,
                 is_thin: true,
                 is_sensor_edge,
+                is_shadowed_edge: false,
                 cue_strong: false,
                 is_smooth_shadow: false,
             });
@@ -1911,12 +2126,19 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
         let min_layer = (0.35 * mm).round().max(3.0) as usize;
         let d_body = (d_mid as usize).saturating_sub(shadow_guard);
         if d_body >= min_layer * 2 + 2 {
-            // Compute median luma across segments at each normalized depth step `u ∈ 0..24`.
+            // Compute median luma & RGB across segments at each normalized depth step `u ∈ 0..24`.
             const BINS: usize = 24;
             let mut prof = [0.0f32; BINS];
+            let mut prof_rgb = [[0.0f32; 3]; BINS];
             let mut tmp = Vec::with_capacity(N_SEG);
-            for (b, prof_slot) in prof.iter_mut().enumerate() {
+            let mut tmp_r = Vec::with_capacity(N_SEG);
+            let mut tmp_g = Vec::with_capacity(N_SEG);
+            let mut tmp_b = Vec::with_capacity(N_SEG);
+            for b in 0..BINS {
                 tmp.clear();
+                tmp_r.clear();
+                tmp_g.clear();
+                tmp_b.clear();
                 let frac = (b as f32 + 0.5) / BINS as f32;
                 for (j, &fnp_opt) in first_nonpaper.iter().enumerate().take(N_SEG.saturating_sub(2)).skip(2) {
                     let pos = (j as f32 + 0.5) * par_len as f32 / N_SEG as f32;
@@ -1928,10 +2150,16 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
                     }
                     let d = fnp + ((hi - fnp) as f32 * frac) as usize;
                     if d < scan_depth {
-                        tmp.push(seg_l[j * scan_depth + d]);
+                        let base = j * scan_depth + d;
+                        tmp.push(seg_l[base]);
+                        let rgb = seg_rgb[base];
+                        tmp_r.push(rgb[0]);
+                        tmp_g.push(rgb[1]);
+                        tmp_b.push(rgb[2]);
                     }
                 }
-                *prof_slot = median_f(&mut tmp);
+                prof[b] = median_f(&mut tmp);
+                prof_rgb[b] = [median_f(&mut tmp_r), median_f(&mut tmp_g), median_f(&mut tmp_b)];
             }
             for split in 4..=(BINS - 4) {
                 let mut left_v: Vec<f32> = prof[..split].to_vec();
@@ -1939,28 +2167,45 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
                 let lm = median_f(&mut left_v);
                 let rm = median_f(&mut right_v);
                 if (lm - rm).abs() >= 45.0 && (lm.min(rm) < 95.0 && lm.max(rm) >= 130.0) {
-                    cue_multi_layer = true;
-                    break;
+                    // Reject fake multi-layer caused by a single-layer black border followed by
+                    // mild paper-hue shadowed paper smoothly merging into clean paper at `dl`.
+                    let mut rr: Vec<f32> = prof_rgb[split..].iter().map(|c| c[0]).collect();
+                    let mut rg: Vec<f32> = prof_rgb[split..].iter().map(|c| c[1]).collect();
+                    let mut rb: Vec<f32> = prof_rgb[split..].iter().map(|c| c[2]).collect();
+                    let in_rgb = [median_f(&mut rr), median_f(&mut rg), median_f(&mut rb)];
+                    let looks_like_mild_paper_shadow = lm < rm
+                        && !cue_weave_or_noise
+                        && !cue_edge_shadow
+                        && chroma_diff(in_rgb, paper_rgb) <= 13.0
+                        && rm >= paper_l - 32.0
+                        && paper_l - prof[BINS - 1] <= 22.0;
+                    if !looks_like_mild_paper_shadow {
+                        cue_multi_layer = true;
+                        break;
+                    }
                 }
             }
         }
 
-        // Smooth book-spine / illumination shadow check:
-        // 1) Even when an outer black/beige border sits on the same edge as a deep book-spine
-        //    shadow (so `first_paper` walked past the border into the smooth shadow ramp), reject
-        //    whenever `[dl - 2.0 mm .. dl + 0.5 mm]` is already paper-hue smoothly climbing into
-        //    paper with no sharp step at `dl` — letting `detect_edge_shadows` handle the spine
-        //    shadow without cutting into shadowed page content.
+        // Smooth book-spine / illumination shadow check (only for unshadowed edges; `is_shadowed_edge`
+        // already verified a sharp bright-backing -> shadowed-paper transition at `dl`):
+        // 1) Even when an outer black/beige border sits on the same edge as a book-spine shadow
+        //    (so `first_paper` walked past the border into the smooth shadow ramp), reject whenever
+        //    `[dl - 2.0 mm .. dl + 0.5 mm]` is already paper-hue smoothly climbing into paper with
+        //    no sharp step at `dl` — letting `detect_edge_shadows` handle the spine shadow without
+        //    cutting into shadowed page content.
         // 2) Also reject pure smooth monotonic edge shadows lacking any sharp paper-edge cut.
         let mut is_smooth_shadow = false;
-        {
+        if !is_shadowed_edge {
             let back_2mm = (2.0 * mm).ceil().max(4.0) as usize;
             let back_1mm = (1.0 * mm).round().max(2.0) as usize;
+            let back_near = (0.5 * mm).round().max(2.0) as usize;
             let step_rad = (0.65 * mm).ceil().max(2.0) as usize;
             let step_span = (0.35 * mm).round().max(2.0) as usize;
             let trough_off = (0.65 * mm).round().max(2.0) as usize;
             let trough_step = (0.25 * mm).ceil().max(1.0) as usize;
             let mut ramp_segs = 0usize;
+            let mut smooth_merge_segs = 0usize;
             let mut ramp_valid = 0usize;
             let mut trough_pts: Vec<(f32, f32)> = Vec::new();
             for (j, &fnp_opt) in first_nonpaper.iter().enumerate().take(N_SEG.saturating_sub(2)).skip(2) {
@@ -1976,7 +2221,11 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
                 let c1 = seg_rgb[base + dl - back_1mm];
                 let (l2, l1, l0) = (seg_l[base + dl - back_2mm], seg_l[base + dl - back_1mm], seg_l[base + dl]);
                 let same_hue = chroma_diff(c2, paper_rgb) <= 13.0 && chroma_diff(c1, paper_rgb) <= 13.0;
-                let mono_rise = l1 >= l2 + 1.5 && l0 >= l1 + 1.0 && l0 - l2 <= 28.0;
+                let mono_rise = l0 >= l2 + 2.0
+                    && l1 >= l2 - 2.0
+                    && l0 >= l1 - 2.0
+                    && l0 - l2 <= 36.0
+                    && l2 >= paper_l * 0.45;
                 let s_lo = dl.saturating_sub(step_rad);
                 let s_hi = (dl + step_rad).min(scan_depth - 1 - step_span);
                 let mut mx_rgb_step = 0.0f32;
@@ -1986,11 +2235,22 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
                     let diff = (b[0] - a[0]).abs().max((b[1] - a[1]).abs()).max((b[2] - a[2]).abs());
                     mx_rgb_step = mx_rgb_step.max(diff);
                 }
-                if same_hue && mono_rise && mx_rgb_step < 14.0 {
-                    ramp_segs += 1;
+                let c_near = seg_rgb[base + dl - back_near];
+                let l_near = seg_l[base + dl - back_near];
+                let smooth_merge = chroma_diff(c_near, paper_rgb) <= 13.0
+                    && l_near >= paper_l - 22.0
+                    && mx_rgb_step < 12.0;
+                if smooth_merge {
+                    smooth_merge_segs += 1;
+                }
+                if (same_hue && mono_rise && mx_rgb_step < 14.0) || smooth_merge {
+                    if same_hue && mono_rise && mx_rgb_step < 14.0 {
+                        ramp_segs += 1;
+                    }
                     // If `first_paper` walked past an actual backing-to-paper shadow trough into a
-                    // gentle edge shadow (unlike a plain black-border + book-spine ramp), locate the
-                    // trough so we can snap the crop line right back to the real paper edge.
+                    // gentle edge shadow (unlike a plain black-border + book-spine ramp or a thin
+                    // drawing frame sitting on shadowed paper), locate the trough so we can snap
+                    // the crop line right back to the real paper edge.
                     let dt_hi = dl.saturating_sub(back_1mm);
                     let dt_lo = fnp + trough_off + 1;
                     if dt_hi > dt_lo {
@@ -1999,10 +2259,20 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
                         for dt in (dt_lo..=dt_hi).rev() {
                             let tl = seg_l[base + dt];
                             if tl <= seg_l[base + dt - 1] && tl <= seg_l[base + dt + 1] {
-                                let l_out = seg_l[base + dt - trough_off];
+                                let out_idx = dt - trough_off;
+                                let out_rgb = seg_rgb[base + out_idx];
+                                let l_out = seg_l[base + out_idx];
                                 let in_idx = (dt + trough_off).min(dl);
                                 let l_in = seg_l[base + in_idx];
-                                if l_out >= tl + 18.0
+                                // Outside the trough must actually look like scanner backing
+                                // (textured weave, non-paper chroma, or clearly darker than inner
+                                // paper) — NEVER identical smooth shadowed paper on both sides of
+                                // a printed drawing frame line.
+                                let outer_is_backing = cue_weave_or_noise
+                                    || chroma_diff(out_rgb, paper_rgb) >= 12.0
+                                    || l_in - l_out >= 16.0;
+                                if outer_is_backing
+                                    && l_out >= tl + 18.0
                                     && l_in >= tl + 22.0
                                     && l_in >= paper_l - 28.0
                                     && chroma_diff(seg_rgb[base + in_idx], paper_rgb) <= 16.0
@@ -2019,9 +2289,12 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
                     }
                 }
             }
-            if ramp_valid >= 20 && ramp_segs * 100 >= ramp_valid * 50 {
+            if ramp_valid >= 20
+                && (ramp_segs * 100 >= ramp_valid * 50 || smooth_merge_segs * 100 >= ramp_valid * 60)
+            {
                 let mut snapped = false;
-                if trough_pts.len() >= 18 && trough_pts.len() * 100 >= ramp_segs * 50 {
+                let ramp_ref = ramp_segs.max(smooth_merge_segs);
+                if trough_pts.len() >= 18 && trough_pts.len() * 100 >= ramp_ref * 50 {
                     let mut t_slopes = Vec::with_capacity(trough_pts.len() * trough_pts.len() / 2);
                     for a in 0..trough_pts.len() {
                         for b in (a + 1)..trough_pts.len() {
@@ -2058,7 +2331,13 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
                 }
             }
         }
-        if !is_smooth_shadow && !cue_weave_or_noise && !cue_edge_shadow && !cue_tilted && !cue_multi_layer {
+        if !is_shadowed_edge
+            && !is_smooth_shadow
+            && !cue_weave_or_noise
+            && !cue_edge_shadow
+            && !cue_tilted
+            && !cue_multi_layer
+        {
             let mut l_out_v = Vec::with_capacity(N_SEG);
             let mut l_mid_v = Vec::with_capacity(N_SEG);
             let mut l_near_v = Vec::with_capacity(N_SEG);
@@ -2095,6 +2374,13 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
         if is_smooth_shadow {
             return None;
         }
+        // Single-layer neutral black/near-black borders (without an inner beige/gray backing layer)
+        // are already handled accurately by the legacy border pipeline (`strip_solid_edge_borders`
+        // + `paper_border` + `detect_edge_shadows`). Leave them untouched so pages without real
+        // scanner backing produce identical output to 1.0.2 (except 1–2 px sensor columns).
+        if !cue_multi_layer && strip_med_l < 95.0 && strip_p85_l < 115.0 {
+            return None;
+        }
 
         Some(EdgeCandidate {
             k,
@@ -2104,6 +2390,7 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
             strip_med_l,
             is_thin: false,
             is_sensor_edge: false,
+            is_shadowed_edge,
             cue_strong: cue_weave_or_noise || cue_edge_shadow || cue_tilted || cue_multi_layer,
             is_smooth_shadow,
         })
@@ -2178,254 +2465,319 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
     }
 
     // Fill each accepted edge outside `d_line + inset` with local nearby paper colour.
-    for s in 0..4usize {
-        if !accepted[s] {
-            continue;
-        }
-        let cand = cands[s].as_ref().unwrap();
-        let (perp_len, par_len) = if s < 2 { (wu, hu) } else { (hu, wu) };
-        let inset = if cand.is_sensor_edge {
-            ((0.30 * mm) - cand.d_max).max(1.0)
-        } else if cand.is_thin {
-            0.3 * mm
-        } else {
-            0.9 * mm
-        };
-
-        // Estimate local nearby paper colour per segment just inside `d_line + inset`.
-        let mut seg_fill: [Option<[f32; 3]>; N_SEG] = [None; N_SEG];
-        let sample_lo = (0.4 * mm).ceil().max(1.0) as usize;
-        let sample_hi = (3.5 * mm).ceil().max(sample_lo as f32 + 3.0) as usize;
-        let cur_raw = img.as_raw();
-        for (j, fill_slot) in seg_fill.iter_mut().enumerate() {
-            let p0 = (j * par_len) / N_SEG;
-            let p1 = (((j + 1) * par_len) / N_SEG).max(p0 + 1).min(par_len);
-            let pos = (j as f32 + 0.5) * par_len as f32 / N_SEG as f32;
-            let base_d = (cand.k * pos + cand.c + inset).ceil().max(0.0) as usize;
-            let d_lo = (base_d + sample_lo).min(perp_len);
-            let d_hi = (base_d + sample_hi).min(perp_len);
-            if d_hi <= d_lo {
+    // Process `is_shadowed_edge` sides first so any corner shared with a normal edge already
+    // holds clean shadowed paper colour rather than raw backing before the normal edge samples it.
+    for fill_shadowed in [true, false] {
+        for s in 0..4usize {
+            if !accepted[s] {
                 continue;
             }
-            let p_step = ((p1 - p0) / 10).max(1);
-            let d_step = ((d_hi - d_lo) / 6).max(1);
-            let mut rs = Vec::with_capacity(64);
-            let mut gs = Vec::with_capacity(64);
-            let mut bs = Vec::with_capacity(64);
-            let mut pp = p0;
-            while pp < p1 {
-                let mut dd = d_lo;
-                while dd < d_hi {
-                    let (x, y) = match s {
-                        0 => (dd, pp),
-                        1 => (wu - 1 - dd, pp),
-                        2 => (pp, dd),
-                        _ => (pp, hu - 1 - dd),
-                    };
-                    let o = (y * wu + x) * 3;
-                    let cf = [cur_raw[o] as f32, cur_raw[o + 1] as f32, cur_raw[o + 2] as f32];
-                    let l = luma_f(cf);
-                    if (l - paper_l).abs() <= l_tol + 16.0 && chroma_diff(cf, paper_rgb) <= 22.0 {
-                        rs.push(cf[0]);
-                        gs.push(cf[1]);
-                        bs.push(cf[2]);
-                    }
-                    dd += d_step;
-                }
-                pp += p_step;
+            let cand = cands[s].as_ref().unwrap();
+            if cand.is_shadowed_edge != fill_shadowed {
+                continue;
             }
-            if rs.len() >= 6 {
-                *fill_slot = Some([median_f(&mut rs), median_f(&mut gs), median_f(&mut bs)]);
-            }
-        }
-        // Fill gaps by nearest neighbor / linear interpolation, falling back to `paper_rgb`.
-        let mut fill_arr = [paper_rgb; N_SEG];
-        for j in 0..N_SEG {
-            if let Some(c) = seg_fill[j] {
-                fill_arr[j] = c;
+            let (perp_len, par_len) = if s < 2 { (wu, hu) } else { (hu, wu) };
+            let inset = if cand.is_sensor_edge {
+                ((0.30 * mm) - cand.d_max).max(1.0)
+            } else if cand.is_thin {
+                0.3 * mm
+            } else if cand.is_shadowed_edge {
+                0.45 * mm
             } else {
-                let left = (0..j).rev().find_map(|i| seg_fill[i].map(|c| (i, c)));
-                let right = ((j + 1)..N_SEG).find_map(|i| seg_fill[i].map(|c| (i, c)));
-                fill_arr[j] = match (left, right) {
-                    (Some((li, lc)), Some((ri, rc))) => {
-                        let t = (j - li) as f32 / (ri - li) as f32;
-                        [
-                            lc[0] * (1.0 - t) + rc[0] * t,
-                            lc[1] * (1.0 - t) + rc[1] * t,
-                            lc[2] * (1.0 - t) + rc[2] * t,
-                        ]
+                0.9 * mm
+            };
+
+            // Estimate local nearby paper colour per segment just inside `d_line + inset`.
+            // Use the 85th percentile on unshadowed paper so noisy scans (`noise = 12..17`) stay
+            // above `Background::estimate`'s `seed_l_min = ref_l - 14`, and fall back to shadowed
+            // paper-hue samples (70th percentile above ink) when a segment lies inside a spine shadow.
+            let mut seg_fill: [Option<[f32; 3]>; N_SEG] = [None; N_SEG];
+            let sample_lo = (0.4 * mm).ceil().max(1.0) as usize;
+            let sample_hi = if cand.is_shadowed_edge {
+                (1.6 * mm).ceil().max(sample_lo as f32 + 3.0) as usize
+            } else {
+                (3.5 * mm).ceil().max(sample_lo as f32 + 3.0) as usize
+            };
+            let cur_raw = img.as_raw();
+            for (j, fill_slot) in seg_fill.iter_mut().enumerate() {
+                let p0 = (j * par_len) / N_SEG;
+                let p1 = (((j + 1) * par_len) / N_SEG).max(p0 + 1).min(par_len);
+                let pos = (j as f32 + 0.5) * par_len as f32 / N_SEG as f32;
+                let base_d = (cand.k * pos + cand.c + inset).ceil().max(0.0) as usize;
+                let d_lo = (base_d + sample_lo).min(perp_len);
+                let d_hi = (base_d + sample_hi).min(perp_len);
+                if d_hi <= d_lo {
+                    continue;
+                }
+                let p_step = ((p1 - p0) / 10).max(1);
+                let d_step = ((d_hi - d_lo) / 6).max(1);
+                let mut rs = Vec::with_capacity(64);
+                let mut gs = Vec::with_capacity(64);
+                let mut bs = Vec::with_capacity(64);
+                let mut sh_px: Vec<(f32, [f32; 3])> = Vec::with_capacity(64);
+                let mut total_samples = 0usize;
+                let mut black_samples = 0usize;
+                let mut pp = p0;
+                while pp < p1 {
+                    let mut dd = d_lo;
+                    while dd < d_hi {
+                        let (x, y) = match s {
+                            0 => (dd, pp),
+                            1 => (wu - 1 - dd, pp),
+                            2 => (pp, dd),
+                            _ => (pp, hu - 1 - dd),
+                        };
+                        let o = (y * wu + x) * 3;
+                        let cf = [cur_raw[o] as f32, cur_raw[o + 1] as f32, cur_raw[o + 2] as f32];
+                        let l = luma_f(cf);
+                        total_samples += 1;
+                        if l < paper_l * 0.22 {
+                            black_samples += 1;
+                        }
+                        if chroma_diff(cf, paper_rgb) <= 22.0 {
+                            if !cand.is_shadowed_edge && (l - paper_l).abs() <= l_tol + 16.0 {
+                                rs.push(cf[0]);
+                                gs.push(cf[1]);
+                                bs.push(cf[2]);
+                            }
+                            if l >= paper_l * 0.22 && l <= paper_l + l_hi_tol + 16.0 {
+                                sh_px.push((l, cf));
+                            }
+                        }
+                        dd += d_step;
                     }
-                    (Some((_, lc)), None) => lc,
-                    (None, Some((_, rc))) => rc,
-                    (None, None) => paper_rgb,
-                };
+                    pp += p_step;
+                }
+                if rs.len() >= 6 {
+                    *fill_slot = Some([
+                        percentile_f(&mut rs, 85, 100),
+                        percentile_f(&mut gs, 85, 100),
+                        percentile_f(&mut bs, 85, 100),
+                    ]);
+                } else if sh_px.len() >= 6
+                    && sh_px.len() * 100 >= total_samples.max(1) * 50
+                    && black_samples * 100 < total_samples.max(1) * 25
+                {
+                    let mut sh_ls: Vec<f32> = sh_px.iter().map(|&(l, _)| l).collect();
+                    let cut = percentile_f(&mut sh_ls, 85, 100) * 0.65;
+                    rs.clear();
+                    gs.clear();
+                    bs.clear();
+                    for &(l, cf) in &sh_px {
+                        if l >= cut {
+                            rs.push(cf[0]);
+                            gs.push(cf[1]);
+                            bs.push(cf[2]);
+                        }
+                    }
+                    if rs.len() >= 4 {
+                        *fill_slot = Some([
+                            percentile_f(&mut rs, 70, 100),
+                            percentile_f(&mut gs, 70, 100),
+                            percentile_f(&mut bs, 70, 100),
+                        ]);
+                    }
+                }
             }
-        }
-        // 3-tap smooth along the edge so segment transitions are seamless.
-        let mut smooth_fill = fill_arr;
-        for j in 0..N_SEG {
-            let a = fill_arr[j.saturating_sub(1)];
-            let b = fill_arr[j];
-            let c = fill_arr[(j + 1).min(N_SEG - 1)];
-            smooth_fill[j] = [
-                (a[0] + b[0] + c[0]) / 3.0,
-                (a[1] + b[1] + c[1]) / 3.0,
-                (a[2] + b[2] + c[2]) / 3.0,
-            ];
-        }
-
-        let fill_for_par = |par: usize| -> [f32; 3] {
-            let f = ((par as f32 + 0.5) * N_SEG as f32 / par_len as f32 - 0.5).clamp(0.0, (N_SEG - 1) as f32);
-            let i0 = f as usize;
-            let i1 = (i0 + 1).min(N_SEG - 1);
-            let t = f - i0 as f32;
-            let a = smooth_fill[i0];
-            let b = smooth_fill[i1];
-            [
-                a[0] * (1.0 - t) + b[0] * t,
-                a[1] * (1.0 - t) + b[1] * t,
-                a[2] * (1.0 - t) + b[2] * t,
-            ]
-        };
-
-        let clear_inset_tol = l_tol;
-        let corner_band = (0.8 * mm).ceil().max(3.0) as usize;
-        let corner_extra = if cand.is_sensor_edge {
-            0usize
-        } else {
-            (1.6 * mm).ceil().max(4.0) as usize
-        };
-        let min_clean_streak = if cand.is_sensor_edge { 0u32 } else { 2u32 };
-        let out_raw = img.as_mut();
-
-        if s < 2 {
-            out_raw.par_chunks_mut(wu * 3).enumerate().for_each(|(y, row)| {
-                let d_raw = (cand.k * y as f32 + cand.c).max(0.0);
-                let d_edge = if cand.is_sensor_edge {
-                    d_raw.min((0.30 * mm).max(2.0))
+            // Fill gaps by nearest neighbor / linear interpolation, falling back to `paper_rgb`.
+            let mut fill_arr = [paper_rgb; N_SEG];
+            for j in 0..N_SEG {
+                if let Some(c) = seg_fill[j] {
+                    fill_arr[j] = c;
                 } else {
-                    d_raw
-                };
-                let d_full = (d_raw + inset).min(wu as f32);
-                let lim_edge = (d_edge.ceil() as usize).min(wu);
-                let lim_full = (d_full.ceil() as usize).min(wu);
-                let f_rgb = fill_for_par(y);
-                let f_l = luma_f(f_rgb);
-                let f_u8 = [
-                    f_rgb[0].round().clamp(0.0, 255.0) as u8,
-                    f_rgb[1].round().clamp(0.0, 255.0) as u8,
-                    f_rgb[2].round().clamp(0.0, 255.0) as u8,
+                    let left = (0..j).rev().find_map(|i| seg_fill[i].map(|c| (i, c)));
+                    let right = ((j + 1)..N_SEG).find_map(|i| seg_fill[i].map(|c| (i, c)));
+                    fill_arr[j] = match (left, right) {
+                        (Some((li, lc)), Some((ri, rc))) => {
+                            let t = (j - li) as f32 / (ri - li) as f32;
+                            [
+                                lc[0] * (1.0 - t) + rc[0] * t,
+                                lc[1] * (1.0 - t) + rc[1] * t,
+                                lc[2] * (1.0 - t) + rc[2] * t,
+                            ]
+                        }
+                        (Some((_, lc)), None) => lc,
+                        (None, Some((_, rc))) => rc,
+                        (None, None) => paper_rgb,
+                    };
+                }
+            }
+            // 3-tap smooth along the edge so segment transitions are seamless.
+            let mut smooth_fill = fill_arr;
+            for j in 0..N_SEG {
+                let a = fill_arr[j.saturating_sub(1)];
+                let b = fill_arr[j];
+                let c = fill_arr[(j + 1).min(N_SEG - 1)];
+                smooth_fill[j] = [
+                    (a[0] + b[0] + c[0]) / 3.0,
+                    (a[1] + b[1] + c[1]) / 3.0,
+                    (a[2] + b[2] + c[2]) / 3.0,
                 ];
-                for d in 0..lim_edge {
-                    let x = if s == 0 { d } else { wu - 1 - d };
-                    row[x * 3..x * 3 + 3].copy_from_slice(&f_u8);
-                }
-                let mut clean_streak = 0u32;
-                let mut stopped = false;
-                for d in lim_edge..lim_full {
-                    let x = if s == 0 { d } else { wu - 1 - d };
-                    let o = x * 3;
-                    let pf = [row[o] as f32, row[o + 1] as f32, row[o + 2] as f32];
-                    if sat_of(pf) > 35.0 && chroma_diff(pf, f_rgb) > 28.0 {
-                        continue; // Keep coloured ink (giáp lai stamp / blue signature) inside paper
+            }
+
+            let fill_for_par = |par: usize| -> [f32; 3] {
+                let f = ((par as f32 + 0.5) * N_SEG as f32 / par_len as f32 - 0.5).clamp(0.0, (N_SEG - 1) as f32);
+                let i0 = f as usize;
+                let i1 = (i0 + 1).min(N_SEG - 1);
+                let t = f - i0 as f32;
+                let a = smooth_fill[i0];
+                let b = smooth_fill[i1];
+                [
+                    a[0] * (1.0 - t) + b[0] * t,
+                    a[1] * (1.0 - t) + b[1] * t,
+                    a[2] * (1.0 - t) + b[2] * t,
+                ]
+            };
+
+            let clear_inset_tol = l_tol;
+            let corner_band = (0.8 * mm).ceil().max(3.0) as usize;
+            let corner_extra = if cand.is_sensor_edge || cand.is_shadowed_edge {
+                0usize
+            } else {
+                (1.6 * mm).ceil().max(4.0) as usize
+            };
+            let min_clean_streak = if cand.is_sensor_edge || cand.is_shadowed_edge { 0u32 } else { 1u32 };
+            let dark_stop_drop = if cand.is_shadowed_edge { 42.0 } else { 50.0 };
+            let use_round_full = mm < 7.0 && !cand.is_sensor_edge;
+            let out_raw = img.as_mut();
+
+            if s < 2 {
+                out_raw.par_chunks_mut(wu * 3).enumerate().for_each(|(y, row)| {
+                    let d_raw = (cand.k * y as f32 + cand.c).max(0.0);
+                    let d_edge = if cand.is_sensor_edge {
+                        d_raw.min((0.30 * mm).max(2.0))
+                    } else {
+                        d_raw
+                    };
+                    let d_full = (d_raw + inset).min(wu as f32);
+                    let lim_edge = (d_edge.ceil() as usize).min(wu);
+                    let lim_full = if use_round_full {
+                        (d_full.round() as usize).min(wu)
+                    } else {
+                        (d_full.ceil() as usize).min(wu)
+                    };
+                    let f_rgb = fill_for_par(y);
+                    let f_l = luma_f(f_rgb);
+                    let f_u8 = [
+                        f_rgb[0].round().clamp(0.0, 255.0) as u8,
+                        f_rgb[1].round().clamp(0.0, 255.0) as u8,
+                        f_rgb[2].round().clamp(0.0, 255.0) as u8,
+                    ];
+                    for d in 0..lim_edge {
+                        let x = if s == 0 { d } else { wu - 1 - d };
+                        row[x * 3..x * 3 + 3].copy_from_slice(&f_u8);
                     }
-                    let pl = luma_f(pf);
-                    if clean_streak >= min_clean_streak && pl < f_l - 60.0 {
-                        stopped = true;
-                        break; // Stop before crisp dark content (e.g. frame or text) inside paper
-                    }
-                    row[o..o + 3].copy_from_slice(&f_u8);
-                    if pl >= f_l - clear_inset_tol && chroma_diff(pf, f_rgb) <= 15.0 {
-                        clean_streak += 1;
-                    }
-                }
-                // Extreme sheet corners (<= 0.8 mm from perpendicular edge) occasionally exhibit a
-                // small dog-ear / rounded corner shadow extending slightly past the straight line.
-                if !stopped && corner_extra > 0 && (y < corner_band || y + corner_band >= hu) {
-                    let lim_corner = (lim_full + corner_extra).min(wu);
-                    for d in lim_full..lim_corner {
+                    let mut clean_streak = 0u32;
+                    let mut stopped = false;
+                    for d in lim_edge..lim_full {
                         let x = if s == 0 { d } else { wu - 1 - d };
                         let o = x * 3;
                         let pf = [row[o] as f32, row[o + 1] as f32, row[o + 2] as f32];
+                        if sat_of(pf) > 35.0 && chroma_diff(pf, f_rgb) > 28.0 {
+                            continue; // Keep coloured ink (giáp lai stamp / blue signature) inside paper
+                        }
                         let pl = luma_f(pf);
-                        if pl >= f_l - clear_inset_tol
-                            || pl < f_l - 75.0
-                            || (sat_of(pf) > 26.0 && chroma_diff(pf, f_rgb) > 22.0)
-                        {
-                            break;
+                        if clean_streak >= min_clean_streak && pl < f_l - dark_stop_drop {
+                            stopped = true;
+                            break; // Stop before crisp dark content (e.g. frame or text) inside paper
                         }
                         row[o..o + 3].copy_from_slice(&f_u8);
-                    }
-                }
-            });
-        } else {
-            // Top / bottom edge: precompute per-column bounds and paint row-by-row.
-            let max_lim = ((cand.d_max + inset).ceil() as usize + corner_extra).min(hu);
-            let mut col_edge = vec![0usize; wu];
-            let mut col_full = vec![0usize; wu];
-            let mut col_fill = vec![[0u8; 3]; wu];
-            let mut col_fill_f = vec![[0.0f32; 3]; wu];
-            for x in 0..wu {
-                let d_raw = (cand.k * x as f32 + cand.c).max(0.0);
-                let d_edge = if cand.is_sensor_edge {
-                    d_raw.min((0.30 * mm).max(2.0))
-                } else {
-                    d_raw
-                };
-                let d_full = (d_raw + inset).min(hu as f32);
-                col_edge[x] = (d_edge.ceil() as usize).min(hu);
-                col_full[x] = (d_full.ceil() as usize).min(hu);
-                let f_rgb = fill_for_par(x);
-                col_fill_f[x] = f_rgb;
-                col_fill[x] = [
-                    f_rgb[0].round().clamp(0.0, 255.0) as u8,
-                    f_rgb[1].round().clamp(0.0, 255.0) as u8,
-                    f_rgb[2].round().clamp(0.0, 255.0) as u8,
-                ];
-            }
-            let mut clean_streak = vec![0u8; wu];
-            let mut stopped = vec![false; wu];
-            for d in 0..max_lim {
-                let y = if s == 2 { d } else { hu - 1 - d };
-                let row = &mut out_raw[y * wu * 3..(y + 1) * wu * 3];
-                for x in 0..wu {
-                    if d < col_edge[x] {
-                        row[x * 3..x * 3 + 3].copy_from_slice(&col_fill[x]);
-                    } else if d < col_full[x] && !stopped[x] {
-                        let o = x * 3;
-                        let pf = [row[o] as f32, row[o + 1] as f32, row[o + 2] as f32];
-                        let f_rgb = col_fill_f[x];
-                        if sat_of(pf) > 35.0 && chroma_diff(pf, f_rgb) > 28.0 {
-                            continue;
-                        }
-                        let pl = luma_f(pf);
-                        let f_l = luma_f(f_rgb);
-                        if (clean_streak[x] as u32) >= min_clean_streak && pl < f_l - 60.0 {
-                            stopped[x] = true;
-                            continue;
-                        }
-                        row[o..o + 3].copy_from_slice(&col_fill[x]);
                         if pl >= f_l - clear_inset_tol && chroma_diff(pf, f_rgb) <= 15.0 {
-                            clean_streak[x] = clean_streak[x].saturating_add(1);
+                            clean_streak += 1;
                         }
-                    } else if !stopped[x]
-                        && corner_extra > 0
-                        && (x < corner_band || x + corner_band >= wu)
-                        && d < (col_full[x] + corner_extra).min(hu)
-                    {
-                        let o = x * 3;
-                        let pf = [row[o] as f32, row[o + 1] as f32, row[o + 2] as f32];
-                        let f_rgb = col_fill_f[x];
-                        let pl = luma_f(pf);
-                        let f_l = luma_f(f_rgb);
-                        if pl >= f_l - clear_inset_tol
-                            || pl < f_l - 75.0
-                            || (sat_of(pf) > 26.0 && chroma_diff(pf, f_rgb) > 22.0)
+                    }
+                    // Extreme sheet corners (<= 0.8 mm from perpendicular edge) occasionally exhibit a
+                    // small dog-ear / rounded corner shadow extending slightly past the straight line.
+                    if !stopped && corner_extra > 0 && (y < corner_band || y + corner_band >= hu) {
+                        let lim_corner = (lim_full + corner_extra).min(wu);
+                        for d in lim_full..lim_corner {
+                            let x = if s == 0 { d } else { wu - 1 - d };
+                            let o = x * 3;
+                            let pf = [row[o] as f32, row[o + 1] as f32, row[o + 2] as f32];
+                            let pl = luma_f(pf);
+                            if pl >= f_l - clear_inset_tol
+                                || pl < f_l - 75.0
+                                || (sat_of(pf) > 26.0 && chroma_diff(pf, f_rgb) > 22.0)
+                            {
+                                break;
+                            }
+                            row[o..o + 3].copy_from_slice(&f_u8);
+                        }
+                    }
+                });
+            } else {
+                // Top / bottom edge: precompute per-column bounds and paint row-by-row.
+                let max_lim = ((cand.d_max + inset).ceil() as usize + corner_extra).min(hu);
+                let mut col_edge = vec![0usize; wu];
+                let mut col_full = vec![0usize; wu];
+                let mut col_fill = vec![[0u8; 3]; wu];
+                let mut col_fill_f = vec![[0.0f32; 3]; wu];
+                for x in 0..wu {
+                    let d_raw = (cand.k * x as f32 + cand.c).max(0.0);
+                    let d_edge = if cand.is_sensor_edge {
+                        d_raw.min((0.30 * mm).max(2.0))
+                    } else {
+                        d_raw
+                    };
+                    let d_full = (d_raw + inset).min(hu as f32);
+                    col_edge[x] = (d_edge.ceil() as usize).min(hu);
+                    col_full[x] = if use_round_full {
+                        (d_full.round() as usize).min(hu)
+                    } else {
+                        (d_full.ceil() as usize).min(hu)
+                    };
+                    let f_rgb = fill_for_par(x);
+                    col_fill_f[x] = f_rgb;
+                    col_fill[x] = [
+                        f_rgb[0].round().clamp(0.0, 255.0) as u8,
+                        f_rgb[1].round().clamp(0.0, 255.0) as u8,
+                        f_rgb[2].round().clamp(0.0, 255.0) as u8,
+                    ];
+                }
+                let mut clean_streak = vec![0u8; wu];
+                let mut stopped = vec![false; wu];
+                for d in 0..max_lim {
+                    let y = if s == 2 { d } else { hu - 1 - d };
+                    let row = &mut out_raw[y * wu * 3..(y + 1) * wu * 3];
+                    for x in 0..wu {
+                        if d < col_edge[x] {
+                            row[x * 3..x * 3 + 3].copy_from_slice(&col_fill[x]);
+                        } else if d < col_full[x] && !stopped[x] {
+                            let o = x * 3;
+                            let pf = [row[o] as f32, row[o + 1] as f32, row[o + 2] as f32];
+                            let f_rgb = col_fill_f[x];
+                            if sat_of(pf) > 35.0 && chroma_diff(pf, f_rgb) > 28.0 {
+                                continue;
+                            }
+                            let pl = luma_f(pf);
+                            let f_l = luma_f(f_rgb);
+                            if (clean_streak[x] as u32) >= min_clean_streak && pl < f_l - dark_stop_drop {
+                                stopped[x] = true;
+                                continue;
+                            }
+                            row[o..o + 3].copy_from_slice(&col_fill[x]);
+                            if pl >= f_l - clear_inset_tol && chroma_diff(pf, f_rgb) <= 15.0 {
+                                clean_streak[x] = clean_streak[x].saturating_add(1);
+                            }
+                        } else if !stopped[x]
+                            && corner_extra > 0
+                            && (x < corner_band || x + corner_band >= wu)
+                            && d < (col_full[x] + corner_extra).min(hu)
                         {
-                            stopped[x] = true;
-                            continue;
+                            let o = x * 3;
+                            let pf = [row[o] as f32, row[o + 1] as f32, row[o + 2] as f32];
+                            let f_rgb = col_fill_f[x];
+                            let pl = luma_f(pf);
+                            let f_l = luma_f(f_rgb);
+                            if pl >= f_l - clear_inset_tol
+                                || pl < f_l - 75.0
+                                || (sat_of(pf) > 26.0 && chroma_diff(pf, f_rgb) > 22.0)
+                            {
+                                stopped[x] = true;
+                                continue;
+                            }
+                            row[o..o + 3].copy_from_slice(&col_fill[x]);
                         }
-                        row[o..o + 3].copy_from_slice(&col_fill[x]);
                     }
                 }
             }
@@ -6596,7 +6948,7 @@ fn strip_solid_edge_borders_mask(
                             let left_dk = r0 >= bx0 + 2
                                 && mask[row + r0 - 1] != 0
                                 && mask[row + r0 - 2] != 0;
-                            let right_dk = sx + 1 <= bx1
+                            let right_dk = sx < bx1
                                 && mask[row + sx] != 0
                                 && mask[row + sx + 1] != 0;
                             if (2..=60).contains(&rlen) && left_dk && right_dk {
@@ -7958,6 +8310,12 @@ fn restore_thin_halftone_rules(
             let p_mid = (p_lo_lim + best_s + p_lo_lim + best_e) as f32 * 0.5;
             let q_mid = k_fine * p_mid + c_fine;
             if accepted.iter().any(|r| ((r.k * p_mid + r.c) - q_mid).abs() < 4.5) {
+                continue;
+            }
+            // A line along nearly the whole side, inside the outer 8%, is the shadow of the sheet's own
+            // edge (scanner backing left uncropped), not a printed rule: never make it darker.
+            let edge_zone = perp_len as f32 * 0.08;
+            if span * 100 >= par_len * 88 && (q_mid < edge_zone || q_mid > perp_len as f32 - edge_zone) {
                 continue;
             }
 
@@ -15958,6 +16316,536 @@ mod tests {
         }
     }
 
+    fn add_det_grain(img: &mut RgbImage, amp: i32) {
+        let (w, h) = img.dimensions();
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        for y in 0..h {
+            for x in 0..w {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let n = ((rng >> 48) as i32 % (2 * amp + 1)) - amp;
+                let p = img.get_pixel(x, y).0;
+                img.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        (p[0] as i32 + n).clamp(0, 255) as u8,
+                        (p[1] as i32 + n).clamp(0, 255) as u8,
+                        (p[2] as i32 + n).clamp(0, 255) as u8,
+                    ]),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lo_ql_p64_single_layer_black_borders_on_noisy_green_paper_stay_white() {
+        let opts = ScanCleanOptions {
+            straighten: false,
+            remove_borders: true,
+            despeckle: true,
+            ..Default::default()
+        };
+        let dpi = 220.0f32;
+        let (w, h) = (1100u32, 1500u32);
+        let mut img = RgbImage::from_pixel(w, h, Rgb([216, 237, 218]));
+        add_det_grain(&mut img, 17);
+        for r in 0..8u32 {
+            let y = 180 + r * 140;
+            for x in 100..(w - 100) {
+                img.put_pixel(x, y, Rgb([28, 30, 28]));
+                img.put_pixel(x, y + 1, Rgb([28, 30, 28]));
+            }
+        }
+        for c in 0..6u32 {
+            let x = 140 + c * 160;
+            for y in 160..(h - 160) {
+                img.put_pixel(x, y, Rgb([28, 30, 28]));
+                img.put_pixel(x + 1, y, Rgb([28, 30, 28]));
+            }
+        }
+        for y in 0..h {
+            let k = 1.0 - 0.60 * (-(y as f32) / 140.0).exp();
+            for x in 0..w {
+                let p = img.get_pixel(x, y).0;
+                img.put_pixel(
+                    x,
+                    y,
+                    Rgb([(p[0] as f32 * k) as u8, (p[1] as f32 * k) as u8, (p[2] as f32 * k) as u8]),
+                );
+            }
+        }
+        for y in 0..h {
+            let r_w = (36.0 - 0.007 * y as f32).round() as u32;
+            for x in 0..34u32 {
+                img.put_pixel(x, y, Rgb([22, 22, 22]));
+            }
+            for x in (w - r_w)..w {
+                img.put_pixel(x, y, Rgb([22, 22, 22]));
+            }
+        }
+        for y in 0..32u32 {
+            for x in 0..w {
+                img.put_pixel(x, y, Rgb([22, 22, 22]));
+                img.put_pixel(x, h - 1 - y, Rgb([22, 22, 22]));
+            }
+        }
+        let mut probe = img.clone();
+        assert_eq!(
+            crop_paper_edges(&mut probe, dpi),
+            0,
+            "p64-like single-layer black borders must not be cropped by crop_paper_edges"
+        );
+        let page = clean_page(img, dpi, 0, &opts);
+        let comp = composite_for_display(&page, 0);
+        let (cw, ch) = comp.dimensions();
+        let mut paper_tot = 0usize;
+        let mut paper_white = 0usize;
+        for y in (ch / 4..(ch * 3 / 4)).step_by(4) {
+            for x in (cw / 4..(cw * 3 / 4)).step_by(4) {
+                let p = comp.get_pixel(x, y);
+                if luma(p) >= 160 {
+                    paper_tot += 1;
+                    if luma(p) >= 245 && sat_of([p[0] as f32, p[1] as f32, p[2] as f32]) <= 8.0 {
+                        paper_white += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            paper_white * 100 >= paper_tot * 95,
+            "p64-like green paper stayed tinted/green ({paper_white}/{paper_tot} white)"
+        );
+    }
+
+    #[test]
+    fn lo_ql_p35_black_border_shadow_and_low_dpi_1mm_frame_survive() {
+        let opts = ScanCleanOptions {
+            straighten: false,
+            remove_borders: true,
+            despeckle: true,
+            ..Default::default()
+        };
+        // (a) p35-like: 141 dpi aged paper with slightly tilted single-layer black borders (R/T/B)
+        //     + 23% right shadow + thin outer drawing frame sitting inside the right shadow.
+        {
+            let dpi = 141.0f32;
+            let (w, h) = (1166u32, 1649u32);
+            let mut img = RgbImage::from_pixel(w, h, Rgb([223, 212, 181]));
+            add_det_grain(&mut img, 10);
+            let frame_x = w - 31;
+            for y in 40..(h - 40) {
+                let fx = (frame_x as f32 + 0.008 * (y as f32 - h as f32 * 0.5)).round() as u32;
+                for dx in 0..2u32 {
+                    img.put_pixel((fx + dx).min(w - 1), y, Rgb([28, 28, 28]));
+                }
+            }
+            draw_text_block(&mut img, 120, 140, w - 140, h - 140, 48, 8);
+            for y in 0..h {
+                for x in 0..w {
+                    let dr = (w - 1 - x) as f32;
+                    let k = 1.0 - 0.23 * (-dr / 50.0).exp();
+                    let p = img.get_pixel(x, y).0;
+                    img.put_pixel(
+                        x,
+                        y,
+                        Rgb([(p[0] as f32 * k) as u8, (p[1] as f32 * k) as u8, (p[2] as f32 * k) as u8]),
+                    );
+                }
+            }
+            for y in 0..h {
+                let rw = (14.0 + 0.005 * (y as f32 - h as f32 * 0.5)).round().max(10.0) as u32;
+                for x in (w - rw)..w {
+                    img.put_pixel(x, y, Rgb([18, 18, 18]));
+                }
+            }
+            for y in 0..14u32 {
+                for x in 0..w {
+                    img.put_pixel(x, y, Rgb([18, 18, 18]));
+                    img.put_pixel(x, h - 1 - y, Rgb([18, 18, 18]));
+                }
+            }
+            let mut probe = img.clone();
+            assert_eq!(
+                crop_paper_edges(&mut probe, dpi),
+                0,
+                "p35-like single-layer black borders + 23% right shadow + frame must not be cropped"
+            );
+            let page = clean_page(img, dpi, 0, &opts);
+            let comp = composite_for_display(&page, 0);
+            let scale = comp.width() as f32 / w as f32;
+            let kept_rows = (comp.height() / 5..(comp.height() * 4 / 5))
+                .filter(|&cy| {
+                    let sy = cy as f32 / scale;
+                    let fx = ((frame_x as f32 + 0.008 * (sy - h as f32 * 0.5)) * scale).round() as u32;
+                    (fx.saturating_sub(5)..=(fx + 5).min(comp.width() - 1))
+                        .any(|x| luma(comp.get_pixel(x, cy)) < 140)
+                })
+                .count();
+            let tot_rows = (comp.height() * 3 / 5) as usize;
+            assert!(
+                kept_rows * 100 >= tot_rows * 90,
+                "p35-like right drawing frame was erased ({kept_rows}/{tot_rows} rows kept)"
+            );
+        }
+        // (b) Low-DPI 125 dpi beige scanner backing with a 2-px drawing frame 1.0 mm inside paper edge
+        {
+            let dpi = 125.0f32;
+            let mm = dpi / 25.4;
+            let (w, h) = (960u32, 1300u32);
+            let mut img = RgbImage::from_pixel(w, h, Rgb([250, 250, 250]));
+            let edge_d = 4.0 * mm;
+            let frame_x = (w as f32 - edge_d - 1.0 * mm).floor() as u32;
+            for y in 120..(h - 120) {
+                for dx in 0..2u32 {
+                    img.put_pixel(frame_x - dx, y, Rgb([24, 24, 26]));
+                }
+            }
+            draw_text_block(&mut img, 120, 140, frame_x - 40, h - 140, 42, 7);
+            paint_scanner_backing(&mut img, 1, edge_d, edge_d + 0.3 * mm, BackingStyle::BeigeWeave, 0.35, true, true, 0);
+            let page = clean_page(img, dpi, 0, &opts);
+            let comp = composite_for_display(&page, 0);
+            let scale = comp.width() as f32 / w as f32;
+            let fx = (frame_x as f32 * scale).round() as u32;
+            let kept_rows = (comp.height() / 5..(comp.height() * 4 / 5))
+                .filter(|&y| {
+                    (fx.saturating_sub(5)..=(fx + 5).min(comp.width() - 1))
+                        .any(|x| luma(comp.get_pixel(x, y)) < 140)
+                })
+                .count();
+            let tot_rows = (comp.height() * 3 / 5) as usize;
+            assert!(
+                kept_rows * 100 >= tot_rows * 90,
+                "125 dpi frame 1.0 mm inside paper edge was erased ({kept_rows}/{tot_rows} rows kept)"
+            );
+        }
+    }
+
+    #[test]
+    fn lo_ql_p55_beige_backing_with_deep_spine_shadows_keeps_gray_table_rows_and_clean_corner() {
+        let opts = ScanCleanOptions {
+            straighten: false,
+            remove_borders: true,
+            despeckle: true,
+            ..Default::default()
+        };
+        let dpi = 150.0f32;
+        let mm = dpi / 25.4;
+        let (w, h) = (1754u32, 1240u32);
+        let mut img = RgbImage::from_pixel(w, h, Rgb([245, 241, 233]));
+        let mut gray_boxes = Vec::new();
+        for row in 0..5u32 {
+            let x0 = 460 + row * 210;
+            let x1 = x0 + 54;
+            let y0 = 180;
+            let y1 = h - 180;
+            gray_boxes.push((x0, y0, x1, y1));
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    img.put_pixel(x, y, Rgb([204, 200, 194]));
+                }
+            }
+            for y in y0..y1 {
+                img.put_pixel(x0, y, Rgb([28, 28, 28]));
+                img.put_pixel(x1, y, Rgb([28, 28, 28]));
+            }
+        }
+        add_det_grain(&mut img, 12);
+        for y in 0..h {
+            let kt = 1.0 - 0.64 * (-(y as f32) / 132.0).exp();
+            for x in 0..w {
+                let kl = 1.0 - 0.67 * (-(x as f32) / 208.0).exp();
+                let k = kl * kt;
+                let p = img.get_pixel(x, y).0;
+                img.put_pixel(
+                    x,
+                    y,
+                    Rgb([(p[0] as f32 * k) as u8, (p[1] as f32 * k) as u8, (p[2] as f32 * k) as u8]),
+                );
+            }
+        }
+        paint_scanner_backing(&mut img, 0, 4.2 * mm, 3.4 * mm, BackingStyle::BeigeWeave, 0.0, true, false, 0);
+        paint_scanner_backing(&mut img, 3, 3.4 * mm, 2.4 * mm, BackingStyle::BeigeWeave, 0.48, true, false, 0);
+        let page = clean_page(img, dpi, 0, &opts);
+        let comp = composite_for_display(&page, 0);
+        let scale = comp.width() as f32 / w as f32;
+        let (gx0, gy0, gx1, gy1) = gray_boxes[2];
+        let (cx0, cy0, cx1, cy1) = (
+            ((gx0 + 8) as f32 * scale) as u32,
+            ((gy0 + 80) as f32 * scale) as u32,
+            ((gx1 - 8) as f32 * scale) as u32,
+            ((gy1 - 80) as f32 * scale) as u32,
+        );
+        let mut sum_l = 0.0f32;
+        let mut cnt = 0usize;
+        for y in cy0..cy1 {
+            for x in cx0..cx1 {
+                sum_l += luma(comp.get_pixel(x, y)) as f32;
+                cnt += 1;
+            }
+        }
+        let mean_gray = sum_l / cnt.max(1) as f32;
+        assert!(
+            mean_gray <= 232.0,
+            "p55-like gray table rows were bleached white (mean_luma={mean_gray:.1})"
+        );
+        let b12 = (12.0 * mm * scale).round() as u32;
+        let left_black = (0..b12)
+            .flat_map(|x| (0..comp.height()).map(move |y| (x, y)))
+            .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 120)
+            .count();
+        assert!(
+            left_black < 150,
+            "p55-like left margin / bottom-left corner turned dark ({left_black} dark px)"
+        );
+    }
+
+    #[test]
+    fn lo_ql_p34_multilayer_backing_outside_deep_right_spine_shadow_cleans_without_dark_stripe() {
+        let opts = ScanCleanOptions {
+            straighten: false,
+            remove_borders: true,
+            despeckle: true,
+            ..Default::default()
+        };
+        let dpi = 600.0f32;
+        let mm = dpi / 25.4;
+        let (w, h) = ((85.0 * mm) as u32, (105.0 * mm) as u32);
+        let mut img = RgbImage::from_pixel(w, h, Rgb([253, 253, 252]));
+        draw_text_block(
+            &mut img,
+            (16.0 * mm) as u32,
+            (18.0 * mm) as u32,
+            w - (22.0 * mm) as u32,
+            h - (16.0 * mm) as u32,
+            (7.0 * mm) as u32,
+            (1.5 * mm) as u32,
+        );
+        add_det_grain(&mut img, 10);
+        for y in 0..h {
+            for x in 0..w {
+                let dr = (w - 1 - x) as f32;
+                let k = 1.0 - 0.56 * (-dr / (18.0 * mm)).exp();
+                let p = img.get_pixel(x, y).0;
+                img.put_pixel(
+                    x,
+                    y,
+                    Rgb([(p[0] as f32 * k) as u8, (p[1] as f32 * k) as u8, (p[2] as f32 * k) as u8]),
+                );
+            }
+        }
+        paint_scanner_backing(&mut img, 0, 2.0 * mm, 1.5 * mm, BackingStyle::SmoothBeige, 0.30, true, false, 0);
+        paint_scanner_backing(&mut img, 2, 7.5 * mm, 8.5 * mm, BackingStyle::SmoothBeige, 0.0, true, false, 0);
+        paint_scanner_backing(&mut img, 1, 5.2 * mm, 6.4 * mm, BackingStyle::SmoothBeige, 0.33, true, false, 0);
+        let page = clean_page(img, dpi, 0, &opts);
+        let comp = composite_for_display(&page, 0);
+        let (cw, ch) = comp.dimensions();
+        let b12 = (12.0 * cw as f32 / 85.0).round() as u32;
+        let right_black = ((cw - b12)..cw)
+            .flat_map(|x| (ch / 6..(ch * 5 / 6)).map(move |y| (x, y)))
+            .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 160)
+            .count();
+        assert!(
+            right_black < 80,
+            "p34-like right edge shadow/backing turned into black band ({right_black} dark px)"
+        );
+    }
+
+    #[test]
+    fn lo_ql_p52_single_layer_black_borders_on_gray_paper_are_skipped_by_crop_paper_edges() {
+        let dpi = 273.0f32;
+        let (w, h) = (1100u32, 1500u32);
+        let mut img = RgbImage::from_pixel(w, h, Rgb([197, 197, 194]));
+        draw_text_block(&mut img, 160, 180, w - 160, h - 180, 64, 10);
+        add_det_grain(&mut img, 5);
+        for y in 0..h {
+            for x in 0..w {
+                let k = 1.0 - 0.50 * (-(x as f32) / 63.0).exp();
+                let p = img.get_pixel(x, y).0;
+                img.put_pixel(
+                    x,
+                    y,
+                    Rgb([(p[0] as f32 * k) as u8, (p[1] as f32 * k) as u8, (p[2] as f32 * k) as u8]),
+                );
+            }
+        }
+        for y in 0..h {
+            for x in 0..34u32 {
+                img.put_pixel(x, y, Rgb([18, 18, 18]));
+                img.put_pixel(w - 1 - x, y, Rgb([18, 18, 18]));
+            }
+        }
+        for y in 0..42u32 {
+            for x in 0..w {
+                img.put_pixel(x, y, Rgb([18, 18, 18]));
+                img.put_pixel(x, h - 1 - y, Rgb([18, 18, 18]));
+            }
+        }
+        let mut probe = img.clone();
+        assert_eq!(
+            crop_paper_edges(&mut probe, dpi),
+            0,
+            "p52-like single-layer black borders must not be cropped by crop_paper_edges"
+        );
+    }
+
+    #[test]
+    fn lo_ql_p57_khaki_tinted_beige_backing_on_blue_paper_is_cropped_cleanly() {
+        let opts = ScanCleanOptions {
+            straighten: false,
+            remove_borders: true,
+            despeckle: true,
+            ..Default::default()
+        };
+        let dpi = 600.0f32;
+        let mm = dpi / 25.4;
+        let (w, h) = ((85.0 * mm) as u32, (105.0 * mm) as u32);
+        let mut img = RgbImage::from_pixel(w, h, Rgb([223, 235, 243]));
+        draw_text_block(
+            &mut img,
+            (16.0 * mm) as u32,
+            (18.0 * mm) as u32,
+            w - (16.0 * mm) as u32,
+            h - (16.0 * mm) as u32,
+            (7.0 * mm) as u32,
+            (1.5 * mm) as u32,
+        );
+        add_det_grain(&mut img, 10);
+        let (d0, d1) = (4.6 * mm, 5.5 * mm);
+        for x in 0..w {
+            let t = x as f32 / (w - 1) as f32;
+            let ed = d0 + (d1 - d0) * t;
+            let lim = (ed.ceil() as u32 + 1).min(h);
+            for y in 0..lim {
+                let dist_edge = ed - y as f32;
+                let m = (14.0 * (x as f32 * 0.55).sin() * (y as f32 * 0.72).cos()) as i32;
+                let sh = if dist_edge <= 3.0 { 0.75 } else { 1.0 };
+                img.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        (((196 + m) as f32) * sh).clamp(0.0, 255.0) as u8,
+                        (((209 + m) as f32) * sh).clamp(0.0, 255.0) as u8,
+                        (((185 + m) as f32) * sh).clamp(0.0, 255.0) as u8,
+                    ]),
+                );
+            }
+        }
+        paint_scanner_backing(&mut img, 0, 3.3 * mm, 4.6 * mm, BackingStyle::BeigeWeave, 0.38, true, true, 0);
+        let page = clean_page(img, dpi, 0, &opts);
+        let comp = composite_for_display(&page, 0);
+        let (cw, ch) = comp.dimensions();
+        let b12 = (12.0 * ch as f32 / 105.0).round() as u32;
+        let top_dirty = (0..b12)
+            .flat_map(|y| (cw / 6..(cw * 5 / 6)).map(move |x| (x, y)))
+            .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 245)
+            .count();
+        assert_eq!(
+            top_dirty, 0,
+            "p57-like greenish-khaki beige backing on blue paper was not cropped ({top_dirty} dirty px)"
+        );
+    }
+
+    #[test]
+    fn paper_edge_crop_handles_perpendicular_spine_shadow_and_avoids_black_corner_fill() {
+        let opts = ScanCleanOptions {
+            straighten: false,
+            remove_borders: true,
+            despeckle: true,
+            ..Default::default()
+        };
+        // Case 1 (Bug B): 200 dpi landscape light-blue paper with multi-layer offwhite-weave backing
+        // on L, T, R, B + 58% deep bottom spine shadow covering ~30% of L's height -> L must still
+        // be cropped cleanly (not rejected by Condition 3's 70% unshadowed-paper threshold) and the
+        // top-left corner must NEVER turn into a solid black stub!
+        {
+            let dpi = 200.0f32;
+            let mm = dpi / 25.4;
+            let (w, h) = (1600u32, 1150u32);
+            let mut img = RgbImage::from_pixel(w, h, Rgb([226, 238, 246]));
+            draw_text_block(&mut img, 240, 220, w - 240, h - 240, 56, 9);
+            add_det_grain(&mut img, 4);
+            // 58% bottom spine shadow covering bottom ~32% of height (`exp(-db / 280)`).
+            for y in 0..h {
+                let db = (h - 1 - y) as f32;
+                let k = 1.0 - 0.58 * (-db / 260.0).exp();
+                for x in 0..w {
+                    let p = img.get_pixel(x, y).0;
+                    img.put_pixel(
+                        x,
+                        y,
+                        Rgb([(p[0] as f32 * k) as u8, (p[1] as f32 * k) as u8, (p[2] as f32 * k) as u8]),
+                    );
+                }
+            }
+            paint_scanner_backing(&mut img, 0, 12.0 * mm, 13.0 * mm, BackingStyle::OffWhiteWeave, 0.42, true, false, 0);
+            paint_scanner_backing(&mut img, 2, 10.5 * mm, 11.2 * mm, BackingStyle::OffWhiteWeave, 0.48, true, false, 0);
+            paint_scanner_backing(&mut img, 1, 3.5 * mm, 4.2 * mm, BackingStyle::OffWhiteWeave, 0.50, true, false, 0);
+            paint_scanner_backing(&mut img, 3, 12.0 * mm, 11.0 * mm, BackingStyle::OffWhiteWeave, 0.35, true, false, 0);
+
+            let page = clean_page(img, dpi, 0, &opts);
+            let comp = composite_for_display(&page, 0);
+            let (cw, ch) = comp.dimensions();
+            // Top-left corner (16 mm x 16 mm) must have 0 black stub pixels (`luma < 120`)
+            let c16 = (16.0 * cw as f32 / (w as f32 / mm)).round() as u32;
+            let tl_black = (0..c16)
+                .flat_map(|y| (0..c16).map(move |x| (x, y)))
+                .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 120)
+                .count();
+            assert_eq!(
+                tl_black, 0,
+                "top-left corner left a black stub ({tl_black} dark px)"
+            );
+            // Left edge backing (mid-height) must be cleaned (0 px < 245)
+            let b14 = (14.0 * cw as f32 / (w as f32 / mm)).round() as u32;
+            let left_dirty = (0..b14)
+                .flat_map(|x| (ch / 4..(ch * 3 / 4)).map(move |y| (x, y)))
+                .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 245)
+                .count();
+            assert_eq!(
+                left_dirty, 0,
+                "left multi-layer backing adjacent to 58% bottom spine shadow was not cropped ({left_dirty} dirty px)"
+            );
+        }
+
+        // Case 2 (Bug A): Uncropped single-layer solid black border on L (with 2-px blurred transition
+        // edge) intersecting a cropped beige backing on T -> T's `seg_fill` at the top-left corner
+        // must NEVER pick up the dark anti-aliased edge of L's black border and paint the corner dark!
+        {
+            let dpi = 200.0f32;
+            let mm = dpi / 25.4;
+            let (w, h) = (1200u32, 1500u32);
+            let mut img = RgbImage::from_pixel(w, h, Rgb([226, 238, 246]));
+            draw_text_block(&mut img, 220, 220, w - 200, h - 200, 56, 9);
+            // Single-layer solid black border on L (`x = 0..46`) with 2-px blurred edge (`x = 46..48`)
+            for y in 0..h {
+                for x in 0..46u32 {
+                    img.put_pixel(x, y, Rgb([20, 20, 22]));
+                }
+                img.put_pixel(46, y, Rgb([65, 65, 68]));
+                img.put_pixel(47, y, Rgb([110, 112, 118]));
+            }
+            // Cropped beige backing on T (`y = 0..70`), painted over L at the corner
+            paint_scanner_backing(&mut img, 2, 8.5 * mm, 9.2 * mm, BackingStyle::BeigeWeave, 0.40, true, true, 0);
+            let mut probe = img.clone();
+            let cropped = crop_paper_edges(&mut probe, dpi);
+            assert_eq!(cropped, 1, "only T (beige backing) should be cropped, not single-layer black L");
+            // Top-left corner filled by T (`x = 5..35, y = 5..50`) must be bright paper (~235), NOT dark (~65)!
+            let mut sum_l = 0.0f32;
+            let mut cnt = 0usize;
+            for y in 5..50u32 {
+                for x in 5..35u32 {
+                    sum_l += luma(probe.get_pixel(x, y)) as f32;
+                    cnt += 1;
+                }
+            }
+            let corner_l = sum_l / cnt.max(1) as f32;
+            assert!(
+                corner_l >= 210.0,
+                "top-left corner filled by T was poisoned by L's dark blurred border (corner_l={corner_l:.1})"
+            );
+        }
+    }
+
     #[test]
     fn light_halftone_gray_box_stays_uniform_with_crisp_text_while_soft_stain_whitens() {
         // Synthetic equivalent of real 400-dpi `hop-xam.png`: very light laser-halftone gray box
@@ -16109,6 +16997,51 @@ mod tests {
                 }
             }
             assert!(stain_min >= 245, "{label}: soft oval stain did not whiten (min_luma={stain_min})");
+        }
+    }
+
+    #[test]
+    fn sheet_edge_shadow_line_is_not_restored_as_a_printed_rule() {
+        // A faint shadow left by the sheet's own edge runs the whole page side. A printed rule of the
+        // same tone inside the page must become solid; the edge shadow must not.
+        let (w, h) = (1500u32, 2100u32);
+        for side in 0..4 {
+            let horiz_edge = side >= 2;
+            let mut img = RgbImage::from_pixel(w, h, Rgb([254, 254, 255]));
+            let (par, perp) = if horiz_edge { (w, h) } else { (h, w) };
+            let edge_q = if side % 2 == 0 { 70 } else { perp - 72 };
+            let rule_q = perp / 2;
+            let (r0, r1) = (par * 8 / 100, par * 92 / 100);
+            let mut put = |p: u32, q: u32, v: u8| {
+                let (x, y) = if horiz_edge { (p, q) } else { (q, p) };
+                img.put_pixel(x, y, Rgb([v, v, v]));
+            };
+            for p in 12..par - 12 {
+                let v = [158u8, 176, 206, 186][(p % 4) as usize];
+                put(p, edge_q, v);
+                put(p, edge_q + 1, v + 26);
+                if (r0..r1).contains(&p) {
+                    put(p, rule_q, v);
+                    put(p, rule_q + 1, v + 26);
+                }
+            }
+            let opts = ScanCleanOptions { straighten: false, remove_borders: false, ..Default::default() };
+            let comp = composite_for_display(&clean_page(img, 300.0, 0, &opts), 0);
+            let dark_pct = |q: u32| -> u32 {
+                let (a, b) = (par * 15 / 100, par * 85 / 100);
+                let n = (a..b)
+                    .filter(|&p| {
+                        (q.saturating_sub(3)..=q + 4).any(|qq| {
+                            let (x, y) = if horiz_edge { (p, qq) } else { (qq, p) };
+                            luma(comp.get_pixel(x, y)) < 80
+                        })
+                    })
+                    .count() as u32;
+                n * 100 / (b - a)
+            };
+            let (edge, rule) = (dark_pct(edge_q), dark_pct(rule_q));
+            assert!(rule >= 99, "side {side}: printed rule only {rule}% solid");
+            assert!(edge <= 60, "side {side}: sheet edge shadow restored to {edge}% solid");
         }
     }
 
