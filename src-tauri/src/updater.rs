@@ -1936,8 +1936,7 @@ mod tests {
             write_state(&dirs_bg, &s1).unwrap();
 
             std::thread::sleep(Duration::from_millis(120));
-            // Second turn removes Install marker and writes ok install outcome
-            crate::update_state::clear_marker(&dirs_bg, Marker::Install);
+            // Second turn writes the ok outcome, then removes the marker (same order as `run_once`)
             let s2 = MachineState {
                 last_check: Some(110),
                 last_ok: Some(100),
@@ -1949,6 +1948,7 @@ mod tests {
                 }),
             };
             write_state(&dirs_bg, &s2).unwrap();
+            crate::update_state::clear_marker(&dirs_bg, Marker::Install);
         });
 
         let reruns = AtomicUsize::new(0);
