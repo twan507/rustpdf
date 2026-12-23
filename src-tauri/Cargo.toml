@@ -1,6 +1,6 @@
 [package]
 name = "rustpdf"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 license = "MIT"
 description = "Native Windows PDF & Markdown Editor, Target-Size Compressor & CAD Markup Suite built with Tauri v2"

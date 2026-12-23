@@ -8,9 +8,9 @@
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?logo=windows&logoColor=white" alt="Nền tảng: Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Core-Rust%20%2B%20PDFium-EA580C?logo=rust&logoColor=white" alt="Lõi: Rust + PDFium" />
     <img src="https://img.shields.io/badge/Framework-Tauri%20v2-24C8DB?logo=tauri&logoColor=white" alt="Khung ứng dụng: Tauri v2" />
-    <a href="https://rustpdf.twan.io.vn/"><img src="https://img.shields.io/badge/Download-v1.0.2%20Setup-16A34A?logo=windows&logoColor=white" alt="Tải về v1.0.2" /></a>
+    <a href="https://rustpdf.twan.io.vn/"><img src="https://img.shields.io/badge/Download-v1.0.3%20Setup-16A34A?logo=windows&logoColor=white" alt="Tải về v1.0.3" /></a>
     <img src="https://img.shields.io/badge/Installer-~18%20MB-16A34A" alt="Bộ cài: ~18 MB" />
-    <img src="https://img.shields.io/badge/Tests-296%20Rust%20%C2%B7%2035%20E2E-10B981" alt="Kiểm thử: 296 Rust · 35 E2E" />
+    <img src="https://img.shields.io/badge/Tests-341%20Rust%20%C2%B7%2035%20E2E-10B981" alt="Kiểm thử: 341 Rust · 35 E2E" />
   </p>
 
   <p>
@@ -63,7 +63,7 @@ Phần lớn công cụ PDF trên desktop hiện nay hoặc quá nặng nề do 
 
 | Ưu điểm cốt lõi | Giá trị mang lại |
 | :--- | :--- |
-| **Bộ cài độc lập chỉ ~18 MB** | Một tệp cài đặt NSIS duy nhất (`RustPDF_1.0.2_x64-setup.exe`) chứa đầy đủ nhân Rust, `pdfium.dll`, bộ OCR Tesseract 5.5 Tiếng Việt + Tiếng Anh tích hợp sẵn, nén chặt `< X` dung lượng (`mozjpeg-rs`, `fax`, `zopfli`), đọc/sửa/xuất PDF cho `.md` và tiện ích xem trước Explorer — hoàn toàn không cần Electron, `PDF.js`, Python hay .NET. |
+| **Bộ cài độc lập chỉ ~18 MB** | Một tệp cài đặt NSIS duy nhất (`RustPDF_1.0.3_x64-setup.exe`) chứa đầy đủ nhân Rust, `pdfium.dll`, bộ OCR Tesseract 5.5 Tiếng Việt + Tiếng Anh tích hợp sẵn, nén chặt `< X` dung lượng (`mozjpeg-rs`, `fax`, `zopfli`), đọc/sửa/xuất PDF cho `.md` và tiện ích xem trước Explorer — hoàn toàn không cần Electron, `PDF.js`, Python hay .NET. |
 | **100% Rust thuần + PDFium FFI** | Kết nối trực tiếp Google PDFium qua `libloading` FFI, tuần tự hóa an toàn bằng `PDFIUM_LOCK`, bộ nhớ đệm LRU `OwnedDoc`, xử lý bất đồng bộ `spawn_blocking`, giải mã ảnh đa định dạng thuần Rust (gồm cả **AVIF** qua `av1oxide`) và truyền ảnh nhị phân không qua Base64. |
 | **Lõi chỉnh sửa & bảo mật thật** | Chỉnh sửa đối tượng chữ thật hỗ trợ tiếng Việt Unicode bằng phông CID TrueType (không vẽ hộp trắng che chữ), xóa mật phá hủy hoàn toàn văn bản & điểm ảnh, ký số chuẩn PKCS#7 / X.509. |
 | **OCR Tiếng Việt & Tiếng Anh tích hợp sẵn** | Đóng gói sẵn **Tesseract 5.5** (`vie.traineddata` + `eng.traineddata`) chạy 100% ngoại tuyến ngay khi cài xong (kèm tự động dự phòng `Windows.Media.Ocr`) — không cần cài thêm gói ngôn ngữ Windows. |
@@ -89,6 +89,7 @@ Phần lớn công cụ PDF trên desktop hiện nay hoặc quá nặng nề do 
 
 ### 2. Chỉnh sửa nội dung PDF thật
 - **«Sửa đối tượng» hợp nhất & Trình sửa chữ WYSIWYG tại chỗ:** Chọn, rê chuột, kéo thả, co giãn, xoay, lật và khoanh chọn nhiều đối tượng cùng lúc cho **mọi loại đối tượng (gồm cả chữ)** trong **Sửa đối tượng** với viền chọn `1px` sắc nét, tay nắm `7×7px`, kéo ra ngoài mép trang + tự bắt dính mép, hình khối mở rộng (chữ nhật bo góc, elip, đường thẳng, mũi tên, nét đứt/đầu mút/góc nối) và đổi thứ tự lớp; trong khi **Sửa văn bản** và **Sửa đoạn văn** tập trung sửa chữ trực tiếp có mặt nạ che chữ gốc với 8 tay nắm co giãn khung xuống dòng và 4 cạnh viền kéo di chuyển khung, kèm con trỏ thông minh theo ngữ cảnh.
+- **Cắt khối & ghép khối chữ:** Rê chuột vào giữa hai dòng hoặc hai chữ rồi bấm để cắt khối ngay tại đó, hoặc chọn nhiều khối để ghép lại. Sửa một dòng không làm xô các dòng khác, ký tự mà phông không có được lấy từ phông khác trên máy.
 - **Sửa chữ tiếng Việt Unicode thật & Đổi màu chữ không phình tệp:** Xóa hoàn toàn đối tượng văn bản cũ và tạo đối tượng Unicode mới từ phông `.ttf` hệ thống (hỗ trợ đầy đủ dấu tiếng Việt, xuống dòng nhiều dòng `\n`, xóa sạch khi bỏ trống — **tuyệt đối không dùng hộp chữ nhật trắng che chữ cũ**); khi chỉ đổi màu chữ sẽ cập nhật trực tiếp tại chỗ với **0 KB phình phông chữ**.
 - **Tự động dàn đoạn văn (Paragraph Reflow):** Tự ghép liền các mảnh âm tiết tiếng Việt sát nhau không chèn khoảng trắng thừa, gom nhóm thành đoạn văn hoàn chỉnh, tự xuống dòng theo bề rộng cột khi chỉnh sửa và tùy chọn tự đẩy nội dung phía dưới xuống (`push_below`) khi đoạn văn dài ra.
 - **Nhận diện trang ảnh quét (Scan) thông minh:** Tự động lọc bỏ lớp chữ OCR ẩn (`3 Tr`) hoặc chữ bị ảnh che khỏi chế độ *Sửa văn bản* (kèm thanh thông báo trực quan) trong khi vẫn cho phép bôi đen, sao chép và tìm kiếm bình thường.
@@ -205,7 +206,7 @@ pnpm tauri dev
 
 ### Đóng gói bản phát hành (Một lệnh duy nhất)
 
-Tự động biên dịch `rustpdf_shell_preview.dll`, tải PDFium + Tesseract OCR nếu chưa có, đóng gói giao diện, biên dịch `rustpdf.exe` tối ưu và tạo bộ cài đặt NSIS độc lập (`target/release/bundle/nsis/RustPDF_1.0.2_x64-setup.exe`):
+Tự động biên dịch `rustpdf_shell_preview.dll`, tải PDFium + Tesseract OCR nếu chưa có, đóng gói giao diện, biên dịch `rustpdf.exe` tối ưu và tạo bộ cài đặt NSIS độc lập (`target/release/bundle/nsis/RustPDF_1.0.3_x64-setup.exe`):
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1

@@ -52,7 +52,7 @@ pnpm tauri dev
 ```
 
 ### One-Command Production Release Build
-Compiles the Windows Explorer Shell Extension COM DLL (`rustpdf_shell_preview.dll`), fetches PDFium + Tesseract OCR if missing, bundles the frontend, compiles the Rust backend in release mode, and generates the standalone NSIS installer (`target/release/bundle/nsis/RustPDF_1.0.2_x64-setup.exe`):
+Compiles the Windows Explorer Shell Extension COM DLL (`rustpdf_shell_preview.dll`), fetches PDFium + Tesseract OCR if missing, bundles the frontend, compiles the Rust backend in release mode, and generates the standalone NSIS installer (`target/release/bundle/nsis/RustPDF_1.0.3_x64-setup.exe`):
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1
 ```

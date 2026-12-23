@@ -2680,7 +2680,7 @@ dependencies = [
 
 [[package]]
 name = "pdf-core"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "av1oxide",
  "fax",
@@ -3123,7 +3123,7 @@ dependencies = [
 
 [[package]]
 name = "rustpdf"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "http",
  "pdf-core",
@@ -3143,7 +3143,7 @@ dependencies = [
 
 [[package]]
 name = "rustpdf-shell-preview"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "pdf-core",
  "windows",
