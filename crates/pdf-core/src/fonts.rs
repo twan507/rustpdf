@@ -170,10 +170,28 @@ pub struct TtfMetrics {
     #[allow(dead_code)]
     descent: i16,
     advances: Vec<u16>,
+    /// `(xMin, xMax)` of every glyph outline, empty when the font has no readable `glyf` table.
+    x_extents: Vec<(i16, i16)>,
     cmap: CmapData,
 }
 
 impl TtfMetrics {
+    pub fn has_glyph(&self, ch: char) -> bool {
+        self.cmap.glyph_id(ch) != 0
+    }
+
+    /// Blank space (left, right) between a glyph's outline and its advance box, in points.
+    pub fn side_bearings_pt(&self, ch: char, font_size: f32) -> Option<(f32, f32)> {
+        let gid = self.cmap.glyph_id(ch) as usize;
+        let &(x_min, x_max) = self.x_extents.get(gid)?;
+        if gid == 0 || x_max <= x_min {
+            return None;
+        }
+        let scale = font_size / (self.units_per_em.max(1) as f32);
+        let adv = self.advance_width_pt(ch, font_size);
+        Some((x_min as f32 * scale, adv - x_max as f32 * scale))
+    }
+
     pub fn advance_width_pt(&self, ch: char, font_size: f32) -> f32 {
         if ch == '\n' || ch == '\r' || ch == '\0' {
             return 0.0;
@@ -582,6 +600,31 @@ fn parse_ttf_metrics_from_bytes(bytes: &[u8]) -> Option<TtfMetrics> {
         advances.push(read_u16_be(hmtx, i * 4)?);
     }
 
+    let mut x_extents = Vec::new();
+    if let (Some(loca), Some(glyf), Some(maxp)) = (
+        table_slices.get(b"loca"),
+        table_slices.get(b"glyf"),
+        table_slices.get(b"maxp"),
+    ) {
+        let long_loca = read_i16_be(head, 50).unwrap_or(0) != 0;
+        let num_glyphs = read_u16_be(maxp, 4).unwrap_or(0) as usize;
+        let offset_of = |i: usize| -> Option<usize> {
+            if long_loca {
+                read_u32_be(loca, i * 4).map(|v| v as usize)
+            } else {
+                read_u16_be(loca, i * 2).map(|v| v as usize * 2)
+            }
+        };
+        x_extents.reserve(num_glyphs);
+        for g in 0..num_glyphs {
+            let ext = match (offset_of(g), offset_of(g + 1)) {
+                (Some(a), Some(b)) if b > a => read_i16_be(glyf, a + 2).zip(read_i16_be(glyf, a + 6)),
+                _ => None,
+            };
+            x_extents.push(ext.unwrap_or((0, 0)));
+        }
+    }
+
     let cmap_tbl = *table_slices.get(b"cmap")?;
     let num_sub = read_u16_be(cmap_tbl, 2)? as usize;
     let mut best_rank = 0u8;
@@ -623,6 +666,7 @@ fn parse_ttf_metrics_from_bytes(bytes: &[u8]) -> Option<TtfMetrics> {
         ascent,
         descent,
         advances,
+        x_extents,
         cmap: best_cmap?,
     })
 }
@@ -742,9 +786,17 @@ fn pick_variant(entry: &FamilyEntry, bold: bool, italic: bool) -> Option<&FontVa
     entry.variants.iter().max_by_key(|v| score(v))
 }
 
+const SYMBOL_FALLBACK: &str = "Segoe UI Symbol";
+const GLYPH_FALLBACKS: &[&str] = &["Times New Roman", "Arial", "Segoe UI", SYMBOL_FALLBACK];
+
 fn resolve_font_path(family: &str, bold: bool, italic: bool) -> Option<PathBuf> {
     let norm = family.trim().to_ascii_lowercase();
     let nk = normalize_family_key(family);
+
+    // Hidden from the font list, but the only stock font with check marks and arrows
+    if norm == SYMBOL_FALLBACK.to_ascii_lowercase() {
+        return find_font_file(&["seguisym.ttf"]);
+    }
 
     // 1. Check built-in core Windows families FIRST so narrow/condensed subfamilies (e.g. ARIALN.TTF)
     // sharing typographic nameID=16 never shadow Microsoft's full Unicode core .ttf files.
@@ -855,6 +907,52 @@ pub fn measure_text_width_pt(
     }
     let metrics = get_ttf_metrics(family, bold, italic)?;
     Some(metrics.measure_text(text, font_size))
+}
+
+/// Left and right side bearing of `ch` in points, when the font is known.
+pub fn side_bearings_pt(family: &str, bold: bool, italic: bool, font_size: f32, ch: char) -> Option<(f32, f32)> {
+    get_ttf_metrics(family, bold, italic)?.side_bearings_pt(ch, font_size)
+}
+
+/// Family that can draw `ch`: `family` itself, else the first installed fallback with that glyph.
+/// Without this a missing glyph is written as an empty box.
+pub fn family_with_glyph(family: &str, bold: bool, italic: bool, ch: char) -> String {
+    if ch.is_whitespace() || get_ttf_metrics(family, bold, italic).is_none_or(|m| m.has_glyph(ch)) {
+        return family.to_string();
+    }
+    GLYPH_FALLBACKS
+        .iter()
+        .find(|f| get_ttf_metrics(f, bold, italic).is_some_and(|m| m.has_glyph(ch)))
+        .map(|f| f.to_string())
+        .unwrap_or_else(|| family.to_string())
+}
+
+/// `family` when it can draw all of `text`, else the first installed fallback that can.
+pub fn family_for_text(family: &str, bold: bool, italic: bool, text: &str) -> String {
+    let fits = |f: &str| {
+        get_ttf_metrics(f, bold, italic).is_none_or(|m| text.chars().all(|c| c.is_whitespace() || m.has_glyph(c)))
+    };
+    if fits(family) {
+        return family.to_string();
+    }
+    GLYPH_FALLBACKS.iter().find(|f| fits(f)).unwrap_or(&family).to_string()
+}
+
+/// Text as the user should see and edit it. PDFium reports many visible hyphens as U+0002,
+/// U+FFFE or U+00AD; those, and invisible control characters, have no glyph to draw.
+pub fn normalize_editable_text(raw: &str) -> String {
+    raw.chars()
+        .filter_map(|ch| match ch {
+            '\u{0002}' | '\u{FFFE}' | '\u{00AD}' | '\u{2010}' | '\u{2011}' => Some('-'),
+            // Greek question mark: same glyph as ';' in Times New Roman, so PDFium may report it
+            '\u{037E}' => Some(';'),
+            '\u{00A0}' => Some(' '),
+            '\n' | '\t' => Some(ch),
+            '\r' | '\u{FEFF}' | '\u{200B}'..='\u{200D}' | '\u{2060}' => None,
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
 }
 
 pub fn font_ascent_ratio(family: &str, bold: bool, italic: bool) -> f32 {

@@ -1235,6 +1235,16 @@ async function main() {
               const st = docs.get(args.docId);
               const pageObjs = st?.objectsByPage?.[args.pageIndex] || [];
               if (!pageObjs.some(o => o.obj_type === "text")) return [];
+              if (window.__E2E_LETTERHEAD__) {
+                const run = (text, bold) => ({ text, font_family: "Times New Roman", font_size: 13, bold, italic: false, fill_rgba: [0, 0, 0, 255] });
+                const line = (text, y, x, w, bold) => ({ text, norm_rect: { x, y, w, h: 0.015 }, baseline_norm: [x, y + 0.013], runs: [run(text, bold)], obj_indices: [0] });
+                return [{
+                  id: 0, obj_indices: [0, 1], norm_rect: { x: 0.14, y: 0.16, w: 0.3, h: 0.036 }, pdf_bounds: [80, 680, 260, 710],
+                  column_width_pt: 178, text: "BỘ TÀI CHÍNH CỤC QUẢN LÝ ĐẤU THẦU", font_name: "Times New Roman", font_size: 13, bold: false, italic: false,
+                  fill_rgba: [0, 0, 0, 255], line_count: 2, line_spacing_pt: 17, align: "center", first_baseline_norm: [0.22, 0.173], flows: false,
+                  lines: [line("BỘ TÀI CHÍNH", 0.16, 0.22, 0.14, false), line("CỤC QUẢN LÝ ĐẤU THẦU", 0.181, 0.14, 0.3, true)]
+                }];
+              }
               if (window.__E2E_TWO_PARAS__) {
                 return [
                   {
@@ -1324,7 +1334,7 @@ async function main() {
             if (cmd === "cancel_clean_scanned_pages") {
               return null;
             }
-            if (cmd === "replace_paragraph_text" || cmd === "split_paragraph_text") {
+            if (cmd === "replace_paragraph_text" || cmd === "split_text_block" || cmd === "join_text_blocks") {
               const st = docs.get(args.docId);
               mutate(st);
               return toDocInfo(st);
@@ -4088,7 +4098,7 @@ async function main() {
     await sleep(160);
     assert(await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'delete_objects_batch')`), "Suite 30: delete_objects_batch not called on Delete");
 
-    // 7. Inline WYSIWYG paragraph edit -> render_page_masked + 8 handles + 4-edge move + wrap resize + split_paragraph_text
+    // 7. Inline WYSIWYG paragraph edit -> render_page_masked + 8 handles + 4-edge move + wrap resize + split_text_block
     await evalJs(`window.__E2E_CALLS__ = []`);
     await evalJs(`document.querySelector('[data-tool="edit-paragraph"]').click()`);
     await sleep(160);
@@ -4179,7 +4189,7 @@ async function main() {
       "Suite 30: Narrowing single text object width in Edit Text should route to replace_paragraph_text"
     );
 
-    // Reopen paragraph for atomic split_paragraph_text verification
+    // Reopen paragraph for split_text_block verification
     await evalJs(`window.__E2E_CALLS__ = []`);
     await evalJs(`document.querySelector('[data-tool="edit-paragraph"]').click()`);
     await sleep(150);
@@ -4194,9 +4204,74 @@ async function main() {
     await evalJs(`document.querySelector('[data-tool="split-textbox-btn"]').click()`);
     await sleep(180);
     assert(
-      await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'split_paragraph_text')`),
-      "Suite 30: Atomic split_paragraph_text not called"
+      await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'split_text_block' && c.args.charsBefore === 11)`),
+      "Suite 30: split_text_block not called with the characters before the caret"
     );
+
+    // 8. Letterhead block: cut line between its lines, no wrapping while typing, nothing sent when nothing changed
+    const s30Wait = async (cond, ms) => {
+      for (const end = Date.now() + ms; Date.now() < end; await sleep(50)) if (await evalJs(cond)) return;
+      assert(false, `Suite 30: timed out waiting for ${cond}`);
+    };
+    await evalJs(`window.__E2E_LETTERHEAD__ = true`);
+    await evalJs(`document.querySelector('[data-tool="view-mode"], [data-tool="mode-view"], [data-tool="hand-tool"]')?.click()`);
+    await sleep(120);
+    await evalJs(`document.querySelector('[data-tool="edit-text"]').click()`);
+    await s30Wait(`!!document.querySelector('[data-tool="cut-text-block"]')`, 3000);
+    const cut = await evalJs(`(() => {
+      const cuts = document.querySelectorAll('[data-tool="cut-text-block"]');
+      const b = cuts[0].getBoundingClientRect();
+      const box = cuts[0].parentElement.getBoundingClientRect();
+      return { n: cuts.length, x: b.left + b.width / 2, y: b.top + b.height / 2, rel: (b.top + b.height / 2 - box.top) / box.height, tip: cuts[0].title };
+    })()`);
+    assert(cut.n === 1 && cut.rel > 0.4 && cut.rel < 0.7 && cut.tip === "Split here", `Suite 30: cut line misplaced: ${JSON.stringify(cut)}`);
+
+    await evalJs(`window.__E2E_CALLS__ = []; document.querySelector('.obj-box.mode-edit-text').click()`);
+    await s30Wait(`!!document.querySelector('.inline-rich-textarea')`, 2000);
+    const stage = () => evalJs(`(() => {
+      const box = document.querySelector('.inline-on-page-editor').getBoundingClientRect();
+      const ta = document.querySelector('.inline-rich-textarea');
+      const mirror = document.querySelector('.inline-rich-mirror').getBoundingClientRect();
+      const range = document.createRange();
+      range.selectNodeContents(document.querySelector('.inline-rich-mirror'));
+      return { text: range.getBoundingClientRect().width, noWrap: !!document.querySelector('.inline-text-stage.no-wrap'), w: box.width, h: mirror.height, cx: box.left + box.width / 2, overflow: ta.scrollWidth - ta.clientWidth };
+    })()`);
+    const st0 = await stage();
+    await evalJs(`document.querySelector('.inline-on-page-editor .primary-btn').click()`);
+    await sleep(150);
+    assert(
+      await evalJs(`!document.querySelector('.inline-on-page-editor') && !window.__E2E_CALLS__.some(c => /replace_|split_/.test(c.cmd))`),
+      "Suite 30: applying an untouched block must close the editor without rewriting the page"
+    );
+    await evalJs(`document.querySelector('.obj-box.mode-edit-text').click()`);
+    await s30Wait(`!!document.querySelector('.inline-rich-textarea')`, 2000);
+    await evalJs(`(() => {
+      const ta = document.querySelector('.inline-rich-textarea');
+      const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      set.call(ta, ta.value + " AND A MUCH LONGER LINE THAN BEFORE");
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await sleep(120);
+    const st1 = await stage();
+    assert(
+      st0.noWrap && Math.abs(st1.h - st0.h) < 1 && st1.w > st0.w + 40 && Math.abs(st1.cx - st0.cx) < 1.5 && st1.overflow <= 1,
+      `Suite 30: a lone line must grow without wrapping, around its centre: ${JSON.stringify([st0, st1])}`
+    );
+    assert(st1.w - st1.text < 12, `Suite 30: the editor box must be as wide as its text: ${JSON.stringify(st1)}`);
+    await evalJs(`document.querySelector('.inline-on-page-editor .primary-btn').click()`);
+    await sleep(150);
+    assert(
+      await evalJs(`(() => { const r = window.__E2E_CALLS__.find(c => c.cmd === 'replace_paragraph_text')?.args?.req; return !!r && r.keep_lines === true && r.wrap === false && r.align === "center"; })()`),
+      "Suite 30: edited letterhead must be written line by line without wrapping"
+    );
+    await s30Wait(`!!document.querySelector('[data-tool="cut-text-block"]')`, 3000);
+    await evalJs(`window.__E2E_CALLS__ = []; document.querySelector('[data-tool="cut-text-block"]').click()`);
+    await sleep(150);
+    assert(
+      await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'split_text_block' && c.args.charsBefore === 10) && !document.querySelector('.inline-on-page-editor')`),
+      "Suite 30: clicking the cut line must split after the first line without opening the editor"
+    );
+    await evalJs(`window.__E2E_LETTERHEAD__ = false`);
 
     assert(!(await evalJs(`new RegExp("${viRe}").test(document.body.innerText)`)), "Suite 30: VI leak detected in EN mode");
     assert(exceptions.length === 0, `Suite 30: Uncaught JS exceptions detected: ${JSON.stringify(exceptions)}`);
@@ -4704,7 +4779,7 @@ async function main() {
     });
     const openPromptWith = async (cfg) => {
       await evalJs(`localStorage.setItem("__e2e_prompt_cfg__", ${JSON.stringify(JSON.stringify(cfg))})`);
-      assert(await navigateAndWait(`${APP_URL}update.html`, `!!document.querySelector('[data-tool="prompt-title"]')`, 8000), "Suite 33: update.html did not render");
+      assert(await navigateAndWait(`${APP_URL}update.html`, `!!document.querySelector('[data-tool="prompt-title"]') && document.querySelector('.cn-app img')?.naturalWidth > 0`, 8000), "Suite 33: update.html did not render");
     };
     const assertPromptLayout = async (label, { lang, theme, title, body, buttons, progress }) => {
       const m = await evalJs(`(() => {
@@ -5622,21 +5697,19 @@ async function main() {
         await sleep(110);
         await evalJs(`document.querySelector('.para-box')?.click()`);
         await sleep(110);
+        await evalJs(`(() => {
+          const ta = document.querySelector('.inline-on-page-editor textarea');
+          Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(ta, ta.value + ' X');
+          ta.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`);
+        await sleep(60);
         await evalJs(`document.querySelector('.inline-on-page-editor .primary-btn, .floating-text-editor .primary-btn')?.click()`);
       });
       await fireToast("toastSplitText", exp.toastSplitText, async () => {
         await evalJs(`document.querySelector('.para-box')?.click()`);
         await sleep(110);
         await evalJs(`(() => {
-          const ed = document.querySelector('.inline-on-page-editor [contenteditable]');
-          if (ed && ed.firstChild) {
-            const sel = window.getSelection();
-            const r = document.createRange();
-            r.setStart(ed.firstChild, Math.min(5, ed.firstChild.textContent?.length || 0));
-            r.collapse(true);
-            sel.removeAllRanges();
-            sel.addRange(r);
-          }
+          document.querySelector('.inline-on-page-editor textarea').setSelectionRange(5, 5);
         })()`);
         await sleep(40);
         await evalJs(`document.querySelector('[data-tool="split-textbox-btn"]')?.click()`);

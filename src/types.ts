@@ -515,6 +515,7 @@ export interface ParagraphLineInfo {
   norm_rect: NormRect;
   baseline_norm: [number, number];
   runs: ParagraphRunInfo[];
+  obj_indices?: number[];
 }
 
 export interface ParagraphInfo {
@@ -536,6 +537,8 @@ export interface ParagraphInfo {
   first_baseline_norm?: [number, number] | null;
   lines?: ParagraphLineInfo[];
   has_mixed_styles?: boolean;
+  /** Lines of one running paragraph: a longer line may wrap. Otherwise every line stands alone. */
+  flows?: boolean;
 }
 
 export interface ReplaceParagraphReq {
@@ -555,6 +558,10 @@ export interface ReplaceParagraphReq {
   angle_deg?: number | null;
   first_baseline_norm?: [number, number] | null;
   runs?: ParagraphRunInput[] | null;
+  /** Redraw only the lines that changed. */
+  keep_lines?: boolean;
+  /** `false`: a line never wraps. */
+  wrap?: boolean;
 }
 
 export interface InsertShapeReq {

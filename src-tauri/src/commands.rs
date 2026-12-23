@@ -1971,15 +1971,27 @@ pub async fn replace_paragraph_text(
 }
 
 #[tauri::command]
-pub async fn split_paragraph_text(
+pub async fn split_text_block(
     state: State<'_, AppState>,
     doc_id: String,
-    first_req: ReplaceParagraphReq,
-    second_req: Option<ReplaceParagraphReq>,
+    req: ReplaceParagraphReq,
+    chars_before: usize,
 ) -> Result<DocInfo, String> {
     run_blocking(&state, move |mgr| {
-        mgr.split_paragraph_text(&doc_id, &first_req, second_req.as_ref())
-            .map_err(err_str)
+        mgr.split_text_block(&doc_id, &req, chars_before).map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn join_text_blocks(
+    state: State<'_, AppState>,
+    doc_id: String,
+    page_index: usize,
+    obj_indices: Vec<usize>,
+) -> Result<DocInfo, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.join_text_blocks(&doc_id, page_index, &obj_indices).map_err(err_str)
     })
     .await
 }

@@ -583,11 +583,11 @@ export const pdfApi = {
     invoke<ParagraphInfo[]>("list_page_paragraphs", { docId, pageIndex }),
   replaceParagraphText: (docId: string, req: ReplaceParagraphReq) =>
     invoke<DocInfo>("replace_paragraph_text", { docId, req }),
-  splitParagraphText: (
-    docId: string,
-    firstReq: ReplaceParagraphReq,
-    secondReq: ReplaceParagraphReq | null
-  ) => invoke<DocInfo>("split_paragraph_text", { docId, firstReq, secondReq }),
+  /** Splits after `charsBefore` non-blank characters; pending edits in `req` are written first. */
+  splitTextBlock: (docId: string, req: ReplaceParagraphReq, charsBefore: number) =>
+    invoke<DocInfo>("split_text_block", { docId, req, charsBefore }),
+  joinTextBlocks: (docId: string, pageIndex: number, objIndices: number[]) =>
+    invoke<DocInfo>("join_text_blocks", { docId, pageIndex, objIndices }),
   getShellPreviewStatus: () => invoke<ShellPreviewStatus>("get_shell_preview_status"),
   setShellPreviewRegistered: (enable: boolean) =>
     invoke<ShellPreviewStatus>("set_shell_preview_registered", { enable }),

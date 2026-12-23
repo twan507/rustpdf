@@ -102,8 +102,14 @@ Unlike editors that paint white masking rectangles over existing text, RustPDF e
 3. **Scanned-Page OCR Guard (`objects.rs`):** When listing editable text objects, `list_page_objects` filters out invisible/clipped OCR layers (`FPDF_TEXTRENDERMODE_INVISIBLE == 3`, `FPDF_TEXTRENDERMODE_CLIP == 7`), transparent glyphs (`alpha <= 3`), and text occluded beneath scanned bitmaps—while keeping `extract_page_text` and `get_page_text_map` fully active for selection, copy, and search.
 
 ### Paragraph Reflow Engine (`reflow.rs`)
-- `list_page_paragraphs` sorts native text objects top-to-bottom / left-to-right, clusters co-linear fragments into visual lines within vertical baseline tolerance, and merges consecutive lines sharing column bounds and line-spacing heuristics into `ParagraphInfo` blocks.
-- `replace_paragraph_text` removes all member text objects of the selected paragraph, word-wraps the edited Unicode string against the column width using measured glyph bounds, regenerates aligned CID TrueType lines, and optionally shifts lower page content downward (`push_below`) when the edited paragraph grows vertically.
+- `list_page_paragraphs` clusters co-linear fragments into visual lines and joins two lines only when the text runs on: same size and weight, and the upper line is full (the first word of the next line would not have fitted). Everything else (letterheads, titles, table cells, signature lines) is a block of its own. `flows` tells the editor whether a longer line may wrap.
+- Text blocks the user edited, split or joined carry a marked-content tag (`/RustPDFTextBlock <</Id (n)>> BDC`). Objects with the same id always form one block and never merge with others, in this session and after reopening the file.
+- `replace_paragraph_text` with `keep_lines` compares the new lines with the ones on the page and redraws only those that changed, each on its original baseline and alignment. Lines after the change, and content below when `push_below` is set, move by the number of lines gained or lost. A change of width, alignment, spacing or angle redraws the whole block.
+- `split_text_block` and `join_text_blocks` only change tags. A split inside a line redraws that line as two pieces at their original positions.
+- `normalize_editable_text` turns the codes PDFium reports for visible hyphens (U+0002, U+FFFE, U+00AD) into `-`; `family_with_glyph` picks another installed font for characters the chosen font cannot draw.
+
+### Letter Spacing of Untouched Text (`text_spacing.rs`)
+`FPDFPage_GenerateContent` rewrites every text object of a changed content stream as a plain `Tj`, dropping `TJ` kerning, `Tc` and `Tw`. `mutate_page_in_place` measures the text objects before and after an edit; if any changed width in place, the strings of the regenerated stream are paired with those of the previous one and get their original spacing back, appended as an incremental update. Pages without such spacing cost nothing extra; encrypted files are left as PDFium wrote them.
 
 ---
 

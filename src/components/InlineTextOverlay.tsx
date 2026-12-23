@@ -6,7 +6,7 @@ import {
   applyStyleToRange,
   remapRunsAfterTextEdit,
   runsToPlainText,
-  splitRunsAtOffset,
+  coalesceRuns,
   styleAtOffset,
 } from "../utils/richTextRuns";
 
@@ -54,6 +54,8 @@ export interface InlineTextApplyPayload {
   pushBelow: boolean;
   widthDirty: boolean;
   posDirty: boolean;
+  /** Whether a line may wrap at the box width. */
+  wrap: boolean;
 }
 
 type InlineResizeDir = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
@@ -74,12 +76,11 @@ interface InlineTextOverlayProps {
   align: "left" | "center" | "right" | "justify";
   lineSpacingPt: number;
   pushBelow: boolean;
+  /** Lines belong to one running paragraph, so a longer line may wrap. */
+  flows: boolean;
   onApply: (payload: InlineTextApplyPayload) => void;
-  onSplitAtCursor?: (
-    beforeRuns: ParagraphRunInput[],
-    afterRuns: ParagraphRunInput[],
-    splitRatioY: number
-  ) => void;
+  /** `charsBefore`: non-blank characters before the caret. */
+  onSplitAtCursor?: (payload: InlineTextApplyPayload, charsBefore: number) => void;
   onCancel: () => void;
 }
 
@@ -99,6 +100,7 @@ export const InlineTextOverlay: React.FC<InlineTextOverlayProps> = ({
   align: initialAlign,
   lineSpacingPt: initialLineSpacingPt,
   pushBelow: initialPushBelow,
+  flows,
   onApply,
   onSplitAtCursor,
   onCancel,
@@ -178,6 +180,7 @@ export const InlineTextOverlay: React.FC<InlineTextOverlayProps> = ({
     initialPushBelow,
   ]);
 
+  const wrap = isNew || flows || widthDirty;
   const plainText = useMemo(() => runsToPlainText(runs), [runs]);
   const activeStyle = useMemo(
     () => styleAtOffset(runs, selRange[1] > selRange[0] ? selRange[0] + 1 : selRange[0]),
@@ -203,6 +206,9 @@ export const InlineTextOverlay: React.FC<InlineTextOverlayProps> = ({
   const lineHeightPx = Math.max(12, lineSpacingPt * pxPerPtY);
   const primaryFontPx = Math.max(8, activeStyle.font_size * pxPerPtY);
   const boxWidthPct = (colW / Math.max(1, pageWidthPt)) * 100;
+  // Without wrapping the box grows with the text, away from the side it is aligned to
+  const growShift = wrap || align === "left" || align === "justify" ? 0 : align === "center" ? 50 : 100;
+  const rotated = Math.abs(angleDeg) > 0.5;
   const toolbarBelow = rect.y < 0.12;
   const toolbarAlignRight = rect.x > 0.52;
   const showParaControls = !isNew && (isParagraph || plainText.includes("\n") || widthDirty);
@@ -230,7 +236,7 @@ export const InlineTextOverlay: React.FC<InlineTextOverlayProps> = ({
     [selRange]
   );
 
-  const handleCommit = useCallback(() => {
+  const buildPayload = useCallback((): InlineTextApplyPayload => {
     const first = runs[0] ?? {
       font_family: activeStyle.font_family,
       font_size: activeStyle.font_size,
@@ -239,7 +245,7 @@ export const InlineTextOverlay: React.FC<InlineTextOverlayProps> = ({
       fill_rgba: activeStyle.fill_rgba,
       text: plainText,
     };
-    onApply({
+    return {
       text: plainText,
       runs,
       font: first.font_family,
@@ -254,8 +260,22 @@ export const InlineTextOverlay: React.FC<InlineTextOverlayProps> = ({
       pushBelow,
       widthDirty,
       posDirty,
-    });
-  }, [runs, activeStyle, plainText, align, lineSpacingPt, colW, rect, pushBelow, widthDirty, posDirty, onApply]);
+      wrap,
+    };
+  }, [runs, activeStyle, plainText, align, lineSpacingPt, colW, rect, pushBelow, widthDirty, posDirty, wrap]);
+
+  const handleCommit = useCallback(() => {
+    const untouched =
+      !isNew &&
+      !widthDirty &&
+      !posDirty &&
+      align === initialAlign &&
+      lineSpacingPt === Math.max(8, initialLineSpacingPt) &&
+      JSON.stringify(coalesceRuns(runs)) === JSON.stringify(coalesceRuns(initialRuns));
+    // Nothing changed: leave the page exactly as it is
+    if (untouched) onCancel();
+    else onApply(buildPayload());
+  }, [isNew, widthDirty, posDirty, align, initialAlign, lineSpacingPt, initialLineSpacingPt, runs, initialRuns, onCancel, onApply, buildPayload]);
 
   const startMoveDrag = useCallback(
     (e: React.MouseEvent) => {
@@ -381,10 +401,11 @@ export const InlineTextOverlay: React.FC<InlineTextOverlayProps> = ({
     <div
       className="floating-text-editor inline-on-page-editor"
       style={{
-        left: `${rect.x * 100}%`,
+        left: `${rect.x * 100 + (rotated ? 0 : (boxWidthPct * growShift) / 100)}%`,
         top: `${rect.y * 100}%`,
-        width: `${boxWidthPct}%`,
-        transform: Math.abs(angleDeg) > 0.5 ? `rotate(${-angleDeg}deg)` : undefined,
+        width: wrap ? `${boxWidthPct}%` : "max-content",
+        minWidth: `${boxWidthPct}%`,
+        transform: rotated ? `rotate(${-angleDeg}deg)` : growShift ? `translateX(-${growShift}%)` : undefined,
         transformOrigin: "top left",
       }}
       onMouseDown={(e) => e.stopPropagation()}
@@ -518,24 +539,24 @@ export const InlineTextOverlay: React.FC<InlineTextOverlayProps> = ({
               <option value="1.5">1.5x</option>
               <option value="2">2.0x</option>
             </select>
-
-            {onSplitAtCursor && (
-              <button
-                type="button"
-                className="icon-btn"
-                data-tool="split-textbox-btn"
-                title={t.splitTextBoxBtn}
-                onClick={() => {
-                  const caret = textareaRef.current?.selectionStart ?? Math.floor(plainText.length / 2);
-                  const ratio = plainText.length > 0 ? Math.max(0.15, Math.min(0.85, caret / plainText.length)) : 0.5;
-                  const [before, after] = splitRunsAtOffset(runs, caret);
-                  onSplitAtCursor(before, after, ratio);
-                }}
-              >
-                <Scissors size={13} />
-              </button>
-            )}
           </>
+        )}
+
+        {!isNew && onSplitAtCursor && (
+          <button
+            type="button"
+            className="icon-btn"
+            data-tool="split-textbox-btn"
+            title={t.splitTextBoxBtn}
+            onClick={() => {
+              const caret = textareaRef.current?.selectionStart ?? 0;
+              const count = (s: string) => [...s.replace(/\s/g, "")].length;
+              const before = count(plainText.slice(0, caret));
+              if (before > 0 && before < count(plainText)) onSplitAtCursor(buildPayload(), before);
+            }}
+          >
+            <Scissors size={13} />
+          </button>
         )}
 
         <button type="button" className="secondary-btn inline-tb-btn" onClick={onCancel}>
@@ -548,7 +569,7 @@ export const InlineTextOverlay: React.FC<InlineTextOverlayProps> = ({
 
       <div
         ref={stageRef}
-        className="inline-text-stage"
+        className={`inline-text-stage ${wrap ? "" : "no-wrap"}`}
         style={{
           fontFamily: activeStyle.font_family,
           fontSize: `${primaryFontPx}px`,
@@ -618,7 +639,8 @@ export const InlineTextOverlay: React.FC<InlineTextOverlayProps> = ({
         />
       </div>
 
-      {showParaControls && (
+      {/* A lone line never grows downward, so there is nothing below to push */}
+      {showParaControls && (wrap || plainText.includes("\n")) && (
         <div className="inline-text-footer">
           <label className="inline-push-check">
             <input

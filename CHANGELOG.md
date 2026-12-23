@@ -8,11 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Cut and join text blocks (`src/components/PageCanvas.tsx`, `src/App.tsx`, `crates/pdf-core/src/reflow.rs`):** In **Edit Text** and **Edit Paragraphs**, hovering between two lines of a text block shows a dashed cut line; clicking it splits the block there. Splitting at the cursor also works inside a single line. Splitting and joining no longer move or redraw any text, and the result is stored in the PDF, so it is still there after saving and reopening.
+
 ### Changed
 - **Shared update reminder window (`update.html`, `src/styles/cua-so.css`, `src/update-prompt.tsx`, `src-tauri/src/update_prompt.rs`):** Adopted the shared 380 × 188 update reminder layout with native Windows 11 border and shadow, RustPDF brand header (`#cf4322`), Escape shortcut handling, and a dedicated message when reopening the app fails.
 
 ### Fixed
 - **No reminder window for checks you start yourself (`src-tauri/src/update_prompt.rs`, `src-tauri/src/updater.rs`):** Choosing **Check for updates** no longer opens the update reminder on top of the answer already on screen, in any RustPDF window. A reminder that is open closes, and the version found is put off for a day. Automatic checks remind as before.
+- **Text editing keeps the rest of the page intact (`crates/pdf-core/src/reflow.rs`, `text_spacing.rs`, `text_edit.rs`, `fonts.rs`, `src/components/InlineTextOverlay.tsx`):** Only the lines you change are redrawn. A single line stays a single line instead of breaking in two, hyphens no longer turn into empty boxes, digits drawn slightly apart are no longer separated by a space, and characters missing from the font are drawn with one that has them. Letter spacing of every untouched line (Word and Excel exports) is preserved after any edit on the page. Applying without changes leaves the page as it is.
+- **Text blocks follow real paragraphs (`crates/pdf-core/src/reflow.rs`):** Lines are grouped only when the text runs on from one to the next, so letterheads, titles and signature lines are separate blocks from the start.
 - **Install the latest release on "Update now" (`src-tauri/src/update_service.rs`, `src-tauri/src/updater.rs`, `src/components/UpdateUi.tsx`, `src/update-prompt.tsx`):** Choosing **Update now** now checks the download site (within a 2-minute total limit) and installs the newest release in one step instead of an older cached installer, falling back to the cached file on network or download errors. This takes effect from the update after this release, because the running build performs the install.
 - **Scan Clean paper-edge cropping (`crates/pdf-core/src/scan_clean.rs`):** Exposed scanner backing along skewed or multi-layer page edges, as well as thin 1–2 px dark or slightly tinted sensor edge lines that would otherwise rotate inward as streaks during deskew, are detected with robust line fitting and replaced with nearby paper colour before background estimation, while keeping printed edge bands, frames, full-bleed photos, signatures, and on-paper stamp portions intact.
 - **Scan Clean light grey boxes (`crates/pdf-core/src/scan_clean.rs`):** Straight-edged light halftone grey boxes are kept uniformly shaded in the background layer with crisp 600 dpi text above, while soft stains without straight edges still whiten.

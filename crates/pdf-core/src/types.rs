@@ -149,6 +149,9 @@ pub struct PageObjectInfo {
     pub path_hit_segments: Option<Vec<[f32; 4]>>,
     #[serde(default)]
     pub form_child_count: usize,
+    /// Id of the text block the user built by editing, splitting or joining.
+    #[serde(default)]
+    pub text_block: Option<String>,
 }
 
 fn default_opacity_one() -> f32 {
@@ -570,6 +573,8 @@ pub struct ParagraphLineInfo {
     pub norm_rect: NormRect,
     pub baseline_norm: [f32; 2],
     pub runs: Vec<ParagraphRunInfo>,
+    #[serde(default)]
+    pub obj_indices: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -598,6 +603,9 @@ pub struct ParagraphInfo {
     pub lines: Vec<ParagraphLineInfo>,
     #[serde(default)]
     pub has_mixed_styles: bool,
+    /// Lines of one running paragraph: a longer line may wrap. `false`: every line stands alone.
+    #[serde(default)]
+    pub flows: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -623,6 +631,12 @@ pub struct ReplaceParagraphReq {
     pub first_baseline_norm: Option<[f32; 2]>,
     #[serde(default)]
     pub runs: Option<Vec<ParagraphRunInput>>,
+    /// Redraw only the lines that changed; the others keep their original objects.
+    #[serde(default)]
+    pub keep_lines: bool,
+    /// `false`: a line never wraps, however long it gets. Default `true`.
+    #[serde(default)]
+    pub wrap: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

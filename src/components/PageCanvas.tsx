@@ -8,6 +8,7 @@ import {
   Copy,
   FoldVertical,
   Highlighter,
+  Combine,
   Scissors,
   Underline,
   X,
@@ -168,13 +169,7 @@ interface PageCanvasProps {
   paragraphs?: ParagraphInfo[];
   onReplaceParagraph?: (req: ReplaceParagraphReq) => void;
   onJoinParagraphs?: (pageIdx: number, paras: ParagraphInfo[]) => Promise<void> | void;
-  onSplitParagraph?: (
-    pageIdx: number,
-    para: ParagraphInfo,
-    beforeRuns: ParagraphRunInput[],
-    afterRuns: ParagraphRunInput[],
-    splitRatioY: number
-  ) => Promise<void> | void;
+  onSplitTextBlock?: (req: ReplaceParagraphReq, charsBefore: number) => Promise<void> | void;
   reflowView?: boolean;
   onExitReflow?: () => void;
   onOpenOcr?: () => void;
@@ -239,6 +234,44 @@ interface DragState {
   rotateDeg?: number;
   origRectsByIdx?: Record<number, NormRect>;
 }
+
+/** Dashed cut lines between the lines of a text block; clicking one splits the block there. */
+const TextCuts: React.FC<{
+  para: ParagraphInfo;
+  tip: string;
+  onCut: (charsBefore: number) => void;
+}> = ({ para, tip, onCut }) => {
+  const lines = para.lines ?? [];
+  if (lines.length < 2 || Math.abs(para.angle_deg ?? 0) > 1) return null;
+  let before = 0;
+  return (
+    <>
+      {lines.slice(1).map((line, i) => {
+        const above = lines[i].norm_rect;
+        before += [...lines[i].text.replace(/\s/g, "")].length;
+        const charsBefore = before;
+        const y = (above.y + above.h + line.norm_rect.y) / 2;
+        return (
+          <button
+            key={i}
+            type="button"
+            className="text-cut"
+            data-tool="cut-text-block"
+            style={{ top: `${((y - para.norm_rect.y) / Math.max(1e-6, para.norm_rect.h)) * 100}%` }}
+            title={tip}
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              onCut(charsBefore);
+            }}
+          >
+            <Scissors size={12} />
+          </button>
+        );
+      })}
+    </>
+  );
+};
 
 interface TextEditorState {
   pageIdx: number;
@@ -909,11 +942,8 @@ interface PageSlotProps {
   onClearParaSelect: () => void;
   onJoinSelectedParas: (pageIdx: number, paras: ParagraphInfo[]) => void;
   onCommitInlineText: (payload: InlineTextApplyPayload) => void;
-  onSplitInlinePara: (
-    beforeRuns: ParagraphRunInput[],
-    afterRuns: ParagraphRunInput[],
-    splitRatioY: number
-  ) => void;
+  onSplitInlinePara: (payload: InlineTextApplyPayload, charsBefore: number) => void;
+  onSplitPara: (pageIdx: number, para: ParagraphInfo, charsBefore: number) => void;
   onCancelInlineText: () => void;
   onSelectAnnot?: (idx: number | null) => void;
   onDeleteMeasurement?: (id: string) => void;
@@ -1001,6 +1031,7 @@ const PageSlot: React.FC<PageSlotProps> = memo(
     onToggleParaSelect,
     onClearParaSelect,
     onJoinSelectedParas,
+    onSplitPara,
     onCommitInlineText,
     onSplitInlinePara,
     onCancelInlineText,
@@ -2063,7 +2094,13 @@ const PageSlot: React.FC<PageSlotProps> = memo(
                     pushBelow: true,
                   });
                 }}
-              />
+              >
+                <TextCuts
+                  para={para}
+                  tip={strings[lang].splitHereTip}
+                  onCut={(charsBefore) => onSplitPara(pageMeta.index, para, charsBefore)}
+                />
+              </div>
             );
           })}
 
@@ -2151,7 +2188,13 @@ const PageSlot: React.FC<PageSlotProps> = memo(
                     pushBelow: para.line_count > 1,
                   });
                 }}
-              />
+              >
+                <TextCuts
+                  para={para}
+                  tip={strings[lang].splitHereTip}
+                  onCut={(charsBefore) => onSplitPara(pageMeta.index, para, charsBefore)}
+                />
+              </div>
             );
           })}
 
@@ -2178,7 +2221,7 @@ const PageSlot: React.FC<PageSlotProps> = memo(
                   onJoinSelectedParas(pageMeta.index, chosen);
                 }}
               >
-                <Scissors size={13} />
+                <Combine size={13} />
                 <span>{strings[lang].joinTextBoxesBtn} ({chosen.length})</span>
               </button>
             );
@@ -2564,7 +2607,9 @@ const PageSlot: React.FC<PageSlotProps> = memo(
             align={textEditor.align}
             lineSpacingPt={textEditor.lineSpacingPt}
             pushBelow={textEditor.pushBelow}
+            flows={false}
             onApply={onCommitInlineText}
+            onSplitAtCursor={onSplitInlinePara}
             onCancel={onCancelInlineText}
           />
         )}
@@ -2586,6 +2631,7 @@ const PageSlot: React.FC<PageSlotProps> = memo(
             align={paraEditor.align}
             lineSpacingPt={paraEditor.lineSpacingPt}
             pushBelow={paraEditor.pushBelow}
+            flows={!!paraEditor.para.flows}
             onApply={onCommitInlineText}
             onSplitAtCursor={onSplitInlinePara}
             onCancel={onCancelInlineText}
@@ -2819,7 +2865,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
   paragraphs = [],
   onReplaceParagraph,
   onJoinParagraphs,
-  onSplitParagraph,
+  onSplitTextBlock,
   reflowView = false,
   onExitReflow,
   onOpenOcr,
@@ -3053,6 +3099,42 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
     [onJoinParagraphs]
   );
 
+  /** The write request for the block being edited in the inline editor. */
+  const inlineRequest = useCallback(
+    (payload: InlineTextApplyPayload): ReplaceParagraphReq | null => {
+      const ed = textEditor && !textEditor.isNew ? textEditor : paraEditor;
+      if (!ed) return null;
+      const orig = "origNormRect" in ed ? ed.origNormRect : ed.normRect;
+      // The reading view edits in a floating box whose own position means nothing on the page
+      const rect = payload.posDirty && !reflowView ? payload.origNormRect : orig;
+      const dx = rect.x - orig.x;
+      const dy = rect.y - orig.y;
+      return {
+        page_index: ed.pageIdx,
+        obj_indices: "objIndices" in ed ? ed.objIndices : [ed.objIdx],
+        column_width_pt: payload.columnWidthPt,
+        orig_norm_rect: rect,
+        new_text: payload.text,
+        font_family: payload.font,
+        bold: payload.bold,
+        italic: payload.italic,
+        font_size: payload.size,
+        fill_rgba: hexToRgba(payload.color),
+        push_below: payload.pushBelow,
+        align: payload.align,
+        line_spacing_pt: payload.lineSpacingPt,
+        angle_deg: ed.angleDeg,
+        first_baseline_norm: ed.firstBaselineNorm
+          ? [ed.firstBaselineNorm[0] + dx, ed.firstBaselineNorm[1] + dy]
+          : null,
+        runs: payload.runs,
+        keep_lines: true,
+        wrap: payload.wrap,
+      };
+    },
+    [textEditor, paraEditor, reflowView]
+  );
+
   const handleCommitInlineText = useCallback(
     (payload: InlineTextApplyPayload) => {
       if (textEditor) {
@@ -3092,29 +3174,8 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
               rgba
             );
           } else {
-            const dx = payload.origNormRect.x - textEditor.normRect.x;
-            const dy = payload.origNormRect.y - textEditor.normRect.y;
-            const shiftedBaseline: [number, number] | null = textEditor.firstBaselineNorm
-              ? [textEditor.firstBaselineNorm[0] + dx, textEditor.firstBaselineNorm[1] + dy]
-              : null;
-            onReplaceParagraph?.({
-              page_index: textEditor.pageIdx,
-              obj_indices: [textEditor.objIdx],
-              column_width_pt: payload.columnWidthPt,
-              orig_norm_rect: payload.origNormRect,
-              new_text: payload.text,
-              font_family: payload.font,
-              bold: payload.bold,
-              italic: payload.italic,
-              font_size: payload.size,
-              fill_rgba: rgba,
-              push_below: payload.pushBelow,
-              align: payload.align,
-              line_spacing_pt: payload.lineSpacingPt,
-              angle_deg: textEditor.angleDeg,
-              first_baseline_norm: shiftedBaseline,
-              runs: payload.runs,
-            });
+            const req = inlineRequest(payload);
+            if (req) onReplaceParagraph?.(req);
           }
         }
         setTextEditor(null);
@@ -3122,43 +3183,52 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
       }
 
       if (paraEditor) {
-        const rgba = hexToRgba(payload.color);
-        const dx = payload.origNormRect.x - paraEditor.origNormRect.x;
-        const dy = payload.origNormRect.y - paraEditor.origNormRect.y;
-        const shiftedBaseline: [number, number] | null = paraEditor.firstBaselineNorm
-          ? [paraEditor.firstBaselineNorm[0] + dx, paraEditor.firstBaselineNorm[1] + dy]
-          : null;
-        onReplaceParagraph?.({
-          page_index: paraEditor.pageIdx,
-          obj_indices: paraEditor.objIndices,
-          column_width_pt: payload.columnWidthPt,
-          orig_norm_rect: payload.origNormRect,
-          new_text: payload.text,
-          font_family: payload.font,
-          bold: payload.bold,
-          italic: payload.italic,
-          font_size: payload.size,
-          fill_rgba: rgba,
-          push_below: payload.pushBelow,
-          align: payload.align,
-          line_spacing_pt: payload.lineSpacingPt,
-          angle_deg: paraEditor.angleDeg,
-          first_baseline_norm: shiftedBaseline,
-          runs: payload.runs,
-        });
+        const req = inlineRequest(payload);
+        if (req) onReplaceParagraph?.(req);
         setParaEditor(null);
       }
     },
-    [textEditor, paraEditor, onAddText, onReplaceText, onReplaceParagraph]
+    [textEditor, paraEditor, inlineRequest, onAddText, onReplaceText, onReplaceParagraph]
   );
 
   const handleSplitInlinePara = useCallback(
-    (beforeRuns: ParagraphRunInput[], afterRuns: ParagraphRunInput[], splitRatioY: number) => {
-      if (!paraEditor) return;
-      void onSplitParagraph?.(paraEditor.pageIdx, paraEditor.para, beforeRuns, afterRuns, splitRatioY);
+    (payload: InlineTextApplyPayload, charsBefore: number) => {
+      const req = inlineRequest(payload);
+      if (req) void onSplitTextBlock?.(req, charsBefore);
+      setTextEditor(null);
       setParaEditor(null);
     },
-    [paraEditor, onSplitParagraph]
+    [inlineRequest, onSplitTextBlock]
+  );
+
+  const handleSplitPara = useCallback(
+    (pageIdx: number, para: ParagraphInfo, charsBefore: number) => {
+      const runs = paragraphToRuns(para, fonts[0]?.family ?? "Arial");
+      void onSplitTextBlock?.(
+        {
+          page_index: pageIdx,
+          obj_indices: para.obj_indices,
+          column_width_pt: para.column_width_pt,
+          orig_norm_rect: para.norm_rect,
+          new_text: runsToPlainText(runs),
+          font_family: para.font_name,
+          bold: para.bold,
+          italic: para.italic,
+          font_size: para.font_size,
+          fill_rgba: para.fill_rgba,
+          push_below: false,
+          align: para.align ?? "left",
+          line_spacing_pt: para.line_spacing_pt ?? null,
+          angle_deg: para.angle_deg ?? 0,
+          first_baseline_norm: para.first_baseline_norm ?? null,
+          runs,
+          keep_lines: true,
+          wrap: false,
+        },
+        charsBefore
+      );
+    },
+    [fonts, onSplitTextBlock]
   );
 
   const handleCancelInlineText = useCallback(() => {
@@ -5315,6 +5385,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
               onToggleParaSelect={handleToggleParaSelect}
               onClearParaSelect={handleClearParaSelect}
               onJoinSelectedParas={handleJoinSelectedParas}
+              onSplitPara={handleSplitPara}
               onCommitInlineText={handleCommitInlineText}
               onSplitInlinePara={handleSplitInlinePara}
               onCancelInlineText={handleCancelInlineText}
@@ -5422,6 +5493,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
             align={paraEditor.align}
             lineSpacingPt={paraEditor.lineSpacingPt}
             pushBelow={paraEditor.pushBelow}
+            flows={!!paraEditor.para.flows}
             onApply={handleCommitInlineText}
             onCancel={handleCancelInlineText}
           />

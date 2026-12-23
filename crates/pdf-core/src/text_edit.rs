@@ -1,4 +1,5 @@
 use crate::fonts;
+use crate::objects;
 use crate::pdfium_ffi::{
     to_utf16_null, FsMatrix, OwnedDoc, OwnedPage, PdfiumApi, FPDF_FONT_TRUETYPE, FPDF_PAGEOBJ_TEXT,
 };
@@ -76,6 +77,7 @@ pub fn replace_text_object(
     font_size: f32,
     fill_rgba: [u8; 4],
 ) -> PdfResult<()> {
+    let new_text: &str = &fonts::normalize_editable_text(new_text);
     let page = OwnedPage::load(api, doc.doc, page_index)?;
     let count = unsafe { (api.fpdf_page_count_objects)(page.page) }.max(0) as usize;
     if obj_index >= count {
@@ -199,7 +201,8 @@ pub fn replace_text_object(
         }
     }
 
-    let font_bytes = fonts::load_font_bytes(font_family, bold, italic)?;
+    let family = fonts::family_for_text(font_family, bold, italic, new_text);
+    let font_bytes = fonts::load_font_bytes(&family, bold, italic)?;
     let fnt = unsafe {
         (api.fpdf_text_load_font)(
             doc.doc,
@@ -212,6 +215,8 @@ pub fn replace_text_object(
     if fnt.is_null() {
         return Err(PdfError::Font("FPDFText_LoadFont returned null".into()));
     }
+    let block = objects::text_block_id(api, old_obj)
+        .unwrap_or_else(|| crate::reflow::next_block_id(api, &page).to_string());
 
     let line_step = size * 1.25;
     let (ux_a, ux_b, uy_c, uy_d, base_e, base_f, horiz_scale) = if has_mat {
@@ -277,6 +282,7 @@ pub fn replace_text_object(
                 f: base_f - line_offset * uy_d,
             };
             (api.fpdf_page_obj_set_matrix)(new_obj, &target_mat);
+            objects::set_text_block_id(api, doc.doc, new_obj, &block);
 
             if (api.fpdf_page_insert_object_at_index)(page.page, new_obj, obj_index + inserted) == 0
             {

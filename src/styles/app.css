@@ -5043,6 +5043,62 @@ html[data-theme="dark"] .sig-status-badge.invalid {
   z-index: 2;
 }
 
+.inline-text-stage.no-wrap .inline-rich-mirror,
+.inline-text-stage.no-wrap .inline-rich-textarea {
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+
+/* The hint row follows the width of the text, never the other way round */
+.inline-text-stage.no-wrap ~ .inline-text-footer {
+  width: 0;
+  min-width: 100%;
+  box-sizing: border-box;
+}
+
+/* Cut line between two lines of a text block */
+.text-cut {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 8px;
+  transform: translateY(-50%);
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  cursor: pointer;
+  opacity: 0;
+  z-index: 1;
+}
+
+.text-cut:hover,
+.text-cut:focus-visible {
+  opacity: 1;
+}
+
+.text-cut::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  border-top: 1.5px dashed currentColor;
+}
+
+.text-cut svg {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  box-sizing: content-box;
+  padding: 3px;
+  border-radius: 999px;
+  background: #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3);
+  transform: translate(-50%, -50%);
+}
+
 .inline-rich-textarea::selection {
   background: rgba(37, 99, 235, 0.24);
   color: transparent;

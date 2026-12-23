@@ -271,29 +271,3 @@ export function applyStyleToRange(
   const after = sliceRunsRange(runs, e, totalLen);
   return coalesceRuns([...before, ...mid, ...after]);
 }
-
-/**
- * Split runs cleanly at caret offset for Split Text Box action.
- */
-export function splitRunsAtOffset(
-  runs: ParagraphRunInput[],
-  offset: number
-): [ParagraphRunInput[], ParagraphRunInput[]] {
-  const total = runsToPlainText(runs).length;
-  const splitAt = Math.max(0, Math.min(total, offset));
-  let before = coalesceRuns(sliceRunsRange(runs, 0, splitAt));
-  let after = coalesceRuns(sliceRunsRange(runs, splitAt, total));
-
-  // Strip one boundary newline cleanly so split boxes don't inherit a leading/trailing blank line
-  const beforeLast = before[before.length - 1];
-  if (beforeLast && beforeLast.text.endsWith("\n")) {
-    beforeLast.text = beforeLast.text.slice(0, -1);
-    before = coalesceRuns(before);
-  }
-  const afterFirst = after[0];
-  if (afterFirst && afterFirst.text.startsWith("\n")) {
-    afterFirst.text = afterFirst.text.slice(1);
-    after = coalesceRuns(after);
-  }
-  return [before, after];
-}

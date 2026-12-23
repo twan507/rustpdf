@@ -19,6 +19,7 @@ pub mod security;
 pub mod signing;
 pub mod text_edit;
 pub mod text_flow;
+mod text_spacing;
 pub mod types;
 
 pub use atomic_io::atomic_write_file;
@@ -26,6 +27,8 @@ pub use security::enrich_pdf_metadata_and_outlines;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod text_block_tests;
 
 use pdfium_ffi::{evict_cached_doc, with_cached_doc, with_pdfium, OwnedDoc, OwnedPage};
 use std::collections::{HashMap, VecDeque};
@@ -685,12 +688,18 @@ impl DocumentManager {
             let orig_needs_pw = orig_enc
                 && password.is_some()
                 && OwnedDoc::from_arc_bytes(api, Arc::clone(&bytes), None).is_err();
+            let extents = text_spacing::text_extents(api, &doc, page_index);
             let result = op(api, &doc)?;
-            let saved = if has_signatures || doc.has_signatures() {
+            let mut saved = if has_signatures || doc.has_signatures() {
                 doc.save_to_bytes_incremental()?
             } else {
                 doc.save_to_bytes_full()?
             };
+            if !orig_enc && text_spacing::spacing_was_lost(&extents, &text_spacing::text_extents(api, &doc, page_index)) {
+                if let Some(restored) = text_spacing::restore_text_spacing(&bytes, &saved, page_index) {
+                    saved = restored;
+                }
+            }
             let saved_arc = Arc::new(saved);
             security::verify_pdfium_saved_protection(
                 api,
@@ -2897,22 +2906,30 @@ impl DocumentManager {
         req: &ReplaceParagraphReq,
     ) -> PdfResult<DocInfo> {
         self.mutate_page_in_place(doc_id, req.page_index, |api, doc| {
-            reflow::replace_paragraph_text(api, doc, req)
+            reflow::replace_paragraph_text(api, doc, req).map(|_| ())
         })
     }
 
-    pub fn split_paragraph_text(
+    /// Splits a text block after `chars_before` non-blank characters, where it stands.
+    pub fn split_text_block(
         &self,
         doc_id: &str,
-        first_req: &ReplaceParagraphReq,
-        second_req: Option<&ReplaceParagraphReq>,
+        req: &ReplaceParagraphReq,
+        chars_before: usize,
     ) -> PdfResult<DocInfo> {
-        self.mutate_page_in_place(doc_id, first_req.page_index, |api, doc| {
-            reflow::replace_paragraph_text(api, doc, first_req)?;
-            if let Some(sec) = second_req {
-                reflow::replace_paragraph_text(api, doc, sec)?;
-            }
-            Ok(())
+        self.mutate_page_in_place(doc_id, req.page_index, |api, doc| {
+            reflow::split_text_block(api, doc, req, chars_before)
+        })
+    }
+
+    pub fn join_text_blocks(
+        &self,
+        doc_id: &str,
+        page_index: usize,
+        obj_indices: &[usize],
+    ) -> PdfResult<DocInfo> {
+        self.mutate_page_in_place(doc_id, page_index, |api, doc| {
+            reflow::join_text_blocks(api, doc, page_index, obj_indices)
         })
     }
 }

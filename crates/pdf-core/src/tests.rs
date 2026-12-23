@@ -1745,6 +1745,8 @@ fn test_paragraph_clustering_reflow_wrap_and_push_below() {
             angle_deg: None,
             first_baseline_norm: None,
             runs: None,
+            keep_lines: false,
+            wrap: None,
         },
     )
     .expect("replace_paragraph_text");
@@ -3563,6 +3565,8 @@ fn test_two_column_paragraph_clustering_and_rich_runs_reflow() {
                     fill_rgba: [15, 25, 40, 255],
                 },
             ]),
+            keep_lines: false,
+            wrap: None,
         },
     )
     .expect("replace rich runs paragraph");
@@ -3746,83 +3750,6 @@ fn test_reorder_z_step_with_shape_text_children() {
     let objs2 = mgr.list_page_objects(&info.doc_id, 0).unwrap();
     assert_eq!(objs2[0].fill_rgba, [255, 0, 0, 255]);
     assert_eq!(objs2[1].fill_rgba, [0, 0, 255, 255]);
-}
-
-#[test]
-fn test_split_paragraph_atomic_single_undo() {
-    let mgr = DocumentManager::new();
-    let info = mgr.create_blank_pdf(595.28, 841.89).expect("blank A4");
-    mgr.add_text_object(
-        &info.doc_id,
-        0,
-        "First paragraph line\nSecond paragraph line",
-        0.12,
-        0.20,
-        "Arial",
-        false,
-        false,
-        12.0,
-        [0, 0, 0, 255],
-    )
-    .expect("add 2-line text");
-
-    let paras0 = mgr.list_page_paragraphs(&info.doc_id, 0).expect("initial paras");
-    assert_eq!(paras0.len(), 1);
-    let p = &paras0[0];
-
-    let first_req = crate::types::ReplaceParagraphReq {
-        page_index: 0,
-        obj_indices: p.obj_indices.clone(),
-        column_width_pt: p.column_width_pt,
-        orig_norm_rect: p.norm_rect,
-        new_text: "First paragraph line".to_string(),
-        font_family: "Arial".to_string(),
-        bold: false,
-        italic: false,
-        font_size: 12.0,
-        fill_rgba: [0, 0, 0, 255],
-        push_below: false,
-        align: Some("left".to_string()),
-        line_spacing_pt: None,
-        angle_deg: Some(0.0),
-        first_baseline_norm: p.first_baseline_norm,
-        runs: None,
-    };
-    let second_req = crate::types::ReplaceParagraphReq {
-        page_index: 0,
-        obj_indices: Vec::new(),
-        column_width_pt: p.column_width_pt,
-        orig_norm_rect: NormRect {
-            x: p.norm_rect.x,
-            y: p.norm_rect.y + 0.12,
-            w: p.norm_rect.w,
-            h: p.norm_rect.h.max(0.04),
-        },
-        new_text: "Second paragraph line".to_string(),
-        font_family: "Arial".to_string(),
-        bold: false,
-        italic: false,
-        font_size: 12.0,
-        fill_rgba: [0, 0, 0, 255],
-        push_below: false,
-        align: Some("left".to_string()),
-        line_spacing_pt: None,
-        angle_deg: Some(0.0),
-        first_baseline_norm: None,
-        runs: None,
-    };
-
-    mgr.split_paragraph_text(&info.doc_id, &first_req, Some(&second_req))
-        .expect("atomic split");
-    let paras1 = mgr.list_page_paragraphs(&info.doc_id, 0).expect("split paras");
-    assert_eq!(paras1.len(), 2, "Expected 2 paragraphs after atomic split");
-
-    // A single undo must restore the original single paragraph completely
-    mgr.undo(&info.doc_id).expect("single undo");
-    let paras2 = mgr.list_page_paragraphs(&info.doc_id, 0).expect("undone paras");
-    assert_eq!(paras2.len(), 1, "Single undo must restore original single paragraph");
-    assert!(paras2[0].text.contains("First paragraph line"));
-    assert!(paras2[0].text.contains("Second paragraph line"));
 }
 
 #[test]

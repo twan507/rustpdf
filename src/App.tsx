@@ -43,8 +43,6 @@ import {
 import { pdfApi } from "./api/pdfApi";
 import { isMarkdownPath, isSupportedDocPath, mdApi } from "./api/mdApi";
 import { evictDocRenderCache } from "./api/renderCache";
-import { computeGroupBounds } from "./utils/editorGeometry";
-import { paragraphToRuns, runsToPlainText } from "./utils/richTextRuns";
 import { FileBackstage } from "./components/FileBackstage";
 import { UpdateConfirmModal, UpdatePill, useUpdateController } from "./components/UpdateUi";
 import { useHandoff, type HandoffSnapshot } from "./components/useHandoff";
@@ -92,7 +90,6 @@ import type {
   PageGuide,
   PageObjectInfo,
   ParagraphInfo,
-  ParagraphRunInput,
   PdfSignatureStatus,
   PeerWindowTarget,
   RecentFileEntry,
@@ -2847,119 +2844,24 @@ export const App: React.FC = () => {
     async (pageIdx: number, paras: ParagraphInfo[]) => {
       const tb = activeTabRef.current;
       if (!tb || paras.length < 2) return;
-      const sorted = [...paras].sort(
-        (a, b) => a.norm_rect.y - b.norm_rect.y || a.norm_rect.x - b.norm_rect.x
-      );
-      const unionRect = computeGroupBounds(sorted.map((p) => p.norm_rect));
-      if (!unionRect) return;
-      const objIndices = Array.from(new Set(sorted.flatMap((p) => p.obj_indices)));
-      const fallbackFont = fonts[0]?.family ?? "Arial";
-      const joinedRuns: ParagraphRunInput[] = [];
-      for (let i = 0; i < sorted.length; i++) {
-        const pRuns = paragraphToRuns(sorted[i], fallbackFont);
-        joinedRuns.push(...pRuns);
-        if (i < sorted.length - 1) {
-          const last = joinedRuns[joinedRuns.length - 1];
-          joinedRuns.push({
-            text: "\n",
-            font_family: last?.font_family ?? fallbackFont,
-            font_size: last?.font_size ?? 12,
-            bold: last?.bold ?? false,
-            italic: last?.italic ?? false,
-            fill_rgba: last?.fill_rgba ?? [0, 0, 0, 255],
-          });
-        }
-      }
-      const p0 = sorted[0];
-      const r0 = joinedRuns[0];
-      const pageMeta = tb.doc.pages[pageIdx];
-      const colW = Math.max(60, unionRect.w * (pageMeta?.width_pt ?? 595.28));
+      const objIndices = Array.from(new Set(paras.flatMap((p) => p.obj_indices)));
       try {
-        const updated = await pdfApi.replaceParagraphText(tb.doc.doc_id, {
-          page_index: pageIdx,
-          obj_indices: objIndices,
-          column_width_pt: colW,
-          orig_norm_rect: unionRect,
-          new_text: runsToPlainText(joinedRuns),
-          font_family: r0?.font_family ?? p0.font_name,
-          bold: r0?.bold ?? p0.bold,
-          italic: r0?.italic ?? p0.italic,
-          font_size: r0?.font_size ?? p0.font_size,
-          fill_rgba: r0?.fill_rgba ?? p0.fill_rgba,
-          push_below: false,
-          align: p0.align ?? "left",
-          line_spacing_pt: p0.line_spacing_pt ?? null,
-          angle_deg: p0.angle_deg ?? 0,
-          first_baseline_norm: p0.first_baseline_norm ?? null,
-          runs: joinedRuns,
-        });
+        const updated = await pdfApi.joinTextBlocks(tb.doc.doc_id, pageIdx, objIndices);
         updateActiveDoc(updated, tRef.current.toastJoinedText, pageIdx);
       } catch (err) {
         notify(tRef.current.errReplaceText(String(err)));
       }
     },
-    [fonts, updateActiveDoc, notify]
+    [updateActiveDoc, notify]
   );
 
-  const handleSplitParagraph = useCallback(
-    async (
-      pageIdx: number,
-      para: ParagraphInfo,
-      beforeRuns: ParagraphRunInput[],
-      afterRuns: ParagraphRunInput[],
-      splitRatioY: number
-    ) => {
+  const handleSplitTextBlock = useCallback(
+    async (req: ReplaceParagraphReq, charsBefore: number) => {
       const tb = activeTabRef.current;
       if (!tb) return;
-      const r0 = beforeRuns[0];
-      const r1 = afterRuns[0];
       try {
-        const firstReq: ReplaceParagraphReq = {
-          page_index: pageIdx,
-          obj_indices: para.obj_indices,
-          column_width_pt: para.column_width_pt,
-          orig_norm_rect: para.norm_rect,
-          new_text: runsToPlainText(beforeRuns),
-          font_family: r0?.font_family ?? para.font_name,
-          bold: r0?.bold ?? para.bold,
-          italic: r0?.italic ?? para.italic,
-          font_size: r0?.font_size ?? para.font_size,
-          fill_rgba: r0?.fill_rgba ?? para.fill_rgba,
-          push_below: false,
-          align: para.align ?? "left",
-          line_spacing_pt: para.line_spacing_pt ?? null,
-          angle_deg: para.angle_deg ?? 0,
-          first_baseline_norm: para.first_baseline_norm ?? null,
-          runs: beforeRuns,
-        };
-        let secondReq: ReplaceParagraphReq | null = null;
-        if (runsToPlainText(afterRuns).trim().length > 0) {
-          const nextY = Math.min(0.92, para.norm_rect.y + para.norm_rect.h * splitRatioY + 0.015);
-          secondReq = {
-            page_index: pageIdx,
-            obj_indices: [],
-            column_width_pt: para.column_width_pt,
-            orig_norm_rect: {
-              ...para.norm_rect,
-              y: nextY,
-              h: Math.max(0.02, para.norm_rect.h * (1 - splitRatioY)),
-            },
-            new_text: runsToPlainText(afterRuns),
-            font_family: r1?.font_family ?? para.font_name,
-            bold: r1?.bold ?? para.bold,
-            italic: r1?.italic ?? para.italic,
-            font_size: r1?.font_size ?? para.font_size,
-            fill_rgba: r1?.fill_rgba ?? para.fill_rgba,
-            push_below: false,
-            align: para.align ?? "left",
-            line_spacing_pt: para.line_spacing_pt ?? null,
-            angle_deg: para.angle_deg ?? 0,
-            first_baseline_norm: null,
-            runs: afterRuns,
-          };
-        }
-        const updated = await pdfApi.splitParagraphText(tb.doc.doc_id, firstReq, secondReq);
-        updateActiveDoc(updated, tRef.current.toastSplitText, pageIdx);
+        const updated = await pdfApi.splitTextBlock(tb.doc.doc_id, req, charsBefore);
+        updateActiveDoc(updated, tRef.current.toastSplitText, req.page_index);
       } catch (err) {
         notify(tRef.current.errReplaceText(String(err)));
       }
@@ -4305,7 +4207,7 @@ export const App: React.FC = () => {
             paragraphs={paragraphs}
             onReplaceParagraph={handleReplaceParagraph}
             onJoinParagraphs={handleJoinParagraphs}
-            onSplitParagraph={handleSplitParagraph}
+            onSplitTextBlock={handleSplitTextBlock}
             reflowView={reflowView}
             onExitReflow={() => setReflowView(false)}
             onOpenOcr={() => setModal("ocr")}

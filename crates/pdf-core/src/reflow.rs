@@ -39,6 +39,7 @@ struct VisualLine {
     fill_rgba: [u8; 4],
     angle_deg: f32,
     runs: Vec<ParagraphRunInfo>,
+    block: Option<String>,
 }
 
 fn union_norm(a: NormRect, b: NormRect) -> NormRect {
@@ -208,6 +209,93 @@ fn resolve_span_style(s: &PageObjectInfo) -> (String, f32, bool, bool, [u8; 4]) 
     (family, fs, bold, italic, s.fill_rgba)
 }
 
+/// Style that covers most characters of a line: `(size, bold)`, and whether the line mixes styles.
+fn dominant_style(line: &VisualLine) -> (f32, bool, bool) {
+    let mut best = (0usize, line.font_size, line.bold);
+    for r in &line.runs {
+        let n = r.text.chars().filter(|c| !c.is_whitespace()).count();
+        if n > best.0 {
+            best = (n, r.font_size, r.bold);
+        }
+    }
+    let mixed = line.runs.iter().any(|r| r.bold != best.2);
+    (best.1, best.2, mixed)
+}
+
+/// `Some(true)` for a line set in capitals, `None` when there are too few letters to tell.
+fn is_all_caps(s: &str) -> Option<bool> {
+    let (mut upper, mut lower) = (0usize, 0usize);
+    for c in s.chars() {
+        if c.is_uppercase() {
+            upper += 1;
+        } else if c.is_lowercase() {
+            lower += 1;
+        }
+    }
+    (upper + lower >= 4).then_some(lower == 0)
+}
+
+/// Whether `line` continues the running text of `cluster`: the line above must be full, that is,
+/// the first word of `line` would not have fitted there. Short lines (letterheads, titles, table
+/// cells, signature blocks) end on purpose and stay separate blocks.
+fn flows_into(cluster: &[VisualLine], line: &VisualLine, disp_w: f32, disp_h: f32) -> bool {
+    let Some(prev) = cluster.last() else {
+        return false;
+    };
+    let ((prev_fs, prev_bold, prev_mixed), (fs, bold, mixed)) = (dominant_style(prev), dominant_style(line));
+    if (prev_fs - fs).abs() > 0.6 || (prev_bold != bold && !prev_mixed && !mixed) {
+        return false;
+    }
+    if let (Some(a), Some(b)) = (is_all_caps(&prev.text), is_all_caps(&line.text)) {
+        if a != b && !(prev_mixed || mixed) {
+            return false;
+        }
+    }
+
+    let x = |l: &VisualLine| (l.norm_rect.x * disp_w, (l.norm_rect.x + l.norm_rect.w) * disp_w);
+    let ((pl, pr), (ll, lr)) = (x(prev), x(line));
+    let left = cluster.iter().map(|l| x(l).0).fold(ll, f32::min);
+    let right = cluster.iter().map(|l| x(l).1).fold(lr, f32::max);
+    let centered = ((pl + pr) - (ll + lr)).abs() * 0.5 <= 4.0 && (pl - ll).abs() > 4.0 && (pr - lr).abs() > 4.0;
+    let spare = if centered { (right - left) - (pr - pl) } else { right - pr };
+    let chars = line.text.chars().count().max(1) as f32;
+    let first_word = line.text.split_whitespace().next().map_or(0, |w| w.chars().count()) as f32;
+    let first_word_pt = (lr - ll) * first_word / chars;
+    if spare > first_word_pt + fs * 0.6 {
+        return false;
+    }
+
+    // A new paragraph after a line that happens to be full: first-line indent or a wider gap
+    let ends_sentence = prev.text.trim_end().ends_with(['.', ';', ':', '!', '?']);
+    let body_left = if cluster.len() > 1 { left } else { pl };
+    if ends_sentence && !centered && ll - body_left > fs * 0.9 {
+        return false;
+    }
+    if cluster.len() > 1 {
+        let step = (prev.baseline_norm[1] - cluster[0].baseline_norm[1]) * disp_h / (cluster.len() - 1) as f32;
+        let gap = (line.baseline_norm[1] - prev.baseline_norm[1]) * disp_h;
+        if step > 1.0 && gap > step * if ends_sentence { 1.15 } else { 1.35 } {
+            return false;
+        }
+    }
+    true
+}
+
+/// Running text whose lines all reach the right edge, except maybe the last; the first may be indented.
+fn is_justified(lines: &[VisualLine], disp_w: f32) -> bool {
+    let left = |l: &VisualLine| l.norm_rect.x * disp_w;
+    let right = |l: &VisualLine| (l.norm_rect.x + l.norm_rect.w) * disp_w;
+    let edge = lines.iter().map(right).fold(f32::MIN, f32::max);
+    let body = left(&lines[lines.len() - 1]);
+    let full = lines[..lines.len() - 1].iter().all(|l| edge - right(l) <= 2.5);
+    let flush = lines[1..].iter().all(|l| (left(l) - body).abs() <= 2.5);
+    let indent = left(&lines[0]) - body;
+    // Two lines ending together could also be set flush right; an indent or a short last line tells
+    full && flush
+        && (-2.5..=72.0).contains(&indent)
+        && (lines.len() > 2 || indent > 2.5 || edge - right(&lines[1]) > 2.5)
+}
+
 fn detect_paragraph_alignment(lines: &[VisualLine], disp_w: f32) -> String {
     if lines.len() < 2 {
         return "left".to_string();
@@ -296,6 +384,13 @@ pub fn list_page_paragraphs(
             })
     });
 
+    // Normalized y of an object's baseline, when its matrix places it where it is drawn
+    let baseline_of = |o: &PageObjectInfo| -> Option<f32> {
+        let (_, by) = geom.pdf_point_to_norm_ui(o.matrix[4], o.matrix[5]);
+        let nr = o.norm_rect;
+        (by >= nr.y - 0.02 && by <= nr.y + nr.h + 0.05).then_some(by)
+    };
+
     // Step 1: Group text objects on the same visual line (angle-aware)
     let mut raw_lines: Vec<Vec<PageObjectInfo>> = Vec::new();
     for obj in text_objs {
@@ -304,6 +399,28 @@ pub fn list_page_paragraphs(
         let obj_fs = obj.font_size.unwrap_or(12.0).max(4.0);
         let tol_y = (obj_fs / disp_h.max(1.0)) * 0.55;
         let tol_perp_pt = obj_fs * 0.55;
+
+        // Upright text goes to the line with the nearest baseline: cells of one table row often sit
+        // half a line apart, so "near enough" is not good enough.
+        if obj.rotation_deg.abs() <= 10.0 {
+            if let Some(by) = baseline_of(&obj) {
+                let nearest = raw_lines
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| l[0].rotation_deg.abs() <= 10.0)
+                    .filter_map(|(i, l)| {
+                        let size = l[0].font_size.unwrap_or(12.0).max(obj_fs);
+                        let d = (baseline_of(&l[0])? - by).abs() * disp_h;
+                        (d <= size * 0.4).then_some((i, d))
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1));
+                match nearest {
+                    Some((i, _)) => raw_lines[i].push(obj),
+                    None => raw_lines.push(vec![obj]),
+                }
+                continue;
+            }
+        }
 
         let mut matched_idx = None;
         for idx in (0..raw_lines.len()).rev() {
@@ -395,7 +512,7 @@ pub fn list_page_paragraphs(
                         * 0.5;
                     (p_sp - p_prev - half_span) > avg_fs * 4.0
                 };
-                if split_gap {
+                if split_gap || prev.text_block != sp.text_block {
                     segments.push(vec![sp]);
                     continue;
                 }
@@ -414,6 +531,7 @@ pub fn list_page_paragraphs(
             let mut runs: Vec<ParagraphRunInfo> = Vec::new();
             let mut prev_right_norm: Option<f32> = None;
             let mut prev_ended_ws = false;
+            let mut prev_blank: Option<(char, Option<f32>)> = None;
 
             for s in &seg {
                 nr = union_norm(nr, s.norm_rect);
@@ -436,19 +554,36 @@ pub fn list_page_paragraphs(
                         .last()
                         .map(|c| c.is_whitespace())
                         .unwrap_or(false);
+                    let (family, fs, bold, italic, fill_rgba) = resolve_span_style(s);
+                    let first_ch = trimmed.chars().next().unwrap_or(' ');
+                    let last_ch = trimmed.chars().last().unwrap_or(' ');
+                    let bearing = |ch: char| fonts::side_bearings_pt(&family, bold, italic, fs, ch);
                     let mut inserted_space = false;
                     if let Some(pr) = prev_right_norm {
-                        let fs = s.font_size.unwrap_or(12.0).max(4.0);
                         let gap_pt = (s.norm_rect.x - pr) * disp_w;
-                        let need_space = prev_ended_ws || starts_ws || gap_pt > fs * 0.16;
+                        // Glyph outlines do not touch even inside a word ("11" is a fifth of an em
+                        // apart), so compare the space between the advance boxes.
+                        let (prev_ch, prev_rsb) = prev_blank.unwrap_or((' ', None));
+                        let blank = prev_rsb.zip(bearing(first_ch)).map(|(rsb, (lsb, _))| rsb + lsb);
+                        let digits = prev_ch.is_ascii_digit() && first_ch.is_ascii_digit();
+                        // PDFium also reports spaces it only guessed, so a reported one still has to
+                        // leave some room on the page.
+                        let reported = prev_ended_ws || starts_ws;
+                        let need_space = match blank {
+                            Some(b) => {
+                                let limit = if digits { 0.21 } else if reported { 0.08 } else { 0.15 };
+                                gap_pt - b > fs * limit
+                            }
+                            None => reported || gap_pt > fs * if digits { 0.32 } else { 0.16 },
+                        };
                         if need_space && !joined.is_empty() && !joined.ends_with(' ') {
                             joined.push(' ');
                             inserted_space = true;
                         }
                     }
                     joined.push_str(trimmed);
+                    prev_blank = Some((last_ch, bearing(last_ch).map(|(_, rsb)| rsb)));
 
-                    let (family, fs, bold, italic, fill_rgba) = resolve_span_style(s);
                     let span_run = ParagraphRunInfo {
                         text: trimmed.to_string(),
                         font_family: family,
@@ -514,6 +649,7 @@ pub fn list_page_paragraphs(
                     fill_rgba: dom_fill,
                     angle_deg: first.rotation_deg,
                     runs,
+                    block: first.text_block.clone(),
                 });
             }
         }
@@ -524,7 +660,19 @@ pub fn list_page_paragraphs(
     for line in lines {
         let mut target_cluster: Option<usize> = None;
 
+        // Blocks the user edited, split or joined are explicit: same id together, never anything else.
+        if line.block.is_some() {
+            match clusters.iter().position(|c| c[0].block == line.block) {
+                Some(ci) => clusters[ci].push(line),
+                None => clusters.push(vec![line]),
+            }
+            continue;
+        }
+
         for ci in (0..clusters.len()).rev() {
+            if clusters[ci][0].block.is_some() {
+                continue;
+            }
             let prev = clusters[ci].last().unwrap();
             if angle_diff_deg(line.angle_deg, prev.angle_deg) > 10.0 {
                 continue;
@@ -545,7 +693,8 @@ pub fn list_page_paragraphs(
 
             let compatible = if line.angle_deg.abs() <= 10.0 && prev.angle_deg.abs() <= 10.0 {
                 let dy_pt = (line.norm_rect.y - prev.norm_rect.y) * disp_h;
-                let close_vert = dy_pt >= -avg_fs * 0.3 && dy_pt <= avg_fs * 1.55;
+                // Up to double line spacing; `flows_into` below decides whether the text runs on
+                let close_vert = dy_pt >= -avg_fs * 0.3 && dy_pt <= avg_fs * 2.6;
                 if !close_vert {
                     false
                 } else {
@@ -589,7 +738,7 @@ pub fn list_page_paragraphs(
                             y_max,
                             &v_seps,
                         );
-                        !block_h && !block_v
+                        !block_h && !block_v && flows_into(&clusters[ci], &line, disp_w, disp_h)
                     }
                 }
             } else {
@@ -651,7 +800,13 @@ pub fn list_page_paragraphs(
         let fill_rgba = first.fill_rgba;
         let angle_deg = first.angle_deg;
         let first_baseline_norm = Some(first.baseline_norm);
-        let align = detect_paragraph_alignment(&cluster, disp_w);
+        let flows = cluster.len() > 1
+            && (1..cluster.len()).all(|i| flows_into(&cluster[..i], &cluster[i], disp_w, disp_h));
+        let align = if flows && is_justified(&cluster, disp_w) {
+            "justify".to_string()
+        } else {
+            detect_paragraph_alignment(&cluster, disp_w)
+        };
 
         let line_spacing_pt = if cluster.len() >= 2 {
             let mut sum_dy = 0.0f32;
@@ -695,13 +850,14 @@ pub fn list_page_paragraphs(
         for l in cluster {
             nr = union_norm(nr, l.norm_rect);
             pb = union_bounds(pb, l.pdf_bounds);
-            obj_indices.extend(l.obj_indices);
+            obj_indices.extend(l.obj_indices.iter().copied());
             line_texts.push(l.text.clone());
             para_lines.push(ParagraphLineInfo {
                 text: l.text,
                 norm_rect: l.norm_rect,
                 baseline_norm: l.baseline_norm,
                 runs: l.runs,
+                obj_indices: l.obj_indices,
             });
         }
 
@@ -725,6 +881,7 @@ pub fn list_page_paragraphs(
             first_baseline_norm,
             lines: para_lines,
             has_mixed_styles,
+            flows,
         });
     }
 
@@ -868,6 +1025,26 @@ struct WrappedStyledLine {
     max_font_size: f32,
 }
 
+fn push_frag(
+    frags: &mut Vec<StyledFrag>,
+    buf: &mut String,
+    style: &RunStyle,
+    font_cache: &mut FontHandleCache<'_>,
+) {
+    if buf.is_empty() {
+        return;
+    }
+    let width_pt = measure_text_width_pt_with_fallback(
+        font_cache,
+        &style.font_family,
+        style.bold,
+        style.italic,
+        style.font_size,
+        buf,
+    );
+    frags.push(StyledFrag { text: std::mem::take(buf), style: style.clone(), width_pt });
+}
+
 fn tokenize_logical_line_words(
     line_runs: &[ParagraphRunInput],
     font_cache: &mut FontHandleCache<'_>,
@@ -883,24 +1060,12 @@ fn tokenize_logical_line_words(
             italic: run.italic,
             fill_rgba: run.fill_rgba,
         };
+        let metrics = fonts::get_ttf_metrics(&style.font_family, style.bold, style.italic);
         let mut buf = String::new();
-        for ch in run.text.chars() {
+        let mut buf_style = style.clone();
+        for ch in fonts::normalize_editable_text(&run.text).chars() {
             if ch.is_whitespace() && ch != '\n' {
-                if !buf.is_empty() {
-                    let w = measure_text_width_pt_with_fallback(
-                        font_cache,
-                        &style.font_family,
-                        style.bold,
-                        style.italic,
-                        style.font_size,
-                        &buf,
-                    );
-                    cur_frags.push(StyledFrag {
-                        text: std::mem::take(&mut buf),
-                        style: style.clone(),
-                        width_pt: w,
-                    });
-                }
+                push_frag(&mut cur_frags, &mut buf, &buf_style, font_cache);
                 if !cur_frags.is_empty() {
                     let sw = measure_text_width_pt_with_fallback(
                         font_cache,
@@ -920,24 +1085,20 @@ fn tokenize_logical_line_words(
                     });
                 }
             } else {
+                // A character the font cannot draw goes to a font that can, instead of an empty box
+                let family = if metrics.as_ref().is_none_or(|m| m.has_glyph(ch)) {
+                    style.font_family.clone()
+                } else {
+                    fonts::family_with_glyph(&style.font_family, style.bold, style.italic, ch)
+                };
+                if family != buf_style.font_family {
+                    push_frag(&mut cur_frags, &mut buf, &buf_style, font_cache);
+                    buf_style.font_family = family;
+                }
                 buf.push(ch);
             }
         }
-        if !buf.is_empty() {
-            let w = measure_text_width_pt_with_fallback(
-                font_cache,
-                &style.font_family,
-                style.bold,
-                style.italic,
-                style.font_size,
-                &buf,
-            );
-            cur_frags.push(StyledFrag {
-                text: buf,
-                style,
-                width_pt: w,
-            });
-        }
+        push_frag(&mut cur_frags, &mut buf, &buf_style, font_cache);
     }
 
     if !cur_frags.is_empty() {
@@ -1108,11 +1269,313 @@ fn wrap_runs_to_width(
     out
 }
 
+/// First unused text-block id on the page.
+pub(crate) fn next_block_id(api: &PdfiumApi, page: &OwnedPage) -> u32 {
+    let count = unsafe { (api.fpdf_page_count_objects)(page.page) }.max(0);
+    (0..count)
+        .filter_map(|i| {
+            let obj = unsafe { (api.fpdf_page_get_object)(page.page, i) };
+            (!obj.is_null()).then(|| objects::text_block_id(api, obj)).flatten()
+        })
+        .filter_map(|id| id.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1
+}
+
+fn mark_block(api: &PdfiumApi, doc: &OwnedDoc, page: &OwnedPage, indices: &[usize], id: &str) {
+    for &i in indices {
+        let obj = unsafe { (api.fpdf_page_get_object)(page.page, i as c_int) };
+        if !obj.is_null() {
+            objects::set_text_block_id(api, doc.doc, obj, id);
+        }
+    }
+}
+
+fn block_objects(api: &PdfiumApi, page: &OwnedPage, id: &str) -> Vec<usize> {
+    let count = unsafe { (api.fpdf_page_count_objects)(page.page) }.max(0) as usize;
+    (0..count)
+        .filter(|&i| {
+            let obj = unsafe { (api.fpdf_page_get_object)(page.page, i as c_int) };
+            !obj.is_null() && objects::text_block_id(api, obj).as_deref() == Some(id)
+        })
+        .collect()
+}
+
+struct TextPlacer<'a, 'b> {
+    api: &'a PdfiumApi,
+    doc: &'b OwnedDoc<'a>,
+    page: &'b OwnedPage<'a>,
+    geom: crate::coords::PageGeometry,
+    angle_deg: f32,
+    block: String,
+}
+
+impl TextPlacer<'_, '_> {
+    /// Draws `frags` as text objects at `insert_at`; `offset` is in points from `anchor` (normalized
+    /// UI position), along and up from the baseline.
+    fn place(
+        &self,
+        font_cache: &mut FontHandleCache<'_>,
+        frags: &[PlacedFrag],
+        anchor: (f32, f32),
+        offset: (f32, f32),
+        insert_at: &mut usize,
+    ) -> PdfResult<()> {
+        let (sin_a, cos_a) = self.angle_deg.to_radians().sin_cos();
+        for frag in frags.iter().filter(|f| !f.text.is_empty()) {
+            let fnt = font_cache.load(&frag.style.font_family, frag.style.bold, frag.style.italic)?;
+            let tobj =
+                unsafe { (self.api.fpdf_page_obj_create_text_obj)(self.doc.doc, fnt, frag.style.font_size) };
+            if tobj.is_null() {
+                continue;
+            }
+            let u16s = to_utf16_null(&frag.text);
+            let [r, g, b, a] = frag.style.fill_rgba.map(|v| v as c_uint);
+            let dx = offset.0 + frag.x_pt;
+            let m = self.geom.upright_text_matrix(
+                anchor.0,
+                anchor.1,
+                dx * cos_a - offset.1 * sin_a,
+                dx * sin_a + offset.1 * cos_a,
+                self.angle_deg,
+            );
+            let mat = FsMatrix { a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5] };
+            unsafe {
+                (self.api.fpdf_text_set_text)(tobj, u16s.as_ptr());
+                (self.api.fpdf_page_obj_set_fill_color)(tobj, r, g, b, a);
+                (self.api.fpdf_page_obj_set_matrix)(tobj, &mat);
+                objects::set_text_block_id(self.api, self.doc.doc, tobj, &self.block);
+                if (self.api.fpdf_page_insert_object_at_index)(self.page.page, tobj, *insert_at) == 0 {
+                    (self.api.fpdf_page_insert_object)(self.page.page, tobj);
+                }
+            }
+            *insert_at += 1;
+        }
+        Ok(())
+    }
+}
+
+fn move_object(api: &PdfiumApi, page: &OwnedPage, index: usize, dx_pdf: f32, dy_pdf: f32) {
+    let obj = unsafe { (api.fpdf_page_get_object)(page.page, index as c_int) };
+    if obj.is_null() {
+        return;
+    }
+    unsafe {
+        (api.fpdf_page_obj_transform)(obj, 1.0, 0.0, 0.0, 1.0, dx_pdf as f64, dy_pdf as f64);
+        if let Some(f) = api.fpdf_page_obj_transform_clip_path {
+            f(obj, 1.0, 0.0, 0.0, 1.0, dx_pdf as f64, dy_pdf as f64);
+        }
+    }
+}
+
+fn same_line(old: &ParagraphLineInfo, new: &[ParagraphRunInput]) -> bool {
+    let old_runs = old.runs.iter().map(|r| (&r.text, &r.font_family, r.font_size, r.bold, r.italic, r.fill_rgba));
+    let new_runs = new.iter().map(|r| (&r.text, &r.font_family, r.font_size, r.bold, r.italic, r.fill_rgba));
+    fn chars<'a>(
+        runs: impl Iterator<Item = (&'a String, &'a String, f32, bool, bool, [u8; 4])>,
+    ) -> Vec<(char, String, i32, bool, bool, [u8; 4])> {
+        let mut out: Vec<_> = runs
+            .flat_map(|(t, fam, fs, b, i, c)| {
+                let key = (fam.to_ascii_lowercase(), (fs * 10.0).round() as i32);
+                t.chars().map(move |ch| (ch, key.0.clone(), key.1, b, i, c)).collect::<Vec<_>>()
+            })
+            .collect();
+        while out.last().is_some_and(|c| c.0.is_whitespace()) {
+            out.pop();
+        }
+        out
+    }
+    let (a, b) = (chars(old_runs), chars(new_runs));
+    // The style of a space is invisible, and the editor rounds sizes to 0.1 pt.
+    a.len() == b.len()
+        && a.iter().zip(&b).all(|(x, y)| {
+            x.0 == y.0
+                && (x.0.is_whitespace()
+                    || (x.1 == y.1 && (x.2 - y.2).abs() <= 1 && (x.3, x.4, x.5) == (y.3, y.4, y.5)))
+        })
+}
+
+/// Rewrites only the lines of `para` that differ from `runs`. Every other line keeps its original
+/// objects, font and spacing, and only moves when the block moves or grows above it.
+/// Returns the objects of the block afterwards.
+fn replace_changed_lines(
+    api: &PdfiumApi,
+    doc: &OwnedDoc,
+    page: &OwnedPage,
+    req: &ReplaceParagraphReq,
+    para: &ParagraphInfo,
+    runs: &[ParagraphRunInput],
+) -> PdfResult<Vec<usize>> {
+    let geom = page.geometry();
+    let (disp_w, disp_h) = geom.display_size();
+    let mut new_lines = split_runs_by_newline(runs);
+    while new_lines.len() > 1 && new_lines.last().is_some_and(|l| l.iter().all(|r| r.text.trim().is_empty())) {
+        new_lines.pop();
+    }
+    if new_lines.iter().flatten().all(|r| r.text.trim().is_empty()) {
+        new_lines.clear();
+    }
+    let old = &para.lines;
+    let max_same = old.len().min(new_lines.len());
+    let head = (0..max_same).take_while(|&i| same_line(&old[i], &new_lines[i])).count();
+    let tail = (0..max_same - head)
+        .take_while(|&i| same_line(&old[old.len() - 1 - i], &new_lines[new_lines.len() - 1 - i]))
+        .count();
+    let changed_old = &old[head..old.len() - tail];
+    let changed_new = &new_lines[head..new_lines.len() - tail];
+    let (dx, dy) = (req.orig_norm_rect.x - para.norm_rect.x, req.orig_norm_rect.y - para.norm_rect.y);
+    let moved = dx.abs() > 1e-4 || dy.abs() > 1e-4;
+    if changed_old.is_empty() && changed_new.is_empty() && !moved {
+        return Ok(para.obj_indices.clone());
+    }
+
+    let first_obj = unsafe { (api.fpdf_page_get_object)(page.page, para.obj_indices[0] as c_int) };
+    let block = objects::text_block_id(api, first_obj).unwrap_or_else(|| next_block_id(api, page).to_string());
+    mark_block(api, doc, page, &para.obj_indices, &block);
+
+    // Lay out the changed lines on the baselines of the lines they replace
+    let mut font_cache = FontHandleCache::new(api, doc.doc);
+    let leading = para.line_spacing_pt.max(para.font_size * 0.9);
+    let align = para.align.as_str();
+    let col_w = para.column_width_pt;
+    let max_w = if req.wrap == Some(false) { f32::INFINITY } else { col_w * 1.015 + para.font_size * 0.12 };
+    let baseline_y = |i: usize| -> f32 {
+        // Lines past the end of the old block continue at the usual spacing
+        match old.get(i) {
+            Some(l) => l.baseline_norm[1],
+            None => old[old.len() - 1].baseline_norm[1] + (i + 1 - old.len()) as f32 * leading / disp_h,
+        }
+    };
+    let mut placed: Vec<(WrappedStyledLine, f32, f32)> = Vec::new();
+    let mut extra = 0usize;
+    for (j, runs) in changed_new.iter().enumerate() {
+        let ref_line = old.get(head + j).unwrap_or(&old[old.len() - 1]);
+        let mut rows = wrap_runs_to_width(runs, max_w, align, para.font_size, &mut font_cache);
+        let edge = para.norm_rect.x + para.norm_rect.w;
+        let was_full = edge - ref_line.norm_rect.x - ref_line.norm_rect.w <= 2.5 / disp_w;
+        if align == "justify" && rows.len() == 1 && was_full && head + j < old.len() {
+            let target = (edge - ref_line.baseline_norm[0]) * disp_w;
+            justify_row(&mut rows[0], runs, target, &mut font_cache);
+        }
+        for (k, row) in rows.into_iter().enumerate() {
+            let left = if k == 0 { ref_line.baseline_norm[0] } else { para.norm_rect.x };
+            let rect = if k == 0 { ref_line.norm_rect } else { para.norm_rect };
+            let x = match align {
+                "center" => rect.x + (rect.w - row.width_pt / disp_w) * 0.5,
+                "right" => rect.x + rect.w - row.width_pt / disp_w,
+                _ => left,
+            };
+            let y = baseline_y(head + j) + (extra + k) as f32 * leading / disp_h;
+            placed.push((row, x + dx, y + dy));
+        }
+        extra = placed.len() - (j + 1);
+    }
+    let shift_pt = (placed.len() as f32 - changed_old.len() as f32) * leading;
+
+    // Move what stays: the lines after the change, and everything below when asked to
+    let bottom = para.norm_rect.y + para.norm_rect.h;
+    let own: HashSet<usize> = para.obj_indices.iter().copied().collect();
+    let to_pdf = |x: f32, y: f32| geom.ui_delta_to_pdf_delta(x, y);
+    for (i, l) in old.iter().enumerate() {
+        let kept_below = i >= old.len() - tail;
+        if i < head || kept_below {
+            let (mx, my) = to_pdf(dx, dy + if kept_below { shift_pt / disp_h } else { 0.0 });
+            if mx.abs() > 1e-3 || my.abs() > 1e-3 {
+                l.obj_indices.iter().for_each(|&o| move_object(api, page, o, mx, my));
+            }
+        }
+    }
+    if req.push_below && shift_pt.abs() > 1.0 {
+        push_objects_below(api, page, &own, para.norm_rect, bottom, shift_pt / disp_h);
+    }
+
+    let mut removed: Vec<usize> = changed_old.iter().flat_map(|l| l.obj_indices.iter().copied()).collect();
+    removed.sort_unstable_by(|a, b| b.cmp(a));
+    let after_block = para.obj_indices.iter().max().map_or(0, |i| i + 1);
+    let mut insert_at = removed.last().copied().unwrap_or(after_block);
+    remove_objects(api, page, &removed);
+
+    let placer = TextPlacer { api, doc, page, geom, angle_deg: 0.0, block: block.clone() };
+    for (row, x, y) in &placed {
+        placer.place(&mut font_cache, &row.frags, (*x, *y), (0.0, 0.0), &mut insert_at)?;
+    }
+    drop(font_cache);
+    if unsafe { (api.fpdf_page_generate_content)(page.page) } == 0 {
+        return Err(PdfError::Other("FPDFPage_GenerateContent failed".into()));
+    }
+    Ok(block_objects(api, page, &block))
+}
+
+/// Stretches or squeezes the spaces of a full line back to the column width, as the line had been.
+fn justify_row(
+    row: &mut WrappedStyledLine,
+    runs: &[ParagraphRunInput],
+    col_w: f32,
+    font_cache: &mut FontHandleCache<'_>,
+) {
+    let words = tokenize_logical_line_words(runs, font_cache);
+    if words.len() < 2 {
+        return;
+    }
+    let extra = (col_w - row.width_pt) / (words.len() - 1) as f32;
+    if extra < -0.08 * row.max_font_size || extra > 0.6 * row.max_font_size || extra == 0.0 {
+        return;
+    }
+    let refs: Vec<&StyledWord> = words.iter().collect();
+    let (frags, width_pt, max_font_size) = build_line_frags(&refs, extra);
+    *row = WrappedStyledLine { frags, width_pt, max_font_size };
+}
+
+/// Removes page objects; `indices` in descending order.
+fn remove_objects(api: &PdfiumApi, page: &OwnedPage, indices: &[usize]) {
+    for &idx in indices {
+        let obj = unsafe { (api.fpdf_page_get_object)(page.page, idx as c_int) };
+        if !obj.is_null() {
+            unsafe {
+                if (api.fpdf_page_remove_object)(page.page, obj) != 0 {
+                    (api.fpdf_page_obj_destroy)(obj);
+                }
+            }
+        }
+    }
+}
+
+/// Shifts every object under `rect` (same column, not in `skip`) by `dy_norm`.
+fn push_objects_below(
+    api: &PdfiumApi,
+    page: &OwnedPage,
+    skip: &HashSet<usize>,
+    rect: NormRect,
+    bottom_norm: f32,
+    dy_norm: f32,
+) {
+    let geom = page.geometry();
+    let (dx_pdf, dy_pdf) = geom.ui_delta_to_pdf_delta(0.0, dy_norm);
+    let (col_left, col_right) = (rect.x - 0.05, rect.x + rect.w + 0.05);
+    let count = unsafe { (api.fpdf_page_count_objects)(page.page) }.max(0) as usize;
+    for oi in (0..count).filter(|i| !skip.contains(i)) {
+        let obj = unsafe { (api.fpdf_page_get_object)(page.page, oi as c_int) };
+        if obj.is_null() {
+            continue;
+        }
+        let (mut l, mut b, mut r, mut t) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        if unsafe { (api.fpdf_page_obj_get_bounds)(obj, &mut l, &mut b, &mut r, &mut t) } == 0 {
+            continue;
+        }
+        let nr = geom.pdf_rect_to_norm_ui([l, b, r, t]);
+        if nr.y >= bottom_norm - 0.005 && nr.x < col_right && (nr.x + nr.w) > col_left {
+            move_object(api, page, oi, dx_pdf, dy_pdf);
+        }
+    }
+}
+
+/// Rewrites a paragraph and returns the objects it consists of afterwards.
 pub fn replace_paragraph_text(
     api: &PdfiumApi,
     doc: &OwnedDoc,
     req: &ReplaceParagraphReq,
-) -> PdfResult<()> {
+) -> PdfResult<Vec<usize>> {
     let page = OwnedPage::load(api, doc.doc, req.page_index)?;
     let geom = page.geometry();
     let (_disp_w, disp_h) = geom.display_size();
@@ -1138,6 +1601,20 @@ pub fn replace_paragraph_text(
         }],
     };
 
+    if req.keep_lines && req.angle_deg.unwrap_or(0.0).abs() <= 1.0 {
+        let paras = list_page_paragraphs(api, doc, req.page_index)?;
+        let same_layout = |p: &ParagraphInfo| {
+            p.obj_indices.len() == removed_set.len()
+                && p.obj_indices.iter().all(|i| removed_set.contains(i))
+                && req.align.as_deref().is_none_or(|a| a == p.align)
+                && req.line_spacing_pt.is_none_or(|v| (v - p.line_spacing_pt).abs() < 0.3)
+                && (req.column_width_pt - p.column_width_pt).abs() < 0.5
+        };
+        if let Some(para) = paras.iter().find(|p| same_layout(p)) {
+            return replace_changed_lines(api, doc, &page, req, para, &effective_runs);
+        }
+    }
+
     let mut font_cache = FontHandleCache::new(api, doc.doc);
     let size = req.font_size.max(4.0);
     let leading = req
@@ -1155,7 +1632,8 @@ pub fn replace_paragraph_text(
     let wrapped_lines = if all_empty {
         Vec::new()
     } else {
-        wrap_runs_to_width(&effective_runs, col_w, &align, size, &mut font_cache)
+        let max_w = if req.wrap == Some(false) { f32::INFINITY } else { col_w };
+        wrap_runs_to_width(&effective_runs, max_w, &align, size, &mut font_cache)
     };
 
     let orig_bottom_norm = req.orig_norm_rect.y + req.orig_norm_rect.h;
@@ -1163,61 +1641,32 @@ pub fn replace_paragraph_text(
     let new_h_pt = (wrapped_lines.len() as f32) * leading;
     let delta_y_pt = new_h_pt - orig_h_pt;
 
+    let block = req
+        .obj_indices
+        .first()
+        .filter(|&&i| i < count)
+        .and_then(|&i| {
+            let obj = unsafe { (api.fpdf_page_get_object)(page.page, i as c_int) };
+            (!obj.is_null()).then(|| objects::text_block_id(api, obj)).flatten()
+        })
+        .unwrap_or_else(|| next_block_id(api, &page).to_string());
+
     // 1. Push objects below this paragraph down/up if push_below is enabled (keeping ClipPath synced)
     if req.push_below && delta_y_pt.abs() > 1.0 {
-        let dy_norm = delta_y_pt / disp_h.max(1.0);
-        let (dx_pdf, dy_pdf) = geom.ui_delta_to_pdf_delta(0.0, dy_norm);
-        let col_left = req.orig_norm_rect.x - 0.05;
-        let col_right = req.orig_norm_rect.x + req.orig_norm_rect.w + 0.05;
-
-        for oi in 0..count {
-            if removed_set.contains(&oi) {
-                continue;
-            }
-            let obj = unsafe { (api.fpdf_page_get_object)(page.page, oi as c_int) };
-            if obj.is_null() {
-                continue;
-            }
-            let (mut l, mut b, mut r, mut t) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-            if unsafe { (api.fpdf_page_obj_get_bounds)(obj, &mut l, &mut b, &mut r, &mut t) } == 0
-            {
-                continue;
-            }
-            let nr = geom.pdf_rect_to_norm_ui([l, b, r, t]);
-            let is_below = nr.y >= orig_bottom_norm - 0.005;
-            let in_col = nr.x < col_right && (nr.x + nr.w) > col_left;
-            if is_below && in_col {
-                unsafe {
-                    (api.fpdf_page_obj_transform)(
-                        obj,
-                        1.0,
-                        0.0,
-                        0.0,
-                        1.0,
-                        dx_pdf as f64,
-                        dy_pdf as f64,
-                    );
-                    if let Some(f) = api.fpdf_page_obj_transform_clip_path {
-                        f(obj, 1.0, 0.0, 0.0, 1.0, dx_pdf as f64, dy_pdf as f64);
-                    }
-                }
-            }
-        }
+        push_objects_below(
+            api,
+            &page,
+            &removed_set,
+            req.orig_norm_rect,
+            orig_bottom_norm,
+            delta_y_pt / disp_h.max(1.0),
+        );
     }
 
     // 2. Remove old paragraph objects in descending index order
     let mut desc_indices: Vec<usize> = removed_set.into_iter().collect();
     desc_indices.sort_unstable_by(|a, b| b.cmp(a));
-    for idx in desc_indices {
-        let obj = unsafe { (api.fpdf_page_get_object)(page.page, idx as c_int) };
-        if !obj.is_null() {
-            unsafe {
-                if (api.fpdf_page_remove_object)(page.page, obj) != 0 {
-                    (api.fpdf_page_obj_destroy)(obj);
-                }
-            }
-        }
-    }
+    remove_objects(api, &page, &desc_indices);
 
     let remaining_count = unsafe { (api.fpdf_page_count_objects)(page.page) }.max(0) as usize;
     let mut insert_cursor = min_insert_idx
@@ -1225,9 +1674,6 @@ pub fn replace_paragraph_text(
         .unwrap_or(remaining_count);
 
     let angle_deg = req.angle_deg.unwrap_or(0.0);
-    let rad = angle_deg.to_radians();
-    let cos_a = rad.cos();
-    let sin_a = rad.sin();
     let first_line_fs = wrapped_lines
         .first()
         .map(|l| l.max_font_size)
@@ -1237,7 +1683,7 @@ pub fn replace_paragraph_text(
         Some([bx, by]) => (bx, by, true),
         None => (req.orig_norm_rect.x, req.orig_norm_rect.y, false),
     };
-    let effective_anchor_x = anchor_x;
+    let placer = TextPlacer { api, doc, page: &page, geom, angle_deg, block: block.clone() };
 
     // 3. Insert newly wrapped styled lines preserving original Z-order slot
     for (i, line) in wrapped_lines.iter().enumerate() {
@@ -1255,61 +1701,13 @@ pub fn replace_paragraph_text(
             -(first_line_fs * 0.85 + (i as f32) * leading)
         };
 
-        for frag in &line.frags {
-            if frag.text.is_empty() {
-                continue;
-            }
-            let fnt = font_cache.load(
-                &frag.style.font_family,
-                frag.style.bold,
-                frag.style.italic,
-            )?;
-            let tobj = unsafe {
-                (api.fpdf_page_obj_create_text_obj)(doc.doc, fnt, frag.style.font_size)
-            };
-            if tobj.is_null() {
-                continue;
-            }
-            let u16s = to_utf16_null(&frag.text);
-            unsafe {
-                (api.fpdf_text_set_text)(tobj, u16s.as_ptr());
-                (api.fpdf_page_obj_set_fill_color)(
-                    tobj,
-                    frag.style.fill_rgba[0] as c_uint,
-                    frag.style.fill_rgba[1] as c_uint,
-                    frag.style.fill_rgba[2] as c_uint,
-                    frag.style.fill_rgba[3] as c_uint,
-                );
-            }
-
-            let dx_local = line_start_dx + frag.x_pt;
-            let dx_vis = dx_local * cos_a - dy_local * sin_a;
-            let dy_vis = dx_local * sin_a + dy_local * cos_a;
-            let m = geom.upright_text_matrix(
-                effective_anchor_x,
-                anchor_y,
-                dx_vis,
-                dy_vis,
-                angle_deg,
-            );
-            let mat = FsMatrix {
-                a: m[0],
-                b: m[1],
-                c: m[2],
-                d: m[3],
-                e: m[4],
-                f: m[5],
-            };
-            unsafe {
-                (api.fpdf_page_obj_set_matrix)(tobj, &mat);
-                if (api.fpdf_page_insert_object_at_index)(page.page, tobj, insert_cursor) != 0 {
-                    insert_cursor += 1;
-                } else {
-                    (api.fpdf_page_insert_object)(page.page, tobj);
-                    insert_cursor += 1;
-                }
-            }
-        }
+        placer.place(
+            &mut font_cache,
+            &line.frags,
+            (anchor_x, anchor_y),
+            (line_start_dx, dy_local),
+            &mut insert_cursor,
+        )?;
     }
 
     let gen_ok = unsafe { (api.fpdf_page_generate_content)(page.page) };
@@ -1318,5 +1716,140 @@ pub fn replace_paragraph_text(
         return Err(PdfError::Other("FPDFPage_GenerateContent failed".into()));
     }
 
+    Ok(block_objects(api, &page, &block))
+}
+
+/// Splits a paragraph after its first `chars_before` non-blank characters without moving any text.
+/// Pending edits in `req` are written first. Both parts become blocks of their own.
+pub fn split_text_block(
+    api: &PdfiumApi,
+    doc: &OwnedDoc,
+    req: &ReplaceParagraphReq,
+    chars_before: usize,
+) -> PdfResult<()> {
+    let objs: HashSet<usize> = replace_paragraph_text(api, doc, req)?.into_iter().collect();
+    let paras = list_page_paragraphs(api, doc, req.page_index)?;
+    let para = paras
+        .iter()
+        .find(|p| p.obj_indices.iter().any(|i| objs.contains(i)))
+        .ok_or_else(|| PdfError::Other("text block not found".into()))?;
+    // Blanks do not count: the editor and the page may disagree on how many there are.
+    let mut left = chars_before;
+    let mut line = 0;
+    while line + 1 < para.lines.len() {
+        let n = para.lines[line].text.chars().filter(|c| !c.is_whitespace()).count();
+        if left < n {
+            break;
+        }
+        left -= n;
+        line += 1;
+    }
+    let cut = &para.lines[line];
+    let chars: Vec<char> = cut.text.chars().collect();
+    let offset = chars
+        .iter()
+        .scan(0usize, |seen, c| {
+            let before = *seen;
+            *seen += usize::from(!c.is_whitespace());
+            Some(before)
+        })
+        .position(|before| before == left)
+        .unwrap_or(chars.len());
+    let (before, after): (String, String) = (chars[..offset].iter().collect(), chars[offset..].iter().collect());
+    let (starts_line, ends_line) = (before.trim().is_empty(), after.trim().is_empty());
+    if (line == 0 && starts_line) || (line + 1 == para.lines.len() && ends_line) {
+        return Ok(());
+    }
+
+    let page = OwnedPage::load(api, doc.doc, req.page_index)?;
+    let first_id = next_block_id(api, &page);
+    let (id_a, id_b) = (first_id.to_string(), (first_id + 1).to_string());
+    for (i, l) in para.lines.iter().enumerate() {
+        let to_first = i < line || (i == line && !starts_line);
+        mark_block(api, doc, &page, &l.obj_indices, if to_first { &id_a } else { &id_b });
+    }
+    if !starts_line && !ends_line {
+        split_line_objects(api, doc, &page, cut, offset, &id_a, &id_b)?;
+    }
+    if unsafe { (api.fpdf_page_generate_content)(page.page) } == 0 {
+        return Err(PdfError::Other("FPDFPage_GenerateContent failed".into()));
+    }
+    Ok(())
+}
+
+/// Redraws one line as two pieces, each where its text already was.
+fn split_line_objects(
+    api: &PdfiumApi,
+    doc: &OwnedDoc,
+    page: &OwnedPage,
+    line: &ParagraphLineInfo,
+    offset: usize,
+    id_a: &str,
+    id_b: &str,
+) -> PdfResult<()> {
+    let geom = page.geometry();
+    let (disp_w, _) = geom.display_size();
+    let runs: Vec<ParagraphRunInput> = line
+        .runs
+        .iter()
+        .map(|r| ParagraphRunInput {
+            text: r.text.clone(),
+            font_family: r.font_family.clone(),
+            font_size: r.font_size,
+            bold: r.bold,
+            italic: r.italic,
+            fill_rgba: r.fill_rgba,
+        })
+        .collect();
+    let (mut left, mut right, mut seen) = (Vec::new(), Vec::new(), 0usize);
+    for r in runs {
+        let n = r.text.chars().count();
+        let k = offset.saturating_sub(seen).min(n);
+        let part = |t: String| ParagraphRunInput { text: t, ..r.clone() };
+        left.push(part(r.text.chars().take(k).collect()));
+        right.push(part(r.text.chars().skip(k).collect()));
+        seen += n;
+    }
+    let mut font_cache = FontHandleCache::new(api, doc.doc);
+    let mut row = |runs: &[ParagraphRunInput]| {
+        let words = tokenize_logical_line_words(runs, &mut font_cache);
+        build_line_frags(&words.iter().collect::<Vec<_>>(), 0.0)
+    };
+    let ((left_frags, _, _), (right_frags, right_w, _)) = (row(&left), row(&right));
+
+    let mut removed = line.obj_indices.clone();
+    removed.sort_unstable_by(|a, b| b.cmp(a));
+    let mut insert_at = removed.last().copied().unwrap_or(0);
+    remove_objects(api, page, &removed);
+    let y = line.baseline_norm[1];
+    let blank_end = right
+        .iter()
+        .rev()
+        .find_map(|r| {
+            let ch = r.text.trim_end().chars().last()?;
+            Some(fonts::side_bearings_pt(&r.font_family, r.bold, r.italic, r.font_size, ch)?.1)
+        })
+        .unwrap_or(0.0);
+    let right_x = line.norm_rect.x + line.norm_rect.w - (right_w - blank_end) / disp_w;
+    for (frags, x, id) in [(left_frags, line.baseline_norm[0], id_a), (right_frags, right_x, id_b)] {
+        let placer = TextPlacer { api, doc, page, geom, angle_deg: 0.0, block: id.to_string() };
+        placer.place(&mut font_cache, &frags, (x, y), (0.0, 0.0), &mut insert_at)?;
+    }
+    Ok(())
+}
+
+/// Makes the given text objects one block. Nothing on the page moves.
+pub fn join_text_blocks(
+    api: &PdfiumApi,
+    doc: &OwnedDoc,
+    page_index: usize,
+    obj_indices: &[usize],
+) -> PdfResult<()> {
+    let page = OwnedPage::load(api, doc.doc, page_index)?;
+    let id = next_block_id(api, &page).to_string();
+    mark_block(api, doc, &page, obj_indices, &id);
+    if unsafe { (api.fpdf_page_generate_content)(page.page) } == 0 {
+        return Err(PdfError::Other("FPDFPage_GenerateContent failed".into()));
+    }
     Ok(())
 }

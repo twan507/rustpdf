@@ -20,6 +20,9 @@ const SHAPE_META_KEY_Z: &[u8] = b"Meta\0";
 const SHAPE_TEXT_MARK_NAME: &str = "RustPDFShapeText";
 const SHAPE_TEXT_MARK_NAME_Z: &[u8] = b"RustPDFShapeText\0";
 const SHAPE_SID_KEY_Z: &[u8] = b"Sid\0";
+const TEXT_BLOCK_MARK_NAME: &str = "RustPDFTextBlock";
+const TEXT_BLOCK_MARK_NAME_Z: &[u8] = b"RustPDFTextBlock\0";
+const TEXT_BLOCK_KEY_Z: &[u8] = b"Id\0";
 
 fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -249,6 +252,34 @@ fn find_mark_by_name(
 pub(crate) fn has_shape_text_child_mark(api: &PdfiumApi, obj: FpdfPageObject) -> Option<String> {
     let mark = find_mark_by_name(api, obj, SHAPE_TEXT_MARK_NAME)?;
     read_mark_param_str(api, mark, SHAPE_SID_KEY_Z)
+}
+
+pub(crate) fn text_block_id(api: &PdfiumApi, obj: FpdfPageObject) -> Option<String> {
+    let mark = find_mark_by_name(api, obj, TEXT_BLOCK_MARK_NAME)?;
+    read_mark_param_str(api, mark, TEXT_BLOCK_KEY_Z)
+}
+
+pub(crate) fn set_text_block_id(api: &PdfiumApi, doc: FpdfDocument, obj: FpdfPageObject, id: &str) {
+    while let Some(existing) = find_mark_by_name(api, obj, TEXT_BLOCK_MARK_NAME) {
+        if unsafe { (api.fpdf_page_obj_remove_mark)(obj, existing) } == 0 {
+            break;
+        }
+    }
+    let Ok(value) = CString::new(id) else {
+        return;
+    };
+    unsafe {
+        let mark = (api.fpdf_page_obj_add_mark)(obj, TEXT_BLOCK_MARK_NAME_Z.as_ptr() as *const c_char);
+        if !mark.is_null() {
+            (api.fpdf_page_obj_mark_set_string_param)(
+                doc,
+                obj,
+                mark,
+                TEXT_BLOCK_KEY_Z.as_ptr() as *const c_char,
+                value.as_ptr(),
+            );
+        }
+    }
 }
 
 fn get_shape_meta(api: &PdfiumApi, obj: FpdfPageObject) -> Option<(String, ShapeTextSpec)> {
@@ -959,7 +990,7 @@ pub fn list_page_objects(
                     )
                 };
                 let chars = ((ret as usize) / 2).saturating_sub(1).min(buf.len());
-                text = Some(String::from_utf16_lossy(&buf[..chars]));
+                text = Some(fonts::normalize_editable_text(&String::from_utf16_lossy(&buf[..chars])));
             } else {
                 text = Some(String::new());
             }
@@ -1025,6 +1056,7 @@ pub fn list_page_objects(
             is_stroke_only_path,
             path_hit_segments,
             form_child_count,
+            text_block: (otype == FPDF_PAGEOBJ_TEXT).then(|| text_block_id(api, obj)).flatten(),
         });
     }
 
