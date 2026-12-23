@@ -1,7 +1,7 @@
-use crate::fonts;
+use crate::draw_font::{along, FontSet};
 use crate::pdfium_ffi::{
-    to_utf16_null, with_pdfium, FsMatrix, FsRectF, OwnedDoc, OwnedPage, PdfiumApi,
-    FPDF_BITMAP_BGRA, FPDF_FILLMODE_WINDING, FPDF_FONT_TRUETYPE, FPDF_FORMFIELD_SIGNATURE,
+    to_utf16_null, with_pdfium, FsRectF, OwnedDoc, OwnedPage, PdfiumApi,
+    FPDF_BITMAP_BGRA, FPDF_FILLMODE_WINDING, FPDF_FORMFIELD_SIGNATURE,
 };
 use crate::types::{
     NormRect, PdfError, PdfResult, PdfSignatureStatus, SignCertSource, SignPdfReq, SigningCertInfo,
@@ -1633,34 +1633,11 @@ fn draw_visual_signature_stamp(
     let base_fs = ((vis_h * 0.72) / (line_count * 1.35)).clamp(6.0, 11.5);
     let line_step_norm = (rect.h * 0.82) / line_count;
 
-    let bold_font_bytes = fonts::load_font_bytes("Arial", true, false).ok();
-    let reg_font_bytes = fonts::load_font_bytes("Arial", false, false).ok();
-
+    let mut font_set = FontSet::new(api, doc.doc);
     for (idx, (line, is_bold, color)) in lines.iter().enumerate() {
-        let font_data = if *is_bold {
-            bold_font_bytes.as_ref().or(reg_font_bytes.as_ref())
-        } else {
-            reg_font_bytes.as_ref().or(bold_font_bytes.as_ref())
-        };
-        let Some(fbytes) = font_data else {
-            continue;
-        };
-        unsafe {
-            let fnt = (api.fpdf_text_load_font)(
-                doc.doc,
-                fbytes.as_ptr(),
-                fbytes.len() as c_uint,
-                FPDF_FONT_TRUETYPE,
-                1,
-            );
-            if fnt.is_null() {
-                continue;
-            }
-            let fs = if *is_bold { base_fs * 1.08 } else { base_fs * 0.94 };
-            let tobj = (api.fpdf_page_obj_create_text_obj)(doc.doc, fnt, fs);
-            if !tobj.is_null() {
-                let u16s = to_utf16_null(line);
-                (api.fpdf_text_set_text)(tobj, u16s.as_ptr());
+        let fs = if *is_bold { base_fs * 1.08 } else { base_fs * 0.94 };
+        for (tobj, dx) in font_set.line("Arial", *is_bold, false, fs, line).unwrap_or_default() {
+            unsafe {
                 (api.fpdf_page_obj_set_fill_color)(
                     tobj,
                     color[0] as c_uint,
@@ -1671,18 +1648,9 @@ fn draw_visual_signature_stamp(
                 let nx = rect.x + rect.w * text_x_offset_frac;
                 let ny = rect.y + rect.h * 0.14 + (idx as f32 + 0.75) * line_step_norm;
                 let m = geom.upright_text_matrix(nx, ny, 0.0, 0.0, 0.0);
-                let mat = FsMatrix {
-                    a: m[0],
-                    b: m[1],
-                    c: m[2],
-                    d: m[3],
-                    e: m[4],
-                    f: m[5],
-                };
-                (api.fpdf_page_obj_set_matrix)(tobj, &mat);
+                (api.fpdf_page_obj_set_matrix)(tobj, &along(m, dx));
                 (api.fpdf_page_insert_object)(page.page, tobj);
             }
-            (api.fpdf_font_close)(fnt);
         }
     }
 

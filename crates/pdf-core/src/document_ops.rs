@@ -1,10 +1,10 @@
 use crate::coords::xobject_placement_matrix;
+use crate::draw_font::{along, FontSet};
 use crate::fonts;
 use crate::render;
 use crate::organize::append_image_page;
 use crate::pdfium_ffi::{
-    to_utf16_null, FsMatrix, OwnedDoc, OwnedPage, PdfiumApi, FPDF_BITMAP_BGRA,
-    FPDF_FONT_TRUETYPE,
+    OwnedDoc, OwnedPage, PdfiumApi, FPDF_BITMAP_BGRA,
 };
 use crate::render::render_page_bgra;
 use crate::types::{MergeInput, PageNumberConfig, PdfError, PdfResult, WatermarkConfig};
@@ -450,19 +450,7 @@ pub fn add_page_numbers(
     cfg: &PageNumberConfig,
 ) -> PdfResult<()> {
     let total = doc.page_count();
-    let font_bytes = fonts::load_font_bytes(&cfg.font_family, false, false)?;
-    let fnt = unsafe {
-        (api.fpdf_text_load_font)(
-            doc.doc,
-            font_bytes.as_ptr(),
-            font_bytes.len() as c_uint,
-            FPDF_FONT_TRUETYPE,
-            1,
-        )
-    };
-    if fnt.is_null() {
-        return Err(PdfError::Font("FPDFText_LoadFont failed".into()));
-    }
+    let mut font_set = FontSet::new(api, doc.doc);
 
     for (idx_in_sel, &p_idx) in cfg.pages.iter().enumerate() {
         if p_idx >= total {
@@ -491,10 +479,8 @@ pub fn add_page_numbers(
         let m = geom.upright_text_matrix(nx, ny, 0.0, 0.0, 0.0);
 
         unsafe {
-            let tobj = (api.fpdf_page_obj_create_text_obj)(doc.doc, fnt, cfg.font_size.max(6.0));
-            if !tobj.is_null() {
-                let u16s = to_utf16_null(&label);
-                (api.fpdf_text_set_text)(tobj, u16s.as_ptr());
+            let size = cfg.font_size.max(6.0);
+            for (tobj, dx) in font_set.line(&cfg.font_family, false, false, size, &label)? {
                 (api.fpdf_page_obj_set_fill_color)(
                     tobj,
                     cfg.color_rgba[0] as c_uint,
@@ -502,40 +488,20 @@ pub fn add_page_numbers(
                     cfg.color_rgba[2] as c_uint,
                     cfg.color_rgba[3] as c_uint,
                 );
-                let mat = FsMatrix {
-                    a: m[0],
-                    b: m[1],
-                    c: m[2],
-                    d: m[3],
-                    e: m[4],
-                    f: m[5],
-                };
-                (api.fpdf_page_obj_set_matrix)(tobj, &mat);
+                (api.fpdf_page_obj_set_matrix)(tobj, &along(m, dx));
                 (api.fpdf_page_insert_object)(page.page, tobj);
-                (api.fpdf_page_generate_content)(page.page);
             }
+            (api.fpdf_page_generate_content)(page.page);
         }
     }
 
-    unsafe { (api.fpdf_font_close)(fnt) };
     Ok(())
 }
 
 pub fn add_watermark(api: &PdfiumApi, doc: &OwnedDoc, cfg: &WatermarkConfig) -> PdfResult<()> {
     let total = doc.page_count();
-    let font_bytes = fonts::load_font_bytes(&cfg.font_family, true, false)?;
-    let fnt = unsafe {
-        (api.fpdf_text_load_font)(
-            doc.doc,
-            font_bytes.as_ptr(),
-            font_bytes.len() as c_uint,
-            FPDF_FONT_TRUETYPE,
-            1,
-        )
-    };
-    if fnt.is_null() {
-        return Err(PdfError::Font("FPDFText_LoadFont failed".into()));
-    }
+    let text = fonts::normalize_editable_text(&cfg.text);
+    let mut font_set = FontSet::new(api, doc.doc);
 
     let rad = cfg.angle_deg.to_radians();
     let cos_a = rad.cos();
@@ -554,10 +520,7 @@ pub fn add_watermark(api: &PdfiumApi, doc: &OwnedDoc, cfg: &WatermarkConfig) -> 
         let m = geom.upright_text_matrix(0.5, 0.5, dx_vis, dy_vis, cfg.angle_deg);
 
         unsafe {
-            let tobj = (api.fpdf_page_obj_create_text_obj)(doc.doc, fnt, size);
-            if !tobj.is_null() {
-                let u16s = to_utf16_null(&cfg.text);
-                (api.fpdf_text_set_text)(tobj, u16s.as_ptr());
+            for (tobj, dx) in font_set.line(&cfg.font_family, true, false, size, &text)? {
                 (api.fpdf_page_obj_set_fill_color)(
                     tobj,
                     cfg.color_rgba[0] as c_uint,
@@ -565,22 +528,13 @@ pub fn add_watermark(api: &PdfiumApi, doc: &OwnedDoc, cfg: &WatermarkConfig) -> 
                     cfg.color_rgba[2] as c_uint,
                     cfg.color_rgba[3] as c_uint,
                 );
-                let mat = FsMatrix {
-                    a: m[0],
-                    b: m[1],
-                    c: m[2],
-                    d: m[3],
-                    e: m[4],
-                    f: m[5],
-                };
-                (api.fpdf_page_obj_set_matrix)(tobj, &mat);
+                (api.fpdf_page_obj_set_matrix)(tobj, &along(m, dx));
                 (api.fpdf_page_insert_object)(page.page, tobj);
-                (api.fpdf_page_generate_content)(page.page);
             }
+            (api.fpdf_page_generate_content)(page.page);
         }
     }
 
-    unsafe { (api.fpdf_font_close)(fnt) };
     Ok(())
 }
 

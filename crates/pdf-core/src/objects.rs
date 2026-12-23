@@ -1,9 +1,10 @@
 use crate::coords::PageGeometry;
+use crate::draw_font::{along, DrawFont, FontSet};
 use crate::fonts;
 use crate::pdfium_ffi::{
-    to_utf16_null, FpdfDocument, FpdfFont, FpdfPageObject, FpdfPageObjectMark, FpdfTextPage,
+    FpdfDocument, FpdfFont, FpdfPageObject, FpdfPageObjectMark, FpdfTextPage,
     FsMatrix, FsQuadPointsF, OwnedDoc, OwnedPage, PdfiumApi, FPDF_BITMAP_BGRA,
-    FPDF_FILLMODE_ALTERNATE, FPDF_FILLMODE_NONE, FPDF_FONT_TRUETYPE, FPDF_LINECAP_BUTT,
+    FPDF_FILLMODE_ALTERNATE, FPDF_FILLMODE_NONE, FPDF_LINECAP_BUTT,
     FPDF_LINEJOIN_MITER, FPDF_PAGEOBJ_FORM, FPDF_PAGEOBJ_IMAGE, FPDF_PAGEOBJ_PATH,
     FPDF_PAGEOBJ_SHADING, FPDF_PAGEOBJ_TEXT, FPDF_SEGMENT_BEZIERTO, FPDF_SEGMENT_LINETO,
     FPDF_SEGMENT_MOVETO, FPDF_TEXTRENDERMODE_CLIP, FPDF_TEXTRENDERMODE_INVISIBLE,
@@ -335,40 +336,27 @@ fn remove_shape_children_by_sid(api: &PdfiumApi, page: &OwnedPage, sid: &str) {
     }
 }
 
-fn measure_line_bounds_pt(
-    api: &PdfiumApi,
-    doc: &OwnedDoc,
-    fnt: FpdfFont,
-    font_size: f32,
-    text: &str,
-) -> (f32, f32, f32, f32) {
-    if text.is_empty() {
-        return (0.0, 0.0, 0.0, font_size * 0.74);
-    }
-    unsafe {
-        let tmp = (api.fpdf_page_obj_create_text_obj)(doc.doc, fnt, font_size);
-        if tmp.is_null() {
-            let w = (text.chars().count() as f32) * font_size * 0.52;
-            return (0.0, -font_size * 0.2, w, font_size * 0.74);
-        }
-        let u16s = to_utf16_null(text);
-        (api.fpdf_text_set_text)(tmp, u16s.as_ptr());
+/// Left and right edge of the ink of one line, in points from its start.
+fn line_ink_pt(font_set: &mut FontSet, spec: &ShapeTextSpec, font_size: f32, text: &str) -> (f32, f32) {
+    let api = font_set.api;
+    let mut ink: Option<(f32, f32)> = None;
+    let pieces = font_set.line(&spec.font_family, spec.bold, spec.italic, font_size, text);
+    for (obj, dx) in pieces.unwrap_or_default() {
         let (mut l, mut b, mut r, mut t) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        let ok = (api.fpdf_page_obj_get_bounds)(tmp, &mut l, &mut b, &mut r, &mut t);
-        (api.fpdf_page_obj_destroy)(tmp);
-        if ok != 0 {
-            (l, b, r, t)
-        } else {
-            let w = (text.chars().count() as f32) * font_size * 0.52;
-            (0.0, -font_size * 0.2, w, font_size * 0.74)
+        unsafe {
+            if (api.fpdf_page_obj_get_bounds)(obj, &mut l, &mut b, &mut r, &mut t) != 0 {
+                let (from, to) = ink.unwrap_or((f32::MAX, f32::MIN));
+                ink = Some((from.min(l + dx), to.max(r + dx)));
+            }
+            (api.fpdf_page_obj_destroy)(obj);
         }
     }
+    ink.unwrap_or((0.0, (text.chars().count() as f32) * font_size * 0.52))
 }
 
 fn wrap_shape_lines(
-    api: &PdfiumApi,
-    doc: &OwnedDoc,
-    fnt: FpdfFont,
+    font_set: &mut FontSet,
+    spec: &ShapeTextSpec,
     font_size: f32,
     text: &str,
     avail_w: f32,
@@ -389,7 +377,7 @@ fn wrap_shape_lines(
             } else {
                 format!("{cur_line} {word}")
             };
-            let (l, _, r, _) = measure_line_bounds_pt(api, doc, fnt, font_size, &candidate);
+            let (l, r) = line_ink_pt(font_set, spec, font_size, &candidate);
             if (r - l).abs() <= max_w {
                 cur_line = candidate;
             } else if cur_line.is_empty() {
@@ -397,7 +385,7 @@ fn wrap_shape_lines(
                 for ch in word.chars() {
                     let mut next = piece.clone();
                     next.push(ch);
-                    let (pl, _, pr, _) = measure_line_bounds_pt(api, doc, fnt, font_size, &next);
+                    let (pl, pr) = line_ink_pt(font_set, spec, font_size, &next);
                     if !piece.is_empty() && (pr - pl).abs() > max_w {
                         wrapped.push(piece);
                         piece = ch.to_string();
@@ -408,7 +396,7 @@ fn wrap_shape_lines(
                 cur_line = piece;
             } else {
                 wrapped.push(cur_line);
-                let (wl, _, wr, _) = measure_line_bounds_pt(api, doc, fnt, font_size, word);
+                let (wl, wr) = line_ink_pt(font_set, spec, font_size, word);
                 if (wr - wl).abs() <= max_w {
                     cur_line = word.to_string();
                 } else {
@@ -416,7 +404,7 @@ fn wrap_shape_lines(
                     for ch in word.chars() {
                         let mut next = piece.clone();
                         next.push(ch);
-                        let (pl, _, pr, _) = measure_line_bounds_pt(api, doc, fnt, font_size, &next);
+                        let (pl, pr) = line_ink_pt(font_set, spec, font_size, &next);
                         if !piece.is_empty() && (pr - pl).abs() > max_w {
                             wrapped.push(piece);
                             piece = ch.to_string();
@@ -470,25 +458,15 @@ fn layout_shape_text_children(
     let box_w = (sr.w * disp_w).max(4.0);
     let box_h = (sr.h * disp_h).max(4.0);
 
-    let font_bytes = fonts::load_font_bytes(&spec.font_family, spec.bold, spec.italic)?;
-    let fnt = unsafe {
-        (api.fpdf_text_load_font)(
-            doc.doc,
-            font_bytes.as_ptr(),
-            font_bytes.len() as c_uint,
-            FPDF_FONT_TRUETYPE,
-            1,
-        )
-    };
-    if fnt.is_null() {
-        return Err(PdfError::Font("FPDFText_LoadFont returned null".into()));
-    }
+    let text = fonts::normalize_editable_text(&spec.text);
+    let mut font_set = FontSet::new(api, doc.doc);
+    font_set.load(&spec.font_family, spec.bold, spec.italic)?;
 
     let size = spec.font_size.clamp(4.0, 200.0);
     let pad_x = 6.0f32.min(box_w * 0.15);
     let pad_y = 6.0f32.min(box_h * 0.15);
     let avail_w = (box_w - 2.0 * pad_x).max(12.0);
-    let wrapped = wrap_shape_lines(api, doc, fnt, size, &spec.text, avail_w);
+    let wrapped = wrap_shape_lines(&mut font_set, spec, size, &text, avail_w);
 
     let cap_h = size * 0.74;
     let line_step = size * 1.25;
@@ -509,26 +487,7 @@ fn layout_shape_text_children(
             if line.is_empty() {
                 continue;
             }
-            let text_obj = (api.fpdf_page_obj_create_text_obj)(doc.doc, fnt, size);
-            if text_obj.is_null() {
-                continue;
-            }
-            let utf16 = to_utf16_null(line);
-            (api.fpdf_text_set_text)(text_obj, utf16.as_ptr());
-            (api.fpdf_page_obj_set_fill_color)(
-                text_obj,
-                spec.color_rgba[0] as c_uint,
-                spec.color_rgba[1] as c_uint,
-                spec.color_rgba[2] as c_uint,
-                spec.color_rgba[3] as c_uint,
-            );
-
-            let (mut gl, mut gb, mut gr, mut gt) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-            if (api.fpdf_page_obj_get_bounds)(text_obj, &mut gl, &mut gb, &mut gr, &mut gt) == 0 {
-                gl = 0.0;
-                gr = (line.chars().count() as f32) * size * 0.52;
-            }
-
+            let (gl, gr) = line_ink_pt(&mut font_set, spec, size, line);
             let dx_vis_right = match spec.h_align.as_str() {
                 "left" => pad_x - gl,
                 "right" => (box_w - pad_x) - gr,
@@ -536,41 +495,41 @@ fn layout_shape_text_children(
             };
             let y_down = y0_down + (i as f32) * line_step;
             let m = geom.upright_text_matrix(sr.x, sr.y, dx_vis_right, -y_down, 0.0);
-            let mat = FsMatrix {
-                a: m[0],
-                b: m[1],
-                c: m[2],
-                d: m[3],
-                e: m[4],
-                f: m[5],
-            };
-            (api.fpdf_page_obj_set_matrix)(text_obj, &mat);
-
-            let mark = (api.fpdf_page_obj_add_mark)(
-                text_obj,
-                SHAPE_TEXT_MARK_NAME_Z.as_ptr() as *const c_char,
-            );
-            if !mark.is_null() {
-                (api.fpdf_page_obj_mark_set_string_param)(
-                    doc.doc,
+            for (text_obj, dx) in font_set.line(&spec.font_family, spec.bold, spec.italic, size, line)? {
+                (api.fpdf_page_obj_set_fill_color)(
                     text_obj,
-                    mark,
-                    SHAPE_SID_KEY_Z.as_ptr() as *const c_char,
-                    c_sid.as_ptr(),
+                    spec.color_rgba[0] as c_uint,
+                    spec.color_rgba[1] as c_uint,
+                    spec.color_rgba[2] as c_uint,
+                    spec.color_rgba[3] as c_uint,
                 );
-            }
+                (api.fpdf_page_obj_set_matrix)(text_obj, &along(m, dx));
 
-            let target_idx = shape_idx + 1 + inserted;
-            if shape_idx < count
-                && (api.fpdf_page_insert_object_at_index)(page.page, text_obj, target_idx) != 0
-            {
-                inserted += 1;
-            } else {
-                (api.fpdf_page_insert_object)(page.page, text_obj);
-                inserted += 1;
+                let mark = (api.fpdf_page_obj_add_mark)(
+                    text_obj,
+                    SHAPE_TEXT_MARK_NAME_Z.as_ptr() as *const c_char,
+                );
+                if !mark.is_null() {
+                    (api.fpdf_page_obj_mark_set_string_param)(
+                        doc.doc,
+                        text_obj,
+                        mark,
+                        SHAPE_SID_KEY_Z.as_ptr() as *const c_char,
+                        c_sid.as_ptr(),
+                    );
+                }
+
+                let target_idx = shape_idx + 1 + inserted;
+                if shape_idx < count
+                    && (api.fpdf_page_insert_object_at_index)(page.page, text_obj, target_idx) != 0
+                {
+                    inserted += 1;
+                } else {
+                    (api.fpdf_page_insert_object)(page.page, text_obj);
+                    inserted += 1;
+                }
             }
         }
-        (api.fpdf_font_close)(fnt);
     }
 
     Ok(())
@@ -1962,7 +1921,7 @@ fn clone_single_object(
                 )
             };
             let chars = ((ret as usize) / 2).saturating_sub(1).min(buf.len());
-            let txt = String::from_utf16_lossy(&buf[..chars]);
+            let txt = fonts::normalize_editable_text(&String::from_utf16_lossy(&buf[..chars]));
             if txt.trim().is_empty() {
                 return None;
             }
@@ -1996,31 +1955,13 @@ fn clone_single_object(
                 italic_hint,
                 flags_hint,
             );
-            let font_bytes = fonts::load_font_bytes(&fam, bold, italic).ok()?;
-            let fnt = unsafe {
-                (api.fpdf_text_load_font)(
-                    doc.doc,
-                    font_bytes.as_ptr(),
-                    font_bytes.len() as c_uint,
-                    FPDF_FONT_TRUETYPE,
-                    1,
-                )
-            };
-            if fnt.is_null() {
-                return None;
-            }
-            let new_txt = unsafe { (api.fpdf_page_obj_create_text_obj)(doc.doc, fnt, eff_size) };
+            let font = DrawFont::load_for(api, doc.doc, &fam, bold, italic, &txt).ok()?;
+            let new_txt = unsafe { (api.fpdf_page_obj_create_text_obj)(doc.doc, font.handle, eff_size) };
             if new_txt.is_null() {
-                unsafe { (api.fpdf_font_close)(fnt) };
                 return None;
             }
-            let u16s = to_utf16_null(&txt);
-            let ok = unsafe { (api.fpdf_text_set_text)(new_txt, u16s.as_ptr()) };
-            if ok == 0 {
-                unsafe {
-                    (api.fpdf_page_obj_destroy)(new_txt);
-                    (api.fpdf_font_close)(fnt);
-                }
+            if !font.set_text(new_txt, &txt) {
+                unsafe { (api.fpdf_page_obj_destroy)(new_txt) };
                 return None;
             }
             unsafe {
@@ -2032,7 +1973,6 @@ fn clone_single_object(
                     (api.fpdf_page_obj_set_stroke_width)(new_txt, sw.max(0.25));
                 }
                 (api.fpdf_page_obj_set_matrix)(new_txt, &norm_mat);
-                (api.fpdf_font_close)(fnt);
             }
             Some(new_txt)
         }

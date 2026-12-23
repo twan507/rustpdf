@@ -42,6 +42,25 @@ impl Page {
             .clone()
     }
 
+    /// Text drawn on the page with character code 0, which shows as an empty box.
+    fn empty_boxes(&self) -> usize {
+        use lopdf::{content::Content, Document, Object};
+        let doc = Document::load_mem(&self.mgr.get_raw_bytes(&self.id).expect("bytes")).expect("pdf");
+        let page = *doc.get_pages().values().next().unwrap();
+        let ops = Content::decode(&doc.get_page_content(page)).unwrap().operations;
+        ops.iter()
+            .filter(|op| op.operator == "Tj" || op.operator == "TJ")
+            .flat_map(|op| op.operands.iter())
+            .flat_map(|o| match o {
+                Object::Array(items) => items.iter().collect(),
+                other => vec![other],
+            })
+            .filter_map(|o| o.as_str().ok())
+            .flat_map(|s| s.chunks(2))
+            .filter(|code| code.iter().all(|&b| b == 0))
+            .count()
+    }
+
     fn reopened(self) -> Self {
         let dir = std::env::temp_dir().join(format!("rustpdf-block-{}", uuid_like()));
         let path = dir.with_extension("pdf");
@@ -305,6 +324,73 @@ fn characters_missing_from_the_font_are_drawn_with_another_font() {
     let after = p.block("Đồng ý");
     assert_eq!(after.text, "Đồng ý \u{2714} -");
     assert!(after.lines[0].runs.iter().any(|r| r.text.contains('\u{2714}') && r.font_family != TNR));
+}
+
+#[test]
+fn typed_characters_never_become_empty_boxes() {
+    let typed = "Số: 441/QĐ-QLĐT; (1) 20% + 5.000 = \"a_b\" 'c' – “d” · m² ≥ 3 ✓ ok";
+    for font in [TNR, "Arial", "Calibri", "Cambria", "Segoe UI", "Tahoma", "Courier New", ".VnTime", "Symbol"] {
+        let p = Page::new();
+        let add = |text: &str, y: f32| {
+            p.mgr.add_text_object(&p.id, 0, text, 0.1, y, font, false, false, 13.0, [0, 0, 0, 255]).unwrap();
+        };
+        add("Dong 1", 0.1);
+        add(typed, 0.3);
+        assert_eq!(p.empty_boxes(), 0, "added with {font}");
+        let mut req = request(&p.block("Dong 1"), |_, _| typed.into());
+        req.runs.as_mut().unwrap()[0].font_family = font.into();
+        p.mgr.replace_paragraph_text(&p.id, &req).unwrap();
+        assert_eq!(p.empty_boxes(), 0, "edited with {font}");
+        // Read back as typed, so that a second edit starts from the same text
+        for b in p.blocks() {
+            assert_eq!(b.text, typed, "{font}");
+        }
+    }
+}
+
+#[test]
+fn page_numbers_watermarks_and_shape_text_have_no_empty_boxes() {
+    use crate::types::{PageNumberConfig, ShapeTextSpec, WatermarkConfig};
+    let p = Page::new();
+    let font_family = || "Calibri".to_string();
+    let rect = NormRect { x: 0.1, y: 0.1, w: 0.6, h: 0.1 };
+    p.mgr.insert_rect_object(&p.id, 0, rect, [255; 4], [0, 0, 0, 255], 1.0).unwrap();
+    let shape = ShapeTextSpec {
+        text: "Đã duyệt ✓ 05-11".into(),
+        font_family: font_family(),
+        font_size: 14.0,
+        bold: false,
+        italic: false,
+        color_rgba: [0, 0, 0, 255],
+        h_align: "center".into(),
+        v_align: "middle".into(),
+    };
+    p.mgr.set_shape_text(&p.id, 0, 0, shape).unwrap();
+    let numbers = PageNumberConfig {
+        pages: vec![0],
+        position: "bottom-center".into(),
+        start_number: 1,
+        format: "- {n} - ✓".into(),
+        font_family: font_family(),
+        font_size: 12.0,
+        color_rgba: [0, 0, 0, 255],
+        margin_pt: 30.0,
+    };
+    p.mgr.apply_page_numbers(&p.id, &numbers).unwrap();
+    let watermark = WatermarkConfig {
+        pages: vec![0],
+        text: "BẢN SAO-LƯU ✓ 2".into(),
+        font_family: font_family(),
+        font_size: 40.0,
+        color_rgba: [0, 0, 0, 90],
+        angle_deg: 0.0,
+    };
+    p.mgr.apply_watermark(&p.id, &watermark).unwrap();
+    assert_eq!(p.empty_boxes(), 0);
+    let drawn = crate::fonts::normalize_editable_text(&p.mgr.get_page_text_map(&p.id, 0).unwrap().text);
+    for want in ["Đã duyệt ✓ 05-11", "- 1 - ✓", "BẢN SAO-LƯU ✓ 2"] {
+        assert!(drawn.contains(want), "{want:?} not in {drawn:?}");
+    }
 }
 
 #[test]

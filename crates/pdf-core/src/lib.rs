@@ -3,6 +3,7 @@ pub mod atomic_io;
 pub mod compress;
 pub mod coords;
 pub mod document_ops;
+mod draw_font;
 pub mod fonts;
 pub mod image_decode;
 pub mod objects;

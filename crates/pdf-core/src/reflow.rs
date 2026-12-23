@@ -1,14 +1,14 @@
+use crate::draw_font::FontSet;
 use crate::fonts;
 use crate::objects;
 use crate::pdfium_ffi::{
-    to_utf16_null, FpdfDocument, FpdfFont, FsMatrix, OwnedDoc, OwnedPage, PdfiumApi,
-    FPDF_FONT_TRUETYPE,
+    FsMatrix, OwnedDoc, OwnedPage, PdfiumApi,
 };
 use crate::types::{
     NormRect, PageObjectInfo, ParagraphInfo, ParagraphLineInfo, ParagraphRunInfo,
     ParagraphRunInput, PdfError, PdfResult, ReplaceParagraphReq,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::{c_int, c_uint};
 
 #[derive(Debug, Clone, Copy)]
@@ -888,61 +888,8 @@ pub fn list_page_paragraphs(
     Ok(out)
 }
 
-struct FontHandleCache<'a> {
-    api: &'a PdfiumApi,
-    doc: FpdfDocument,
-    handles: HashMap<(String, bool, bool), FpdfFont>,
-}
-
-impl<'a> FontHandleCache<'a> {
-    fn new(api: &'a PdfiumApi, doc: FpdfDocument) -> Self {
-        Self {
-            api,
-            doc,
-            handles: HashMap::new(),
-        }
-    }
-
-    fn load(&mut self, family: &str, bold: bool, italic: bool) -> PdfResult<FpdfFont> {
-        let key = (family.to_ascii_lowercase(), bold, italic);
-        if let Some(&fnt) = self.handles.get(&key) {
-            return Ok(fnt);
-        }
-
-        let bytes = fonts::load_font_bytes(family, bold, italic)
-            .or_else(|_| fonts::load_font_bytes("Arial", bold, italic))
-            .or_else(|_| fonts::load_font_bytes("Arial", false, false))?;
-        let fnt = unsafe {
-            (self.api.fpdf_text_load_font)(
-                self.doc,
-                bytes.as_ptr(),
-                bytes.len() as c_uint,
-                FPDF_FONT_TRUETYPE,
-                1,
-            )
-        };
-        if fnt.is_null() {
-            return Err(PdfError::Font("FPDFText_LoadFont returned null".into()));
-        }
-        self.handles.insert(key, fnt);
-        Ok(fnt)
-    }
-}
-
-impl Drop for FontHandleCache<'_> {
-    fn drop(&mut self) {
-        for (_, fnt) in self.handles.drain() {
-            if !fnt.is_null() {
-                unsafe {
-                    (self.api.fpdf_font_close)(fnt);
-                }
-            }
-        }
-    }
-}
-
 fn measure_text_width_pt_with_fallback(
-    font_cache: &mut FontHandleCache<'_>,
+    font_cache: &mut FontSet<'_>,
     family: &str,
     bold: bool,
     italic: bool,
@@ -955,19 +902,19 @@ fn measure_text_width_pt_with_fallback(
     if let Some(w) = fonts::measure_text_width_pt(family, bold, italic, font_size, text) {
         return w;
     }
-    let Ok(fnt) = font_cache.load(family, bold, italic) else {
+    let (api, doc) = (font_cache.api, font_cache.doc);
+    let Ok(font) = font_cache.load(family, bold, italic) else {
         return (text.chars().count() as f32) * font_size * 0.52;
     };
     unsafe {
-        let tmp = (font_cache.api.fpdf_page_obj_create_text_obj)(font_cache.doc, fnt, font_size);
+        let tmp = (api.fpdf_page_obj_create_text_obj)(doc, font.handle, font_size);
         if tmp.is_null() {
             return (text.chars().count() as f32) * font_size * 0.52;
         }
-        let u16s = to_utf16_null(text);
-        (font_cache.api.fpdf_text_set_text)(tmp, u16s.as_ptr());
+        font.set_text(tmp, text);
         let (mut l, mut b, mut r, mut t) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        let ok = (font_cache.api.fpdf_page_obj_get_bounds)(tmp, &mut l, &mut b, &mut r, &mut t);
-        (font_cache.api.fpdf_page_obj_destroy)(tmp);
+        let ok = (api.fpdf_page_obj_get_bounds)(tmp, &mut l, &mut b, &mut r, &mut t);
+        (api.fpdf_page_obj_destroy)(tmp);
         if ok != 0 {
             (r - l).abs()
         } else {
@@ -1029,7 +976,7 @@ fn push_frag(
     frags: &mut Vec<StyledFrag>,
     buf: &mut String,
     style: &RunStyle,
-    font_cache: &mut FontHandleCache<'_>,
+    font_cache: &mut FontSet<'_>,
 ) {
     if buf.is_empty() {
         return;
@@ -1047,7 +994,7 @@ fn push_frag(
 
 fn tokenize_logical_line_words(
     line_runs: &[ParagraphRunInput],
-    font_cache: &mut FontHandleCache<'_>,
+    font_cache: &mut FontSet<'_>,
 ) -> Vec<StyledWord> {
     let mut words: Vec<StyledWord> = Vec::new();
     let mut cur_frags: Vec<StyledFrag> = Vec::new();
@@ -1086,7 +1033,7 @@ fn tokenize_logical_line_words(
                 }
             } else {
                 // A character the font cannot draw goes to a font that can, instead of an empty box
-                let family = if metrics.as_ref().is_none_or(|m| m.has_glyph(ch)) {
+                let family = if metrics.as_ref().is_some_and(|m| m.has_glyph(ch)) {
                     style.font_family.clone()
                 } else {
                     fonts::family_with_glyph(&style.font_family, style.bold, style.italic, ch)
@@ -1200,7 +1147,7 @@ fn wrap_runs_to_width(
     max_width_pt: f32,
     align: &str,
     default_size: f32,
-    font_cache: &mut FontHandleCache<'_>,
+    font_cache: &mut FontSet<'_>,
 ) -> Vec<WrappedStyledLine> {
     let max_w = max_width_pt.max(36.0);
     let logical_lines = split_runs_by_newline(runs);
@@ -1316,7 +1263,7 @@ impl TextPlacer<'_, '_> {
     /// UI position), along and up from the baseline.
     fn place(
         &self,
-        font_cache: &mut FontHandleCache<'_>,
+        font_cache: &mut FontSet<'_>,
         frags: &[PlacedFrag],
         anchor: (f32, f32),
         offset: (f32, f32),
@@ -1324,13 +1271,13 @@ impl TextPlacer<'_, '_> {
     ) -> PdfResult<()> {
         let (sin_a, cos_a) = self.angle_deg.to_radians().sin_cos();
         for frag in frags.iter().filter(|f| !f.text.is_empty()) {
-            let fnt = font_cache.load(&frag.style.font_family, frag.style.bold, frag.style.italic)?;
+            let font = font_cache.load(&frag.style.font_family, frag.style.bold, frag.style.italic)?;
             let tobj =
-                unsafe { (self.api.fpdf_page_obj_create_text_obj)(self.doc.doc, fnt, frag.style.font_size) };
+                unsafe { (self.api.fpdf_page_obj_create_text_obj)(self.doc.doc, font.handle, frag.style.font_size) };
             if tobj.is_null() {
                 continue;
             }
-            let u16s = to_utf16_null(&frag.text);
+            font.set_text(tobj, &frag.text);
             let [r, g, b, a] = frag.style.fill_rgba.map(|v| v as c_uint);
             let dx = offset.0 + frag.x_pt;
             let m = self.geom.upright_text_matrix(
@@ -1342,7 +1289,6 @@ impl TextPlacer<'_, '_> {
             );
             let mat = FsMatrix { a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5] };
             unsafe {
-                (self.api.fpdf_text_set_text)(tobj, u16s.as_ptr());
                 (self.api.fpdf_page_obj_set_fill_color)(tobj, r, g, b, a);
                 (self.api.fpdf_page_obj_set_matrix)(tobj, &mat);
                 objects::set_text_block_id(self.api, self.doc.doc, tobj, &self.block);
@@ -1435,7 +1381,7 @@ fn replace_changed_lines(
     mark_block(api, doc, page, &para.obj_indices, &block);
 
     // Lay out the changed lines on the baselines of the lines they replace
-    let mut font_cache = FontHandleCache::new(api, doc.doc);
+    let mut font_cache = FontSet::new(api, doc.doc);
     let leading = para.line_spacing_pt.max(para.font_size * 0.9);
     let align = para.align.as_str();
     let col_w = para.column_width_pt;
@@ -1512,7 +1458,7 @@ fn justify_row(
     row: &mut WrappedStyledLine,
     runs: &[ParagraphRunInput],
     col_w: f32,
-    font_cache: &mut FontHandleCache<'_>,
+    font_cache: &mut FontSet<'_>,
 ) {
     let words = tokenize_logical_line_words(runs, font_cache);
     if words.len() < 2 {
@@ -1615,7 +1561,7 @@ pub fn replace_paragraph_text(
         }
     }
 
-    let mut font_cache = FontHandleCache::new(api, doc.doc);
+    let mut font_cache = FontSet::new(api, doc.doc);
     let size = req.font_size.max(4.0);
     let leading = req
         .line_spacing_pt
@@ -1810,7 +1756,7 @@ fn split_line_objects(
         right.push(part(r.text.chars().skip(k).collect()));
         seen += n;
     }
-    let mut font_cache = FontHandleCache::new(api, doc.doc);
+    let mut font_cache = FontSet::new(api, doc.doc);
     let mut row = |runs: &[ParagraphRunInput]| {
         let words = tokenize_logical_line_words(runs, &mut font_cache);
         build_line_frags(&words.iter().collect::<Vec<_>>(), 0.0)

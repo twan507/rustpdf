@@ -1,7 +1,8 @@
+use crate::draw_font::{along, FontSet};
 use crate::fonts;
 use crate::objects;
 use crate::pdfium_ffi::{
-    to_utf16_null, FsMatrix, OwnedDoc, OwnedPage, PdfiumApi, FPDF_FONT_TRUETYPE, FPDF_PAGEOBJ_TEXT,
+    FsMatrix, OwnedDoc, OwnedPage, PdfiumApi, FPDF_PAGEOBJ_TEXT,
 };
 use crate::types::{PdfError, PdfResult};
 use std::ffi::{c_char, c_int, c_uint, c_ulong};
@@ -181,7 +182,7 @@ pub fn replace_text_object(
             1.0
         };
         let old_eff_size = raw_fs * mat_sy;
-        if old_text == new_text
+        if fonts::normalize_editable_text(&old_text) == new_text
             && (size - old_eff_size).abs() < 0.35
             && font_matches_existing(&old_font_name, font_family, bold, italic)
         {
@@ -201,20 +202,9 @@ pub fn replace_text_object(
         }
     }
 
-    let family = fonts::family_for_text(font_family, bold, italic, new_text);
-    let font_bytes = fonts::load_font_bytes(&family, bold, italic)?;
-    let fnt = unsafe {
-        (api.fpdf_text_load_font)(
-            doc.doc,
-            font_bytes.as_ptr(),
-            font_bytes.len() as c_uint,
-            FPDF_FONT_TRUETYPE,
-            1, // CID TrueType for full Unicode (Vietnamese)
-        )
-    };
-    if fnt.is_null() {
-        return Err(PdfError::Font("FPDFText_LoadFont returned null".into()));
-    }
+    let mut font_set = FontSet::new(api, doc.doc);
+    // Load before the old object goes, so that a missing font changes nothing
+    font_set.load(font_family, bold, italic)?;
     let block = objects::text_block_id(api, old_obj)
         .unwrap_or_else(|| crate::reflow::next_block_id(api, &page).to_string());
 
@@ -238,7 +228,6 @@ pub fn replace_text_object(
     let lines: Vec<&str> = new_text.split('\n').collect();
     unsafe {
         if (api.fpdf_page_remove_object)(page.page, old_obj) == 0 {
-            (api.fpdf_font_close)(fnt);
             return Err(PdfError::Other("FPDFPage_RemoveObject failed".into()));
         }
         (api.fpdf_page_obj_destroy)(old_obj);
@@ -248,51 +237,40 @@ pub fn replace_text_object(
             if line.is_empty() && lines.len() > 1 {
                 continue;
             }
-            let new_obj = (api.fpdf_page_obj_create_text_obj)(doc.doc, fnt, size);
-            if new_obj.is_null() {
-                (api.fpdf_font_close)(fnt);
-                return Err(PdfError::Other("FPDFPageObj_CreateTextObj returned null".into()));
-            }
-            let utf16 = to_utf16_null(line);
-            if (api.fpdf_text_set_text)(new_obj, utf16.as_ptr()) == 0 {
-                (api.fpdf_page_obj_destroy)(new_obj);
-                (api.fpdf_font_close)(fnt);
-                return Err(PdfError::Other("FPDFText_SetText failed".into()));
-            }
-            (api.fpdf_page_obj_set_fill_color)(
-                new_obj,
-                fill_rgba[0] as c_uint,
-                fill_rgba[1] as c_uint,
-                fill_rgba[2] as c_uint,
-                fill_rgba[3] as c_uint,
-            );
-            if old_render_mode == 1 || old_render_mode == 2 {
-                (api.fpdf_text_obj_set_text_render_mode)(new_obj, old_render_mode);
-                (api.fpdf_page_obj_set_stroke_color)(new_obj, old_sr, old_sg, old_sb, old_sa);
-                (api.fpdf_page_obj_set_stroke_width)(new_obj, old_sw.max(0.25));
-            }
-
             let line_offset = (i as f32) * line_step;
-            let target_mat = FsMatrix {
-                a: ux_a * horiz_scale,
-                b: ux_b * horiz_scale,
-                c: uy_c,
-                d: uy_d,
-                e: base_e - line_offset * uy_c,
-                f: base_f - line_offset * uy_d,
-            };
-            (api.fpdf_page_obj_set_matrix)(new_obj, &target_mat);
-            objects::set_text_block_id(api, doc.doc, new_obj, &block);
+            let line_mat = [
+                ux_a * horiz_scale,
+                ux_b * horiz_scale,
+                uy_c,
+                uy_d,
+                base_e - line_offset * uy_c,
+                base_f - line_offset * uy_d,
+            ];
+            for (new_obj, dx) in font_set.line(font_family, bold, italic, size, line)? {
+                (api.fpdf_page_obj_set_fill_color)(
+                    new_obj,
+                    fill_rgba[0] as c_uint,
+                    fill_rgba[1] as c_uint,
+                    fill_rgba[2] as c_uint,
+                    fill_rgba[3] as c_uint,
+                );
+                if old_render_mode == 1 || old_render_mode == 2 {
+                    (api.fpdf_text_obj_set_text_render_mode)(new_obj, old_render_mode);
+                    (api.fpdf_page_obj_set_stroke_color)(new_obj, old_sr, old_sg, old_sb, old_sa);
+                    (api.fpdf_page_obj_set_stroke_width)(new_obj, old_sw.max(0.25));
+                }
+                (api.fpdf_page_obj_set_matrix)(new_obj, &along(line_mat, dx));
+                objects::set_text_block_id(api, doc.doc, new_obj, &block);
 
-            if (api.fpdf_page_insert_object_at_index)(page.page, new_obj, obj_index + inserted) == 0
-            {
-                (api.fpdf_page_insert_object)(page.page, new_obj);
+                if (api.fpdf_page_insert_object_at_index)(page.page, new_obj, obj_index + inserted) == 0
+                {
+                    (api.fpdf_page_insert_object)(page.page, new_obj);
+                }
+                inserted += 1;
             }
-            inserted += 1;
         }
 
         let gen_ok = (api.fpdf_page_generate_content)(page.page);
-        (api.fpdf_font_close)(fnt);
         if gen_ok == 0 {
             return Err(PdfError::Other("FPDFPage_GenerateContent failed".into()));
         }
@@ -319,19 +297,8 @@ pub fn add_text_object(
     let page = OwnedPage::load(api, doc.doc, page_index)?;
     let geom = page.geometry();
 
-    let font_bytes = fonts::load_font_bytes(font_family, bold, italic)?;
-    let fnt = unsafe {
-        (api.fpdf_text_load_font)(
-            doc.doc,
-            font_bytes.as_ptr(),
-            font_bytes.len() as c_uint,
-            FPDF_FONT_TRUETYPE,
-            1,
-        )
-    };
-    if fnt.is_null() {
-        return Err(PdfError::Font("FPDFText_LoadFont returned null".into()));
-    }
+    let text: &str = &fonts::normalize_editable_text(text);
+    let mut font_set = FontSet::new(api, doc.doc);
 
     let size = font_size.max(4.0);
     let line_step = size * 1.25;
@@ -342,34 +309,21 @@ pub fn add_text_object(
             if line.is_empty() && lines.len() > 1 {
                 continue;
             }
-            let text_obj = (api.fpdf_page_obj_create_text_obj)(doc.doc, fnt, size);
-            if text_obj.is_null() {
-                continue;
-            }
-            let utf16 = to_utf16_null(line);
-            (api.fpdf_text_set_text)(text_obj, utf16.as_ptr());
-            (api.fpdf_page_obj_set_fill_color)(
-                text_obj,
-                fill_rgba[0] as c_uint,
-                fill_rgba[1] as c_uint,
-                fill_rgba[2] as c_uint,
-                fill_rgba[3] as c_uint,
-            );
             let offset = (i as f32) * line_step;
             let m = geom.upright_text_matrix(norm_x, norm_y, 0.0, -(size * 0.85 + offset), 0.0);
-            let mat = FsMatrix {
-                a: m[0],
-                b: m[1],
-                c: m[2],
-                d: m[3],
-                e: m[4],
-                f: m[5],
-            };
-            (api.fpdf_page_obj_set_matrix)(text_obj, &mat);
-            (api.fpdf_page_insert_object)(page.page, text_obj);
+            for (text_obj, dx) in font_set.line(font_family, bold, italic, size, line)? {
+                (api.fpdf_page_obj_set_fill_color)(
+                    text_obj,
+                    fill_rgba[0] as c_uint,
+                    fill_rgba[1] as c_uint,
+                    fill_rgba[2] as c_uint,
+                    fill_rgba[3] as c_uint,
+                );
+                (api.fpdf_page_obj_set_matrix)(text_obj, &along(m, dx));
+                (api.fpdf_page_insert_object)(page.page, text_obj);
+            }
         }
         let gen_ok = (api.fpdf_page_generate_content)(page.page);
-        (api.fpdf_font_close)(fnt);
         if gen_ok == 0 {
             return Err(PdfError::Other("FPDFPage_GenerateContent failed".into()));
         }

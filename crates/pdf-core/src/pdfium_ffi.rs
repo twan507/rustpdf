@@ -392,6 +392,7 @@ pub struct PdfiumApi {
     pub fpdf_page_obj_create_text_obj:
         unsafe extern "C" fn(FpdfDocument, FpdfFont, c_float) -> FpdfPageObject,
     pub fpdf_text_set_text: unsafe extern "C" fn(FpdfPageObject, *const u16) -> FpdfBool,
+    pub fpdf_text_set_charcodes: unsafe extern "C" fn(FpdfPageObject, *const u32, usize) -> FpdfBool,
 
     pub fpdf_bookmark_get_first_child:
         unsafe extern "C" fn(FpdfDocument, FpdfBookmark) -> FpdfBookmark,
@@ -783,6 +784,7 @@ impl PdfiumApi {
                 fpdf_font_get_base_font_name: load_sym!(lib, b"FPDFFont_GetBaseFontName\0"),
                 fpdf_page_obj_create_text_obj: load_sym!(lib, b"FPDFPageObj_CreateTextObj\0"),
                 fpdf_text_set_text: load_sym!(lib, b"FPDFText_SetText\0"),
+                fpdf_text_set_charcodes: load_sym!(lib, b"FPDFText_SetCharcodes\0"),
 
                 fpdf_bookmark_get_first_child: load_sym!(lib, b"FPDFBookmark_GetFirstChild\0"),
                 fpdf_bookmark_get_next_sibling: load_sym!(lib, b"FPDFBookmark_GetNextSibling\0"),

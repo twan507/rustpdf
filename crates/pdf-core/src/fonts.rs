@@ -176,8 +176,15 @@ pub struct TtfMetrics {
 }
 
 impl TtfMetrics {
+    /// Glyph number of `ch`, 0 when the font cannot draw it.
+    pub fn glyph_id(&self, ch: char) -> u16 {
+        self.cmap.glyph_id(ch)
+    }
+
+    /// Whether the font draws something for `ch`. Old fonts map characters they lack to a blank glyph.
     pub fn has_glyph(&self, ch: char) -> bool {
-        self.cmap.glyph_id(ch) != 0
+        let gid = self.glyph_id(ch);
+        gid != 0 && self.x_extents.get(gid as usize).is_none_or(|(x_min, x_max)| x_max > x_min)
     }
 
     /// Blank space (left, right) between a glyph's outline and its advance box, in points.
@@ -917,7 +924,7 @@ pub fn side_bearings_pt(family: &str, bold: bool, italic: bool, font_size: f32, 
 /// Family that can draw `ch`: `family` itself, else the first installed fallback with that glyph.
 /// Without this a missing glyph is written as an empty box.
 pub fn family_with_glyph(family: &str, bold: bool, italic: bool, ch: char) -> String {
-    if ch.is_whitespace() || get_ttf_metrics(family, bold, italic).is_none_or(|m| m.has_glyph(ch)) {
+    if ch.is_whitespace() || get_ttf_metrics(family, bold, italic).is_some_and(|m| m.has_glyph(ch)) {
         return family.to_string();
     }
     GLYPH_FALLBACKS
@@ -930,7 +937,7 @@ pub fn family_with_glyph(family: &str, bold: bool, italic: bool, ch: char) -> St
 /// `family` when it can draw all of `text`, else the first installed fallback that can.
 pub fn family_for_text(family: &str, bold: bool, italic: bool, text: &str) -> String {
     let fits = |f: &str| {
-        get_ttf_metrics(f, bold, italic).is_none_or(|m| text.chars().all(|c| c.is_whitespace() || m.has_glyph(c)))
+        get_ttf_metrics(f, bold, italic).is_some_and(|m| text.chars().all(|c| c.is_whitespace() || m.has_glyph(c)))
     };
     if fits(family) {
         return family.to_string();
@@ -944,8 +951,13 @@ pub fn normalize_editable_text(raw: &str) -> String {
     raw.chars()
         .filter_map(|ch| match ch {
             '\u{0002}' | '\u{FFFE}' | '\u{00AD}' | '\u{2010}' | '\u{2011}' => Some('-'),
-            // Greek question mark: same glyph as ';' in Times New Roman, so PDFium may report it
-            '\u{037E}' => Some(';'),
+            // Look-alikes PDFium reports because they share a glyph with the character that was typed
+            '\u{037E}' | '\u{FE14}' => Some(';'),
+            '\u{FD3E}' => Some('('),
+            '\u{FD3F}' => Some(')'),
+            '\u{02B9}' => Some('\''),
+            '\u{02BA}' => Some('"'),
+            '\u{A78F}' => Some('·'),
             '\u{00A0}' => Some(' '),
             '\n' | '\t' => Some(ch),
             '\r' | '\u{FEFF}' | '\u{200B}'..='\u{200D}' | '\u{2060}' => None,

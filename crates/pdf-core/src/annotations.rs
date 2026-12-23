@@ -1,9 +1,9 @@
-use crate::fonts;
+use crate::draw_font::{along, FontSet};
 use crate::pdfium_ffi::{
     to_utf16_null, FsPointF, FsQuadPointsF, FsRectF, OwnedDoc, OwnedPage, PdfiumApi,
     FPDFANNOT_COLORTYPE_COLOR, FPDF_ANNOT_FLAG_PRINT, FPDF_ANNOT_HIGHLIGHT, FPDF_ANNOT_INK,
     FPDF_ANNOT_STAMP, FPDF_ANNOT_TEXT, FPDF_ANNOT_UNDERLINE, FPDF_BITMAP_BGRA,
-    FPDF_FILLMODE_NONE, FPDF_FILLMODE_WINDING, FPDF_FONT_TRUETYPE, FPDF_PAGEOBJ_PATH,
+    FPDF_FILLMODE_NONE, FPDF_FILLMODE_WINDING, FPDF_PAGEOBJ_PATH,
     FPDF_PAGEOBJ_TEXT,
 };
 use crate::types::{AnnotationInfo, CreateAnnotationReq, NormRect, PdfError, PdfResult};
@@ -287,46 +287,24 @@ pub fn add_page_annotation(
 
                 // Optional measurement/callout label
                 if let Some(txt) = label.as_deref().filter(|s| !s.trim().is_empty()) {
-                    if let Ok(font_bytes) = fonts::load_font_bytes("Arial", true, false) {
-                        let fnt = (api.fpdf_text_load_font)(
-                            doc.doc,
-                            font_bytes.as_ptr(),
-                            font_bytes.len() as c_uint,
-                            FPDF_FONT_TRUETYPE,
-                            1,
+                    let m = geom.upright_text_matrix(
+                        (start[0] + end[0]) * 0.5,
+                        (start[1] + end[1]) * 0.5,
+                        4.0,
+                        6.0,
+                        0.0,
+                    );
+                    let pieces = FontSet::new(api, doc.doc).line("Arial", true, false, 10.0, txt);
+                    for (tobj, dx) in pieces.unwrap_or_default() {
+                        (api.fpdf_page_obj_set_fill_color)(
+                            tobj,
+                            color_rgba[0] as c_uint,
+                            color_rgba[1] as c_uint,
+                            color_rgba[2] as c_uint,
+                            255,
                         );
-                        if !fnt.is_null() {
-                            let tobj = (api.fpdf_page_obj_create_text_obj)(doc.doc, fnt, 10.0);
-                            if !tobj.is_null() {
-                                let u16s = to_utf16_null(txt);
-                                (api.fpdf_text_set_text)(tobj, u16s.as_ptr());
-                                (api.fpdf_page_obj_set_fill_color)(
-                                    tobj,
-                                    color_rgba[0] as c_uint,
-                                    color_rgba[1] as c_uint,
-                                    color_rgba[2] as c_uint,
-                                    255,
-                                );
-                                let m = geom.upright_text_matrix(
-                                    (start[0] + end[0]) * 0.5,
-                                    (start[1] + end[1]) * 0.5,
-                                    4.0,
-                                    6.0,
-                                    0.0,
-                                );
-                                let mat = crate::pdfium_ffi::FsMatrix {
-                                    a: m[0],
-                                    b: m[1],
-                                    c: m[2],
-                                    d: m[3],
-                                    e: m[4],
-                                    f: m[5],
-                                };
-                                (api.fpdf_page_obj_set_matrix)(tobj, &mat);
-                                (api.fpdf_annot_append_object)(annot, tobj);
-                            }
-                            (api.fpdf_font_close)(fnt);
-                        }
+                        (api.fpdf_page_obj_set_matrix)(tobj, &along(m, dx));
+                        (api.fpdf_annot_append_object)(annot, tobj);
                     }
                     let key = CString::new("Contents").unwrap();
                     let u16s = to_utf16_null(txt);
