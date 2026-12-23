@@ -2086,6 +2086,8 @@ export const App: React.FC = () => {
           setPasswordPrompt(null);
         } else if (modal) {
           setModal(null);
+        } else if (updates.confirming) {
+          // Handled inside UpdateConfirmModal so Escape cannot bypass the busy lock.
         } else if (isFullscreen) {
           e.preventDefault();
           void exitFullscreen();
@@ -2106,7 +2108,8 @@ export const App: React.FC = () => {
         passwordPrompt ||
         fileMenuOpen ||
         closePrompt ||
-        dupOpenPrompt
+        dupOpenPrompt ||
+        updates.confirming
       ) {
         return;
       }
@@ -2299,6 +2302,7 @@ export const App: React.FC = () => {
     closePrompt,
     dupOpenPrompt,
     tabContextMenu,
+    updates.confirming,
     requestCloseTabs,
     handleSave,
     updateActiveDoc,

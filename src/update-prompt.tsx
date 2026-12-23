@@ -46,6 +46,14 @@ const UpdatePromptApp: React.FC = () => {
         if (!mountedRef.current) return;
         const cur = await invoke<PromptInfo>("prompt_info").catch(() => null);
         if (!cur) return;
+        if (cur.version) {
+          const nextVersion = cur.version;
+          setPhase((prev) =>
+            prev.kind === "busy" && prev.version !== nextVersion
+              ? { kind: "busy", version: nextVersion }
+              : prev
+          );
+        }
         started = started || cur.busy;
         if (cur.installed) {
           closeWindow();
@@ -101,6 +109,29 @@ const UpdatePromptApp: React.FC = () => {
       mountedRef.current = false;
     };
   }, [closeWindow, followInAppInstall]);
+
+  // Poll for a newer ready version while installing standalone (`in_app === false`).
+  useEffect(() => {
+    if (!info || info.in_app || phase.kind !== "busy") return;
+    let active = true;
+    void (async () => {
+      while (active && mountedRef.current) {
+        await sleep(400);
+        if (!active || !mountedRef.current) return;
+        const cur = await invoke<PromptInfo>("prompt_info").catch(() => null);
+        if (!active || !mountedRef.current || !cur?.version) continue;
+        const nextVersion = cur.version;
+        setPhase((prev) =>
+          prev.kind === "busy" && prev.version !== nextVersion
+            ? { kind: "busy", version: nextVersion }
+            : prev
+        );
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [info, phase.kind]);
 
   // The window stays hidden until the text and the logo are drawn
   const drawn = phase.kind !== "loading";

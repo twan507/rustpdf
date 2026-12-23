@@ -195,14 +195,22 @@ export const UpdateConfirmModal: React.FC<{ lang: Lang; updates: UpdateControlle
 }) => {
   const t = strings[lang];
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [refused, setRefused] = useState<string | null>(null);
   const { info, setConfirming } = updates;
-  if (!info?.new_version) return null;
+  const lastVersionRef = useRef<string | null>(info?.new_version ?? null);
+  if (info?.new_version) {
+    lastVersionRef.current = info.new_version;
+  }
+  const version = info?.new_version ?? lastVersionRef.current;
+  if (!version) return null;
 
   const close = () => {
-    if (!busy) setConfirming(false);
+    if (!busyRef.current) setConfirming(false);
   };
   const install = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setRefused(null);
     try {
@@ -216,6 +224,7 @@ export const UpdateConfirmModal: React.FC<{ lang: Lang; updates: UpdateControlle
       };
       setRefused(reasons[String(code)] ?? t.updateRefusedOther);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -225,20 +234,29 @@ export const UpdateConfirmModal: React.FC<{ lang: Lang; updates: UpdateControlle
       <div
         className="modal-card confirm-dialog"
         data-tool="update-confirm"
+        data-busy={busy ? "true" : undefined}
         style={{ width: "min(440px, 94vw)" }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-head">
           <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
             <Download size={16} color="var(--accent)" />
-            {t.updateConfirmTitle(info.new_version)}
+            {t.updateConfirmTitle(version)}
           </span>
-          <button type="button" className="icon-btn" onClick={close}>
+          <button
+            type="button"
+            className="icon-btn"
+            data-tool="update-confirm-close"
+            disabled={busy}
+            onClick={close}
+          >
             ✕
           </button>
         </div>
         <div className="modal-body" style={{ gap: 10, fontSize: 13, lineHeight: 1.5 }}>
-          <div className="confirm-dialog-message">{t.updateConfirmDesc}</div>
+          <div className="confirm-dialog-message" role={busy ? "status" : undefined}>
+            {busy ? t.updateInstalling(version) : t.updateConfirmDesc}
+          </div>
           {refused && (
             <div className="compress-warn-banner" role="alert">
               <span>{refused}</span>
@@ -246,7 +264,13 @@ export const UpdateConfirmModal: React.FC<{ lang: Lang; updates: UpdateControlle
           )}
         </div>
         <div className="modal-foot">
-          <button type="button" className="secondary-btn" data-tool="update-later" onClick={close}>
+          <button
+            type="button"
+            className="secondary-btn"
+            data-tool="update-later"
+            disabled={busy}
+            onClick={close}
+          >
             {t.updateLater}
           </button>
           <button

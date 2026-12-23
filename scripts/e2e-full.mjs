@@ -4227,11 +4227,40 @@ async function main() {
       await evalJs(`document.querySelector('[data-tool="update-later"]').click()`);
       await sleep(60);
     }
-    await evalJs(`window.__E2E_INSTALL_ERROR__ = null; window.__E2E_CALLS__ = []; ${updPill}.click()`);
+    // Self mode: while install_update is querying/downloading, confirm modal shows working text,
+    // locks all buttons, ignores repeat clicks, and updates version if a newer release arrives.
+    await evalJs(`window.__E2E_INSTALL_ERROR__ = null; window.__E2E_CALLS__ = []; window.__E2E_HOLD_CMD__ = "install_update"; ${updPill}.click()`);
     await sleep(80);
     await evalJs(`document.querySelector('[data-tool="update-now"]').click()`);
-    await sleep(120);
-    assert((await evalJs(installCalls)) === 1, "Suite 31: Update now must install exactly once");
+    await sleep(100);
+    const selfBusy = await evalJs(`({
+      text: ${updConfirm}?.innerText || "",
+      nowDisabled: !!document.querySelector('[data-tool="update-now"]')?.disabled,
+      laterDisabled: !!document.querySelector('[data-tool="update-later"]')?.disabled,
+      closeDisabled: !!document.querySelector('[data-tool="update-confirm-close"]')?.disabled,
+      held: typeof window.__E2E_RELEASE_CMD__ === "function"
+    })`);
+    assert(
+      selfBusy.held &&
+        selfBusy.text.includes("Updating to version 9.8.7") &&
+        selfBusy.nowDisabled &&
+        selfBusy.laterDisabled &&
+        selfBusy.closeDisabled,
+      `Suite 31 (self): confirm dialog must show busy status and lock buttons, got: ${JSON.stringify(selfBusy)}`
+    );
+    await evalJs(`document.querySelector('[data-tool="update-now"]').click()`);
+    await sleep(60);
+    assert((await evalJs(installCalls)) === 1, "Suite 31 (self): Update now must install exactly once");
+    await emitUpdate({ state: "installing", new_version: "9.8.8" });
+    await sleep(80);
+    const selfUpdatedText = await evalJs(`${updConfirm}?.innerText || ""`);
+    assert(
+      selfUpdatedText.includes("Update to version 9.8.8") &&
+        selfUpdatedText.includes("Updating to version 9.8.8"),
+      `Suite 31 (self): confirm dialog must update version mid-install, got: ${selfUpdatedText}`
+    );
+    await evalJs(`window.__E2E_RELEASE_CMD__?.()`);
+    await sleep(100);
     await evalJs(`document.querySelector('[data-tool="update-later"]')?.click()`);
     await emitUpdate({ state: "up_to_date", new_version: null });
     await sleep(100);
@@ -4283,6 +4312,18 @@ async function main() {
       (await evalJs(panelText)).includes("Updating to version 9.8.7") &&
         (await evalJs(`!!document.querySelector('[data-tool="update-check"]')?.disabled`)),
       "Suite 31 (service): panel must show installing status and disable check button"
+    );
+
+    // Mid-install version jump: both status pill and File -> Updates panel show the newer version
+    await emitUpdate({ state: "installing", new_version: "9.8.8", error: null });
+    await sleep(80);
+    assert(
+      (await evalJs(panelText)).includes("Updating to version 9.8.8"),
+      `Suite 31 (service): panel must update version mid-install, got: ${await evalJs(panelText)}`
+    );
+    assert(
+      (await evalJs(`${updPill}?.innerText || ""`)).includes("Updating to version 9.8.8"),
+      `Suite 31 (service): status pill must update version mid-install, got: ${await evalJs(`${updPill}?.innerText`)}`
     );
 
     // Network error in service mode must not claim up-to-date
@@ -4681,14 +4722,24 @@ async function main() {
       "Suite 33: clicking Remind later must invoke prompt_later"
     );
 
-    // 2. Click Update now -> shows progress indicator -> resolves to Done with Open RustPDF & Close
+    // 2. Click Update now -> shows progress indicator -> updates version mid-install -> resolves to Done
     await openPromptWith({ current: "0.2.3", version: "9.8.7", in_app: false, lang: "en", theme: "light" });
     await evalJs(`window.__E2E_HOLD_CMD__ = "prompt_update"; window.__E2E_CALLS__ = []; document.querySelector('[data-tool="prompt-update"]').click()`);
     assert(
       await waitForCond(`!!document.querySelector('[data-tool="prompt-progress"]') && typeof window.__E2E_RELEASE_CMD__ === 'function'`, 3000),
       "Suite 33: progress bar did not appear while installing"
     );
+    assert(
+      (await evalJs(`document.querySelector('[data-tool="prompt-title"]')?.innerText || ""`)).includes("Updating to version 9.8.7"),
+      "Suite 33: initial busy title must name 9.8.7"
+    );
     assert(!(await evalJs(`new RegExp("${viRe}").test(document.body.innerText)`)), "Suite 33: VI leak in EN progress state");
+    // Standalone mid-install version jump: ready changes to 9.8.8 while prompt_update is still running
+    await evalJs(`localStorage.setItem("__e2e_prompt_cfg__", ${JSON.stringify(JSON.stringify({ current: "0.2.3", version: "9.8.8", in_app: false, lang: "en", theme: "light" }))})`);
+    assert(
+      await waitForCond(`(document.querySelector('[data-tool="prompt-title"]')?.innerText || "").includes("Updating to version 9.8.8")`, 3000),
+      `Suite 33 (standalone): busy title must update to 9.8.8 mid-install, got: ${await evalJs(`document.querySelector('[data-tool="prompt-title"]')?.innerText`)}`
+    );
     await evalJs(`window.__E2E_RELEASE_CMD__?.()`);
     assert(
       await waitForCond(`!!document.querySelector('[data-tool="prompt-open-app"]') && !!document.querySelector('[data-tool="prompt-close"]')`, 3000),
@@ -4700,7 +4751,7 @@ async function main() {
       body: document.body.innerText
     })`);
     assert(
-      enDone.title.includes("9.8.7") &&
+      enDone.title.includes("9.8.8") &&
         enDone.openText.includes("Open RustPDF") &&
         !new RegExp(viRe).test(enDone.body),
       `Suite 33: EN done mismatch: ${JSON.stringify(enDone)}`
@@ -4709,6 +4760,24 @@ async function main() {
     assert(
       await waitForCond(`window.__E2E_CALLS__.some(c => c.cmd === 'prompt_open_app')`, 2000),
       "Suite 33: clicking Open RustPDF must invoke prompt_open_app"
+    );
+
+    // 2b. In-app reminder window: version changes mid-install while following in-app service update
+    await openPromptWith({ current: "0.2.3", version: "9.8.7", mode: "service", in_app: true, busy: false, installed: false, lang: "en", theme: "light" });
+    await evalJs(`window.__E2E_CALLS__ = []; localStorage.setItem("__e2e_prompt_cfg__", ${JSON.stringify(JSON.stringify({ current: "0.2.3", version: "9.8.7", mode: "service", in_app: true, busy: true, installed: false, lang: "en", theme: "light" }))}); document.querySelector('[data-tool="prompt-update"]').click()`);
+    assert(
+      await waitForCond(`(document.querySelector('[data-tool="prompt-title"]')?.innerText || "").includes("Updating to version 9.8.7")`, 3000),
+      "Suite 33 (in-app): initial busy title must name 9.8.7"
+    );
+    await evalJs(`localStorage.setItem("__e2e_prompt_cfg__", ${JSON.stringify(JSON.stringify({ current: "0.2.3", version: "9.8.8", mode: "service", in_app: true, busy: true, installed: false, lang: "en", theme: "light" }))})`);
+    assert(
+      await waitForCond(`(document.querySelector('[data-tool="prompt-title"]')?.innerText || "").includes("Updating to version 9.8.8")`, 3000),
+      `Suite 33 (in-app): busy title must update to 9.8.8 mid-install, got: ${await evalJs(`document.querySelector('[data-tool="prompt-title"]')?.innerText`)}`
+    );
+    await evalJs(`localStorage.setItem("__e2e_prompt_cfg__", ${JSON.stringify(JSON.stringify({ current: "0.2.3", version: "9.8.8", mode: "service", in_app: true, busy: false, installed: true, lang: "en", theme: "light" }))})`);
+    assert(
+      await waitForCond(`window.__E2E_CALLS__.some(c => c.cmd === 'prompt_close')`, 3000),
+      "Suite 33 (in-app): reminder must close once installed becomes true"
     );
 
     // 3. Failure -> shows error message and download link to https://rustpdf.twan.io.vn/
