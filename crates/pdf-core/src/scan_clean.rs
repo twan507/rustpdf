@@ -1284,6 +1284,7 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
         d_mid: f32,
         strip_med_l: f32,
         is_thin: bool,
+        is_sensor_edge: bool,
         cue_strong: bool,
         is_smooth_shadow: bool,
     }
@@ -1356,6 +1357,7 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
         let mut first_nonpaper: [Option<usize>; N_SEG] = [None; N_SEG];
         let mut interior_paper_segs = 0usize;
         let mut pts: Vec<(f32, f32)> = Vec::with_capacity(N_SEG);
+        let mut luma_depths: Vec<f32> = Vec::with_capacity(N_SEG);
         let mut touch_cnt = 0usize;
         let mut touch_d0_cnt = 0usize;
 
@@ -1456,9 +1458,29 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
                     let pos = (j as f32 + 0.5) * par_len as f32 / N_SEG as f32;
                     pts.push((pos, d as f32));
                     let f0 = fnp.unwrap_or(0);
+                    if f0 == 0 {
+                        // Measure pure luma-only depth (`seg_l < paper_l - l_tol`) so faint 2–4 px
+                        // pinkish CIS chromatic bleed past a 1–2 px dark sensor edge is recognized
+                        // accurately without mistaking a 3-px dark printed frame for a sensor edge.
+                        let mut ld = 0usize;
+                        while ld < d && seg_l[base + ld] < paper_l - l_tol {
+                            ld += 1;
+                        }
+                        luma_depths.push(ld.max(1) as f32);
+                    }
                     if d > f0 + 3 {
-                        let inner_p = ((f0 + 1)..d).filter(|&k| is_p[k]).count();
-                        if inner_p >= 2 && inner_p * 100 >= (d - f0) * 20 {
+                        let mut seen_inner_p = false;
+                        let mut inner_p = 0usize;
+                        let mut has_dark_after_p = false;
+                        for k in (f0 + 1)..d {
+                            if is_p[k] {
+                                inner_p += 1;
+                                seen_inner_p = true;
+                            } else if seen_inner_p && seg_l[base + k] < paper_l - 40.0 {
+                                has_dark_after_p = true;
+                            }
+                        }
+                        if has_dark_after_p && inner_p >= 2 && inner_p * 100 >= (d - f0) * 20 {
                             interior_paper_segs += 1;
                         }
                     }
@@ -1517,6 +1539,20 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
         if is_thin && touch_d0_cnt * 100 < N_SEG * 85 {
             return None;
         }
+        // Ultra-thin 1–2 px dark/chromatic sensor edge column (<= ~0.15 mm at 400–600 dpi,
+        // strictly < 3 px dark in luma at all DPIs so 3-px printed edge frames stay untouched).
+        let sensor_max_px = (0.15 * mm).clamp(2.05, 2.50);
+        let luma_med_d = if luma_depths.len() * 100 >= N_SEG * 75 {
+            median_f(&mut luma_depths)
+        } else {
+            d_max
+        };
+        let mut is_sensor_edge = is_thin
+            && luma_med_d <= sensor_max_px
+            && d_max <= (0.45 * mm).max(sensor_max_px)
+            && pts.len() * 100 >= N_SEG * 80
+            && mad <= (0.15 * mm).max(1.2)
+            && k.abs() <= 0.01;
 
         // Condition 3: inside the fitted line must be clean paper across >= 70% of segments.
         // Use the 75th-percentile RGB in [dl + 0.5 mm .. dl + 2.5 mm] so a thin rule or text line
@@ -1554,13 +1590,15 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
                 inner_paper_segs += 1;
             }
         }
-        if inner_paper_segs * 100 < N_SEG * 70 {
+        let min_inner_pct = if is_sensor_edge { 80 } else { 70 };
+        if inner_paper_segs * 100 < N_SEG * min_inner_pct {
             return None;
         }
 
         // Condition 4: inside the candidate outer strip there must be no strong/non-backing color,
         // no embedded text (dark-on-light or light-on-dark title banners), and no photograph.
         let mut colored_segs = 0usize;
+        let mut sensor_colored_segs = 0usize;
         let mut valid_color_segs = 0usize;
         let mut strip_med_ls: Vec<f32> = Vec::with_capacity(N_SEG);
         let mut macro_r: Vec<f32> = Vec::with_capacity(N_SEG);
@@ -1594,11 +1632,21 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
             strip_med_ls.push(ml);
             let sat = sat_of(mrgb);
             // Scanner backings are neutral or warm beige (R >= B - 6, G >= B - 6, sat <= 34).
-            let is_non_backing_color = sat > 38.0
-                || (sat > 22.0
-                    && (mrgb[2] > mrgb[0] + 5.0
-                        || mrgb[1] > mrgb[0] + 6.0
-                        || mrgb[0] - mrgb[1] > 18.0));
+            // Ultra-thin 1–2 px CIS sensor edges often carry pinkish/magenta chromatic aberration
+            // (`R ~ B > G`, `sat ~ 20..40`), so allow neutral/pinkish sensor edges while still
+            // rejecting printed blue/green/vivid lines (e.g. a blue notebook grid line at x=0/y=0).
+            if is_sensor_edge && (sat > 45.0 || mrgb[2] > mrgb[0] + 12.0 || mrgb[1] > mrgb[0] + 10.0) {
+                sensor_colored_segs += 1;
+            }
+            let is_non_backing_color = if is_thin {
+                sat > 55.0
+            } else {
+                sat > 38.0
+                    || (sat > 22.0
+                        && (mrgb[2] > mrgb[0] + 5.0
+                            || mrgb[1] > mrgb[0] + 6.0
+                            || mrgb[0] - mrgb[1] > 18.0))
+            };
             if is_non_backing_color {
                 colored_segs += 1;
             }
@@ -1618,6 +1666,11 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
         }
         if valid_color_segs == 0 || colored_segs * 100 > valid_color_segs * 25 {
             return None; // Printed colour bar, cover, or banner
+        }
+        if is_sensor_edge && sensor_colored_segs * 100 > valid_color_segs * 25 {
+            // Printed blue/green/vivid 1–2 px line (e.g. ruled notebook grid at edge):
+            // do not auto-strip standalone; only treat as thin secondary if another edge has backing.
+            is_sensor_edge = false;
         }
         if macro_r.len() >= 20 {
             let dr = percentile_f(&mut macro_r, 90, 100) - percentile_f(&mut macro_r, 10, 100);
@@ -1733,7 +1786,8 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
         let strip_med_l = median_f(&mut strip_med_ls);
 
         // Thin secondary candidates do not need per-edge texture/tilt/shadow cues (they are gated
-        // strictly on another confident primary edge on the same page in Pass 2).
+        // on another confident primary edge in Pass 2, except ultra-thin 1–2 px sensor columns
+        // which cannot be content and would smear inward during deskew).
         if is_thin {
             return Some(EdgeCandidate {
                 k,
@@ -1742,6 +1796,7 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
                 d_mid,
                 strip_med_l,
                 is_thin: true,
+                is_sensor_edge,
                 cue_strong: false,
                 is_smooth_shadow: false,
             });
@@ -2048,6 +2103,7 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
             d_mid,
             strip_med_l,
             is_thin: false,
+            is_sensor_edge: false,
             cue_strong: cue_weave_or_noise || cue_edge_shadow || cue_tilted || cue_multi_layer,
             is_smooth_shadow,
         })
@@ -2100,16 +2156,17 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
         }
     }
 
-    // Pass 2: thin secondary edges (< 0.8 mm) are accepted ONLY when another edge on the same page
-    // is already confidently accepted as exposed scanner backing.
+    // Pass 2:
+    // - Ultra-thin 1–2 px dark sensor edge columns (`is_sensor_edge`) are always cleaned even
+    //   without another exposed backing edge, because they cannot be content and smear inward on deskew.
+    // - Slightly wider thin secondary edges (`< 0.8 mm`) are accepted ONLY when another edge on
+    //   the same page is already confidently accepted as exposed scanner backing.
     let has_confident_primary = accepted.iter().any(|&a| a);
-    if has_confident_primary {
-        for s in 0..4usize {
-            if !accepted[s] {
-                if let Some(ref cand) = cands[s] {
-                    if cand.is_thin && !cand.is_smooth_shadow {
-                        accepted[s] = true;
-                    }
+    for s in 0..4usize {
+        if !accepted[s] {
+            if let Some(ref cand) = cands[s] {
+                if !cand.is_smooth_shadow && (cand.is_sensor_edge || (has_confident_primary && cand.is_thin)) {
+                    accepted[s] = true;
                 }
             }
         }
@@ -2127,7 +2184,13 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
         }
         let cand = cands[s].as_ref().unwrap();
         let (perp_len, par_len) = if s < 2 { (wu, hu) } else { (hu, wu) };
-        let inset = if cand.is_thin { 0.3 * mm } else { 0.9 * mm };
+        let inset = if cand.is_sensor_edge {
+            ((0.30 * mm) - cand.d_max).max(1.0)
+        } else if cand.is_thin {
+            0.3 * mm
+        } else {
+            0.9 * mm
+        };
 
         // Estimate local nearby paper colour per segment just inside `d_line + inset`.
         let mut seg_fill: [Option<[f32; 3]>; N_SEG] = [None; N_SEG];
@@ -2227,13 +2290,23 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
 
         let clear_inset_tol = l_tol;
         let corner_band = (0.8 * mm).ceil().max(3.0) as usize;
-        let corner_extra = (1.6 * mm).ceil().max(4.0) as usize;
+        let corner_extra = if cand.is_sensor_edge {
+            0usize
+        } else {
+            (1.6 * mm).ceil().max(4.0) as usize
+        };
+        let min_clean_streak = if cand.is_sensor_edge { 0u32 } else { 2u32 };
         let out_raw = img.as_mut();
 
         if s < 2 {
             out_raw.par_chunks_mut(wu * 3).enumerate().for_each(|(y, row)| {
-                let d_edge = (cand.k * y as f32 + cand.c).max(0.0);
-                let d_full = (d_edge + inset).min(wu as f32);
+                let d_raw = (cand.k * y as f32 + cand.c).max(0.0);
+                let d_edge = if cand.is_sensor_edge {
+                    d_raw.min((0.30 * mm).max(2.0))
+                } else {
+                    d_raw
+                };
+                let d_full = (d_raw + inset).min(wu as f32);
                 let lim_edge = (d_edge.ceil() as usize).min(wu);
                 let lim_full = (d_full.ceil() as usize).min(wu);
                 let f_rgb = fill_for_par(y);
@@ -2257,7 +2330,7 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
                         continue; // Keep coloured ink (giáp lai stamp / blue signature) inside paper
                     }
                     let pl = luma_f(pf);
-                    if clean_streak >= 2 && pl < f_l - 60.0 {
+                    if clean_streak >= min_clean_streak && pl < f_l - 60.0 {
                         stopped = true;
                         break; // Stop before crisp dark content (e.g. frame or text) inside paper
                     }
@@ -2268,7 +2341,7 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
                 }
                 // Extreme sheet corners (<= 0.8 mm from perpendicular edge) occasionally exhibit a
                 // small dog-ear / rounded corner shadow extending slightly past the straight line.
-                if !stopped && (y < corner_band || y + corner_band >= hu) {
+                if !stopped && corner_extra > 0 && (y < corner_band || y + corner_band >= hu) {
                     let lim_corner = (lim_full + corner_extra).min(wu);
                     for d in lim_full..lim_corner {
                         let x = if s == 0 { d } else { wu - 1 - d };
@@ -2293,8 +2366,13 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
             let mut col_fill = vec![[0u8; 3]; wu];
             let mut col_fill_f = vec![[0.0f32; 3]; wu];
             for x in 0..wu {
-                let d_edge = (cand.k * x as f32 + cand.c).max(0.0);
-                let d_full = (d_edge + inset).min(hu as f32);
+                let d_raw = (cand.k * x as f32 + cand.c).max(0.0);
+                let d_edge = if cand.is_sensor_edge {
+                    d_raw.min((0.30 * mm).max(2.0))
+                } else {
+                    d_raw
+                };
+                let d_full = (d_raw + inset).min(hu as f32);
                 col_edge[x] = (d_edge.ceil() as usize).min(hu);
                 col_full[x] = (d_full.ceil() as usize).min(hu);
                 let f_rgb = fill_for_par(x);
@@ -2322,7 +2400,7 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
                         }
                         let pl = luma_f(pf);
                         let f_l = luma_f(f_rgb);
-                        if clean_streak[x] >= 2 && pl < f_l - 60.0 {
+                        if (clean_streak[x] as u32) >= min_clean_streak && pl < f_l - 60.0 {
                             stopped[x] = true;
                             continue;
                         }
@@ -2331,6 +2409,7 @@ fn crop_paper_edges(img: &mut RgbImage, dpi: f32) -> usize {
                             clean_streak[x] = clean_streak[x].saturating_add(1);
                         }
                     } else if !stopped[x]
+                        && corner_extra > 0
                         && (x < corner_band || x + corner_band >= wu)
                         && d < (col_full[x] + corner_extra).min(hu)
                     {
@@ -15568,6 +15647,314 @@ mod tests {
                 "signature reaching 0.3 mm from edge was clipped (with_backing={with_backing}, kept={:.1}%)",
                 frac * 100.0
             );
+        }
+    }
+
+    #[test]
+    fn paper_edge_crop_clears_thin_sensor_edge_columns_and_preserves_3px_frame_and_photo() {
+        let draw_tilted_text = |img: &mut RgbImage, dpi: f32, angle_deg: f32| {
+            let (w, h) = img.dimensions();
+            let mm = dpi / 25.4;
+            let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
+            let (sn, cs) = angle_deg.to_radians().sin_cos();
+            let margin = (20.0 * mm).round() as i32;
+            let line_h = (2.2 * mm).round().max(3.0) as i32;
+            let pitch = (7.5 * mm).round().max(12.0) as i32;
+            let cell = (1.6 * mm).round().max(3.0) as i32;
+            let x_lo = margin;
+            let x_hi = (w as i32 - margin).max(x_lo + 20);
+            let y_lo = margin;
+            let y_hi = (h as i32 - margin).max(y_lo + 20);
+            let mut ry = y_lo;
+            while ry + line_h < y_hi {
+                let mut rx = x_lo;
+                while rx < x_hi {
+                    if ((rx - x_lo) / (cell * 4)) % 5 != 4 && ((rx - x_lo) % cell) * 2 < cell {
+                        for dy in 0..line_h {
+                            let dx = rx as f32 - cx;
+                            let dyy = (ry + dy) as f32 - cy;
+                            let px = (cx + dx * cs - dyy * sn).round() as i32;
+                            let py = (cy + dx * sn + dyy * cs).round() as i32;
+                            if px >= margin && py >= margin && px < w as i32 - margin && py < h as i32 - margin {
+                                img.put_pixel(px as u32, py as u32, Rgb([26, 26, 30]));
+                            }
+                        }
+                    }
+                    rx += 1;
+                }
+                ry += pitch;
+            }
+        };
+
+        let paint_sensor_col = |img: &mut RgbImage, side: usize, px_w: usize, rgb0: [u8; 3], rgb1: [u8; 3]| {
+            let (w, h) = img.dimensions();
+            for d in 0..px_w {
+                let col = if d == 0 { Rgb(rgb0) } else { Rgb(rgb1) };
+                if side < 2 {
+                    let x = if side == 0 { d as u32 } else { w - 1 - d as u32 };
+                    for y in 0..h {
+                        img.put_pixel(x, y, col);
+                    }
+                } else {
+                    let y = if side == 2 { d as u32 } else { h - 1 - d as u32 };
+                    for x in 0..w {
+                        img.put_pixel(x, y, col);
+                    }
+                }
+            }
+        };
+
+        let opts_deskew = ScanCleanOptions {
+            straighten: true,
+            remove_borders: true,
+            despeckle: true,
+            ..Default::default()
+        };
+
+        // 1. 1-px and 2-px dark/pinkish sensor edge columns on EACH side (L, R, T, B),
+        //    both WITH and WITHOUT scanner backing on another edge, tilted 0.3°-1.5°,
+        //    across 150, 300, 400, 600 dpi -> 0 pixels < 245 in 12 mm around the edge!
+        type SensorEdgeCase = (usize, usize, bool, f32, f32, [u8; 3], [u8; 3]);
+        let cases: &[SensorEdgeCase] = &[
+            // (side, col_px, has_other_backing, tilt_deg, dpi, rgb0, rgb1)
+            (0, 1, false, 0.35, 150.0, [192, 178, 190], [240, 232, 240]),
+            (1, 2, false, -0.75, 300.0, [208, 182, 203], [248, 232, 246]),
+            (2, 2, true, 0.55, 400.0, [210, 181, 204], [253, 231, 250]),
+            (3, 1, true, -1.45, 600.0, [178, 176, 180], [238, 236, 238]),
+            (0, 2, true, 1.20, 150.0, [185, 175, 182], [236, 228, 234]),
+            (1, 1, true, 0.60, 400.0, [204, 188, 200], [244, 236, 244]),
+            (2, 1, false, -1.10, 300.0, [196, 184, 194], [242, 235, 242]),
+            (3, 2, false, 0.40, 600.0, [205, 180, 202], [246, 232, 244]),
+        ];
+        for &(side, col_px, has_other_backing, tilt_deg, dpi, rgb0, rgb1) in cases {
+            let mm = dpi / 25.4;
+            let (w_mm, h_mm) = if dpi >= 500.0 { (95.0, 115.0) } else { (110.0, 135.0) };
+            let w = (w_mm * mm).round() as u32;
+            let h = (h_mm * mm).round() as u32;
+            let mut img = RgbImage::from_pixel(w, h, Rgb([252, 252, 253]));
+            draw_tilted_text(&mut img, dpi, tilt_deg);
+            if has_other_backing {
+                let other_side = (side + 2) % 4;
+                paint_scanner_backing(
+                    &mut img,
+                    other_side,
+                    3.2 * mm,
+                    3.6 * mm,
+                    BackingStyle::BeigeWeave,
+                    0.35,
+                    true,
+                    true,
+                    0,
+                );
+            }
+            paint_sensor_col(&mut img, side, col_px, rgb0, rgb1);
+
+            let page = clean_page(img, dpi, 0, &opts_deskew);
+            let comp = composite_for_display(&page, 0);
+            let (cw, ch) = comp.dimensions();
+            let b12 = (12.0 * cw as f32 / w_mm).round() as u32;
+            let dirty = match side {
+                0 => (0..b12)
+                    .flat_map(|x| (0..ch).map(move |y| (x, y)))
+                    .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 245)
+                    .count(),
+                1 => ((cw - b12)..cw)
+                    .flat_map(|x| (0..ch).map(move |y| (x, y)))
+                    .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 245)
+                    .count(),
+                2 => (0..b12)
+                    .flat_map(|y| (0..cw).map(move |x| (x, y)))
+                    .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 245)
+                    .count(),
+                _ => ((ch - b12)..ch)
+                    .flat_map(|y| (0..cw).map(move |x| (x, y)))
+                    .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 245)
+                    .count(),
+            };
+            assert_eq!(
+                dirty, 0,
+                "sensor edge col (side={side}, px={col_px}, backing={has_other_backing}, tilt={tilt_deg}, dpi={dpi}) left {dirty} px < 245 in 12 mm border"
+            );
+        }
+
+        // 2. 3-px printed frame flush at the edge MUST stay intact across 150, 300, 400, 600 dpi!
+        let opts_flat = ScanCleanOptions {
+            straighten: false,
+            remove_borders: true,
+            despeckle: true,
+            ..Default::default()
+        };
+        for &dpi in &[150.0f32, 300.0, 400.0, 600.0] {
+            let mm = dpi / 25.4;
+            let (w_mm, h_mm) = if dpi >= 500.0 { (85.0, 100.0) } else { (100.0, 120.0) };
+            let w = (w_mm * mm).round() as u32;
+            let h = (h_mm * mm).round() as u32;
+            let mut img = RgbImage::from_pixel(w, h, Rgb([252, 252, 252]));
+            draw_text_block(
+                &mut img,
+                (16.0 * mm) as u32,
+                (16.0 * mm) as u32,
+                w - (16.0 * mm) as u32,
+                h - (16.0 * mm) as u32,
+                (7.0 * mm) as u32,
+                (1.5 * mm).round().max(2.0) as u32,
+            );
+            // 3-px solid black frame flush on all 4 edges (x=0..3, w-3..w, y=0..3, h-3..h)
+            for d in 0..3u32 {
+                for y in 0..h {
+                    img.put_pixel(d, y, Rgb([25, 25, 25]));
+                    img.put_pixel(w - 1 - d, y, Rgb([25, 25, 25]));
+                }
+                for x in 0..w {
+                    img.put_pixel(x, d, Rgb([25, 25, 25]));
+                    img.put_pixel(x, h - 1 - d, Rgb([25, 25, 25]));
+                }
+            }
+            let page = clean_page(img, dpi, 0, &opts_flat);
+            let comp = composite_for_display(&page, 0);
+            let (cw, ch) = comp.dimensions();
+            let top_kept = (cw / 5..(cw * 4 / 5))
+                .filter(|&x| (0..6u32).any(|y| luma(comp.get_pixel(x, y)) < 160))
+                .count();
+            let left_kept = (ch / 5..(ch * 4 / 5))
+                .filter(|&y| (0..6u32).any(|x| luma(comp.get_pixel(x, y)) < 160))
+                .count();
+            assert!(
+                top_kept * 100 >= (cw as usize * 3 / 5) * 80 && left_kept * 100 >= (ch as usize * 3 / 5) * 80,
+                "3-px edge frame was wrongly removed at {dpi} dpi (top_kept={top_kept}, left_kept={left_kept})"
+            );
+        }
+
+        // 3. Full-bleed photograph touching all edges (even with a 1-px dark outer row) MUST stay intact!
+        {
+            let dpi = 300.0f32;
+            let (w, h) = (1000u32, 1200u32);
+            let mut img = RgbImage::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let r = (95.0 + 75.0 * (x as f32 / 90.0).sin() + 30.0 * (y as f32 / 140.0).cos()).clamp(20.0, 235.0) as u8;
+                    let g = (115.0 + 60.0 * (y as f32 / 85.0).sin() + 25.0 * (x as f32 / 130.0).cos()).clamp(20.0, 235.0) as u8;
+                    let b = (135.0 + 55.0 * ((x + y) as f32 / 110.0).cos()).clamp(20.0, 235.0) as u8;
+                    img.put_pixel(x, y, Rgb([r, g, b]));
+                }
+            }
+            for x in 0..w {
+                img.put_pixel(x, 0, Rgb([140, 130, 138]));
+            }
+            let page = clean_page(img, dpi, 0, &opts_flat);
+            let comp = composite_for_display(&page, 0);
+            let white_top = (0..12u32)
+                .flat_map(|y| (100..(w - 100)).map(move |x| (x, y)))
+                .filter(|&(x, y)| luma(comp.get_pixel(x, y)) >= 245)
+                .count();
+            assert!(
+                white_top < 200,
+                "full-bleed photo edge was wrongly stripped to white ({white_top} px)"
+            );
+        }
+
+        // 4. Signature & red stamp crossing an edge with a 2-px pinkish sensor edge:
+        //    only <= 0.3 mm outermost is touched; inner signature/stamp (>= 0.35 mm) stays >= 94% intact!
+        {
+            let dpi = 400.0f32;
+            let mm = dpi / 25.4;
+            let (w, h) = ((105.0 * mm) as u32, (125.0 * mm) as u32);
+            let mut img = RgbImage::from_pixel(w, h, Rgb([252, 252, 253]));
+            draw_text_block(
+                &mut img,
+                (18.0 * mm) as u32,
+                (18.0 * mm) as u32,
+                w - (24.0 * mm) as u32,
+                h - (24.0 * mm) as u32,
+                (7.5 * mm) as u32,
+                (1.5 * mm) as u32,
+            );
+            paint_sensor_col(&mut img, 1, 2, [210, 181, 204], [252, 231, 250]);
+            let safe_inset = (0.35 * mm).ceil() as u32;
+            // Blue signature crossing all the way to x = w - 1
+            let sig_x0 = w - (18.0 * mm) as u32;
+            for x in sig_x0..w {
+                let y = (h as f32 * 0.35 + 24.0 * ((x - sig_x0) as f32 / 22.0).sin()).round() as u32;
+                for dy in 0..5u32 {
+                    img.put_pixel(x, y + dy, Rgb([32, 54, 178]));
+                }
+            }
+            // Red stamp crossing right edge at y = 0.70*h
+            let mut stamp_inner = Vec::new();
+            let (scx, scy, sr) = (w as f32 - 2.0, h as f32 * 0.70, 100.0f32);
+            for y in ((scy - sr - 4.0) as u32)..((scy + sr + 4.0) as u32) {
+                for x in ((scx - sr - 4.0) as u32)..w {
+                    let dist = (x as f32 - scx).hypot(y as f32 - scy);
+                    if (dist - sr).abs() <= 6.0 {
+                        img.put_pixel(x, y, Rgb([208, 36, 46]));
+                        if x + safe_inset < w {
+                            stamp_inner.push((x, y));
+                        }
+                    }
+                }
+            }
+            let page = clean_page(img, dpi, 0, &opts_flat);
+            let comp = composite_for_display(&page, 0);
+            let scale = comp.width() as f32 / w as f32;
+            let is_blue = |p: [u8; 3]| p[2] >= 120 && p[2] as i32 - p[0] as i32 >= 40;
+            let is_red = |p: [u8; 3]| p[0] >= 150 && p[1] <= 105 && p[2] <= 110;
+            // Verify signature survives right up to 0.35 mm from the edge (check per column in [0.35..18 mm]
+            // AND specifically in the critical near-edge band [0.35..2.0 mm] so clipping is immediately caught).
+            let near_lo = w - (2.0 * mm).round() as u32;
+            let safe_x_end = w - safe_inset;
+            let mut sig_cols_ok = 0usize;
+            let mut sig_cols_tot = 0usize;
+            let mut near_cols_ok = 0usize;
+            let mut near_cols_tot = 0usize;
+            for x in sig_x0..safe_x_end {
+                let y = (h as f32 * 0.35 + 24.0 * ((x - sig_x0) as f32 / 22.0).sin()).round();
+                let cx = (x as f32 * scale).round().min((comp.width() - 1) as f32) as u32;
+                let cy = (y * scale).round() as i32;
+                let has_b = (-2..=5i32).any(|dy| {
+                    let yy = (cy + dy).clamp(0, comp.height() as i32 - 1) as u32;
+                    is_blue(comp.get_pixel(cx, yy).0)
+                });
+                sig_cols_tot += 1;
+                if has_b {
+                    sig_cols_ok += 1;
+                }
+                if x >= near_lo {
+                    near_cols_tot += 1;
+                    if has_b {
+                        near_cols_ok += 1;
+                    }
+                }
+            }
+            assert!(
+                sig_cols_ok * 100 >= sig_cols_tot * 98 && near_cols_ok * 100 >= near_cols_tot * 98,
+                "signature inside 0.35 mm was clipped (all={sig_cols_ok}/{sig_cols_tot}, near_0.35_2mm={near_cols_ok}/{near_cols_tot})"
+            );
+            let stamp_kept = stamp_inner
+                .iter()
+                .filter(|&&(x, y)| {
+                    let (cx, cy) = ((x as f32 * scale) as u32, (y as f32 * scale) as u32);
+                    (-1..=1i32).any(|dy| {
+                        (-1..=1i32).any(|dx| {
+                            let xx = (cx as i32 + dx).clamp(0, comp.width() as i32 - 1) as u32;
+                            let yy = (cy as i32 + dy).clamp(0, comp.height() as i32 - 1) as u32;
+                            is_red(comp.get_pixel(xx, yy).0)
+                        })
+                    })
+                })
+                .count();
+            assert!(
+                stamp_kept * 100 >= stamp_inner.len() * 96,
+                "red stamp inside 0.35 mm was clipped ({}/{})",
+                stamp_kept,
+                stamp_inner.len()
+            );
+            // Sensor edge away from stamp/signature (top 20% of right edge) must be spotless!
+            let b12 = (12.0 * comp.width() as f32 / 105.0).round() as u32;
+            let clean_zone_dirty = ((comp.width() - b12)..comp.width())
+                .flat_map(|x| (0..(comp.height() / 5)).map(move |y| (x, y)))
+                .filter(|&(x, y)| luma(comp.get_pixel(x, y)) < 245)
+                .count();
+            assert_eq!(clean_zone_dirty, 0, "sensor edge away from signature/stamp left {clean_zone_dirty} px < 245");
         }
     }
 
