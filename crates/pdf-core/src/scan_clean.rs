@@ -7312,6 +7312,643 @@ fn paper_border(raw_small: &RgbImage, ww: u32, wh: u32, bg: &Background, geo: &G
     ]
 }
 
+/// Detect and restore long, thin (1–2 px), neutral laser-halftone rules (horizontal or vertical)
+/// that broke into uneven segments/gaps during thresholding, while strictly ignoring already-solid
+/// rules, coloured notebook lines, repeating lined-paper grids, dotted form leaders ("……"),
+/// intentional dashed lines ("- - -"), and rows of text.
+#[allow(clippy::too_many_arguments)]
+fn restore_thin_halftone_rules(
+    norm_l300: &[u8],
+    norm: &RgbImage,
+    bg: &Background,
+    geo: &Geo,
+    border: [u32; 4],
+    mask: &mut GrayImage,
+    ww: u32,
+    wh: u32,
+    eff_dpi: f32,
+    keep_color: bool,
+) {
+    let (ww_u, wh_u) = (ww as usize, wh as usize);
+    if ww_u < 200 || wh_u < 200 {
+        return;
+    }
+    let mm = eff_dpi / 25.4;
+    let [bt, bb, bl, br] = border;
+    let (mw_u, mh_u) = (mask.width() as usize, mask.height() as usize);
+
+    let median_f = |vals: &mut [f32]| -> f32 {
+        if vals.is_empty() {
+            return 0.0;
+        }
+        vals.sort_by(|a, b| a.total_cmp(b));
+        vals[vals.len() / 2]
+    };
+
+    #[derive(Clone)]
+    struct RestoredRule {
+        horiz: bool,
+        k: f32,
+        c: f32,
+        p0: usize,
+        p1: usize,
+        /// Per-column flag (parallel to `p0..=p1`): true when clean paper sits both above and below.
+        iso: Vec<bool>,
+    }
+
+    let detect_axis = |horiz: bool, mask_ref: &GrayImage| -> Vec<RestoredRule> {
+        let (par_len, perp_len) = if horiz { (ww_u, wh_u) } else { (wh_u, ww_u) };
+        let (p_lo_lim, p_hi_lim) = if horiz {
+            (bl as usize + 4, ww_u.saturating_sub(br as usize + 4))
+        } else {
+            (bt as usize + 4, wh_u.saturating_sub(bb as usize + 4))
+        };
+        let (q_lo_lim, q_hi_lim) = if horiz {
+            (bt as usize + 8, wh_u.saturating_sub(bb as usize + 8))
+        } else {
+            (bl as usize + 8, ww_u.saturating_sub(br as usize + 8))
+        };
+        if p_hi_lim <= p_lo_lim + 160 || q_hi_lim <= q_lo_lim + 24 {
+            return Vec::new();
+        }
+
+        let min_len = ((par_len as f32 * 0.35).max(30.0 * mm))
+            .round()
+            .min((par_len as f32 * 0.80).max(160.0)) as usize;
+        let max_gap = (0.42 * mm).round().clamp(3.0, 6.0) as usize;
+
+        let lum_at = |p: usize, q: usize| -> u8 {
+            if horiz {
+                norm_l300[q * ww_u + p]
+            } else {
+                norm_l300[p * ww_u + q]
+            }
+        };
+
+        // 1. Discover thin, nearly-continuous isolated segments across 16 bands along `par_len`
+        //    in parallel using cache-friendly stride-2 pre-filtering (mathematically lossless for
+        //    sig >= 88% & iso >= 78%, while rejecting blank paper and dark photos in ~1–2 ms).
+        const BANDS: usize = 16;
+        let span_p = p_hi_lim - p_lo_lim;
+        let band_w = (span_p / BANDS).max(16);
+        let band_hits: Vec<Vec<usize>> = (0..BANDS)
+            .into_par_iter()
+            .map(|b| {
+                let mut hits = Vec::new();
+                let b0 = p_lo_lim + (span_p * b) / BANDS;
+                let b1 = (p_lo_lim + (span_p * (b + 1)) / BANDS).min(p_hi_lim);
+                let bw = b1.saturating_sub(b0);
+                if bw < 16 {
+                    return hits;
+                }
+                let fast_bw = bw.div_ceil(2);
+                if horiz {
+                    let max_sig_miss = (fast_bw * 25) / 100 + 1;
+                    let max_iso_miss = (fast_bw * 45) / 100 + 1;
+                    let mut q = q_lo_lim;
+                    while q < q_hi_lim {
+                        let r_m1 = &norm_l300[(q - 1) * ww_u..];
+                        let r_0 = &norm_l300[q * ww_u..];
+                        let r_p1 = &norm_l300[(q + 1) * ww_u..];
+                        let r_m4 = &norm_l300[(q - 4) * ww_u..];
+                        let r_p4 = &norm_l300[(q + 4) * ww_u..];
+                        let mut sig_miss = 0usize;
+                        let mut iso_miss = 0usize;
+                        let mut pass = true;
+                        let mut p = b0;
+                        while p < b1 {
+                            if r_m1[p] >= 236 && r_0[p] >= 236 && r_p1[p] >= 236 {
+                                sig_miss += 1;
+                                if sig_miss > max_sig_miss {
+                                    pass = false;
+                                    break;
+                                }
+                            }
+                            if r_m4[p] < 238 || r_p4[p] < 238 {
+                                iso_miss += 1;
+                                if iso_miss > max_iso_miss {
+                                    pass = false;
+                                    break;
+                                }
+                            }
+                            p += 2;
+                        }
+                        if !pass {
+                            q += 1;
+                            continue;
+                        }
+                        let r_m5 = &norm_l300[(q - 5) * ww_u..];
+                        let r_m3 = &norm_l300[(q - 3) * ww_u..];
+                        let r_p3 = &norm_l300[(q + 3) * ww_u..];
+                        let r_p5 = &norm_l300[(q + 5) * ww_u..];
+                        let mut sig = 0usize;
+                        let mut cur_gap = 0usize;
+                        let mut mx_gap = 0usize;
+                        let mut iso_ok = 0usize;
+                        for p in b0..b1 {
+                            let m = r_m1[p].min(r_0[p]).min(r_p1[p]);
+                            if m < 236 {
+                                sig += 1;
+                                cur_gap = 0;
+                            } else {
+                                cur_gap += 1;
+                                mx_gap = mx_gap.max(cur_gap);
+                            }
+                            if r_m5[p] >= 238
+                                && r_m4[p] >= 238
+                                && r_m3[p] >= 238
+                                && r_p3[p] >= 238
+                                && r_p4[p] >= 238
+                                && r_p5[p] >= 238
+                            {
+                                iso_ok += 1;
+                            }
+                        }
+                        if sig * 100 >= bw * 88 && mx_gap <= max_gap && iso_ok * 100 >= bw * 78 {
+                            let mut best_q = q;
+                            let mut best_sum = u32::MAX;
+                            let q_end = (q + 3).min(q_hi_lim);
+                            for qq in q..q_end {
+                                let rq = &norm_l300[qq * ww_u..];
+                                let s: u32 = (b0..b1).step_by(2).map(|p| rq[p] as u32).sum();
+                                if s < best_sum {
+                                    best_sum = s;
+                                    best_q = qq;
+                                }
+                            }
+                            if hits.last().is_none_or(|&prev| best_q.abs_diff(prev) > 4) {
+                                hits.push(best_q);
+                            }
+                            q = q_end;
+                        } else {
+                            q += 1;
+                        }
+                    }
+                } else {
+                    // Row-major pre-scan for vertical rules: zero strided cache misses.
+                    let min_both = (fast_bw * 30 / 100).max(1) as u16;
+                    let mut col_hits = vec![0u16; ww_u];
+                    let mut p = b0;
+                    while p < b1 {
+                        let row = &norm_l300[p * ww_u..(p + 1) * ww_u];
+                        for q in q_lo_lim..q_hi_lim {
+                            if (row[q - 1] < 236 || row[q] < 236 || row[q + 1] < 236)
+                                && row[q - 4] >= 238
+                                && row[q + 4] >= 238
+                            {
+                                col_hits[q] += 1;
+                            }
+                        }
+                        p += 2;
+                    }
+                    let mut q = q_lo_lim;
+                    while q < q_hi_lim {
+                        if col_hits[q] < min_both {
+                            q += 1;
+                            continue;
+                        }
+                        let mut sig = 0usize;
+                        let mut cur_gap = 0usize;
+                        let mut mx_gap = 0usize;
+                        let mut iso_ok = 0usize;
+                        for p in b0..b1 {
+                            let row = &norm_l300[p * ww_u..];
+                            let m = row[q - 1].min(row[q]).min(row[q + 1]);
+                            if m < 236 {
+                                sig += 1;
+                                cur_gap = 0;
+                            } else {
+                                cur_gap += 1;
+                                mx_gap = mx_gap.max(cur_gap);
+                            }
+                            if row[q - 5] >= 238
+                                && row[q - 4] >= 238
+                                && row[q - 3] >= 238
+                                && row[q + 3] >= 238
+                                && row[q + 4] >= 238
+                                && row[q + 5] >= 238
+                            {
+                                iso_ok += 1;
+                            }
+                        }
+                        if sig * 100 >= bw * 88 && mx_gap <= max_gap && iso_ok * 100 >= bw * 78 {
+                            let mut best_q = q;
+                            let mut best_sum = u32::MAX;
+                            let q_end = (q + 3).min(q_hi_lim);
+                            for qq in q..q_end {
+                                let s: u32 = (b0..b1).step_by(2).map(|p| norm_l300[p * ww_u + qq] as u32).sum();
+                                if s < best_sum {
+                                    best_sum = s;
+                                    best_q = qq;
+                                }
+                            }
+                            if hits.last().is_none_or(|&prev| best_q.abs_diff(prev) > 4) {
+                                hits.push(best_q);
+                            }
+                            q = q_end;
+                        } else {
+                            q += 1;
+                        }
+                    }
+                }
+                hits
+            })
+            .collect();
+
+        // 2. Chain band hits across consecutive bands (|dq| <= 2 per band) to get candidate lines.
+        let mut used: [Vec<bool>; BANDS] = std::array::from_fn(|b| vec![false; band_hits[b].len()]);
+        let mut chains: Vec<Vec<(f32, f32)>> = Vec::new();
+        for sb in 0..BANDS {
+            for hi in 0..band_hits[sb].len() {
+                if used[sb][hi] {
+                    continue;
+                }
+                used[sb][hi] = true;
+                let mut cur_q = band_hits[sb][hi];
+                let mut pts = Vec::with_capacity(BANDS);
+                let u_mid = |b: usize| -> f32 {
+                    let b0 = p_lo_lim + (span_p * b) / BANDS;
+                    let b1 = (p_lo_lim + (span_p * (b + 1)) / BANDS).min(p_hi_lim);
+                    (b0 + b1) as f32 * 0.5
+                };
+                pts.push((u_mid(sb), cur_q as f32));
+                let mut missed = 0usize;
+                for nb in (sb + 1)..BANDS {
+                    let mut best_j = None;
+                    let mut best_d = 3usize;
+                    for (j, &cand_q) in band_hits[nb].iter().enumerate() {
+                        if used[nb][j] {
+                            continue;
+                        }
+                        let d = cand_q.abs_diff(cur_q);
+                        if d < best_d {
+                            best_d = d;
+                            best_j = Some(j);
+                        }
+                    }
+                    if let Some(j) = best_j {
+                        used[nb][j] = true;
+                        cur_q = band_hits[nb][j];
+                        pts.push((u_mid(nb), cur_q as f32));
+                        missed = 0;
+                    } else {
+                        missed += 1;
+                        if missed >= 2 {
+                            break;
+                        }
+                    }
+                }
+                if pts.len() >= 4 && pts.len() * band_w * 100 >= min_len * 70 {
+                    chains.push(pts);
+                }
+            }
+        }
+        if chains.is_empty() {
+            return Vec::new();
+        }
+
+        // 3. Fit exact line, track exact endpoints without shortening, verify strict guards.
+        let m_raw = mask_ref.as_raw();
+        let mut accepted: Vec<RestoredRule> = Vec::new();
+        let has_content = bg.has_content;
+
+        for pts in chains {
+            let mut slopes = Vec::with_capacity(pts.len() * pts.len() / 2);
+            let span_x = (pts.last().unwrap().0 - pts.first().unwrap().0).max(1.0);
+            for i in 0..pts.len() {
+                for j in (i + 1)..pts.len() {
+                    let dx = pts[j].0 - pts[i].0;
+                    if dx >= span_x * 0.20 {
+                        slopes.push((pts[j].1 - pts[i].1) / dx);
+                    }
+                }
+            }
+            if slopes.is_empty() {
+                continue;
+            }
+            let k0 = median_f(&mut slopes);
+            if k0.abs() > 0.03 {
+                continue; // > ~1.7 deg is not a horizontal/vertical document rule
+            }
+            let mut cs: Vec<f32> = pts.iter().map(|&(x, y)| y - k0 * x).collect();
+            let c0 = median_f(&mut cs);
+
+            // Evaluate every column along `p_lo_lim..p_hi_lim` around `q(p) = k0*p + c0`.
+            let plen = p_hi_lim - p_lo_lim;
+            let mut has_sig = vec![false; plen];
+            let mut min_ls = vec![255u8; plen];
+            let mut sats = vec![0u8; plen];
+            let mut iso_flags = vec![false; plen];
+            let mut thicks = vec![0u8; plen];
+
+            for i in 0..plen {
+                let p = p_lo_lim + i;
+                let qc = (k0 * p as f32 + c0).round() as i32;
+                if qc < 6 || qc + 6 >= perp_len as i32 {
+                    continue;
+                }
+                let q = qc as usize;
+                if has_content {
+                    let (u, v) = if horiz { (p as f32, q as f32) } else { (q as f32, p as f32) };
+                    let (gx, gy) = geo.map(u, v);
+                    if bg.is_content(gx, gy) {
+                        continue;
+                    }
+                }
+                let mut mn = 255u8;
+                let mut best_q = q;
+                for qq in (q - 1)..=(q + 1) {
+                    let lv = lum_at(p, qq);
+                    if lv < mn {
+                        mn = lv;
+                        best_q = qq;
+                    }
+                }
+                min_ls[i] = mn;
+                has_sig[i] = mn < 236;
+                if keep_color && has_sig[i] {
+                    let (u, v) = if horiz { (p as f32, best_q as f32) } else { (best_q as f32, p as f32) };
+                    let (gx, gy) = geo.map(u, v);
+                    sats[i] = sat_of(bilinear_rgb(norm, gx, gy)).round().clamp(0.0, 255.0) as u8;
+                }
+                let mut th = 0u8;
+                for qq in (q - 3)..=(q + 3) {
+                    if lum_at(p, qq) < 235 {
+                        th += 1;
+                    }
+                }
+                thicks[i] = th;
+                let ab = lum_at(p, q - 5).min(lum_at(p, q - 4)).min(lum_at(p, q - 3));
+                let blw = lum_at(p, q + 3).min(lum_at(p, q + 4)).min(lum_at(p, q + 5));
+                iso_flags[i] = ab >= 238 && blw >= 238;
+            }
+
+            // Longest contiguous run allowing internal halftone gaps <= `max_gap`.
+            let (mut best_s, mut best_e) = (0usize, 0usize);
+            let mut i = 0usize;
+            while i < plen {
+                if !has_sig[i] {
+                    i += 1;
+                    continue;
+                }
+                let s = i;
+                let mut last_sig = i;
+                let mut gap = 0usize;
+                i += 1;
+                while i < plen {
+                    if has_sig[i] {
+                        last_sig = i;
+                        gap = 0;
+                    } else {
+                        gap += 1;
+                        if gap > max_gap {
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                if last_sig + 1 - s > best_e.saturating_sub(best_s) {
+                    best_s = s;
+                    best_e = last_sig + 1;
+                }
+            }
+            if best_e <= best_s || best_e - best_s < min_len {
+                continue;
+            }
+
+            // Refine exact endpoints outward so faint dots right at the ends never get trimmed.
+            while best_s > 0 {
+                if min_ls[best_s - 1] < 238 {
+                    best_s -= 1;
+                } else if best_s >= 2 && min_ls[best_s - 2] < 232 {
+                    best_s -= 2;
+                } else if best_s >= 3 && min_ls[best_s - 3] < 224 {
+                    best_s -= 3;
+                } else {
+                    break;
+                }
+            }
+            while best_e < plen {
+                if min_ls[best_e] < 238 {
+                    best_e += 1;
+                } else if best_e + 1 < plen && min_ls[best_e + 1] < 232 {
+                    best_e += 2;
+                } else if best_e + 2 < plen && min_ls[best_e + 2] < 224 {
+                    best_e += 3;
+                } else {
+                    break;
+                }
+            }
+
+            let span = best_e - best_s;
+            let sig_cnt = (best_s..best_e).filter(|&idx| has_sig[idx]).count();
+            let iso_cnt = (best_s..best_e).filter(|&idx| iso_flags[idx]).count();
+            if sig_cnt * 100 < span * 92 || iso_cnt * 100 < span * 80 {
+                continue;
+            }
+
+            // Check thickness (strictly thin 1-3 px), neutral colour (skip pale blue notebook lines),
+            // and toner density (real printed thin rule, not faint 235 scan artifact).
+            let mut l_vals: Vec<f32> = Vec::with_capacity(span);
+            let mut sat_vals: Vec<f32> = Vec::with_capacity(span);
+            let mut th_vals: Vec<f32> = Vec::with_capacity(span);
+            let mut dark210_cnt = 0usize;
+            for idx in best_s..best_e {
+                if has_sig[idx] {
+                    let lv = min_ls[idx] as f32;
+                    l_vals.push(lv);
+                    sat_vals.push(sats[idx] as f32);
+                    th_vals.push(thicks[idx] as f32);
+                    if lv < 212.0 {
+                        dark210_cnt += 1;
+                    }
+                }
+            }
+            if l_vals.len() < min_len * 9 / 10 {
+                continue;
+            }
+            let med_l = median_f(&mut l_vals);
+            let med_sat = median_f(&mut sat_vals);
+            let med_th = median_f(&mut th_vals);
+            if med_th > 3.5 || !(40.0..=222.0).contains(&med_l) || dark210_cnt * 100 < span * 25 {
+                continue;
+            }
+            if keep_color && med_sat > 14.0 {
+                continue; // Preserve pale coloured notebook/grid lines in background layer
+            }
+
+            // Sub-pixel centerline refinement via intensity-weighted centroid along [best_s..best_e].
+            let mut fine_pts: Vec<(f32, f32)> = Vec::with_capacity(64);
+            let n_bins = 48usize;
+            for b in 0..n_bins {
+                let i0 = best_s + (span * b) / n_bins;
+                let i1 = best_s + (span * (b + 1)) / n_bins;
+                if i1 <= i0 {
+                    continue;
+                }
+                let mut w_sum = 0.0f32;
+                let mut y_sum = 0.0f32;
+                let mut p_sum = 0.0f32;
+                let mut cnt = 0usize;
+                for idx in i0..i1 {
+                    if !iso_flags[idx] || !has_sig[idx] {
+                        continue;
+                    }
+                    let p = p_lo_lim + idx;
+                    let qc = (k0 * p as f32 + c0).round() as i32;
+                    if qc < 3 || qc + 3 >= perp_len as i32 {
+                        continue;
+                    }
+                    let q = qc as usize;
+                    for qq in (q - 2)..=(q + 2) {
+                        let wv = (248.0 - lum_at(p, qq) as f32).max(0.0);
+                        if wv > 0.0 {
+                            w_sum += wv;
+                            y_sum += wv * qq as f32;
+                        }
+                    }
+                    p_sum += p as f32;
+                    cnt += 1;
+                }
+                if cnt >= 4 && w_sum > 10.0 {
+                    fine_pts.push((p_sum / cnt as f32, y_sum / w_sum));
+                }
+            }
+            let (k_fine, c_fine) = if fine_pts.len() >= 8 {
+                let fspan = (fine_pts.last().unwrap().0 - fine_pts.first().unwrap().0).max(1.0);
+                let mut fsl = Vec::with_capacity(fine_pts.len() * fine_pts.len() / 2);
+                for a in 0..fine_pts.len() {
+                    for b in (a + 1)..fine_pts.len() {
+                        let dx = fine_pts[b].0 - fine_pts[a].0;
+                        if dx >= fspan * 0.20 {
+                            fsl.push((fine_pts[b].1 - fine_pts[a].1) / dx);
+                        }
+                    }
+                }
+                if !fsl.is_empty() {
+                    let kf = median_f(&mut fsl);
+                    let mut fcs: Vec<f32> = fine_pts.iter().map(|&(x, y)| y - kf * x).collect();
+                    let cf = median_f(&mut fcs);
+                    let mut fres: Vec<f32> = fine_pts.iter().map(|&(x, y)| (y - (kf * x + cf)).abs()).collect();
+                    if median_f(&mut fres) > 0.85 {
+                        continue; // Not a straight line
+                    }
+                    (kf, cf)
+                } else {
+                    (k0, c0)
+                }
+            } else {
+                (k0, c0)
+            };
+
+            // Only restore rules that actually broke/faded in `mask` (>= 3% or >= 8 missing cols),
+            // leaving already-solid black table borders and drawing frames 100% untouched.
+            let mut missing_mask_cols = 0usize;
+            for idx in best_s..best_e {
+                let p = p_lo_lim + idx;
+                let qc = ((k_fine * p as f32 + c_fine) * 2.0 + 0.5).round() as i32;
+                let mut has_m = false;
+                for dq in -3i32..=3 {
+                    let qq = qc + dq;
+                    for dp in 0..2usize {
+                        let pp = p * 2 + dp;
+                        let (mx, my) = if horiz { (pp as i32, qq) } else { (qq, pp as i32) };
+                        if mx >= 0
+                            && my >= 0
+                            && (mx as usize) < mw_u
+                            && (my as usize) < mh_u
+                            && m_raw[my as usize * mw_u + mx as usize] == 0
+                        {
+                            has_m = true;
+                            break;
+                        }
+                    }
+                    if has_m {
+                        break;
+                    }
+                }
+                if !has_m {
+                    missing_mask_cols += 1;
+                }
+            }
+            if missing_mask_cols < 8 && missing_mask_cols * 100 < span * 3 {
+                continue;
+            }
+
+            // Deduplicate against already-accepted lines on the same axis.
+            let p_mid = (p_lo_lim + best_s + p_lo_lim + best_e) as f32 * 0.5;
+            let q_mid = k_fine * p_mid + c_fine;
+            if accepted.iter().any(|r| ((r.k * p_mid + r.c) - q_mid).abs() < 4.5) {
+                continue;
+            }
+
+            accepted.push(RestoredRule {
+                horiz,
+                k: k_fine,
+                c: c_fine,
+                p0: p_lo_lim + best_s,
+                p1: p_lo_lim + best_e - 1,
+                iso: iso_flags[best_s..best_e].to_vec(),
+            });
+        }
+
+        // Skip repeating full-page notebook ruled grids (>= 10 uniformly spaced full-width lines).
+        if accepted.len() >= 10 {
+            let mut mids: Vec<f32> = accepted
+                .iter()
+                .map(|r| r.k * (par_len as f32 * 0.5) + r.c)
+                .collect();
+            mids.sort_by(|a, b| a.total_cmp(b));
+            let mut gaps: Vec<f32> = mids.windows(2).map(|w| w[1] - w[0]).collect();
+            let med_gap = median_f(&mut gaps);
+            let uniform = gaps.iter().filter(|&&g| (g - med_gap).abs() <= 4.0).count();
+            if uniform * 100 >= gaps.len().max(1) * 70 {
+                return Vec::new();
+            }
+        }
+
+        accepted
+    };
+
+    let mut rules = detect_axis(true, mask);
+    rules.extend(detect_axis(false, mask));
+    if rules.is_empty() {
+        return;
+    }
+
+    // Paint each restored rule cleanly into the 600-dpi `mask` as a continuous, uniform 3-px stroke
+    // (~0.13 mm = 1.5 px at 300 dpi, matching 1–2 px native rules with zero brightness beating).
+    let m_raw = mask.as_mut();
+    for rule in rules {
+        let pp_start = rule.p0 * 2;
+        let pp_end = rule.p1 * 2 + 1;
+        for pp in pp_start..=pp_end {
+            let p300 = pp / 2;
+            let iso = rule.iso[p300 - rule.p0];
+            let p_f = (pp as f32 + 0.5) * 0.5 - 0.5;
+            let qq_c = ((rule.k * p_f + rule.c + 0.5) * 2.0 - 0.5).round() as i32;
+            if iso {
+                // Clear ragged stray halftone specks within ±4 600-dpi px on isolated segments
+                // (never clearing where perpendicular lines or nearby glyphs touch the rule).
+                for dq in -4i32..=4 {
+                    let qq = qq_c + dq;
+                    let (mx, my) = if rule.horiz { (pp as i32, qq) } else { (qq, pp as i32) };
+                    if mx >= 0 && my >= 0 && (mx as usize) < mw_u && (my as usize) < mh_u {
+                        m_raw[my as usize * mw_u + mx as usize] = 255;
+                    }
+                }
+            }
+            for dq in -1i32..=1 {
+                let qq = qq_c + dq;
+                let (mx, my) = if rule.horiz { (pp as i32, qq) } else { (qq, pp as i32) };
+                if mx >= 0 && my >= 0 && (mx as usize) < mw_u && (my as usize) < mh_u {
+                    m_raw[my as usize * mw_u + mx as usize] = 0;
+                }
+            }
+        }
+    }
+}
+
 // ───────────────────────────── page pipeline ─────────────────────────────
 
 pub(crate) struct CleanedPage {
@@ -7583,22 +8220,29 @@ fn clean_page_with_overlays_cancel(
         .collect();
     let page_tone = estimate_paper_tone(&norm, &nlum, &bg);
 
-    // 300-dpi cleaned page in the corrected frame
+    // 300-dpi cleaned page in the corrected frame (also capturing unclipped normalized luma
+    // in the exact same resampling pass for thin halftone rule restoration).
     let mut clean = RgbImage::new(ww, wh);
-    clean.par_chunks_mut(3 * ww as usize).enumerate().for_each(|(v, row)| {
-        let vf = v as f32;
-        let (a0, a1) = geo.field.row_coeffs(vf);
-        for u in 0..ww as usize {
-            let (x, y) = geo.map_row(u as f32, vf, a0, a1);
-            let px = bicubic_rgb(&norm, x, y);
-            let out = if bg_has_content && bg.is_content(x, y) {
-                content_tone_px(px, opts.keep_color, bg.is_core(x, y))
-            } else {
-                tone_px(px, &page_tone, opts.keep_color)
-            };
-            row[u * 3..u * 3 + 3].copy_from_slice(&out);
-        }
-    });
+    let mut norm_l300 = vec![255u8; (ww as usize) * (wh as usize)];
+    clean
+        .par_chunks_mut(3 * ww as usize)
+        .zip(norm_l300.par_chunks_mut(ww as usize))
+        .enumerate()
+        .for_each(|(v, (row, lrow))| {
+            let vf = v as f32;
+            let (a0, a1) = geo.field.row_coeffs(vf);
+            for u in 0..ww as usize {
+                let (x, y) = geo.map_row(u as f32, vf, a0, a1);
+                let px = bicubic_rgb(&norm, x, y);
+                lrow[u] = luma_f(px).round().clamp(0.0, 255.0) as u8;
+                let out = if bg_has_content && bg.is_content(x, y) {
+                    content_tone_px(px, opts.keep_color, bg.is_core(x, y))
+                } else {
+                    tone_px(px, &page_tone, opts.keep_color)
+                };
+                row[u * 3..u * 3 + 3].copy_from_slice(&out);
+            }
+        });
     if opts.remove_borders {
         specks_removed += strip_solid_edge_borders(&mut clean, &norm, &bg, &geo);
     }
@@ -7956,8 +8600,24 @@ fn clean_page_with_overlays_cancel(
             }
         }
     }
-    drop(norm);
     drop(nlum);
+
+    if !noisy_paper {
+        restore_thin_halftone_rules(
+            &norm_l300,
+            &norm,
+            &bg,
+            &geo,
+            border,
+            &mut mask,
+            ww,
+            wh,
+            eff_dpi,
+            opts.keep_color,
+        );
+    }
+    drop(norm);
+    drop(norm_l300);
 
     // background: drop neutral pixels the text layer already covers
     let mut cover = vec![false; (ww as usize) * (wh as usize)];
@@ -15061,5 +15721,188 @@ mod tests {
             }
             assert!(stain_min >= 245, "{label}: soft oval stain did not whiten (min_luma={stain_min})");
         }
+    }
+
+    #[test]
+    fn thin_halftone_rules_stay_continuous_and_uniform_without_joining_dots_dashes_or_text() {
+        // 400 dpi page modeling real `ke-manh-1..4.png` (1-2 px laser-halftone rules spanning most
+        // of the page width, slightly tilted -0.25 deg) alongside dotted form leaders ("........"),
+        // an intentional dashed line ("- - - -"), and normal text lines.
+        let dpi = 400.0f32;
+        let (w, h) = (2400u32, 1800u32);
+        let mut img = RgbImage::from_pixel(w, h, Rgb([254, 254, 255]));
+
+        // Normal text rows at top (with clear word spaces every 120 px)
+        for row in 0..3u32 {
+            let y0 = 120 + row * 95;
+            for x in 180..2220u32 {
+                if ((x - 180) / 80) % 2 == 1 {
+                    continue; // wide word spaces
+                }
+                for dy in 0..22u32 {
+                    if (x % 10) < 3 || dy < 3 || dy > 18 {
+                        img.put_pixel(x, y0 + dy, Rgb([24, 24, 28]));
+                    }
+                }
+            }
+        }
+
+        let rule_x0 = 160u32;
+        let rule_x1 = 2240u32; // 2080 px = 132 mm (86.7% of page width)
+        let tilt = (-0.25f32).to_radians().tan();
+
+        // Rule 1: very faint 2-px halftone rule like `ke-manh-1..3` (luma oscillating 155..215)
+        let r1_y0 = 560.0f32;
+        for x in rule_x0..=rule_x1 {
+            let yc = (r1_y0 + (x as f32 - rule_x0 as f32) * tilt).round() as u32;
+            let phase = (x % 4) as i32;
+            let v1 = match phase {
+                0 => 158u8,
+                1 => 176,
+                2 => 206,
+                _ => 186,
+            };
+            let v2 = (v1 as u16 + 26).min(244) as u8;
+            img.put_pixel(x, yc, Rgb([v1, v1, v1]));
+            img.put_pixel(x, yc + 1, Rgb([v2, v2, v2]));
+        }
+
+        // Rule 2: 4-px periodic laser-screen dotted hairline like `ke-manh-4` (dots 60..145, gaps 215..232)
+        let r2_y0 = 760.0f32;
+        for x in rule_x0..=rule_x1 {
+            let yc = (r2_y0 + (x as f32 - rule_x0 as f32) * tilt).round() as u32;
+            let phase = (x % 4) as i32;
+            let v1 = match phase {
+                0 => 226u8,
+                1 => 145,
+                2 => 68,
+                _ => 168,
+            };
+            let v2 = match phase {
+                0 => 222u8,
+                1 => 132,
+                2 => 62,
+                _ => 162,
+            };
+            img.put_pixel(x, yc, Rgb([v1, v1, v1]));
+            img.put_pixel(x, yc + 1, Rgb([v2, v2, v2]));
+        }
+
+        // Dotted leader line ("........"): 6-px dots spaced every 30 px (24-px pure white gaps!)
+        let dot_y = 1040u32;
+        let mut x = 180u32;
+        while x + 6 < 2220 {
+            for dy in 0..6u32 {
+                for dx in 0..6u32 {
+                    img.put_pixel(x + dx, dot_y + dy, Rgb([22, 22, 24]));
+                }
+            }
+            x += 30;
+        }
+
+        // Intentional dashed line ("- - - -"): 36-px dashes with 36-px pure white gaps!
+        let dash_y = 1280u32;
+        let mut x = 180u32;
+        while x + 36 < 2220 {
+            for dy in 0..4u32 {
+                for dx in 0..36u32 {
+                    img.put_pixel(x + dx, dash_y + dy, Rgb([22, 22, 24]));
+                }
+            }
+            x += 72;
+        }
+
+        let opts = ScanCleanOptions {
+            straighten: false,
+            remove_borders: true,
+            despeckle: true,
+            ..Default::default()
+        };
+        let page = clean_page(img, dpi, 0, &opts);
+        let comp = composite_for_display(&page, 0);
+        let scale = comp.width() as f32 / w as f32;
+
+        // 1. Both thin halftone rules must be 100% continuous, uniform darkness, and exact endpoints!
+        for (name, ry0) in [("ke-manh-faint", r1_y0), ("ke-manh-screen", r2_y0)] {
+            let sx0 = (rule_x0 as f32 * scale).round() as u32;
+            let sx1 = (rule_x1 as f32 * scale).round() as u32;
+            let mut col_mins = Vec::with_capacity((sx1 - sx0 + 1) as usize);
+            for sx in sx0..=sx1 {
+                let yc = ((ry0 + (sx as f32 / scale - rule_x0 as f32) * tilt) * scale).round() as i32;
+                let mut mn = 255u8;
+                for dy in -3..=3i32 {
+                    let y = (yc + dy).clamp(0, comp.height() as i32 - 1) as u32;
+                    mn = mn.min(luma(comp.get_pixel(sx, y)));
+                }
+                col_mins.push(mn);
+            }
+            let white_gaps = col_mins.iter().filter(|&&v| v >= 200).count();
+            assert_eq!(
+                white_gaps, 0,
+                "{name}: rule has {white_gaps} broken/faded columns out of {}",
+                col_mins.len()
+            );
+            // Both endpoints must not shrink (first 3 cols and last 3 cols must be dark!)
+            assert!(
+                col_mins[0..3].iter().all(|&v| v < 80) && col_mins[col_mins.len() - 3..].iter().all(|&v| v < 80),
+                "{name}: endpoints shortened: left={:?} right={:?}",
+                &col_mins[0..5],
+                &col_mins[col_mins.len() - 5..]
+            );
+            // Uniform darkness along the entire length
+            let mut sorted = col_mins.clone();
+            sorted.sort_unstable();
+            let spread = sorted[sorted.len() * 9 / 10] - sorted[sorted.len() / 10];
+            assert!(
+                spread <= 25,
+                "{name}: uneven darkness along rule (p10={}, p90={})",
+                sorted[sorted.len() / 10],
+                sorted[sorted.len() * 9 / 10]
+            );
+        }
+
+        // 2. Dotted leader line gaps MUST remain white (not joined!)
+        let sy_dot = (dot_y as f32 * scale).round() as u32;
+        let mut dot_gap_white = 0usize;
+        let mut dot_gap_tot = 0usize;
+        let mut gx = 180u32;
+        while gx + 30 < 2220 {
+            let mid_x = ((gx + 18) as f32 * scale).round() as u32;
+            dot_gap_tot += 1;
+            let mn = ((sy_dot - 2)..=(sy_dot + 6))
+                .map(|y| luma(comp.get_pixel(mid_x, y)))
+                .min()
+                .unwrap_or(255);
+            if mn >= 245 {
+                dot_gap_white += 1;
+            }
+            gx += 30;
+        }
+        assert!(
+            dot_gap_white * 100 >= dot_gap_tot * 95,
+            "dotted leader line was wrongly joined: only {dot_gap_white}/{dot_gap_tot} gaps stayed white"
+        );
+
+        // 3. Intentional dashed line gaps MUST remain white (not joined!)
+        let sy_dash = (dash_y as f32 * scale).round() as u32;
+        let mut dash_gap_white = 0usize;
+        let mut dash_gap_tot = 0usize;
+        let mut gx = 180u32;
+        while gx + 72 < 2220 {
+            let mid_x = ((gx + 54) as f32 * scale).round() as u32;
+            dash_gap_tot += 1;
+            let mn = ((sy_dash - 2)..=(sy_dash + 6))
+                .map(|y| luma(comp.get_pixel(mid_x, y)))
+                .min()
+                .unwrap_or(255);
+            if mn >= 245 {
+                dash_gap_white += 1;
+            }
+            gx += 72;
+        }
+        assert!(
+            dash_gap_white * 100 >= dash_gap_tot * 95,
+            "intentional dashed line was wrongly joined: only {dash_gap_white}/{dash_gap_tot} gaps stayed white"
+        );
     }
 }
