@@ -858,12 +858,13 @@ fn estimate_paper_tone(norm: &RgbImage, nlum: &[u8], bg: &Background) -> Tone {
     while ty + 16 <= hu.saturating_sub(margin_y) {
         let mut tx = margin_x;
         while tx + 16 <= wu.saturating_sub(margin_x) {
-            if has_content
+            if (has_content
                 && (bg.is_content(tx as f32, ty as f32)
                     || bg.is_content((tx + 15) as f32, ty as f32)
                     || bg.is_content(tx as f32, (ty + 15) as f32)
                     || bg.is_content((tx + 15) as f32, (ty + 15) as f32)
-                    || bg.is_content((tx + 8) as f32, (ty + 8) as f32))
+                    || bg.is_content((tx + 8) as f32, (ty + 8) as f32)))
+                || (!bg.light_boxes.is_empty() && bg.is_light_box((tx + 8) as f32, (ty + 8) as f32))
             {
                 tx += 32;
                 continue;
@@ -2867,6 +2868,698 @@ fn apply_edge_shadows(img: &mut RgbImage, sh: &EdgeShadows) {
     });
 }
 
+/// A straight-edged, uniform ultra-light grey/halftone rectangular box (such as a shaded
+/// statistics panel or pale form box) detected on pre-normalized paper so its background stays
+/// uniformly shaded in the background layer while text inside stays crisp in the 600-dpi mask.
+#[derive(Clone, Debug)]
+struct LightGrayBox {
+    /// Four straight boundary lines in source (`norm`) pixel coordinates:
+    /// top (`y >= k_t*x + c_t`), bottom (`y <= k_b*x + c_b`),
+    /// left (`x >= k_l*y + c_l`), right (`x <= k_r*y + c_r`).
+    k_t: f32,
+    c_t: f32,
+    k_b: f32,
+    c_b: f32,
+    k_l: f32,
+    c_l: f32,
+    k_r: f32,
+    c_r: f32,
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+    fill_rgb: [u8; 3],
+    fill_gray: u8,
+}
+
+impl LightGrayBox {
+    #[inline]
+    fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.min_x
+            && x <= self.max_x
+            && y >= self.min_y
+            && y <= self.max_y
+            && y >= self.k_t * x + self.c_t
+            && y <= self.k_b * x + self.c_b
+            && x >= self.k_l * y + self.c_l
+            && x <= self.k_r * y + self.c_r
+    }
+}
+
+/// Detect straight-edged, uniform ultra-light grey halftone rectangular boxes (`norm_l` ~ 212..243)
+/// that block-max background estimation or Rule (e) would otherwise bleach white, while strictly
+/// rejecting soft stains, smudges, and lighting gradients lacking 4 straight sharp edges.
+#[allow(clippy::too_many_arguments)]
+fn detect_light_gray_boxes(
+    img: &RgbImage,
+    dpi: f32,
+    block: u32,
+    gw: usize,
+    gh: usize,
+    is_paper: &[bool],
+    true_paper_rgb: [f32; 3],
+    true_paper_l: f32,
+) -> (Vec<LightGrayBox>, Vec<bool>) {
+    let n = gw * gh;
+    let mut box_blocks = vec![false; n];
+    if gw < 16 || gh < 16 || true_paper_l < 165.0 || !dpi.is_finite() || dpi < 50.0 {
+        return (Vec::new(), box_blocks);
+    }
+    let (w, h) = img.dimensions();
+    let wu = w as usize;
+    let raw = img.as_raw();
+    let mm = dpi / 25.4;
+    let block_mm = block as f32 * 25.4 / dpi;
+    let ink_cut = true_paper_l * 0.62;
+    let step = if block <= 8 { 1usize } else { 2usize };
+
+    let median_f = |vals: &mut [f32]| -> f32 {
+        if vals.is_empty() {
+            return 0.0;
+        }
+        vals.sort_by(|a, b| a.total_cmp(b));
+        vals[vals.len() / 2]
+    };
+    let percentile_f = |vals: &mut [f32], num: usize, den: usize| -> f32 {
+        if vals.is_empty() {
+            return 0.0;
+        }
+        vals.sort_by(|a, b| a.total_cmp(b));
+        vals[(vals.len() * num / den).min(vals.len() - 1)]
+    };
+
+    // 1. Compute non-ink block mean RGB and luma in parallel (area-averages halftone screens in ~1 ms).
+    let med_data: Vec<([f32; 3], f32, bool)> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let (gx, gy) = ((i % gw) as u32, (i / gw) as u32);
+            let x0 = (gx * block) as usize;
+            let y0 = (gy * block) as usize;
+            let x1 = ((gx + 1) * block).min(w) as usize;
+            let y1 = ((gy + 1) * block).min(h) as usize;
+            let (mut sr, mut sg, mut sb) = (0.0f32, 0.0f32, 0.0f32);
+            let mut cnt = 0u32;
+            let mut y = y0;
+            while y < y1 {
+                let row = y * wu * 3;
+                let mut x = x0;
+                while x < x1 {
+                    let o = row + x * 3;
+                    let (r, g, b) = (raw[o] as f32, raw[o + 1] as f32, raw[o + 2] as f32);
+                    let l = 0.299 * r + 0.587 * g + 0.114 * b;
+                    if l >= ink_cut {
+                        sr += r;
+                        sg += g;
+                        sb += b;
+                        cnt += 1;
+                    }
+                    x += step;
+                }
+                y += step;
+            }
+            if cnt >= 4 {
+                let inv = 1.0 / cnt as f32;
+                let rgb = [sr * inv, sg * inv, sb * inv];
+                (rgb, luma_f(rgb), false)
+            } else {
+                (true_paper_rgb, true_paper_l, true)
+            }
+        })
+        .collect();
+
+    // 2. Build a coarse 16x22 local paper ceiling (85th percentile + 3x3 max) so gentle page-wide
+    //    illumination gradients don't look like boxes while large boxes don't depress their own ceiling.
+    let cgx_n = 16usize.min(gw);
+    let cgy_n = 22usize.min(gh);
+    let mut coarse = vec![true_paper_l; cgx_n * cgy_n];
+    let mut tmp_l = Vec::with_capacity(256);
+    for cy in 0..cgy_n {
+        let gy0 = (cy * gh) / cgy_n;
+        let gy1 = (((cy + 1) * gh) / cgy_n).max(gy0 + 1);
+        for cx in 0..cgx_n {
+            let gx0 = (cx * gw) / cgx_n;
+            let gx1 = (((cx + 1) * gw) / cgx_n).max(gx0 + 1);
+            tmp_l.clear();
+            for gy in gy0..gy1 {
+                let row = gy * gw;
+                for gx in gx0..gx1 {
+                    let idx = row + gx;
+                    if is_paper[idx] && !med_data[idx].2 {
+                        tmp_l.push(med_data[idx].1);
+                    }
+                }
+            }
+            if tmp_l.len() >= 8 {
+                coarse[cy * cgx_n + cx] = percentile_f(&mut tmp_l, 85, 100);
+            }
+        }
+    }
+    let mut coarse_max = coarse.clone();
+    for cy in 0..cgy_n {
+        for cx in 0..cgx_n {
+            let mut m = coarse[cy * cgx_n + cx];
+            for dy in -1i32..=1 {
+                let ny = (cy as i32 + dy).clamp(0, cgy_n as i32 - 1) as usize;
+                for dx in -1i32..=1 {
+                    let nx = (cx as i32 + dx).clamp(0, cgx_n as i32 - 1) as usize;
+                    m = m.max(coarse[ny * cgx_n + nx]);
+                }
+            }
+            coarse_max[cy * cgx_n + cx] = m;
+        }
+    }
+    let local_ceil = |gx: usize, gy: usize| -> f32 {
+        let fx = ((gx as f32 + 0.5) * cgx_n as f32 / gw as f32 - 0.5).clamp(0.0, (cgx_n - 1) as f32);
+        let fy = ((gy as f32 + 0.5) * cgy_n as f32 / gh as f32 - 0.5).clamp(0.0, (cgy_n - 1) as f32);
+        let x0 = fx as usize;
+        let y0 = fy as usize;
+        let x1 = (x0 + 1).min(cgx_n - 1);
+        let y1 = (y0 + 1).min(cgy_n - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let a = coarse_max[y0 * cgx_n + x0] * (1.0 - tx) + coarse_max[y0 * cgx_n + x1] * tx;
+        let b = coarse_max[y1 * cgx_n + x0] * (1.0 - tx) + coarse_max[y1 * cgx_n + x1] * tx;
+        a * (1.0 - ty) + b * ty
+    };
+
+    // Estimate flat paper block-median IQR as a noise floor guard.
+    let mut paper_dev_samples = Vec::with_capacity(1024);
+    let pstep = (n / 1024).max(1);
+    for i in (0..n).step_by(pstep) {
+        if is_paper[i] && !med_data[i].2 {
+            let c = local_ceil(i % gw, i / gw);
+            let d = (c - med_data[i].1).abs();
+            if d <= 18.0 {
+                paper_dev_samples.push(med_data[i].1 - c);
+            }
+        }
+    }
+    let paper_iqr = if paper_dev_samples.len() >= 32 {
+        let p75 = percentile_f(&mut paper_dev_samples, 75, 100);
+        let p25 = percentile_f(&mut paper_dev_samples, 25, 100);
+        (p75 - p25).max(0.0)
+    } else {
+        0.0
+    };
+
+    // 3. Segment candidate light-grey blocks inside `is_paper`.
+    let mut cand = vec![false; n];
+    for gy in 0..gh {
+        let row = gy * gw;
+        for gx in 0..gw {
+            let idx = row + gx;
+            if !is_paper[idx] || med_data[idx].2 {
+                continue;
+            }
+            let ce = local_ceil(gx, gy);
+            let drop = ce - med_data[idx].1;
+            if (5.5..=48.0).contains(&drop) && chroma_diff(med_data[idx].0, true_paper_rgb) <= 24.0 {
+                cand[idx] = true;
+            }
+        }
+    }
+    // Bridge isolated ink-heavy blocks (dense bold letters inside a box) surrounded by >= 3 cand neighbors.
+    let mut bridged = cand.clone();
+    for gy in 1..gh.saturating_sub(1) {
+        let row = gy * gw;
+        for gx in 1..gw.saturating_sub(1) {
+            let idx = row + gx;
+            if !cand[idx] && is_paper[idx] && med_data[idx].2 {
+                let nb = cand[idx - 1] as u8
+                    + cand[idx + 1] as u8
+                    + cand[idx - gw] as u8
+                    + cand[idx + gw] as u8;
+                if nb >= 3 {
+                    bridged[idx] = true;
+                }
+            }
+        }
+    }
+    cand = bridged;
+
+    // Theil–Sen 1D line fitter for contour coordinates `(coord, edge_pos)`.
+    let fit_line = |pts: &[(f32, f32)]| -> Option<(f32, f32, f32, f32)> {
+        if pts.len() < 6 {
+            return None;
+        }
+        let span = (pts.last().unwrap().0 - pts.first().unwrap().0).abs();
+        if span < 4.0 {
+            return None;
+        }
+        let min_dx = span * 0.15;
+        let stride = (pts.len() / 48).max(1);
+        let sub: Vec<(f32, f32)> = pts.iter().copied().step_by(stride).collect();
+        let mut slopes = Vec::with_capacity(sub.len() * sub.len() / 2);
+        for i in 0..sub.len() {
+            for j in (i + 1)..sub.len() {
+                let dx = sub[j].0 - sub[i].0;
+                if dx > min_dx {
+                    slopes.push((sub[j].1 - sub[i].1) / dx);
+                }
+            }
+        }
+        if slopes.is_empty() {
+            return None;
+        }
+        let k = median_f(&mut slopes);
+        let mut cs: Vec<f32> = pts.iter().map(|&(x, y)| y - k * x).collect();
+        let c = median_f(&mut cs);
+        let mut res: Vec<f32> = pts.iter().map(|&(x, y)| (y - (k * x + c)).abs()).collect();
+        let inliers = res.iter().filter(|&&r| r <= 1.25).count();
+        let mad = median_f(&mut res);
+        Some((k, c, mad, inliers as f32 / pts.len() as f32))
+    };
+
+    let min_w_blocks = (10.0 / block_mm).round().max(8.0) as usize;
+    let min_h_blocks = (5.0 / block_mm).round().max(5.0) as usize;
+    let min_area_blocks = (75.0 / (block_mm * block_mm)).round().clamp(50.0, 140.0) as usize;
+    let mut vis = vec![false; n];
+    let mut stack = Vec::new();
+    let mut boxes = Vec::new();
+
+    for start in 0..n {
+        if !cand[start] || vis[start] {
+            continue;
+        }
+        vis[start] = true;
+        stack.push(start);
+        let mut cells = Vec::new();
+        let (mut x0, mut x1, mut y0, mut y1) = (gw, 0usize, gh, 0usize);
+        while let Some(u) = stack.pop() {
+            let (ux, uy) = (u % gw, u / gw);
+            x0 = x0.min(ux);
+            x1 = x1.max(ux);
+            y0 = y0.min(uy);
+            y1 = y1.max(uy);
+            cells.push(u);
+            let nbrs = [
+                (ux > 0).then(|| u - 1),
+                (ux + 1 < gw).then(|| u + 1),
+                (uy > 0).then(|| u - gw),
+                (uy + 1 < gh).then(|| u + gw),
+            ];
+            for v in nbrs.into_iter().flatten() {
+                if cand[v] && !vis[v] {
+                    vis[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        let bw = x1 - x0 + 1;
+        let bh = y1 - y0 + 1;
+        if bw < min_w_blocks
+            || bh < min_h_blocks
+            || cells.len() < min_area_blocks
+            || bw * bh * 100 > n * 65
+        {
+            continue;
+        }
+        // Require interior box (at least 2 blocks away from page borders on all 4 sides).
+        if x0 < 2 || y0 < 2 || x1 + 2 >= gw || y1 + 2 >= gh {
+            continue;
+        }
+
+        // Fill interior holes (caused by bold text strokes inside the box) via exterior flood fill.
+        let pw = bw + 2;
+        let ph = bh + 2;
+        let mut mask = vec![false; pw * ph];
+        for &u in &cells {
+            mask[((u / gw) - y0 + 1) * pw + ((u % gw) - x0 + 1)] = true;
+        }
+        let mut ext = vec![false; pw * ph];
+        let mut fq = vec![0usize];
+        ext[0] = true;
+        while let Some(idx) = fq.pop() {
+            let (lx, ly) = (idx % pw, idx / pw);
+            let nbrs = [
+                (lx > 0).then(|| idx - 1),
+                (lx + 1 < pw).then(|| idx + 1),
+                (ly > 0).then(|| idx - pw),
+                (ly + 1 < ph).then(|| idx + pw),
+            ];
+            for nb in nbrs.into_iter().flatten() {
+                if !mask[nb] && !ext[nb] {
+                    ext[nb] = true;
+                    fq.push(nb);
+                }
+            }
+        }
+        let mut filled_area = 0usize;
+        for ly in 1..=bh {
+            for lx in 1..=bw {
+                let pi = ly * pw + lx;
+                if !ext[pi] {
+                    mask[pi] = true;
+                    filled_area += 1;
+                }
+            }
+        }
+        let fill_ratio = filled_area as f32 / (bw * bh) as f32;
+        if fill_ratio < 0.80 {
+            continue; // Oval/irregular stain or non-rectangular shape
+        }
+
+        // Extract top, bottom, left, right contours (skipping outermost 1-block corners).
+        let mut top_pts = Vec::with_capacity(bw);
+        let mut bot_pts = Vec::with_capacity(bw);
+        for lx in 2..bw {
+            let gx = x0 + lx - 1;
+            let mut yt = None;
+            let mut yb = None;
+            for ly in 1..=bh {
+                if mask[ly * pw + lx] {
+                    if yt.is_none() {
+                        yt = Some(y0 + ly - 1);
+                    }
+                    yb = Some(y0 + ly - 1);
+                }
+            }
+            if let (Some(t), Some(b)) = (yt, yb) {
+                top_pts.push((gx as f32, t as f32));
+                bot_pts.push((gx as f32, (b + 1) as f32));
+            }
+        }
+        let mut lft_pts = Vec::with_capacity(bh);
+        let mut rgt_pts = Vec::with_capacity(bh);
+        for ly in 2..bh {
+            let gy = y0 + ly - 1;
+            let mut xl = None;
+            let mut xr = None;
+            for lx in 1..=bw {
+                if mask[ly * pw + lx] {
+                    if xl.is_none() {
+                        xl = Some(x0 + lx - 1);
+                    }
+                    xr = Some(x0 + lx - 1);
+                }
+            }
+            if let (Some(l), Some(r)) = (xl, xr) {
+                lft_pts.push((gy as f32, l as f32));
+                rgt_pts.push((gy as f32, (r + 1) as f32));
+            }
+        }
+
+        let (Some((kt, ct, mad_t, in_t)), Some((kb, cb, mad_b, in_b)), Some((kl, cl, mad_l, in_l)), Some((kr, cr, mad_r, in_r))) =
+            (fit_line(&top_pts), fit_line(&bot_pts), fit_line(&lft_pts), fit_line(&rgt_pts))
+        else {
+            continue;
+        };
+        // Strict 4-straight-edge rectangle check.
+        if mad_t > 0.65
+            || mad_b > 0.65
+            || mad_l > 0.65
+            || mad_r > 0.65
+            || in_t < 0.82
+            || in_b < 0.82
+            || in_l < 0.82
+            || in_r < 0.82
+            || kt.abs() > 0.06
+            || kl.abs() > 0.06
+            || (kt - kb).abs() > 0.04
+            || (kl - kr).abs() > 0.04
+            || (kt + kl).abs() > 0.05
+        {
+            continue;
+        }
+
+        // Measure interior tone & uniformity (shrunk 1 block inward from all 4 lines).
+        let mut in_r = Vec::with_capacity(filled_area);
+        let mut in_g = Vec::with_capacity(filled_area);
+        let mut in_b_ch = Vec::with_capacity(filled_area);
+        let mut in_l_v = Vec::with_capacity(filled_area);
+        for gy in (y0 + 1)..y1 {
+            let yf = gy as f32 + 0.5;
+            let row = gy * gw;
+            for gx in (x0 + 1)..x1 {
+                let xf = gx as f32 + 0.5;
+                if yf >= kt * xf + ct + 1.0
+                    && yf <= kb * xf + cb - 1.0
+                    && xf >= kl * yf + cl + 1.0
+                    && xf <= kr * yf + cr - 1.0
+                {
+                    let idx = row + gx;
+                    if !med_data[idx].2 {
+                        in_r.push(med_data[idx].0[0]);
+                        in_g.push(med_data[idx].0[1]);
+                        in_b_ch.push(med_data[idx].0[2]);
+                        in_l_v.push(med_data[idx].1);
+                    }
+                }
+            }
+        }
+        if in_l_v.len() < 16 {
+            continue;
+        }
+        let box_med_rgb = [
+            median_f(&mut in_r),
+            median_f(&mut in_g),
+            median_f(&mut in_b_ch),
+        ];
+        let box_med_l = median_f(&mut in_l_v);
+        let box_iqr = percentile_f(&mut in_l_v, 75, 100) - percentile_f(&mut in_l_v, 25, 100);
+        let box_span90 = percentile_f(&mut in_l_v, 90, 100) - percentile_f(&mut in_l_v, 10, 100);
+        if box_iqr > 8.0 || box_span90 > 16.5 {
+            continue; // Uneven gradient or blotch, not a flat light-grey box
+        }
+
+        // Measure exterior paper ring & block-level step across all 4 edges.
+        let mut out_r = Vec::with_capacity(2 * (bw + bh));
+        let mut out_g = Vec::with_capacity(2 * (bw + bh));
+        let mut out_b = Vec::with_capacity(2 * (bw + bh));
+        let mut out_l = Vec::with_capacity(2 * (bw + bh));
+        let mut step_top = Vec::with_capacity(bw);
+        let mut step_bot = Vec::with_capacity(bw);
+        let mut step_lft = Vec::with_capacity(bh);
+        let mut step_rgt = Vec::with_capacity(bh);
+
+        for gx in (x0 + 1)..x1 {
+            let yt = (kt * gx as f32 + ct).round() as i32;
+            let yb = (kb * gx as f32 + cb).round() as i32;
+            if yt >= 2 && (yt + 1) < gh as i32 {
+                let io = (yt - 2) as usize * gw + gx;
+                let ii = (yt + 1) as usize * gw + gx;
+                if !med_data[io].2 && !med_data[ii].2 {
+                    out_r.push(med_data[io].0[0]);
+                    out_g.push(med_data[io].0[1]);
+                    out_b.push(med_data[io].0[2]);
+                    out_l.push(med_data[io].1);
+                    step_top.push(med_data[io].1 - med_data[ii].1);
+                }
+            }
+            if yb >= 2 && (yb + 1) < gh as i32 {
+                let io = (yb + 1) as usize * gw + gx;
+                let ii = (yb - 2) as usize * gw + gx;
+                if !med_data[io].2 && !med_data[ii].2 {
+                    out_r.push(med_data[io].0[0]);
+                    out_g.push(med_data[io].0[1]);
+                    out_b.push(med_data[io].0[2]);
+                    out_l.push(med_data[io].1);
+                    step_bot.push(med_data[io].1 - med_data[ii].1);
+                }
+            }
+        }
+        for gy in (y0 + 1)..y1 {
+            let xl = (kl * gy as f32 + cl).round() as i32;
+            let xr = (kr * gy as f32 + cr).round() as i32;
+            if xl >= 2 && (xl + 1) < gw as i32 {
+                let io = gy * gw + (xl - 2) as usize;
+                let ii = gy * gw + (xl + 1) as usize;
+                if !med_data[io].2 && !med_data[ii].2 {
+                    out_r.push(med_data[io].0[0]);
+                    out_g.push(med_data[io].0[1]);
+                    out_b.push(med_data[io].0[2]);
+                    out_l.push(med_data[io].1);
+                    step_lft.push(med_data[io].1 - med_data[ii].1);
+                }
+            }
+            if xr >= 2 && (xr + 1) < gw as i32 {
+                let io = gy * gw + (xr + 1) as usize;
+                let ii = gy * gw + (xr - 2) as usize;
+                if !med_data[io].2 && !med_data[ii].2 {
+                    out_r.push(med_data[io].0[0]);
+                    out_g.push(med_data[io].0[1]);
+                    out_b.push(med_data[io].0[2]);
+                    out_l.push(med_data[io].1);
+                    step_rgt.push(med_data[io].1 - med_data[ii].1);
+                }
+            }
+        }
+        if out_l.len() < 16
+            || step_top.len() < 4
+            || step_bot.len() < 4
+            || step_lft.len() < 4
+            || step_rgt.len() < 4
+        {
+            continue;
+        }
+        let outer_rgb = [median_f(&mut out_r), median_f(&mut out_g), median_f(&mut out_b)];
+        let outer_l = median_f(&mut out_l);
+        if outer_l < true_paper_l - 22.0 {
+            continue;
+        }
+        let drop = outer_l - box_med_l;
+        let min_drop = (7.5f32).max(paper_iqr * 1.8);
+        if drop < min_drop || drop > 44.0 {
+            continue;
+        }
+        let fill_f = [
+            (box_med_rgb[0] * 255.0 / outer_rgb[0].max(60.0)).clamp(0.0, 255.0),
+            (box_med_rgb[1] * 255.0 / outer_rgb[1].max(60.0)).clamp(0.0, 255.0),
+            (box_med_rgb[2] * 255.0 / outer_rgb[2].max(60.0)).clamp(0.0, 255.0),
+        ];
+        let norm_l = luma_f(fill_f);
+        if !(212.0..=243.5).contains(&norm_l) || sat_of(fill_f) > 22.0 {
+            continue;
+        }
+
+        let min_blk_step = (drop * 0.55).max(5.5);
+        if median_f(&mut step_top) < min_blk_step
+            || median_f(&mut step_bot) < min_blk_step
+            || median_f(&mut step_lft) < min_blk_step
+            || median_f(&mut step_rgt) < min_blk_step
+        {
+            continue; // Soft edge on at least one side
+        }
+
+        // 4. Pixel-exact edge refinement & sub-block sharpness verification across all 4 sides.
+        let bf = block as f32;
+        let search_r = (block as i32 * 3 / 2).max(6);
+        let half_w = (0.38 * mm).round().clamp(2.0, 6.0) as usize;
+        let mid_l = (outer_l + box_med_l) * 0.5;
+        let min_px_jump = (drop * 0.45).max(4.5);
+
+        // Refine a horizontal edge `y = k*x + c_px` (`inward_sign = +1` for top, `-1` for bottom)
+        // or vertical edge `x = k*y + c_px` (`inward_sign = +1` for left, `-1` for right).
+        let refine_edge = |is_horiz: bool,
+                           k_edge: f32,
+                           c_init: f32,
+                           par_lo: f32,
+                           par_hi: f32,
+                           inward_sign: f32|
+         -> Option<f32> {
+            let p_start = par_lo.ceil().max(0.0) as usize;
+            let p_end = par_hi.floor().min(if is_horiz { w } else { h } as f32 - 1.0) as usize;
+            if p_end <= p_start + 8 {
+                return None;
+            }
+            let p_step = ((p_end - p_start) / 96).max(1);
+            let len = (2 * search_r + 1) as usize;
+            let mut prof = vec![f32::NAN; len];
+            for oi in 0..len {
+                let off = (oi as i32 - search_r) as f32 * inward_sign;
+                let mut sum = 0.0f32;
+                let mut cnt = 0usize;
+                let mut p = p_start;
+                while p <= p_end {
+                    let coord = (k_edge * p as f32 + c_init + off).round() as i32;
+                    let (px, py) = if is_horiz { (p as i32, coord) } else { (coord, p as i32) };
+                    if px >= 0 && py >= 0 && px < w as i32 && py < h as i32 {
+                        let o = (py as usize * wu + px as usize) * 3;
+                        let l = 0.299 * raw[o] as f32 + 0.587 * raw[o + 1] as f32 + 0.114 * raw[o + 2] as f32;
+                        if l >= ink_cut {
+                            sum += l;
+                            cnt += 1;
+                        }
+                    }
+                    p += p_step;
+                }
+                if cnt >= 4 {
+                    prof[oi] = sum / cnt as f32;
+                }
+            }
+            // Linearly fill any thin border-line NaN gaps.
+            for oi in 0..len {
+                if prof[oi].is_nan() {
+                    let l_nb = (0..oi).rev().find(|&i| !prof[i].is_nan());
+                    let r_nb = ((oi + 1)..len).find(|&i| !prof[i].is_nan());
+                    prof[oi] = match (l_nb, r_nb) {
+                        (Some(li), Some(ri)) => {
+                            let t = (oi - li) as f32 / (ri - li) as f32;
+                            prof[li] * (1.0 - t) + prof[ri] * t
+                        }
+                        (Some(li), None) => prof[li],
+                        (None, Some(ri)) => prof[ri],
+                        (None, None) => return None,
+                    };
+                }
+            }
+            // 3-tap smooth to suppress halftone dot phase ripples while preserving sharp edges.
+            let mut sm = prof.clone();
+            for oi in 1..(len - 1) {
+                sm[oi] = 0.25 * prof[oi - 1] + 0.50 * prof[oi] + 0.25 * prof[oi + 1];
+            }
+            // Locate sharpest downward crossing (outside `oi=0` bright -> inside `oi=len-1` darker).
+            let mut best_oi = None;
+            let mut best_jump = 0.0f32;
+            for oi in half_w..(len - half_w) {
+                let jump = sm[oi - half_w] - sm[oi + half_w];
+                if jump > best_jump && sm[oi - half_w] >= mid_l - 2.0 && sm[oi + half_w] <= mid_l + 2.5 {
+                    best_jump = jump;
+                    best_oi = Some(oi);
+                }
+            }
+            let best_oi = best_oi?;
+            if best_jump < min_px_jump {
+                return None; // Not a sharp printed edge at pixel resolution
+            }
+            let best_off = (best_oi as i32 - search_r) as f32 * inward_sign;
+            Some(c_init + best_off)
+        };
+
+        let inset_px = (2.0 * mm).max(bf * 2.0);
+        let x_lo_px = x0 as f32 * bf + inset_px;
+        let x_hi_px = (x1 + 1) as f32 * bf - inset_px;
+        let y_lo_px = y0 as f32 * bf + inset_px;
+        let y_hi_px = (y1 + 1) as f32 * bf - inset_px;
+
+        let (Some(c_t), Some(c_b), Some(c_l), Some(c_r)) = (
+            refine_edge(true, kt, ct * bf, x_lo_px, x_hi_px, 1.0),
+            refine_edge(true, kb, cb * bf, x_lo_px, x_hi_px, -1.0),
+            refine_edge(false, kl, cl * bf, y_lo_px, y_hi_px, 1.0),
+            refine_edge(false, kr, cr * bf, y_lo_px, y_hi_px, -1.0),
+        ) else {
+            continue;
+        };
+
+        // Mark interior blocks so `surf` interpolates true surrounding paper across this box.
+        for ly in 1..=bh {
+            for lx in 1..=bw {
+                if mask[ly * pw + lx] {
+                    box_blocks[(y0 + ly - 1) * gw + (x0 + lx - 1)] = true;
+                }
+            }
+        }
+        let fill_rgb = [
+            fill_f[0].round().clamp(200.0, 244.0) as u8,
+            fill_f[1].round().clamp(200.0, 244.0) as u8,
+            fill_f[2].round().clamp(200.0, 244.0) as u8,
+        ];
+        let fill_gray = norm_l.round().clamp(200.0, 244.0) as u8;
+        let min_x = (kl * (y0 as f32 * bf) + c_l).min(kl * ((y1 + 1) as f32 * bf) + c_l).max(0.0);
+        let max_x = (kr * (y0 as f32 * bf) + c_r).max(kr * ((y1 + 1) as f32 * bf) + c_r).min(w as f32);
+        let min_y = (kt * (x0 as f32 * bf) + c_t).min(kt * ((x1 + 1) as f32 * bf) + c_t).max(0.0);
+        let max_y = (kb * (x0 as f32 * bf) + c_b).max(kb * ((x1 + 1) as f32 * bf) + c_b).min(h as f32);
+        boxes.push(LightGrayBox {
+            k_t: kt,
+            c_t,
+            k_b: kb,
+            c_b,
+            k_l: kl,
+            c_l,
+            k_r: kr,
+            c_r,
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+            fill_rgb,
+            fill_gray,
+        });
+    }
+
+    (boxes, box_blocks)
+}
+
 /// Coarse paper/illumination estimate derived from real paper cells and harmonically
 /// interpolated across large dark/coloured content regions (photos, fills, covers).
 struct Background {
@@ -2879,6 +3572,8 @@ struct Background {
     /// True for coarse blocks belonging to large continuous-tone fills/photos (not paper+text).
     content: Vec<bool>,
     has_content: bool,
+    /// Straight-edged ultra-light grey boxes kept uniformly shaded in the background layer.
+    light_boxes: Vec<LightGrayBox>,
 }
 
 impl Background {
@@ -3049,6 +3744,7 @@ impl Background {
                 core: vec![true; n],
                 content: vec![true; n],
                 has_content: true,
+                light_boxes: Vec::new(),
             };
         }
         paper_cands.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -3103,6 +3799,7 @@ impl Background {
                 core: vec![true; n],
                 content: vec![true; n],
                 has_content: true,
+                light_boxes: Vec::new(),
             };
         }
 
@@ -4143,9 +4840,26 @@ impl Background {
             }
         }
 
+        // Detect straight-edged ultra-light grey halftone rectangular boxes inside `is_paper`
+        // BEFORE harmonic paper interpolation so `surf` interpolates true surrounding paper across
+        // each box without entering `core`/`content` (keeping interior text in the 600-dpi mask).
+        let (light_boxes, light_box_blocks) = if !using_dark_paper {
+            detect_light_gray_boxes(img, dpi, block, gw, gh, &is_paper, true_paper_rgb, true_paper_l)
+        } else {
+            (Vec::new(), vec![false; n])
+        };
+        let mut interp_known = is_paper.clone();
+        if !light_boxes.is_empty() {
+            for (k, &lb) in interp_known.iter_mut().zip(light_box_blocks.iter()) {
+                if lb {
+                    *k = false;
+                }
+            }
+        }
+
         let has_non_paper = is_paper.iter().any(|&p| !p);
-        if has_non_paper {
-            interpolate_unknown_cells(&mut surf, &is_paper, gw, gh);
+        if has_non_paper || !light_boxes.is_empty() {
+            interpolate_unknown_cells(&mut surf, &interp_known, gw, gh);
         }
 
         // Smooth background with a separable 3-tap box pass (preserving narrow 1D fold-crease cusps).
@@ -4530,7 +5244,22 @@ impl Background {
         }
 
         let has_content = content.iter().any(|&c| c);
-        Self { gw, gh, block: block as f32, cells: surf, core, content, has_content }
+        Self { gw, gh, block: block as f32, cells: surf, core, content, has_content, light_boxes }
+    }
+
+    #[inline]
+    fn is_light_box(&self, x: f32, y: f32) -> bool {
+        !self.light_boxes.is_empty() && self.light_boxes.iter().any(|b| b.contains(x, y))
+    }
+
+    #[inline]
+    fn light_box_fill_at(&self, x: f32, y: f32, keep_color: bool) -> Option<[u8; 3]> {
+        for b in &self.light_boxes {
+            if b.contains(x, y) {
+                return Some(if keep_color { b.fill_rgb } else { [b.fill_gray; 3] });
+            }
+        }
+        None
     }
 
     fn at(&self, x: f32, y: f32) -> [f32; 3] {
@@ -7180,14 +7909,43 @@ fn clean_page_with_overlays_cancel(
             }
         }
     }
-    let mut nonwhite = 0usize;
-    let mut colour_px = 0usize;
-    let mut color_coords: Vec<(u32, u32)> = Vec::new();
     for (i, px) in clean.pixels_mut().enumerate() {
         let sat = sat_of([px[0] as f32, px[1] as f32, px[2] as f32]);
         if cover[i] && sat < 40.0 {
             *px = Rgb([255, 255, 255]);
         }
+    }
+    // Paint detected straight-edged ultra-light grey boxes uniformly in the background layer
+    // (preserving any vivid coloured ink or unmasked darker graphics on top, while 600-dpi text
+    // inside the box sits crisply above in `mask`).
+    if !bg.light_boxes.is_empty() {
+        let keep_color = opts.keep_color;
+        clean.par_chunks_mut(3 * ww_us).enumerate().for_each(|(v, row)| {
+            let vf = v as f32;
+            let (a0, a1) = geo.field.row_coeffs(vf);
+            let cov_row = v * ww_us;
+            for u in 0..ww_us {
+                let (x, y) = geo.map_row(u as f32, vf, a0, a1);
+                if let Some(fill) = bg.light_box_fill_at(x, y, keep_color) {
+                    let o = u * 3;
+                    let cf = [row[o] as f32, row[o + 1] as f32, row[o + 2] as f32];
+                    if keep_color && sat_of(cf) > 35.0 {
+                        continue;
+                    }
+                    let fill_l = luma_f([fill[0] as f32, fill[1] as f32, fill[2] as f32]);
+                    if !cover[cov_row + u] && luma_f(cf) < fill_l - 45.0 {
+                        continue;
+                    }
+                    row[o..o + 3].copy_from_slice(&fill);
+                }
+            }
+        });
+    }
+    let mut nonwhite = 0usize;
+    let mut colour_px = 0usize;
+    let mut color_coords: Vec<(u32, u32)> = Vec::new();
+    for (i, px) in clean.pixels().enumerate() {
+        let sat = sat_of([px[0] as f32, px[1] as f32, px[2] as f32]);
         if luma(px) < 245 {
             nonwhite += 1;
         }
@@ -11857,6 +12615,7 @@ mod tests {
             core: vec![false],
             content: vec![false],
             has_content: false,
+            light_boxes: Vec::new(),
         };
         let dummy_geo = Geo {
             vertical: false,
@@ -12890,6 +13649,7 @@ mod tests {
             core: vec![false],
             content: vec![false],
             has_content: false,
+            light_boxes: Vec::new(),
         };
         let dummy_geo = Geo {
             vertical: false,
@@ -14049,6 +14809,160 @@ mod tests {
                 "signature reaching 0.3 mm from edge was clipped (with_backing={with_backing}, kept={:.1}%)",
                 frac * 100.0
             );
+        }
+    }
+
+    #[test]
+    fn light_halftone_gray_box_stays_uniform_with_crisp_text_while_soft_stain_whitens() {
+        // Synthetic equivalent of real 400-dpi `hop-xam.png`: very light laser-halftone gray box
+        // (~236 on 251 paper, with bright 246-252 gaps between dots so block-max misses it),
+        // 4 straight sharp edges, crisp dark text inside, plus a soft round stain beside it.
+        for &(label, dpi, paper, box_base, tilt_deg) in &[
+            ("400dpi-white-straight", 400.0f32, [251u8, 250, 255], [236i32, 235, 244], 0.0f32),
+            ("300dpi-ivory-tilted", 300.0f32, [244u8, 240, 228], [228i32, 224, 213], 0.5f32),
+        ] {
+            let mm = dpi / 25.4;
+            let w = (160.0 * mm).round() as u32;
+            let h = (140.0 * mm).round() as u32;
+            let mut img = RgbImage::from_pixel(w, h, Rgb(paper));
+            // Context text above and below
+            draw_text_block(
+                &mut img,
+                (15.0 * mm) as u32,
+                (12.0 * mm) as u32,
+                w - (15.0 * mm) as u32,
+                (32.0 * mm) as u32,
+                (7.0 * mm) as u32,
+                (1.4 * mm).round() as u32,
+            );
+            draw_text_block(
+                &mut img,
+                (15.0 * mm) as u32,
+                (105.0 * mm) as u32,
+                w - (15.0 * mm) as u32,
+                (128.0 * mm) as u32,
+                (7.0 * mm) as u32,
+                (1.4 * mm).round() as u32,
+            );
+
+            // Light halftone rectangular box (~32 mm x 28 mm) on the left-center
+            let (bcx, bcy) = (45.0 * mm, 66.0 * mm);
+            let (bw_h, bh_h) = (16.0 * mm, 14.0 * mm);
+            let (sn, cs) = tilt_deg.to_radians().sin_cos();
+            let mut rng: u64 = 0x1234_5678_9abc_def0;
+            for y in 0..h {
+                for x in 0..w {
+                    let dx = x as f32 - bcx;
+                    let dy = y as f32 - bcy;
+                    let rx = dx * cs + dy * sn;
+                    let ry = -dx * sn + dy * cs;
+                    if rx.abs() <= bw_h && ry.abs() <= bh_h {
+                        // Laser halftone dot screen: dots ~222..230 mixed with bright 246..251 paper gaps
+                        let dot = ((x + (y / 2) * 2) % 4 == 0) && (y % 4 < 2);
+                        let gap = (x % 4 == 2) && (y % 4 == 2);
+                        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        let jit = ((rng >> 60) as i32) - 8; // [-8..+7]
+                        let delta = if dot { -12 } else if gap { 12 } else { 0 } + jit / 3;
+                        img.put_pixel(
+                            x,
+                            y,
+                            Rgb([
+                                (box_base[0] + delta).clamp(0, 255) as u8,
+                                (box_base[1] + delta).clamp(0, 255) as u8,
+                                (box_base[2] + delta).clamp(0, 255) as u8,
+                            ]),
+                        );
+                    }
+                }
+            }
+            // Crisp dark text lines inside the left half of the gray box
+            let tx0 = (bcx - bw_h + 3.5 * mm) as u32;
+            let tx1 = (bcx - 1.0 * mm) as u32;
+            let ty0 = (bcy - bh_h + 5.0 * mm) as u32;
+            let ty1 = (bcy + bh_h - 4.0 * mm) as u32;
+            draw_text_block(&mut img, tx0, ty0, tx1, ty1, (7.0 * mm) as u32, (1.5 * mm).round() as u32);
+
+            // Soft Gaussian-like oval stain on the right side (no straight edges!) -> MUST whiten
+            let (scx, scy) = (115.0 * mm, 66.0 * mm);
+            let (srx, sry) = (16.0 * mm, 13.0 * mm);
+            for y in 0..h {
+                for x in 0..w {
+                    let nx = (x as f32 - scx) / srx;
+                    let ny = (y as f32 - scy) / sry;
+                    let r2 = nx * nx + ny * ny;
+                    if r2 < 3.2 {
+                        let w_st = (-r2 * 1.1).exp();
+                        let p = img.get_pixel(x, y).0;
+                        img.put_pixel(
+                            x,
+                            y,
+                            Rgb([
+                                (p[0] as f32 * (1.0 - 0.08 * w_st)) as u8,
+                                (p[1] as f32 * (1.0 - 0.11 * w_st)) as u8,
+                                (p[2] as f32 * (1.0 - 0.16 * w_st)) as u8,
+                            ]),
+                        );
+                    }
+                }
+            }
+
+            let opts = ScanCleanOptions {
+                straighten: false,
+                remove_borders: true,
+                despeckle: true,
+                ..Default::default()
+            };
+            let page = clean_page(img, dpi, 0, &opts);
+            let comp = composite_for_display(&page, 0);
+            let scale = comp.width() as f32 / w as f32;
+
+            // 1. Empty right interior of the light gray box must remain evenly gray (NOT bleached white!)
+            let ix0 = ((bcx + 2.0 * mm) * scale) as u32;
+            let ix1 = ((bcx + bw_h - 3.0 * mm) * scale) as u32;
+            let iy0 = ((bcy - bh_h + 3.0 * mm) * scale) as u32;
+            let iy1 = ((bcy + bh_h - 3.0 * mm) * scale) as u32;
+            let mut lumas = Vec::new();
+            let mut white_px = 0usize;
+            for y in iy0..iy1 {
+                for x in ix0..ix1 {
+                    let l = luma(comp.get_pixel(x, y));
+                    lumas.push(l as f32);
+                    if l >= 246 {
+                        white_px += 1;
+                    }
+                }
+            }
+            let mean = lumas.iter().sum::<f32>() / lumas.len().max(1) as f32;
+            let var = lumas.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / lumas.len().max(1) as f32;
+            let std_dev = var.sqrt();
+            let white_frac = white_px as f32 / lumas.len().max(1) as f32;
+            assert!(
+                (226.0..=243.5).contains(&mean) && white_frac <= 0.05 && std_dev <= 4.5,
+                "{label}: light halftone gray box was erased or mottled: mean={mean:.1}, white_frac={white_frac:.3}, std={std_dev:.2}"
+            );
+
+            // 2. Dark text inside the box must stay razor-sharp in the 600-dpi text mask!
+            let ink = mask_ink_in(
+                &page.mask,
+                (tx0 as f32 * scale) as u32,
+                (ty0 as f32 * scale) as u32,
+                (tx1 as f32 * scale) as u32,
+                (ty1 as f32 * scale) as u32,
+            );
+            assert!(ink > 2_000, "{label}: text inside light gray box was lost from 600-dpi mask (ink={ink})");
+
+            // 3. Soft oval stain without straight edges must still whiten cleanly as in 1.0.2!
+            let sx0 = ((scx - 6.0 * mm) * scale) as u32;
+            let sx1 = ((scx + 6.0 * mm) * scale) as u32;
+            let sy0 = ((scy - 5.0 * mm) * scale) as u32;
+            let sy1 = ((scy + 5.0 * mm) * scale) as u32;
+            let mut stain_min = 255u8;
+            for y in sy0..sy1 {
+                for x in sx0..sx1 {
+                    stain_min = stain_min.min(luma(comp.get_pixel(x, y)));
+                }
+            }
+            assert!(stain_min >= 245, "{label}: soft oval stain did not whiten (min_luma={stain_min})");
         }
     }
 }
