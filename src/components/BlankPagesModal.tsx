@@ -313,15 +313,33 @@ export const BlankPagesModal: React.FC<BlankPagesModalProps> = ({
 
   const allDocPagesSelected = selected.size >= doc.page_count;
 
-  const handleDelete = async () => {
-    if (deleting || selected.size === 0 || allDocPagesSelected) return;
-    const pages = Array.from(selected).sort((a, b) => a - b);
+  /** Deletes the ticked pages and closes, or only page `one` and stays for the pages left to review. */
+  const handleDelete = async (one?: number) => {
+    if (deleting || !found) return;
+    const pages = one === undefined ? Array.from(selected).sort((a, b) => a - b) : [one];
+    if (pages.length === 0 || pages.length >= doc.page_count) return;
     setDeleting(true);
     setError(null);
     try {
       const updated = await pdfApi.deletePages(doc.doc_id, pages);
       onDeleted(updated, pages, t.toastBlankPagesDeleted(pages.length));
-      onClose();
+      const left = one === undefined ? [] : found.filter((p) => p.page_index !== one);
+      if (one === undefined || left.length === 0) {
+        onClose();
+        return;
+      }
+      // The pages after the deleted one moved up by one.
+      const moved = (page: number) => (page > one ? page - 1 : page);
+      const previews = new Map<number, string>();
+      for (const [page, url] of cacheRef.current) {
+        if (page === one) URL.revokeObjectURL(url);
+        else previews.set(moved(page), url);
+      }
+      cacheRef.current = previews;
+      setFound(left.map((p) => ({ ...p, page_index: moved(p.page_index) })));
+      setSelected((prev) => new Set([...prev].filter((p) => p !== one).map(moved)));
+      setPreviewIdx(moved((left.find((p) => p.page_index > one) ?? left[left.length - 1]).page_index));
+      setDeleting(false);
     } catch (e) {
       const msg = t.errDeletePage(String(e));
       setError(msg);
@@ -561,15 +579,20 @@ export const BlankPagesModal: React.FC<BlankPagesModalProps> = ({
                           >
                             {url && <img src={url} alt={`${t.pageWord} ${page + 1}`} draggable={false} />}
                             <span className="scanclean-pageno">{page + 1}</span>
-                            {checked && (
-                              <span
-                                className="blankpages-delete-badge"
-                                data-tool="blankpages-delete-badge"
-                              >
-                                <Trash2 size={11} />
-                                <span>{t.delete}</span>
-                              </span>
-                            )}
+                            <button
+                              type="button"
+                              className={`blankpages-delete-one${checked ? " marked" : ""}`}
+                              data-tool={`blankpages-delete-one-${page + 1}`}
+                              aria-label={`${t.delete} · ${t.pageWord} ${page + 1}`}
+                              disabled={deleting || doc.page_count <= 1}
+                              onClick={(e) => {
+                                // The second click of a double click would land on the next page.
+                                if (e.detail <= 1) void handleDelete(page);
+                              }}
+                            >
+                              <Trash2 size={13} />
+                              <span>{t.delete}</span>
+                            </button>
                           </div>
                         </div>
                       </div>

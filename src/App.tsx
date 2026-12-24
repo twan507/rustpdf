@@ -9,15 +9,12 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
-  FileOutput,
   FilePlus2,
   FileText,
   Files,
   FolderOpen,
   GalleryVertical,
   Grid3x3,
-  Highlighter,
-  LayoutGrid,
   Magnet,
   Maximize,
   Maximize2,
@@ -35,7 +32,6 @@ import {
   Search,
   ShieldAlert,
   Sun,
-  Type,
   Undo2,
   X,
   XCircle,
@@ -4620,114 +4616,6 @@ export const App: React.FC = () => {
               </div>
             </div>
           )}
-
-          <div className="tool-wizard-section">
-            <div className="tool-wizard-title">{t.toolWizardTitle}</div>
-            <div className="tool-wizard-grid">
-              <button
-                type="button"
-                className="wizard-card"
-                onClick={async () => {
-                  if (tabs[0]) {
-                    setActiveDocId(tabs[0].doc.doc_id);
-                  } else {
-                    await handleOpenFiles();
-                  }
-                  setRibbonTab("edit");
-                  setMode("edit_text");
-                }}
-              >
-                <span className="wizard-icon wiz-blue">
-                  <Type size={18} />
-                </span>
-                <span className="wizard-card-body">
-                  <span className="wizard-card-title">{t.wizEditTitle}</span>
-                  <span className="wizard-card-desc">{t.wizEditDesc}</span>
-                </span>
-              </button>
-
-              <button
-                type="button"
-                className="wizard-card"
-                onClick={() => setModal("merge")}
-              >
-                <span className="wizard-icon wiz-teal">
-                  <Files size={18} />
-                </span>
-                <span className="wizard-card-body">
-                  <span className="wizard-card-title">{t.wizMergeTitle}</span>
-                  <span className="wizard-card-desc">{t.wizMergeDesc}</span>
-                </span>
-              </button>
-
-              <button
-                type="button"
-                className="wizard-card"
-                onClick={async () => {
-                  if (tabs[0]) {
-                    setActiveDocId(tabs[0].doc.doc_id);
-                    setModal("organize");
-                  } else {
-                    await handleOpenFiles();
-                    setModal("organize");
-                  }
-                }}
-              >
-                <span className="wizard-icon wiz-green">
-                  <LayoutGrid size={18} />
-                </span>
-                <span className="wizard-card-body">
-                  <span className="wizard-card-title">{t.wizOrganizeTitle}</span>
-                  <span className="wizard-card-desc">{t.wizOrganizeDesc}</span>
-                </span>
-              </button>
-
-              <button
-                type="button"
-                className="wizard-card"
-                onClick={async () => {
-                  if (tabs[0]) {
-                    setActiveDocId(tabs[0].doc.doc_id);
-                  } else {
-                    await handleOpenFiles();
-                  }
-                  setRibbonTab("review");
-                  setAnnotTool("highlight");
-                  setMode("annotate");
-                }}
-              >
-                <span className="wizard-icon wiz-amber">
-                  <Highlighter size={18} />
-                </span>
-                <span className="wizard-card-body">
-                  <span className="wizard-card-title">{t.wizAnnotTitle}</span>
-                  <span className="wizard-card-desc">{t.wizAnnotDesc}</span>
-                </span>
-              </button>
-
-              <button
-                type="button"
-                className="wizard-card"
-                onClick={async () => {
-                  if (tabs[0]) {
-                    setActiveDocId(tabs[0].doc.doc_id);
-                    setModal("export");
-                  } else {
-                    await handleOpenFiles();
-                    setModal("export");
-                  }
-                }}
-              >
-                <span className="wizard-icon wiz-pink">
-                  <FileOutput size={18} />
-                </span>
-                <span className="wizard-card-body">
-                  <span className="wizard-card-title">{t.wizExportTitle}</span>
-                  <span className="wizard-card-desc">{t.wizExportDesc}</span>
-                </span>
-              </button>
-            </div>
-          </div>
 
           <div className="recent-files-card">
             <div className="recent-files-head">

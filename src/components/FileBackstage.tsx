@@ -505,7 +505,7 @@ export const FileBackstage: React.FC<FileBackstageProps> = ({
                   }}
                 >
                   <Layers size={20} />
-                  <div className="backstage-browse-title">{t.wizMergeTitle}</div>
+                  <div className="backstage-browse-title">{t.bsCreateMerge}</div>
                   <div className="backstage-browse-sub">{t.bsCreateMergeDesc}</div>
                 </button>
               </div>

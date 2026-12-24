@@ -3060,7 +3060,7 @@ async function main() {
     const panAfter = await evalJs(`document.querySelector('.canvas-viewport').scrollTop`);
     assert(panAfter - panBefore > 100, `Suite 20: Hand drag-to-pan did not scroll viewport (before=${panBefore}, after=${panAfter})`);
 
-    // 6. File Backstage open & Escape close + Start tab 5 Tool Wizard cards
+    // 6. File Backstage open & Escape close + Start tab without tool cards
     await evalJs(`document.querySelector('[data-tool="file-tab"]').click()`);
     await sleep(100);
     assert(await evalJs(`!!document.querySelector('.file-backstage')`), "Suite 20: File Backstage did not open");
@@ -3070,10 +3070,18 @@ async function main() {
 
     await evalJs(`document.querySelector('.start-tab-btn').click()`);
     await sleep(100);
-    assert((await evalJs(`document.querySelectorAll('.tool-wizard-grid .wizard-card').length`)) === 5, "Suite 20: Expected 5 Tool Wizard cards on Start tab");
+    const startTab = await evalJs(`({
+      buttons: Array.from(document.querySelectorAll('.welcome-actions button')).map(b => b.textContent.trim()),
+      lines: Array.from(document.querySelectorAll('.welcome-actions button')).map(b => { const r = document.createRange(); r.selectNodeContents(b); return new Set(Array.from(r.getClientRects()).map(c => Math.round(c.top))).size; }),
+      cards: document.querySelectorAll('.wizard-card').length,
+    })`);
+    assert(
+      startTab.cards === 0 && startTab.buttons.length === 3 && startTab.lines.every(n => n === 1),
+      `Suite 20: Start tab must show three one-line buttons and no tool cards: ${JSON.stringify(startTab)}`
+    );
     await evalJs(`document.querySelector('.doc-tab').click()`);
     await sleep(100);
-    console.log("SUITE 20 PASS: Persistent Hand/Select on all 6 tabs, toggle-off, Esc, Hand pan, File Backstage & Start Tool Wizard");
+    console.log("SUITE 20 PASS: Persistent Hand/Select on all 6 tabs, toggle-off, Esc, Hand pan, File Backstage & Start tab");
 
     // =========================================================================
     // SUITE 21: 2-Column Print Preview, Backstage Save As Variant & Protect & Sign (Sign/Verify/Redact)
@@ -6860,6 +6868,41 @@ async function main() {
         `Suite 36 [${lang}]: Delete last page mismatch: ${JSON.stringify(afterDelLast)}`
       );
 
+      // The Delete button on a page removes just that page; the window stays for the pages left.
+      await evalJs(`window.__E2E_CALLS__ = []`);
+      await evalJs(`window.__E2E_BLANK_PAGES__ = [{ page_index: 1, kind: "blank" }, { page_index: 4, kind: "blank" }, { page_index: 7, kind: "blank" }]`);
+      await evalJs(`document.querySelector('[data-tool="blank-pages"]')?.click()`);
+      assert(await waitForCond(`!!document.querySelector('[data-tool="blankpages-delete-one-2"]')`, 2000, 25), `Suite 36 [${lang}]: No Delete button on page 2`);
+      await sleep(160);
+      const realClick = async (tool, clickCount = 1) => {
+        const p = await evalJs(`(() => { const r = document.querySelector('[data-tool="${tool}"]').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+        for (const type of ["mousePressed", "mouseReleased"]) await send("Input.dispatchMouseEvent", { type, ...p, button: "left", clickCount });
+      };
+      await realClick("blankpages-delete-one-2");
+      assert(
+        await waitForCond(`!!document.querySelector('[data-tool="blankpages-delete-one-4"]') && !document.querySelector('[data-tool="blankpages-delete-one-2"]')`, 2000, 25),
+        `Suite 36 [${lang}]: Page 5 must become page 4 after page 2 is deleted`
+      );
+      assert(
+        await evalJs(`!!document.querySelector('[data-tool="blankpages-check-4"]')?.checked && document.querySelector('.status-page-nav')?.textContent?.includes('/ 9')`),
+        `Suite 36 [${lang}]: The page left must stay ticked and the document must have 9 pages`
+      );
+      await realClick("blankpages-delete-one-4", 2); // second click of a double click
+      await sleep(120);
+      assert(
+        await evalJs(`!!document.querySelector('[data-tool="blankpages-delete-one-4"]') && !!document.querySelector('.toast')`),
+        `Suite 36 [${lang}]: A double click must delete one page only, with its notice still showing`
+      );
+      await realClick("blankpages-delete"); // the notice must not cover the main button
+      assert(
+        await waitForCond(`!document.querySelector('[data-tool="blankpages-modal"]') && document.querySelector('.status-page-nav')?.textContent?.includes('/ 7')`, 2000, 25),
+        `Suite 36 [${lang}]: The main button must delete the pages left and close the window`
+      );
+      const oneByOne = await evalJs(`window.__E2E_CALLS__.filter(c => c.cmd === 'delete_pages').map(c => c.args.pages)`);
+      assert(JSON.stringify(oneByOne) === "[[1],[3,6]]", `Suite 36 [${lang}]: Expected delete_pages [1] then [3,6], got ${JSON.stringify(oneByOne)}`);
+      for (let i = 0; i < 3; i++) await evalJs(`document.querySelector('[data-tool="add-page"]')?.click()`).then(() => sleep(200));
+      assert(await waitForCond(`document.querySelector('.status-page-nav')?.textContent?.includes('/ 10')`, 2000, 25), `Suite 36 [${lang}]: Could not add three pages back`);
+
       // BlankPagesModal: mix of blank (2, 5, 6) + nearly (9)
       await evalJs(`window.__E2E_CALLS__ = []`);
       await evalJs(`window.__E2E_BLANK_PAGES__ = [
@@ -6888,7 +6931,7 @@ async function main() {
           c6: !!document.querySelector('[data-tool="blankpages-check-6"]')?.checked,
           c9: !!document.querySelector('[data-tool="blankpages-check-9"]')?.checked,
           markedSheets: document.querySelectorAll('.blankpages-sheet-marked').length,
-          deleteBadges: document.querySelectorAll('[data-tool="blankpages-delete-badge"]').length,
+          deleteOne: document.querySelectorAll('button[data-tool^="blankpages-delete-one-"]:not(:disabled)').length,
           modalText: modal?.innerText || '',
         };
       })()`);
@@ -6898,8 +6941,8 @@ async function main() {
         `Suite 36 [${lang}]: Pre-checked blank vs unchecked nearly failed: ${JSON.stringify(modalState)}`
       );
       assert(
-        modalState.markedSheets === 3 && modalState.deleteBadges === 3,
-        `Suite 36 [${lang}]: Expected 3 marked preview sheets, got ${JSON.stringify(modalState)}`
+        modalState.markedSheets === 3 && modalState.deleteOne === 4,
+        `Suite 36 [${lang}]: Expected 3 marked preview sheets and 4 Delete buttons, got ${JSON.stringify(modalState)}`
       );
       if (lang === "vi") {
         assert(modalState.foundText === "Tìm thấy\u00A03 trang trắng:\u00A02, 5–6", `Suite 36 [vi]: foundText=${modalState.foundText}`);
