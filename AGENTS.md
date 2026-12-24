@@ -14,8 +14,10 @@
     node scripts/target-sweep.cjs --dry-run
     pnpm run sweep:target
     ```
-  - Never run `cargo clean` blindly on `target/`; rely on `atime`-based sweeping (`--days 3` default) to prune unused `build/` variants and stale `incremental/` directories without invalidating the active `--workspace` cache.
+  - Never run `cargo clean` blindly on `target/`; rely on `atime`-based sweeping to prune `build/` variants and `incremental/` directories last used more than `--days` (default 1) before the most recent build, without invalidating the active `--workspace` cache.
 - **Avoid build bloat at the source:**
+  - Keep the reduced debug info in the root `Cargo.toml` (`[profile.dev]`). For a debugger session that needs local variables, set `CARGO_PROFILE_DEV_DEBUG=full` for that build only, in a temporary target directory.
+  - Do not write test output, sample files or rendered pages into `target/`; use a folder outside the repository and delete it when the work is done.
   - Keep `crate-type = ["cdylib", "rlib"]` in `src-tauri/Cargo.toml` (desktop Windows builds do not use `staticlib`, which previously emitted ~1 GB `rustpdf_lib.lib` artifacts per variant).
   - Use `--workspace` consistently for daily `cargo test` and `cargo clippy` checks; avoid unnecessary `-p <crate>` runs that generate duplicate feature-unification hashes.
   - Never set `CARGO_TARGET_DIR` inside `target/` for temporary builds (if needed, use a temp path outside the workspace and delete it immediately after).

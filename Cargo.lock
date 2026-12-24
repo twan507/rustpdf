@@ -3148,7 +3148,6 @@ dependencies = [
  "pdf-core",
  "windows",
  "windows-core",
- "windows-implement",
 ]
 
 [[package]]

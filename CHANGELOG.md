@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Smaller development builds (`Cargo.toml`, `crates/shell-preview/Cargo.toml`, `scripts/target-sweep.cjs`, `AGENTS.md`):** Debug and test builds keep line numbers for RustPDF's own crates only, the unused direct dependency `windows-implement` is gone, and the `target/` sweep removes variants last used more than one day before the most recent build. Release builds and the installer are unchanged.
+
 ---
 
 ## [1.0.3] - 2026-12-23

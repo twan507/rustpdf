@@ -28,4 +28,3 @@ windows = { version = "0.62.2", features = [
   "Win32_UI_Input_KeyboardAndMouse",
 ] }
 windows-core = "0.62.2"
-windows-implement = "0.60.2"

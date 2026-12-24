@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Xóa bản dựng Cargo không được đọc quá N ngày (mặc định 3), giữ bản đang dùng.
+// Xóa bản dựng Cargo cũ hơn lần dùng gần nhất quá N ngày (mặc định 1), giữ bản đang dùng.
+// Tính từ lần dùng gần nhất, không từ lúc chạy: nghỉ vài ngày thì bản đang dùng vẫn còn.
 // Dùng: node scripts/target-sweep.cjs [thư mục target] [--days N] [--dry-run]
 'use strict';
 
@@ -10,10 +11,11 @@ const { execFileSync } = require('child_process');
 const args = process.argv.slice(2);
 const dryRun = args.includes('--dry-run');
 const di = args.indexOf('--days');
-const days = di >= 0 ? Number(args[di + 1]) : 3;
+const daysArg = di >= 0 ? Number(args[di + 1]) : 1;
+const days = Number.isFinite(daysArg) && daysArg > 0 ? daysArg : 1;
 const targetArg = args.find((a, i) => !a.startsWith('--') && args[i - 1] !== '--days');
 const targetDir = path.resolve(targetArg || 'target');
-const maxIdle = (Number.isFinite(days) && days > 0 ? days : 3) * 864e5;
+const maxIdle = days * 864e5;
 
 function atimeOn() {
   if (process.platform !== 'win32') return true;
@@ -89,7 +91,7 @@ function rm(p, st) {
   st.bytes += b;
 }
 
-function sweepProfile(dir, now, st) {
+function listProfile(dir, units) {
   const build = path.join(dir, 'build');
   if (fs.existsSync(build)) {
     for (const pkg of fs.readdirSync(build, { withFileTypes: true })) {
@@ -97,11 +99,7 @@ function sweepProfile(dir, now, st) {
       for (const u of fs.readdirSync(path.join(build, pkg.name), { withFileTypes: true })) {
         if (!u.isDirectory()) continue;
         const ud = path.join(build, pkg.name, u.name);
-        if (now - lastUse(path.join(ud, 'fingerprint'), true) > maxIdle) {
-          rm(ud, st);
-        } else {
-          st.kept++;
-        }
+        units.push({ d: ud, t: lastUse(path.join(ud, 'fingerprint'), true) });
       }
     }
   }
@@ -118,9 +116,7 @@ function sweepProfile(dir, now, st) {
   }
   for (const ds of by.values()) {
     ds.sort((a, b) => b.t - a.t);
-    for (const x of ds.slice(1)) {
-      if (now - x.t > maxIdle) rm(x.d, st);
-    }
+    ds.forEach((x, i) => units.push({ ...x, keep: i === 0 }));
   }
 }
 
@@ -130,7 +126,6 @@ if (!atimeOn()) {
   process.exit(1);
 }
 
-const now = Date.now();
 const st = { removed: 0, kept: 0, bytes: 0, failed: 0 };
 const profiles = [];
 
@@ -149,10 +144,16 @@ for (const e of fs.readdirSync(targetDir, { withFileTypes: true })) {
   }
 }
 
-for (const p of profiles) sweepProfile(p, now, st);
+const units = [];
+for (const p of profiles) listProfile(p, units);
+const newest = units.reduce((t, u) => Math.max(t, u.t), 0);
+for (const u of units) {
+  if (!u.keep && newest - u.t > maxIdle) rm(u.d, st);
+  else st.kept++;
+}
 
 console.log(
-  `${dryRun ? 'Sẽ xóa' : 'Đã xóa'} ${st.removed} bản không dùng quá ${days} ngày, ` +
+  `${dryRun ? 'Sẽ xóa' : 'Đã xóa'} ${st.removed} bản cũ hơn lần dùng gần nhất quá ${days} ngày, ` +
     `${(st.bytes / 2 ** 30).toFixed(1)} GB; giữ ${st.kept} bản` +
     (st.failed ? `; ${st.failed} chỗ lỗi` : '')
 );
