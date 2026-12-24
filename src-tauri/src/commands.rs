@@ -1612,6 +1612,19 @@ pub async fn get_page_text_map(
 }
 
 #[tauri::command]
+pub async fn get_page_image_text_map(
+    state: State<'_, AppState>,
+    doc_id: String,
+    page_index: usize,
+) -> Result<PageTextMap, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.get_page_image_text_map(&doc_id, page_index)
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn list_printers(state: State<'_, AppState>) -> Result<Vec<PrinterInfo>, String> {
     run_blocking(&state, move |mgr| mgr.list_printers().map_err(err_str)).await
 }

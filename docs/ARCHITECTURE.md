@@ -168,13 +168,17 @@ Unlike editors that paint white masking rectangles over existing text, RustPDF e
 
 ---
 
-## 10. Offline Windows WinRT OCR
+## 10. Offline OCR & On-Demand Image Text Selection
 
-`crates/pdf-core/src/ocr.rs` harnesses Windows' built-in **`Windows.Media.Ocr::OcrEngine`** via `windows-rs`—delivering 100% offline optical character recognition with zero external Tesseract binaries or cloud uploads:
+`crates/pdf-core/src/ocr.rs` bundles **Tesseract 5.5** (`tesseract55.dll`, `leptonica-1.87.0.dll`, `vie.traineddata`, `eng.traineddata`, dynamically loaded via C API) with automatic fallback to Windows' built-in **`Windows.Media.Ocr::OcrEngine`** via `windows-rs`, delivering 100% offline Vietnamese and English recognition with zero cloud uploads:
 
-1. `list_ocr_languages` queries `OcrEngine::AvailableRecognizerLanguages()` and prioritizes Vietnamese (`vi` / `vi-*`) when installed in Windows Language Settings.
-2. Each target page is rasterized to BGRA within `OcrEngine::MaxImageDimension()`, wrapped into a WinRT `SoftwareBitmap` (`BitmapPixelFormat::Bgra8`), and processed by `engine.RecognizeAsync(...)`.
-3. Word bounding boxes are normalized and—when **Searchable PDF** mode is enabled—injected back onto the page using a CID TrueType font with `FPDF_TEXTRENDERMODE_INVISIBLE` (`3 Tr`), creating a fully selectable, searchable hidden text layer while leaving the scanned image visually untouched.
+1. **Quick OCR & Searchable PDF (`ocr_pages`):** `list_ocr_languages` reports bundled Tesseract languages first and falls back to `OcrEngine::AvailableRecognizerLanguages()`. Target pages are rasterized and recognized; when **Searchable PDF** mode is enabled, word bounding boxes are grouped by visual line (tracking mild scan skew) and injected onto the page using a shared CID TrueType font with `FPDF_TEXTRENDERMODE_INVISIBLE` (`3 Tr`), leaving the scanned image visually untouched.
+2. **On-Demand In-Memory Image Text Selection (`get_page_image_text_map`):** Enables direct text selection, copying, highlighting, and underlining over scanned pages and embedded images without modifying the PDF or marking the document dirty:
+   - Inspects visible images across nested Form XObjects and clip paths, ignoring small icons/logos under `40 pt` on either side and skipping image regions already covered by an embedded `3 Tr` text layer.
+   - Rasterizes full image-only pages at `200 DPI` (and embedded screenshots on mixed pages up to their native resolution, capped at `360 DPI`) while temporarily hiding native text objects under `PDFIUM_LOCK`, then releases both `sessions` and `PDFIUM_LOCK` before running OCR one page at a time (`ocr_run_lock`) with automatic inversion for light-on-dark images.
+   - Rejects any OCR word overlapping existing native character boxes, splits remaining words into proportional per-character bounding boxes in `crates/pdf-core/src/text_flow.rs` with skew tracking (`< 3°`), orders multi-column tables row-by-row (separating cells with `\t` and keeping wrapped lines inside a cell together) while preserving column-major reading order for two-column prose and dual-column letterheads, and merges them into the same `PageTextMap` format used by `get_page_text_map`.
+   - Caches results by `(doc_id, revision, page_index)` inside a shared `16 MiB` LRU cache (`OcrLruCache`) alongside smart search OCR.
+   - In the viewer (`src/components/PageCanvas.tsx`), dwelling ~0.6 s on a page with unrecognized images in **Select**, **Highlight**, or **Underline** mode runs `get_page_image_text_map` as a single-flight background command (`src/utils/busy.ts`) with current-page priority; starting a drag before recognition finishes shows a small bottom-edge reading badge and applies the selection once ready.
 
 ---
 

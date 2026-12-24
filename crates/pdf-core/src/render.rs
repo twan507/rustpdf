@@ -1,8 +1,8 @@
 use crate::pdfium_ffi::{
     to_utf16_null, FpdfPageObject, FsRectF, OwnedDoc, OwnedPage, PdfiumApi, FPDF_ANNOT,
-    FPDF_BITMAP_BGRA, FPDF_FORCEHALFTONE, FPDF_LCD_TEXT, FpdfBookmark,
+    FPDF_BITMAP_BGRA, FPDF_FORCEHALFTONE, FPDF_LCD_TEXT, FPDF_PAGEOBJ_TEXT, FpdfBookmark,
 };
-use crate::types::{BookmarkNode, PageTextMap, PdfError, PdfResult, SearchMatch};
+use crate::types::{BookmarkNode, NormRect, PageTextMap, PdfError, PdfResult, SearchMatch};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ColorType, ImageEncoder};
@@ -130,6 +130,153 @@ pub fn render_page_bgra(
     let mut bgra = vec![0u8; (target_w as usize) * (target_h as usize) * 4];
     render_loaded_page_bgra_into(api, doc, &page, target_w, target_h, &mut bgra, false)?;
     Ok((target_w, target_h, bgra))
+}
+
+fn hide_top_level_text_objects<'a>(
+    api: &'a PdfiumApi,
+    page: &OwnedPage,
+) -> RestoreActiveGuard<'a> {
+    let mut guard = RestoreActiveGuard {
+        api,
+        objs: Vec::new(),
+    };
+    if let Some(set_active) = api.fpdf_page_obj_set_is_active {
+        let count = unsafe { (api.fpdf_page_count_objects)(page.page) }.max(0);
+        for i in 0..count {
+            let obj = unsafe { (api.fpdf_page_get_object)(page.page, i) };
+            if !obj.is_null() && unsafe { (api.fpdf_page_obj_get_type)(obj) } == FPDF_PAGEOBJ_TEXT {
+                unsafe {
+                    if set_active(obj, 0) != 0 {
+                        guard.objs.push(obj);
+                    }
+                }
+            }
+        }
+    }
+    guard
+}
+
+/// Renders a page to BGRA while temporarily deactivating top-level PDF text objects (restored
+/// before the page closes) so image-text OCR never reads native PDF text.
+pub(crate) fn render_page_bgra_without_text(
+    api: &PdfiumApi,
+    doc: &OwnedDoc,
+    page_index: usize,
+    scale: f32,
+    max_dim: u32,
+) -> PdfResult<(u32, u32, Vec<u8>)> {
+    let page = OwnedPage::load_with_form(api, doc, page_index)?;
+    let _guard = hide_top_level_text_objects(api, &page);
+    let (disp_w, disp_h) = page.geometry().display_size();
+    let (target_w, target_h) = compute_render_dims(disp_w, disp_h, scale, max_dim);
+    let mut bgra = vec![0u8; (target_w as usize) * (target_h as usize) * 4];
+    render_loaded_page_bgra_into(api, doc, &page, target_w, target_h, &mut bgra, false)?;
+    Ok((target_w, target_h, bgra))
+}
+
+/// Renders a normalized sub-region of a page to BGRA at `target_dpi` (bounded by `max_dim` and
+/// 6 MP) while temporarily deactivating top-level native text objects. Returns the exact rendered
+/// normalized rectangle `(tile_norm, tw, th, bgra)` for lossless OCR coordinate mapping.
+pub(crate) fn render_page_region_bgra_without_text(
+    api: &PdfiumApi,
+    doc: &OwnedDoc,
+    page_index: usize,
+    region: NormRect,
+    target_dpi: f32,
+    max_dim: u32,
+) -> PdfResult<(NormRect, u32, u32, Vec<u8>)> {
+    let page = OwnedPage::load_with_form(api, doc, page_index)?;
+    let (disp_w, disp_h) = page.geometry().display_size();
+    let scale = (target_dpi / 72.0).max(0.5);
+
+    let mut svw = (disp_w * scale).round().max(1.0) as u32;
+    let mut svh = (disp_h * scale).round().max(1.0) as u32;
+
+    let rx0 = region.x.clamp(0.0, 1.0);
+    let ry0 = region.y.clamp(0.0, 1.0);
+    let rx1 = (region.x + region.w).clamp(rx0, 1.0);
+    let ry1 = (region.y + region.h).clamp(ry0, 1.0);
+
+    let mut sx = ((rx0 * svw as f32).floor().max(0.0) as u32).min(svw - 1);
+    let mut sy = ((ry0 * svh as f32).floor().max(0.0) as u32).min(svh - 1);
+    let ex = ((rx1 * svw as f32).ceil().max(1.0) as u32).min(svw);
+    let ey = ((ry1 * svh as f32).ceil().max(1.0) as u32).min(svh);
+    let mut tw = ex.saturating_sub(sx).max(1).min(svw - sx);
+    let mut th = ey.saturating_sub(sy).max(1).min(svh - sy);
+
+    let capped_max = max_dim.max(64);
+    if tw > capped_max || th > capped_max {
+        let ratio = (capped_max as f64 / tw as f64).min(capped_max as f64 / th as f64);
+        svw = ((svw as f64) * ratio).round().max(1.0) as u32;
+        svh = ((svh as f64) * ratio).round().max(1.0) as u32;
+        sx = (((sx as f64) * ratio).floor().max(0.0) as u32).min(svw - 1);
+        sy = (((sy as f64) * ratio).floor().max(0.0) as u32).min(svh - 1);
+        tw = (((tw as f64) * ratio).floor().max(1.0) as u32).min(svw - sx);
+        th = (((th as f64) * ratio).floor().max(1.0) as u32).min(svh - sy);
+    }
+
+    const MAX_TILE_PIXELS: u64 = 6_000_000;
+    let total_px = (tw as u64) * (th as u64);
+    if total_px > MAX_TILE_PIXELS {
+        let ratio = ((MAX_TILE_PIXELS as f64) / (total_px as f64)).sqrt();
+        svw = ((svw as f64) * ratio).round().max(1.0) as u32;
+        svh = ((svh as f64) * ratio).round().max(1.0) as u32;
+        sx = (((sx as f64) * ratio).floor().max(0.0) as u32).min(svw - 1);
+        sy = (((sy as f64) * ratio).floor().max(0.0) as u32).min(svh - 1);
+        tw = (((tw as f64) * ratio).floor().max(1.0) as u32).min(svw - sx);
+        th = (((th as f64) * ratio).floor().max(1.0) as u32).min(svh - sy);
+    }
+
+    let _guard = hide_top_level_text_objects(api, &page);
+    let stride = (tw * 4) as usize;
+    let mut bgra = vec![0u8; stride * th as usize];
+    unsafe {
+        let bmp = (api.fpdf_bitmap_create_ex)(
+            tw as c_int,
+            th as c_int,
+            FPDF_BITMAP_BGRA,
+            bgra.as_mut_ptr() as *mut c_void,
+            stride as c_int,
+        );
+        if bmp.is_null() {
+            return Err(PdfError::Other(
+                "FPDFBitmap_CreateEx (region) returned null".into(),
+            ));
+        }
+        (api.fpdf_bitmap_fill_rect)(bmp, 0, 0, tw as c_int, th as c_int, 0xFFFF_FFFF);
+        (api.fpdf_render_page_bitmap)(
+            bmp,
+            page.page,
+            -(sx as c_int),
+            -(sy as c_int),
+            svw as c_int,
+            svh as c_int,
+            0,
+            FPDF_ANNOT | FPDF_FORCEHALFTONE,
+        );
+        if !doc.form_handle.is_null() {
+            (api.fpdf_ffl_draw)(
+                doc.form_handle,
+                bmp,
+                page.page,
+                -(sx as c_int),
+                -(sy as c_int),
+                svw as c_int,
+                svh as c_int,
+                0,
+                FPDF_ANNOT | FPDF_FORCEHALFTONE,
+            );
+        }
+        (api.fpdf_bitmap_destroy)(bmp);
+    }
+
+    let actual_norm = NormRect {
+        x: sx as f32 / svw as f32,
+        y: sy as f32 / svh as f32,
+        w: tw as f32 / svw as f32,
+        h: th as f32 / svh as f32,
+    };
+    Ok((actual_norm, tw, th, bgra))
 }
 
 /// Zero-copy interactive page render: allocates a single buffer with a 54-byte top-down 32-bit BMP
@@ -696,12 +843,15 @@ fn build_page_text_map(api: &PdfiumApi, page: &OwnedPage) -> PageTextMap {
     let (disp_w, disp_h) = geom.display_size();
     let text_page = unsafe { (api.fpdf_text_load_page)(page.page) };
     if text_page.is_null() {
+        let has_unrecognized_images =
+            crate::ocr::page_has_unrecognized_images(api, page, &geom, std::ptr::null_mut(), "", &[]);
         return PageTextMap {
             text: String::new(),
             rects: Vec::new(),
             angles: Vec::new(),
             page_width_pt: Some(disp_w),
             page_height_pt: Some(disp_h),
+            has_unrecognized_images,
         };
     }
     let count = unsafe { (api.fpdf_text_count_chars)(text_page) }.max(0);
@@ -775,6 +925,8 @@ fn build_page_text_map(api: &PdfiumApi, page: &OwnedPage) -> PageTextMap {
         i += 1;
     }
 
+    let has_unrecognized_images =
+        crate::ocr::page_has_unrecognized_images(api, page, &geom, text_page, &text, &rects);
     unsafe { (api.fpdf_text_close_page)(text_page) };
     propagate_missing_angles(&text, &rects, &mut angles);
     PageTextMap {
@@ -783,6 +935,7 @@ fn build_page_text_map(api: &PdfiumApi, page: &OwnedPage) -> PageTextMap {
         angles,
         page_width_pt: Some(disp_w),
         page_height_pt: Some(disp_h),
+        has_unrecognized_images,
     }
 }
 

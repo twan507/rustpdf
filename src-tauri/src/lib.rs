@@ -367,6 +367,7 @@ pub fn run() {
             commands::remove_recent_file,
             commands::clear_recent_files,
             commands::get_page_text_map,
+            commands::get_page_image_text_map,
             commands::list_printers,
             commands::print_doc,
             commands::export_pages_to_images,

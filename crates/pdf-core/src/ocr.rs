@@ -1,11 +1,15 @@
+use crate::coords::PageGeometry;
 use crate::draw_font::DrawFont;
+use crate::objects::mul_fs_matrix;
 use crate::pdfium_ffi::{
-    FsMatrix, OwnedDoc, OwnedPage, PdfiumApi,
-    FPDF_TEXTRENDERMODE_INVISIBLE,
+    FpdfPageObject, FpdfTextPage, FsMatrix, OwnedDoc, OwnedPage, PdfiumApi, FPDF_PAGEOBJ_FORM,
+    FPDF_PAGEOBJ_IMAGE, FPDF_PAGEOBJ_TEXT, FPDF_TEXTRENDERMODE_INVISIBLE,
 };
-use crate::render::render_page_bgra;
-use crate::types::{NormRect, OcrLangInfo, PdfError, PdfResult};
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use crate::render::{
+    render_page_bgra, render_page_bgra_without_text, render_page_region_bgra_without_text,
+};
+use crate::types::{NormRect, OcrLangInfo, PageTextMap, PdfError, PdfResult};
+use std::ffi::{c_char, c_float, c_int, c_uint, c_ulong, c_void, CStr, CString};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
@@ -218,10 +222,6 @@ mod tess_ocr {
         height: u32,
         lang_tag: &str,
     ) -> PdfResult<(String, Vec<OcrWordBox>, String)> {
-        let rt = runtime().ok_or_else(|| {
-            PdfError::Other("Bundled Tesseract OCR runtime is not available".into())
-        })?;
-
         let px_count = (width as usize).saturating_mul(height as usize);
         if px_count == 0 || bgra.len() < px_count * 4 {
             return Ok((String::new(), Vec::new(), lang_tag.to_string()));
@@ -231,6 +231,28 @@ mod tess_ocr {
             rgb.push(px[2]);
             rgb.push(px[1]);
             rgb.push(px[0]);
+        }
+        recognize_rgb_with_dpi(&rgb, width, height, 0, width, height, 200, lang_tag)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn recognize_rgb_with_dpi(
+        rgb: &[u8],
+        width: u32,
+        height: u32,
+        pad_px: u32,
+        orig_w: u32,
+        orig_h: u32,
+        dpi: u32,
+        lang_tag: &str,
+    ) -> PdfResult<(String, Vec<OcrWordBox>, String)> {
+        let rt = runtime().ok_or_else(|| {
+            PdfError::Other("Bundled Tesseract OCR runtime is not available".into())
+        })?;
+
+        let px_count = (width as usize).saturating_mul(height as usize);
+        if px_count == 0 || rgb.len() < px_count * 3 {
+            return Ok((String::new(), Vec::new(), lang_tag.to_string()));
         }
 
         let mut guard = rt.cached.lock().unwrap();
@@ -267,6 +289,7 @@ mod tess_ocr {
         }
 
         let handle = guard.as_ref().unwrap().handle;
+        let clamped_dpi = dpi.clamp(72, 600) as c_int;
         unsafe {
             (rt.set_image)(
                 handle,
@@ -276,15 +299,18 @@ mod tess_ocr {
                 3,
                 (width * 3) as c_int,
             );
-            (rt.set_dpi)(handle, 200);
+            (rt.set_dpi)(handle, clamped_dpi);
             let rec_rc = (rt.recognize)(handle, std::ptr::null_mut());
             if rec_rc != 0 {
                 return Err(PdfError::Other(format!("TessBaseAPIRecognize failed ({rec_rc})")));
             }
         }
 
-        let fw = width.max(1) as f32;
-        let fh = height.max(1) as f32;
+        let pad_i = pad_px as i32;
+        let ow_i = orig_w.max(1) as i32;
+        let oh_i = orig_h.max(1) as i32;
+        let fw = orig_w.max(1) as f32;
+        let fh = orig_h.max(1) as f32;
         let mut words_out: Vec<OcrWordBox> = Vec::new();
         let mut lines: Vec<(f32, Vec<String>)> = Vec::new();
 
@@ -300,10 +326,20 @@ mod tess_ocr {
                             let (mut x1, mut y1, mut x2, mut y2) = (0, 0, 0, 0);
                             if (rt.iter_bbox)(iter, RIL_WORD, &mut x1, &mut y1, &mut x2, &mut y2) != 0
                             {
-                                let nx = (x1 as f32 / fw).clamp(0.0, 1.0);
-                                let ny = (y1 as f32 / fh).clamp(0.0, 1.0);
-                                let nw = (((x2 - x1).max(1)) as f32 / fw).clamp(0.002, 1.0);
-                                let nh = (((y2 - y1).max(1)) as f32 / fh).clamp(0.002, 1.0);
+                                let ox1 = (x1 - pad_i).clamp(0, ow_i);
+                                let oy1 = (y1 - pad_i).clamp(0, oh_i);
+                                let ox2 = (x2 - pad_i).clamp(0, ow_i);
+                                let oy2 = (y2 - pad_i).clamp(0, oh_i);
+                                if ox2 <= ox1 || oy2 <= oy1 {
+                                    if (rt.iter_next)(iter, RIL_WORD) == 0 {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                let nx = (ox1 as f32 / fw).clamp(0.0, 1.0);
+                                let ny = (oy1 as f32 / fh).clamp(0.0, 1.0);
+                                let nw = (((ox2 - ox1).max(1)) as f32 / fw).clamp(0.002, 1.0);
+                                let nh = (((oy2 - oy1).max(1)) as f32 / fh).clamp(0.002, 1.0);
                                 let cy = ny + nh * 0.5;
                                 if let Some(last) = lines.last_mut() {
                                     if (cy - last.0).abs() <= nh.max(0.012) * 0.75 {
@@ -360,6 +396,19 @@ mod tess_ocr {
         _bgra: &[u8],
         _width: u32,
         _height: u32,
+        _lang_tag: &str,
+    ) -> PdfResult<(String, Vec<OcrWordBox>, String)> {
+        Err(PdfError::Other("Bundled OCR is only supported on Windows".into()))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn recognize_rgb_with_dpi(
+        _rgb: &[u8],
+        _width: u32,
+        _height: u32,
+        _pad_px: u32,
+        _orig_w: u32,
+        _orig_h: u32,
+        _dpi: u32,
         _lang_tag: &str,
     ) -> PdfResult<(String, Vec<OcrWordBox>, String)> {
         Err(PdfError::Other("Bundled OCR is only supported on Windows".into()))
@@ -645,6 +694,784 @@ pub fn recognize_page_words(
     let scale_150dpi = 150.0f32 / 72.0f32;
     let (w, h, bgra) = render_page_bgra(api, doc, page_index, scale_150dpi, max_dim)?;
     recognize_bgra_words(&bgra, w, h, lang_tag)
+}
+
+/// Default rendering DPI for on-demand image text selection (benchmarked against 150 dpi search).
+pub(crate) const IMAGE_SELECT_DEFAULT_DPI: f32 = 200.0;
+const IMAGE_SELECT_MAX_DPI: f32 = 360.0;
+/// Minimum visible side length in PDF points for an image to be eligible for text recognition
+/// (skips tiny icons and logos).
+const MIN_IMAGE_OCR_SIDE_PT: f32 = 40.0;
+
+#[derive(Debug, Clone, Copy)]
+struct ImageOcrRegion {
+    vis_norm: NormRect,
+    native_dpi: f32,
+}
+
+fn image_select_max_dim() -> u32 {
+    if tess_ocr::default_bundled_tag().is_some() {
+        3200
+    } else {
+        win_ocr::max_image_dimension().min(2600)
+    }
+}
+
+fn apply_fs_matrix(m: &FsMatrix, x: f32, y: f32) -> (f32, f32) {
+    (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f)
+}
+
+fn unit_square_pdf_bounds(m: &FsMatrix) -> [f32; 4] {
+    let corners = [(0.0f32, 0.0f32), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+        .map(|(u, v)| apply_fs_matrix(m, u, v));
+    let min_x = corners.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
+    let min_y = corners.iter().map(|c| c.1).fold(f32::INFINITY, f32::min);
+    let max_x = corners.iter().map(|c| c.0).fold(f32::NEG_INFINITY, f32::max);
+    let max_y = corners.iter().map(|c| c.1).fold(f32::NEG_INFINITY, f32::max);
+    [min_x, min_y, max_x, max_y]
+}
+
+fn intersect_pdf_boxes(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
+    let l = a[0].max(b[0]);
+    let bot = a[1].max(b[1]);
+    let r = a[2].min(b[2]);
+    let top = a[3].min(b[3]);
+    if r > l + 0.25 && top > bot + 0.25 {
+        Some([l, bot, r, top])
+    } else {
+        None
+    }
+}
+
+fn intersect_object_clip_path(
+    api: &PdfiumApi,
+    obj: FpdfPageObject,
+    parent_ctm: &FsMatrix,
+    mut bounds: [f32; 4],
+) -> Option<[f32; 4]> {
+    let (Some(get_clip), Some(count_paths), Some(count_segs), Some(get_seg), Some(get_pt)) = (
+        api.fpdf_page_obj_get_clip_path,
+        api.fpdf_clip_path_count_paths,
+        api.fpdf_clip_path_count_path_segments,
+        api.fpdf_clip_path_get_path_segment,
+        api.fpdf_path_segment_get_point,
+    ) else {
+        return Some(bounds);
+    };
+    let cp = unsafe { get_clip(obj) };
+    if cp.is_null() {
+        return Some(bounds);
+    }
+    let n_paths = unsafe { count_paths(cp) };
+    if n_paths <= 0 {
+        return Some(bounds);
+    }
+    for pi in 0..n_paths {
+        let n_segs = unsafe { count_segs(cp, pi) };
+        if n_segs <= 0 {
+            continue;
+        }
+        let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+        let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for si in 0..n_segs {
+            let seg = unsafe { get_seg(cp, pi, si) };
+            if seg.is_null() {
+                continue;
+            }
+            let (mut px, mut py): (c_float, c_float) = (0.0, 0.0);
+            if unsafe { get_pt(seg, &mut px, &mut py) } != 0 {
+                let (tx, ty) = apply_fs_matrix(parent_ctm, px, py);
+                min_x = min_x.min(tx);
+                min_y = min_y.min(ty);
+                max_x = max_x.max(tx);
+                max_y = max_y.max(ty);
+            }
+        }
+        if min_x.is_finite() && min_y.is_finite() && max_x > min_x && max_y > min_y {
+            bounds = intersect_pdf_boxes(bounds, [min_x, min_y, max_x, max_y])?;
+        }
+    }
+    Some(bounds)
+}
+
+struct ImageScanCtx<'a> {
+    api: &'a PdfiumApi,
+    geom: &'a PageGeometry,
+    disp_w: f32,
+    disp_h: f32,
+}
+
+fn collect_image_regions_recursive(
+    ctx: &ImageScanCtx<'_>,
+    obj: FpdfPageObject,
+    parent_ctm: &FsMatrix,
+    clip_box: [f32; 4],
+    depth: usize,
+    out: &mut Vec<ImageOcrRegion>,
+) {
+    let api = ctx.api;
+    let geom = ctx.geom;
+    let disp_w = ctx.disp_w;
+    let disp_h = ctx.disp_h;
+    if obj.is_null() || depth > 8 {
+        return;
+    }
+    let otype = unsafe { (api.fpdf_page_obj_get_type)(obj) };
+    let identity = FsMatrix {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        e: 0.0,
+        f: 0.0,
+    };
+
+    if otype == FPDF_PAGEOBJ_IMAGE {
+        let mut own = identity;
+        let has_mat = unsafe { (api.fpdf_page_obj_get_matrix)(obj, &mut own) } != 0;
+        let eff = if has_mat {
+            mul_fs_matrix(parent_ctm, &own)
+        } else {
+            *parent_ctm
+        };
+
+        let raw_bounds = if depth == 0 {
+            let (mut l, mut b, mut r, mut t) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            if unsafe { (api.fpdf_page_obj_get_bounds)(obj, &mut l, &mut b, &mut r, &mut t) } != 0 {
+                [l.min(r), b.min(t), l.max(r), b.max(t)]
+            } else {
+                unit_square_pdf_bounds(&eff)
+            }
+        } else {
+            unit_square_pdf_bounds(&eff)
+        };
+
+        let Some(clipped) = intersect_pdf_boxes(raw_bounds, clip_box)
+            .and_then(|b| intersect_object_clip_path(api, obj, parent_ctm, b))
+        else {
+            return;
+        };
+
+        let Some(nr_raw) = geom.pdf_rect_to_norm_ui_unclamped(clipped) else {
+            return;
+        };
+        let x0 = nr_raw.x.clamp(0.0, 1.0);
+        let y0 = nr_raw.y.clamp(0.0, 1.0);
+        let x1 = (nr_raw.x + nr_raw.w).clamp(x0, 1.0);
+        let y1 = (nr_raw.y + nr_raw.h).clamp(y0, 1.0);
+        let vis_norm = NormRect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        };
+        let vis_w_pt = vis_norm.w * disp_w;
+        let vis_h_pt = vis_norm.h * disp_h;
+        if vis_w_pt < MIN_IMAGE_OCR_SIDE_PT || vis_h_pt < MIN_IMAGE_OCR_SIDE_PT {
+            return;
+        }
+
+        let (mut px_w, mut px_h): (c_uint, c_uint) = (0, 0);
+        let native_dpi = if unsafe { (api.fpdf_image_obj_get_image_pixel_size)(obj, &mut px_w, &mut px_h) }
+            != 0
+            && px_w > 0
+            && px_h > 0
+        {
+            let u_pt = eff.a.hypot(eff.b).max(1.0);
+            let v_pt = eff.c.hypot(eff.d).max(1.0);
+            let dpi_u = (px_w as f32) * 72.0 / u_pt;
+            let dpi_v = (px_h as f32) * 72.0 / v_pt;
+            dpi_u.max(dpi_v)
+        } else {
+            0.0
+        };
+
+        out.push(ImageOcrRegion {
+            vis_norm,
+            native_dpi,
+        });
+        return;
+    }
+
+    if otype == FPDF_PAGEOBJ_FORM {
+        let (Some(count_fn), Some(get_fn)) =
+            (api.fpdf_form_obj_count_objects, api.fpdf_form_obj_get_object)
+        else {
+            return;
+        };
+        let mut own = identity;
+        if unsafe { (api.fpdf_page_obj_get_matrix)(obj, &mut own) } == 0 {
+            return;
+        }
+        let Some(form_clip) = intersect_object_clip_path(api, obj, parent_ctm, clip_box) else {
+            return;
+        };
+        let total = mul_fs_matrix(parent_ctm, &own);
+        let n = unsafe { count_fn(obj) }.max(0) as c_ulong;
+        for ci in 0..n {
+            let child = unsafe { get_fn(obj, ci) };
+            collect_image_regions_recursive(ctx, child, &total, form_clip, depth + 1, out);
+        }
+    }
+}
+
+fn merge_overlapping_image_regions(
+    mut regions: Vec<ImageOcrRegion>,
+    disp_w: f32,
+    disp_h: f32,
+) -> Vec<ImageOcrRegion> {
+    if regions.len() <= 1 {
+        return regions;
+    }
+    let tol_x = (2.0 / disp_w.max(1.0)).min(0.005);
+    let tol_y = (2.0 / disp_h.max(1.0)).min(0.005);
+    let mut changed = true;
+    while changed && regions.len() > 1 {
+        changed = false;
+        let mut i = 0;
+        while i < regions.len() {
+            let mut j = i + 1;
+            while j < regions.len() {
+                let a = regions[i].vis_norm;
+                let b = regions[j].vis_norm;
+                let overlap_x = a.x <= b.x + b.w + tol_x && b.x <= a.x + a.w + tol_x;
+                let overlap_y = a.y <= b.y + b.h + tol_y && b.y <= a.y + a.h + tol_y;
+                if overlap_x && overlap_y {
+                    let x0 = a.x.min(b.x);
+                    let y0 = a.y.min(b.y);
+                    let x1 = (a.x + a.w).max(b.x + b.w);
+                    let y1 = (a.y + a.h).max(b.y + b.h);
+                    regions[i] = ImageOcrRegion {
+                        vis_norm: NormRect {
+                            x: x0,
+                            y: y0,
+                            w: x1 - x0,
+                            h: y1 - y0,
+                        },
+                        native_dpi: regions[i].native_dpi.max(regions[j].native_dpi),
+                    };
+                    regions.remove(j);
+                    changed = true;
+                } else {
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+    regions
+}
+
+/// Collect normalized boxes of invisible (`render mode 3`) non-whitespace characters already
+/// present on the page (e.g. a previously embedded OCR text layer).
+fn collect_invisible_text_rects(
+    api: &PdfiumApi,
+    page: &OwnedPage,
+    geom: &PageGeometry,
+    text_page: FpdfTextPage,
+    native_text: &str,
+    native_rects: &[[f32; 4]],
+) -> Vec<[f32; 4]> {
+    let mut out = Vec::new();
+    // Prefer exact character-level check via FPDFText_GetTextObject (handles top-level and Form text)
+    if !text_page.is_null() {
+        if let Some(get_text_obj) = api.fpdf_text_get_text_object {
+            let total = unsafe { (api.fpdf_text_count_chars)(text_page) }.max(0) as usize;
+            let mut char_idx = 0usize;
+            for (ch, &rect) in native_text.chars().zip(native_rects.iter()) {
+                if char_idx >= total {
+                    break;
+                }
+                if !ch.is_whitespace() && rect[2] > 1e-6 && rect[3] > 1e-6 {
+                    let tobj = unsafe { get_text_obj(text_page, char_idx as c_int) };
+                    if !tobj.is_null()
+                        && unsafe { (api.fpdf_text_obj_get_text_render_mode)(tobj) }
+                            == FPDF_TEXTRENDERMODE_INVISIBLE
+                    {
+                        out.push(rect);
+                    }
+                }
+                char_idx += if ch as u32 > 0xFFFF { 2 } else { 1 };
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+
+    // Fallback: walk page text objects directly if FPDFText_GetTextObject is unavailable or skipped chars
+    let count = unsafe { (api.fpdf_page_count_objects)(page.page) }.max(0);
+    for i in 0..count {
+        let obj = unsafe { (api.fpdf_page_get_object)(page.page, i) };
+        if obj.is_null() || unsafe { (api.fpdf_page_obj_get_type)(obj) } != FPDF_PAGEOBJ_TEXT {
+            continue;
+        }
+        if unsafe { (api.fpdf_text_obj_get_text_render_mode)(obj) } != FPDF_TEXTRENDERMODE_INVISIBLE {
+            continue;
+        }
+        let (mut l, mut b, mut r, mut t) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        if unsafe { (api.fpdf_page_obj_get_bounds)(obj, &mut l, &mut b, &mut r, &mut t) } != 0 {
+            if let Some(nr) = geom.pdf_rect_to_norm_ui_unclamped([l, b, r, t]) {
+                // Push 3 points inside object bounds so a single multi-char invisible text object
+                // counts as an embedded OCR layer for its enclosing image region.
+                out.push([nr.x, nr.y, nr.w, nr.h]);
+                out.push([nr.x, nr.y, nr.w, nr.h]);
+                out.push([nr.x, nr.y, nr.w, nr.h]);
+            }
+        }
+    }
+    out
+}
+
+fn region_has_embedded_ocr_layer(region: NormRect, invisible_rects: &[[f32; 4]]) -> bool {
+    if invisible_rects.is_empty() {
+        return false;
+    }
+    let rx0 = region.x;
+    let ry0 = region.y;
+    let rx1 = region.x + region.w;
+    let ry1 = region.y + region.h;
+    let mut hits = 0usize;
+    for r in invisible_rects {
+        let cx = r[0] + r[2] * 0.5;
+        let cy = r[1] + r[3] * 0.5;
+        if cx >= rx0 - 0.01 && cx <= rx1 + 0.01 && cy >= ry0 - 0.01 && cy <= ry1 + 0.01 {
+            hits += 1;
+            if hits >= 3 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect_unrecognized_image_regions(
+    api: &PdfiumApi,
+    page: &OwnedPage,
+    geom: &PageGeometry,
+    text_page: FpdfTextPage,
+    native_text: &str,
+    native_rects: &[[f32; 4]],
+) -> Vec<ImageOcrRegion> {
+    let (disp_w, disp_h) = geom.display_size();
+    let [vl, vb, vr, vt] = geom.visible_box();
+    let clip_box = [vl.min(vr), vb.min(vt), vl.max(vr), vb.max(vt)];
+    let identity = FsMatrix {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        e: 0.0,
+        f: 0.0,
+    };
+
+    let mut raw_regions = Vec::new();
+    let scan_ctx = ImageScanCtx {
+        api,
+        geom,
+        disp_w,
+        disp_h,
+    };
+    let obj_count = unsafe { (api.fpdf_page_count_objects)(page.page) }.max(0);
+    for i in 0..obj_count {
+        let obj = unsafe { (api.fpdf_page_get_object)(page.page, i) };
+        collect_image_regions_recursive(&scan_ctx, obj, &identity, clip_box, 0, &mut raw_regions);
+    }
+    if raw_regions.is_empty() {
+        return Vec::new();
+    }
+
+    let merged = merge_overlapping_image_regions(raw_regions, disp_w, disp_h);
+    let invisible_rects =
+        collect_invisible_text_rects(api, page, geom, text_page, native_text, native_rects);
+
+    merged
+        .into_iter()
+        .filter(|reg| !region_has_embedded_ocr_layer(reg.vis_norm, &invisible_rects))
+        .collect()
+}
+
+/// Fast O(objects) check used by `build_page_text_map` to tell the viewer whether background
+/// image-text recognition should be scheduled on this page.
+pub(crate) fn page_has_unrecognized_images(
+    api: &PdfiumApi,
+    page: &OwnedPage,
+    geom: &PageGeometry,
+    text_page: FpdfTextPage,
+    native_text: &str,
+    native_rects: &[[f32; 4]],
+) -> bool {
+    !collect_unrecognized_image_regions(api, page, geom, text_page, native_text, native_rects)
+        .is_empty()
+}
+
+pub(crate) struct RenderedOcrTile {
+    /// Actual normalized sub-region on the visual page represented by `bgra`.
+    pub tile_norm: NormRect,
+    /// Visible image clipping frame on the visual page; words outside this frame are dropped.
+    pub clip_norm: Option<NormRect>,
+    pub width: u32,
+    pub height: u32,
+    pub dpi: u32,
+    pub pad_border: bool,
+    pub bgra: Vec<u8>,
+}
+
+pub(crate) struct ImageOcrPrepared {
+    pub native_tm: PageTextMap,
+    pub disp_w: f32,
+    pub disp_h: f32,
+    pub tiles: Vec<RenderedOcrTile>,
+}
+
+/// Step 1 (runs under `PDFIUM_LOCK`): inspect page for unrecognized image regions (>= 40 pt,
+/// excluding regions with an existing `3 Tr` layer) and rasterize only what needs OCR.
+pub(crate) fn prepare_page_image_ocr_payload(
+    api: &PdfiumApi,
+    doc: &OwnedDoc,
+    page_index: usize,
+    base_dpi: f32,
+) -> PdfResult<ImageOcrPrepared> {
+    let mut native_tm = crate::render::get_page_text_map(api, doc, page_index)?;
+    let page = OwnedPage::load(api, doc.doc, page_index)?;
+    let geom = page.geometry();
+    let (disp_w, disp_h) = geom.display_size();
+
+    let text_page = unsafe { (api.fpdf_text_load_page)(page.page) };
+    let regions = collect_unrecognized_image_regions(
+        api,
+        &page,
+        &geom,
+        text_page,
+        &native_tm.text,
+        &native_tm.rects,
+    );
+    if !text_page.is_null() {
+        unsafe { (api.fpdf_text_close_page)(text_page) };
+    }
+    drop(page);
+
+    native_tm.has_unrecognized_images = false;
+    if regions.is_empty() {
+        return Ok(ImageOcrPrepared {
+            native_tm,
+            disp_w,
+            disp_h,
+            tiles: Vec::new(),
+        });
+    }
+
+    let max_dim = image_select_max_dim();
+    let whole_page = crate::search::page_needs_ocr(api, doc, page_index, &native_tm.text);
+    let mut tiles = Vec::new();
+
+    if whole_page {
+        // For full-page scanned images, honor base_dpi (and bump moderately if a single
+        // small-page screenshot has higher native DPI, still bounded by IMAGE_SELECT_MAX_DPI).
+        let eff_dpi = base_dpi.clamp(72.0, IMAGE_SELECT_MAX_DPI);
+        let scale = eff_dpi / 72.0;
+        let (w, h, bgra) =
+            render_page_bgra_without_text(api, doc, page_index, scale, max_dim)?;
+        let actual_dpi = ((w as f32 * 72.0 / disp_w.max(1.0))
+            .max(h as f32 * 72.0 / disp_h.max(1.0)))
+        .round()
+        .clamp(72.0, 600.0) as u32;
+        tiles.push(RenderedOcrTile {
+            tile_norm: NormRect {
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
+            },
+            clip_norm: None,
+            width: w,
+            height: h,
+            dpi: actual_dpi,
+            pad_border: false,
+            bgra,
+        });
+    } else {
+        for reg in regions.into_iter().take(12) {
+            let desired_dpi = if reg.native_dpi > 1.0 {
+                reg.native_dpi.clamp(base_dpi, IMAGE_SELECT_MAX_DPI)
+            } else {
+                base_dpi.clamp(72.0, IMAGE_SELECT_MAX_DPI)
+            };
+            let (actual_norm, tw, th, bgra) = render_page_region_bgra_without_text(
+                api,
+                doc,
+                page_index,
+                reg.vis_norm,
+                desired_dpi,
+                max_dim,
+            )?;
+            let actual_dpi = ((tw as f32 * 72.0 / (actual_norm.w * disp_w).max(1.0))
+                .max(th as f32 * 72.0 / (actual_norm.h * disp_h).max(1.0)))
+            .round()
+            .clamp(72.0, 600.0) as u32;
+            tiles.push(RenderedOcrTile {
+                tile_norm: actual_norm,
+                clip_norm: Some(reg.vis_norm),
+                width: tw,
+                height: th,
+                dpi: actual_dpi,
+                pad_border: true,
+                bgra,
+            });
+        }
+    }
+
+    Ok(ImageOcrPrepared {
+        native_tm,
+        disp_w,
+        disp_h,
+        tiles,
+    })
+}
+
+/// Convert BGRA to RGB, invert when the background is predominantly dark (white-on-dark text),
+/// and optionally add a uniform edge-matched border padding so text touching crop borders is not
+/// clipped by Tesseract.
+fn prepare_rgb_for_image_text(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    pad_border: bool,
+) -> (Vec<u8>, u32, u32, u32) {
+    let w = width as usize;
+    let h = height as usize;
+    let px_count = w.saturating_mul(h);
+    if px_count == 0 || bgra.len() < px_count * 4 {
+        return (Vec::new(), 0, 0, 0);
+    }
+
+    let mut rgb = Vec::with_capacity(px_count * 3);
+    let mut sampled = 0usize;
+    let mut dark_cnt = 0usize;
+    let mut bright_cnt = 0usize;
+    for (idx, px) in bgra[..px_count * 4].as_chunks::<4>().0.iter().enumerate() {
+        let r = px[2];
+        let g = px[1];
+        let b = px[0];
+        rgb.push(r);
+        rgb.push(g);
+        rgb.push(b);
+        if idx % 4 == 0 {
+            let luma = ((77u32 * r as u32 + 150u32 * g as u32 + 29u32 * b as u32) >> 8) as u8;
+            sampled += 1;
+            if luma < 110 {
+                dark_cnt += 1;
+            } else if luma > 155 {
+                bright_cnt += 1;
+            }
+        }
+    }
+
+    // White/light text on dark background: invert into crisp dark text on light background.
+    if sampled > 0 && dark_cnt * 100 >= sampled * 55 && bright_cnt * 1000 >= sampled * 3 {
+        for v in &mut rgb {
+            *v = 255 - *v;
+        }
+    }
+
+    if !pad_border {
+        return (rgb, width, height, 0);
+    }
+
+    // Sample median border color along top/bottom/left/right edges
+    let mut rs = Vec::new();
+    let mut gs = Vec::new();
+    let mut bs = Vec::new();
+    let step_x = (w / 32).max(1);
+    let step_y = (h / 32).max(1);
+    for x in (0..w).step_by(step_x) {
+        for y in [0, h.saturating_sub(1)] {
+            let off = (y * w + x) * 3;
+            rs.push(rgb[off]);
+            gs.push(rgb[off + 1]);
+            bs.push(rgb[off + 2]);
+        }
+    }
+    for y in (0..h).step_by(step_y) {
+        for x in [0, w.saturating_sub(1)] {
+            let off = (y * w + x) * 3;
+            rs.push(rgb[off]);
+            gs.push(rgb[off + 1]);
+            bs.push(rgb[off + 2]);
+        }
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let bg = if !rs.is_empty() {
+        [rs[rs.len() / 2], gs[gs.len() / 2], bs[bs.len() / 2]]
+    } else {
+        [255, 255, 255]
+    };
+
+    let pad = 12usize;
+    let nw = w + pad * 2;
+    let nh = h + pad * 2;
+    let mut padded = Vec::with_capacity(nw * nh * 3);
+    for _ in 0..(nw * nh) {
+        padded.extend_from_slice(&bg);
+    }
+    for y in 0..h {
+        let src_start = y * w * 3;
+        let dst_start = ((y + pad) * nw + pad) * 3;
+        padded[dst_start..dst_start + w * 3].copy_from_slice(&rgb[src_start..src_start + w * 3]);
+    }
+    (padded, nw as u32, nh as u32, pad as u32)
+}
+
+fn recognize_tile_words_for_image_text(tile: &RenderedOcrTile) -> PdfResult<Vec<OcrWordBox>> {
+    let (rgb, pw, ph, pad) =
+        prepare_rgb_for_image_text(&tile.bgra, tile.width, tile.height, tile.pad_border);
+    if pw == 0 || ph == 0 {
+        return Ok(Vec::new());
+    }
+    if let Some(tag) = tess_ocr::default_bundled_tag() {
+        let (_, words, _) = tess_ocr::recognize_rgb_with_dpi(
+            &rgb,
+            pw,
+            ph,
+            pad,
+            tile.width,
+            tile.height,
+            tile.dpi,
+            tag,
+        )?;
+        return Ok(words);
+    }
+
+    // Fallback to Windows WinRT OCR when bundled Tesseract is absent
+    let mut bgra_prep = Vec::with_capacity((pw as usize) * (ph as usize) * 4);
+    for px in rgb.as_chunks::<3>().0 {
+        bgra_prep.push(px[2]);
+        bgra_prep.push(px[1]);
+        bgra_prep.push(px[0]);
+        bgra_prep.push(255);
+    }
+    let (_, mut words, _) =
+        win_ocr::recognize_bgra(&bgra_prep, pw, ph, default_search_ocr_lang())?;
+    if pad > 0 {
+        let pad_f = pad as f32;
+        let pw_f = pw as f32;
+        let ph_f = ph as f32;
+        let ow_f = tile.width.max(1) as f32;
+        let oh_f = tile.height.max(1) as f32;
+        words.retain_mut(|wb| {
+            let x1 = (wb.norm_rect.x * pw_f - pad_f).clamp(0.0, ow_f);
+            let y1 = (wb.norm_rect.y * ph_f - pad_f).clamp(0.0, oh_f);
+            let x2 = ((wb.norm_rect.x + wb.norm_rect.w) * pw_f - pad_f).clamp(0.0, ow_f);
+            let y2 = ((wb.norm_rect.y + wb.norm_rect.h) * ph_f - pad_f).clamp(0.0, oh_f);
+            if x2 <= x1 + 0.5 || y2 <= y1 + 0.5 {
+                return false;
+            }
+            wb.norm_rect = NormRect {
+                x: x1 / ow_f,
+                y: y1 / oh_f,
+                w: (x2 - x1) / ow_f,
+                h: (y2 - y1) / oh_f,
+            };
+            true
+        });
+    }
+    Ok(words)
+}
+
+fn word_overlaps_native_boxes(wr: NormRect, native_boxes: &[[f32; 4]]) -> bool {
+    if native_boxes.is_empty() {
+        return false;
+    }
+    let wx0 = wr.x;
+    let wy0 = wr.y;
+    let wx1 = wr.x + wr.w;
+    let wy1 = wr.y + wr.h;
+    let w_area = (wr.w * wr.h).max(1e-9);
+    let mut covered_area = 0.0f32;
+
+    for nb in native_boxes {
+        let nx0 = nb[0];
+        let ny0 = nb[1];
+        let nx1 = nb[0] + nb[2];
+        let ny1 = nb[1] + nb[3];
+        let ix = wx1.min(nx1) - wx0.max(nx0);
+        let iy = wy1.min(ny1) - wy0.max(ny0);
+        if ix <= 0.0 || iy <= 0.0 {
+            continue;
+        }
+        let inter = ix * iy;
+        let n_area = (nb[2] * nb[3]).max(1e-9);
+        // Any substantial intersection with an existing native character box rejects this OCR word
+        if inter >= 0.35 * w_area.min(n_area) {
+            return true;
+        }
+        covered_area += inter;
+        if covered_area >= 0.20 * w_area {
+            return true;
+        }
+    }
+    false
+}
+
+/// Step 2 (runs OUTSIDE `PDFIUM_LOCK` and `sessions` lock): recognize all prepared tiles, map
+/// word coordinates back to the visual page, filter overlaps against existing native text, and
+/// merge into a single `PageTextMap`.
+pub(crate) fn run_page_image_ocr_payload(prepared: ImageOcrPrepared) -> PdfResult<PageTextMap> {
+    if prepared.tiles.is_empty() {
+        return Ok(prepared.native_tm);
+    }
+
+    let native_boxes: Vec<[f32; 4]> = prepared
+        .native_tm
+        .text
+        .chars()
+        .zip(prepared.native_tm.rects.iter())
+        .filter(|(ch, r)| !ch.is_whitespace() && r[2] > 1e-6 && r[3] > 1e-6)
+        .map(|(_, &r)| r)
+        .collect();
+
+    let mut page_words: Vec<OcrWordBox> = Vec::new();
+    for tile in &prepared.tiles {
+        let tile_words = recognize_tile_words_for_image_text(tile)?;
+        for wb in tile_words {
+            let mapped = NormRect {
+                x: (tile.tile_norm.x + wb.norm_rect.x * tile.tile_norm.w).clamp(0.0, 1.0),
+                y: (tile.tile_norm.y + wb.norm_rect.y * tile.tile_norm.h).clamp(0.0, 1.0),
+                w: (wb.norm_rect.w * tile.tile_norm.w).clamp(1e-4, 1.0),
+                h: (wb.norm_rect.h * tile.tile_norm.h).clamp(1e-4, 1.0),
+            };
+            if let Some(clip) = tile.clip_norm {
+                let cx = mapped.x + mapped.w * 0.5;
+                let cy = mapped.y + mapped.h * 0.5;
+                if cx < clip.x - 0.004
+                    || cx > clip.x + clip.w + 0.004
+                    || cy < clip.y - 0.004
+                    || cy > clip.y + clip.h + 0.004
+                {
+                    continue;
+                }
+            }
+            if word_overlaps_native_boxes(mapped, &native_boxes) {
+                continue;
+            }
+            page_words.push(OcrWordBox {
+                text: wb.text,
+                norm_rect: mapped,
+            });
+        }
+    }
+
+    let ocr_tm = crate::text_flow::build_page_text_map_from_ocr_words(
+        &page_words,
+        prepared.disp_w,
+        prepared.disp_h,
+    );
+    Ok(crate::text_flow::merge_native_and_ocr_text_maps(
+        prepared.native_tm,
+        ocr_tm,
+    ))
 }
 
 /// Minimum words and horizontal span (in visual pt) required for an OCR line to fit its own

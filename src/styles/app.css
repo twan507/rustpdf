@@ -3834,6 +3834,9 @@ textarea {
   top: 162px;
   left: 50%;
   transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
   background: var(--surface);
   color: var(--text);
   border: 1px solid var(--accent);
@@ -3851,6 +3854,45 @@ textarea {
 /* The banner floats over the page and lets the pointer through, except on its button. */
 .canvas-mode-banner button {
   pointer-events: auto;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.image-ocr-status {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border-strong, var(--border));
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.16);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 46;
+}
+
+.image-ocr-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid var(--border-strong, rgba(128, 128, 128, 0.35));
+  border-top-color: var(--accent);
+  animation: imageOcrSpin 0.75s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes imageOcrSpin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .inspector-btn-grid {

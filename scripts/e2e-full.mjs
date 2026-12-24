@@ -1099,6 +1099,16 @@ async function main() {
             if (cmd === "remove_recent_file") return [];
             if (cmd === "clear_recent_files") return null;
             if (cmd === "get_page_text_map") {
+              const imgCfg = window.__E2E_IMAGE_OCR_CFG__;
+              if (imgCfg && imgCfg.pages && Object.prototype.hasOwnProperty.call(imgCfg.pages, args.pageIndex)) {
+                const entry = imgCfg.pages[args.pageIndex];
+                if (entry.nativeText) {
+                  const t = entry.nativeText;
+                  const rects = Array.from(t).map((_, i) => [0.10 + i * 0.014, 0.10, 0.012, 0.022]);
+                  return { text: t, rects, has_unrecognized_images: !!entry.hasImages };
+                }
+                return { text: "", rects: [], has_unrecognized_images: !!entry.hasImages };
+              }
               if (window.__E2E_LETTERHEAD__) {
                 // Second line only, first word squeezed into the left tenth: cuts must follow real positions
                 const text = "CỤC QUẢN LÝ ĐẤU THẦU";
@@ -1108,6 +1118,29 @@ async function main() {
               const txt = "Hello RustPDF CAD";
               const rects = Array.from(txt).map((_, i) => [0.14 + i * 0.015, 0.16, 0.013, 0.03]);
               return { text: txt, rects };
+            }
+            if (cmd === "get_page_image_text_map") {
+              const imgCfg = window.__E2E_IMAGE_OCR_CFG__;
+              if (imgCfg?.hold) {
+                await new Promise((resolve) => {
+                  window.__E2E_RELEASE_IMAGE_OCR__ = resolve;
+                });
+                window.__E2E_RELEASE_IMAGE_OCR__ = null;
+              } else if (imgCfg?.delayMs > 0) {
+                await new Promise((r) => setTimeout(r, imgCfg.delayMs));
+              }
+              const entry = imgCfg?.pages?.[args.pageIndex];
+              if (entry?.fail) {
+                throw new Error("Mock OCR engine error");
+              }
+              const ocrText = entry?.ocrText ?? "";
+              if (!ocrText) {
+                return { text: "", rects: [], has_unrecognized_images: false };
+              }
+              const cps = Array.from(ocrText);
+              const rects = cps.map((ch, i) => ch === " " ? [0.12 + i * 0.018, 0.30, 0.016, 0.028] : [0.12 + i * 0.018, 0.30, 0.016, 0.028]);
+              const angles = cps.map(() => 0);
+              return { text: ocrText, rects, angles, has_unrecognized_images: false };
             }
             if (cmd === "list_printers") {
               return [
@@ -2906,20 +2939,62 @@ async function main() {
     await sleep(150);
     assert((await evalJs(`document.querySelectorAll('.obj-box').length`)) === 0, "Suite 19: Expected 0 editable text boxes on scanned/no-text page");
     assert(await evalJs(`!!document.querySelector('.canvas-mode-banner')`), "Suite 19: Scanned-page banner missing in Edit Text mode");
+    const bannerEn = await evalJs(`(() => {
+      const b = document.querySelector('.canvas-mode-banner');
+      return {
+        span: b?.querySelector('span')?.textContent?.trim(),
+        btn: b?.querySelector('button')?.textContent?.trim(),
+        btnCount: b?.querySelectorAll('button').length ?? 0,
+      };
+    })()`);
+    assert(
+      bannerEn.span === "This page is an image, so its text cannot be edited." &&
+        bannerEn.btn === "Select text to copy" &&
+        bannerEn.btnCount === 1,
+      `Suite 19: Unexpected EN banner content: ${JSON.stringify(bannerEn)}`
+    );
+    // Also check Vietnamese wording in Split Text mode before clicking the banner button
+    await evalJs(`document.querySelector('[data-tool="toggle-lang"]').click()`);
+    await sleep(80);
+    await evalJs(`document.querySelector('[data-tool="split-text"]')?.click()`);
+    await sleep(100);
+    const bannerVi = await evalJs(`(() => {
+      const b = document.querySelector('.canvas-mode-banner');
+      return {
+        span: b?.querySelector('span')?.textContent?.trim(),
+        btn: b?.querySelector('button')?.textContent?.trim(),
+      };
+    })()`);
+    assert(
+      bannerVi.span === "Trang này là ảnh, không sửa chữ trực tiếp được." &&
+        bannerVi.btn === "Chọn chữ để copy",
+      `Suite 19: Unexpected VI banner content in Split Text: ${JSON.stringify(bannerVi)}`
+    );
+    // Restore EN and return to Edit Text, then click the banner button with a real mouse click
+    await evalJs(`document.querySelector('[data-tool="toggle-lang"]').click()`);
+    await sleep(80);
+    await evalJs(`document.querySelector('[data-tool="edit-text"]').click()`);
+    await sleep(100);
     // A real click: the banner lets the pointer through to the page, its button must not.
-    const ocrBtn = await evalJs(`(() => {
+    const selBtn = await evalJs(`(() => {
       const r = document.querySelector('.canvas-mode-banner button').getBoundingClientRect();
       return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
     })()`);
-    await mouseDown(ocrBtn.x, ocrBtn.y);
-    await mouseUp(ocrBtn.x, ocrBtn.y);
+    await mouseDown(selBtn.x, selBtn.y);
+    await mouseUp(selBtn.x, selBtn.y);
     await sleep(200);
     assert(
-      await evalJs(`!!document.querySelector('[data-tool="ocr-lang-select"]')`),
-      "Suite 19: clicking the banner's OCR button did not open the OCR window"
+      await evalJs(`document.querySelector('[data-tool="mode-view"]')?.classList.contains('active')`),
+      "Suite 19: clicking the banner's Select text button did not switch to Select mode"
     );
-    await keyPress("Escape", "Escape");
-    await sleep(100);
+    assert(
+      !(await evalJs(`!!document.querySelector('[data-tool="ocr-lang-select"]')`)),
+      "Suite 19: banner button must NOT open the OCR window"
+    );
+    assert(
+      !(await evalJs(`!!document.querySelector('.canvas-mode-banner')`)),
+      "Suite 19: banner did not disappear after switching to Select mode"
+    );
     console.log("SUITE 19 PASS: High-Zoom (>200%) Viewport Tile & Scanned-Page Guard");
     if (process.env.E2E_STOP_AFTER === "19") return;
 
@@ -6960,7 +7035,212 @@ async function main() {
     await send("Emulation.setDeviceMetricsOverride", { width: 1360, height: 860, deviceScaleFactor: 1, mobile: false });
     assert(exceptions.length === 0, `Suite 36: Uncaught JS exceptions: ${JSON.stringify(exceptions)}`);
     console.log("SUITE 36 PASS: Add Page, Delete Page & Delete Blank Pages (VI/EN, 1366x768, 0 overflow, 0 VI leak)");
-    console.log("\nALL 36 E2E SUITES PASSED!");
+
+    // SUITE 37: In-Page Image Text Selection (Dwell, Fast Scroll, Drag-Copy, Pending Drag Label & Silent Errors)
+    // =========================================================================
+    await evalJs(`(() => {
+      window.__E2E_COPIED_TEXT__ = "";
+      try {
+        const origClip = navigator.clipboard;
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            writeText: (txt) => {
+              window.__E2E_COPIED_TEXT__ = String(txt);
+              return origClip?.writeText ? origClip.writeText(txt).catch(() => {}) : Promise.resolve();
+            }
+          }
+        });
+      } catch {}
+      window.__E2E_IMAGE_OCR_CFG__ = {
+        hold: false,
+        delayMs: 0,
+        pages: {
+          0: { hasImages: true, ocrText: "Trang mot" },
+          1: { hasImages: true, ocrText: "Trang hai" },
+          2: { hasImages: true, ocrText: "Trang ba" },
+          3: { hasImages: true, ocrText: "Quyết định phê duyệt dự toán" },
+          4: { hasImages: true, ocrText: "Biên bản nghiệm thu công trình" },
+          5: { hasImages: true, ocrText: "Approved engineering specification" },
+          6: { hasImages: true, ocrText: "" },
+          7: { hasImages: true, fail: true }
+        }
+      };
+      window.__NEXT_PICK_PDF__ = "C:\\\\Temp\\\\ImageTextScan.pdf";
+    })()`);
+    // Open a clean 10-page document in Select mode (view)
+    await evalJs(`document.querySelector('[data-tool="qat-open"]').click()`);
+    await sleep(160);
+    await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[0].click()`);
+    await sleep(60);
+    await evalJs(`document.querySelector('[data-tool="mode-view"]').click()`);
+    await sleep(60);
+    // Switch to Single-Page mode so page jumping & .page-stage coordinates are exact
+    await evalJs(`if (!document.querySelector('.canvas-viewport.single-page')) document.querySelector('[data-tool="scroll-mode"]')?.click()`);
+    await sleep(60);
+    await evalJs(`window.__E2E_CALLS__ = []`);
+
+    const jumpPage36 = async (pageNum) => {
+      await evalJs(`(() => {
+        const inp = document.querySelector('.status-page-input');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, ${JSON.stringify(String(pageNum))});
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      })()`);
+    };
+
+    // 1. Fast flipping across pages 1 -> 2 -> 3 -> 4 (< 120 ms each): skipped pages must NOT invoke get_page_image_text_map
+    await jumpPage36(2);
+    await sleep(90);
+    await jumpPage36(3);
+    await sleep(90);
+    await jumpPage36(4);
+    await sleep(120);
+    const fastCalls = await evalJs(`window.__E2E_CALLS__.filter(c => c.cmd === 'get_page_image_text_map').map(c => c.args.pageIndex)`);
+    assert(fastCalls.length === 0, `Suite 37: Fast page flip should not invoke get_page_image_text_map, got ${JSON.stringify(fastCalls)}`);
+
+    // 2. Dwell on page 4 (index 3) > 600 ms -> triggers get_page_image_text_map once for page 3, doc stays clean
+    await sleep(680);
+    const dwellCalls = await evalJs(`window.__E2E_CALLS__.filter(c => c.cmd === 'get_page_image_text_map').map(c => c.args.pageIndex)`);
+    assert(
+      dwellCalls.length === 1 && dwellCalls[0] === 3,
+      `Suite 37: Expected exactly 1 dwell call for page 3, got ${JSON.stringify(dwellCalls)}`
+    );
+    assert(
+      await evalJs(`!document.querySelector('.doc-tab.active')?.textContent?.includes('*')`),
+      "Suite 37: Image text recognition must NOT mark document dirty"
+    );
+
+    // Drag-select across the recognized line and Ctrl+C -> exact Vietnamese text copied
+    const s36Stage4 = await evalJs(`(() => { const r = document.querySelector('.page-stage').getBoundingClientRect(); return { left: r.left, top: r.top, w: r.width, h: r.height }; })()`);
+    await mouseMove(s36Stage4.left + s36Stage4.w * 0.12, s36Stage4.top + s36Stage4.h * 0.31, 0);
+    await mouseDown(s36Stage4.left + s36Stage4.w * 0.12, s36Stage4.top + s36Stage4.h * 0.31);
+    await mouseMove(s36Stage4.left + s36Stage4.w * 0.65, s36Stage4.top + s36Stage4.h * 0.315, 1);
+    await mouseUp(s36Stage4.left + s36Stage4.w * 0.65, s36Stage4.top + s36Stage4.h * 0.315);
+    await sleep(120);
+    assert(
+      (await evalJs(`document.querySelectorAll('.text-sel-rect').length`)) >= 1,
+      "Suite 37: Drag selection on recognized image page produced no .text-sel-rect"
+    );
+    await keyPress("c", "KeyC", 2 /* Ctrl */);
+    await sleep(100);
+    const copied4 = await evalJs(`window.__E2E_COPIED_TEXT__`);
+    assert(
+      copied4 === "Quyết định phê duyệt dự toán",
+      `Suite 37: Expected exact copied image text, got ${JSON.stringify(copied4)}`
+    );
+
+    // 3. Drag BEFORE OCR finishes (VI): shows bottom-edge badge "Đang đọc chữ trong ảnh…" and auto-applies selection on resolve
+    if ((await evalJs(`document.documentElement.lang`)) !== "vi") {
+      await evalJs(`document.querySelector('[data-tool="toggle-lang"]').click()`);
+      await sleep(80);
+    }
+    await evalJs(`window.__E2E_IMAGE_OCR_CFG__.hold = true; window.__E2E_COPIED_TEXT__ = "";`);
+    await jumpPage36(5);
+    await sleep(120);
+    const s36Stage5 = await evalJs(`(() => { const r = document.querySelector('.page-stage').getBoundingClientRect(); return { left: r.left, top: r.top, w: r.width, h: r.height }; })()`);
+    await mouseMove(s36Stage5.left + s36Stage5.w * 0.12, s36Stage5.top + s36Stage5.h * 0.31, 0);
+    await mouseDown(s36Stage5.left + s36Stage5.w * 0.12, s36Stage5.top + s36Stage5.h * 0.31);
+    await mouseMove(s36Stage5.left + s36Stage5.w * 0.68, s36Stage5.top + s36Stage5.h * 0.315, 1);
+    await mouseUp(s36Stage5.left + s36Stage5.w * 0.68, s36Stage5.top + s36Stage5.h * 0.315);
+    await sleep(120);
+    const viBadge = await evalJs(`(() => {
+      const el = document.querySelector('[data-tool="image-ocr-status"]');
+      if (!el) return null;
+      const wrap = document.querySelector('.canvas-viewport-wrap')?.getBoundingClientRect();
+      const r = el.getBoundingClientRect();
+      return { text: el.textContent.trim(), bottomDist: wrap ? Math.abs(wrap.bottom - r.bottom) : 999 };
+    })()`);
+    assert(
+      viBadge && viBadge.text === "Đang đọc chữ trong ảnh…" && viBadge.bottomDist < 60,
+      `Suite 37: VI bottom-edge reading badge missing/misplaced: ${JSON.stringify(viBadge)}`
+    );
+    // Release held OCR -> badge clears and dragged selection applies automatically
+    await evalJs(`window.__E2E_RELEASE_IMAGE_OCR__?.()`);
+    await sleep(160);
+    assert(
+      !(await evalJs(`!!document.querySelector('[data-tool="image-ocr-status"]')`)),
+      "Suite 37: Reading badge did not clear after OCR finished"
+    );
+    assert(
+      (await evalJs(`document.querySelectorAll('.text-sel-rect').length`)) >= 1,
+      "Suite 37: Pending drag selection was not applied after OCR finished"
+    );
+    await keyPress("c", "KeyC", 2 /* Ctrl */);
+    await sleep(100);
+    const copied5 = await evalJs(`window.__E2E_COPIED_TEXT__`);
+    assert(
+      copied5 === "Biên bản nghiệm thu công trình",
+      `Suite 37: Pending drag auto-selection copied wrong text: ${JSON.stringify(copied5)}`
+    );
+
+    // 4. EN reading label check on page 6 (index 5)
+    await evalJs(`document.querySelector('[data-tool="toggle-lang"]').click()`);
+    await sleep(80);
+    await evalJs(`window.__E2E_IMAGE_OCR_CFG__.hold = true;`);
+    await jumpPage36(6);
+    await sleep(120);
+    const s36Stage6 = await evalJs(`(() => { const r = document.querySelector('.page-stage').getBoundingClientRect(); return { left: r.left, top: r.top, w: r.width, h: r.height }; })()`);
+    await mouseMove(s36Stage6.left + s36Stage6.w * 0.12, s36Stage6.top + s36Stage6.h * 0.31, 0);
+    await mouseDown(s36Stage6.left + s36Stage6.w * 0.12, s36Stage6.top + s36Stage6.h * 0.31);
+    await mouseMove(s36Stage6.left + s36Stage6.w * 0.72, s36Stage6.top + s36Stage6.h * 0.315, 1);
+    await mouseUp(s36Stage6.left + s36Stage6.w * 0.72, s36Stage6.top + s36Stage6.h * 0.315);
+    await sleep(120);
+    const enBadgeText = await evalJs(`document.querySelector('[data-tool="image-ocr-status"]')?.textContent?.trim()`);
+    assert(
+      enBadgeText === "Reading text in the image…",
+      `Suite 37: EN reading badge mismatch: ${JSON.stringify(enBadgeText)}`
+    );
+    await evalJs(`window.__E2E_RELEASE_IMAGE_OCR__?.()`);
+    await sleep(140);
+
+    // 5. Empty OCR result (page 7 / index 6) and real OCR failure (page 8 / index 7) stay completely silent
+    await evalJs(`window.__E2E_IMAGE_OCR_CFG__.hold = false;`);
+    // Wait for any earlier Ctrl+C copy toast to fade before asserting silence on empty/error OCR
+    await waitForCond(`!document.querySelector('.toast')`, 4500, 50);
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await jumpPage36(7);
+    await sleep(750);
+    assert(
+      await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'get_page_image_text_map' && c.args.pageIndex === 6)`),
+      "Suite 37: Empty image page 7 did not invoke get_page_image_text_map"
+    );
+    assert(
+      !(await evalJs(`!!document.querySelector('.toast') || !!document.querySelector('.modal-backdrop')`)),
+      "Suite 37: Empty image OCR must stay silent"
+    );
+    await jumpPage36(8);
+    await sleep(750);
+    assert(
+      await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'get_page_image_text_map' && c.args.pageIndex === 7)`),
+      "Suite 37: Failing image page 8 did not invoke get_page_image_text_map"
+    );
+    assert(
+      !(await evalJs(`!!document.querySelector('.toast') || !!document.querySelector('.modal-backdrop')`)),
+      "Suite 37: Failed image OCR must stay silent (console.error only, no dialog/toast)"
+    );
+
+    // 6. Highlight mode (annotate + highlight) also triggers image OCR after dwell
+    await evalJs(`window.__E2E_IMAGE_OCR_CFG__.pages[8] = { hasImages: true, ocrText: "To sang chu trong anh" }; window.__E2E_CALLS__ = [];`);
+    await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[2].click()`); // Comment tab
+    await sleep(60);
+    await evalJs(`document.querySelector('[data-tool="annot-highlight"]')?.click()`);
+    await sleep(60);
+    await jumpPage36(9);
+    await sleep(750);
+    assert(
+      await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'get_page_image_text_map' && c.args.pageIndex === 8)`),
+      "Suite 37: Highlight mode did not trigger background image OCR after dwell"
+    );
+
+    // Clean up Suite 37 mock & tab
+    await evalJs(`window.__E2E_IMAGE_OCR_CFG__ = null;`);
+    await evalJs(`document.querySelectorAll('.doc-tab-close')[document.querySelectorAll('.doc-tab-close').length - 1]?.click()`);
+    await sleep(80);
+    assert(exceptions.length === 0, `Suite 37: Uncaught JS exceptions: ${JSON.stringify(exceptions)}`);
+    console.log("SUITE 37 PASS: In-Page Image Text Selection (Dwell, Fast Flip, Drag-Copy, Pending Drag Label & Silent Errors)");
+    console.log("\nALL 37 E2E SUITES PASSED!");
     ws.close();
   } finally {
     try { await closeBrowser(); } catch {}

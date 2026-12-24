@@ -524,5 +524,259 @@ test("L5-B1: findNearestCharIndex matches 5129c35 identically on horizontal-only
   }
 });
 
+test("Image-OCR proportional PageTextMap: substring select, double-click word, triple-click line, two-column separation", () => {
+  const pw = 595.28;
+  const ph = 841.89;
+  const asp = ph / pw;
+
+  // Build proportional per-char boxes like build_page_text_map_from_ocr_words
+  const buildOcrLines = (segments) => {
+    let text = "";
+    const rects = [];
+    const angles = [];
+    for (let si = 0; si < segments.length; si++) {
+      if (si > 0) {
+        text += "\n";
+        rects.push([0, 0, 0, 0]);
+        angles.push(-1);
+      }
+      const { str, x, y, w, h } = segments[si];
+      const cps = Array.from(str);
+      const cw = w / Math.max(1, cps.length);
+      for (let i = 0; i < cps.length; i++) {
+        text += cps[i];
+        rects.push([x + i * cw, y, cw * 0.92, h]);
+        angles.push(0);
+      }
+    }
+    return { text, rects, angles, page_width_pt: pw, page_height_pt: ph, has_unrecognized_images: false };
+  };
+
+  // Single-column Vietnamese line + second line below
+  const tm1 = buildOcrLines([
+    { str: "Quyết định phê duyệt dự toán", x: 0.10, y: 0.20, w: 0.56, h: 0.02 },
+    { str: "Điều 1. Nội dung thực hiện", x: 0.10, y: 0.26, w: 0.48, h: 0.02 },
+  ]);
+  // Drag across "phê duyệt" on line 1
+  const sIdx = findNearestCharIndex(tm1, 0.32, 0.21, asp);
+  const eIdx = findNearestCharIndex(tm1, 0.49, 0.21, asp);
+  const sub = buildTextSelection(tm1, sIdx, eIdx, asp);
+  assert.ok(sub.text.includes("phê") && sub.text.includes("duyệt"), `expected substring 'phê duyệt', got ${JSON.stringify(sub.text)}`);
+  assert.ok(!sub.text.includes("Điều"), `drag on line 1 leaked to line 2: ${JSON.stringify(sub.text)}`);
+
+  // Double-click selects single word
+  const wordClick = findNearestCharIndex(tm1, 0.14, 0.21, asp);
+  const wb = findWordBoundsAt(tm1, wordClick, asp);
+  assert.ok(wb !== null);
+  assert.equal(buildTextSelection(tm1, wb[0], wb[1], asp).text, "Quyết");
+
+  // Triple-click selects whole line/paragraph
+  const pb = findParagraphBoundsAt(tm1, wordClick, asp);
+  assert.ok(pb !== null);
+  assert.equal(buildTextSelection(tm1, pb[0], pb[1], asp).text, "Quyết định phê duyệt dự toán");
+
+  // Two-column XY-cut ordered OCR map: left column lines first, right column lines second
+  const tmCols = buildOcrLines([
+    { str: "Cột trái dòng một", x: 0.08, y: 0.20, w: 0.32, h: 0.018 },
+    { str: "Cột trái dòng hai", x: 0.08, y: 0.23, w: 0.32, h: 0.018 },
+    { str: "Cột phải dòng một", x: 0.58, y: 0.20, w: 0.32, h: 0.018 },
+    { str: "Cột phải dòng hai", x: 0.58, y: 0.23, w: 0.32, h: 0.018 },
+  ]);
+  const allCols = buildTextSelection(tmCols, 0, tmCols.rects.length - 1, asp).text;
+  for (const line of allCols.split("\n")) {
+    assert.ok(!(line.includes("trái") && line.includes("phải")), `two columns mixed on one line: ${JSON.stringify(allCols)}`);
+  }
+});
+
+test("Image-OCR row-major tables & column-major prose/letterhead: horizontal row drag and buildTextSelection", () => {
+  // Helper mirroring Rust build_page_text_map_from_ocr_words output format ('\t' between same-row cells, '\n' between rows/lines)
+  const buildFromSegments = (pw, ph, segments) => {
+    let text = "";
+    const rects = [];
+    const angles = [];
+    for (let si = 0; si < segments.length; si++) {
+      const seg = segments[si];
+      if (si > 0) {
+        text += seg.tab ? "\t" : "\n";
+        rects.push([0, 0, 0, 0]);
+        angles.push(-1);
+      }
+      const cps = Array.from(seg.str);
+      const cw = seg.w / Math.max(1, cps.length);
+      for (let i = 0; i < cps.length; i++) {
+        text += cps[i];
+        rects.push([seg.x + i * cw, seg.y, cw * 0.92, seg.h]);
+        angles.push(0);
+      }
+    }
+    return { text, rects, angles, page_width_pt: pw, page_height_pt: ph, has_unrecognized_images: false };
+  };
+
+  // 1. 5x5 borderless web list (varying Name lengths, tight column gap on longest row)
+  {
+    const pw = 800;
+    const ph = 600;
+    const asp = ph / pw;
+    const colX = [32 / pw, 86 / pw, 188 / pw, 560 / pw, 665 / pw];
+    const rows = [
+      ["STT", "Mã", "Tên", "Phiên bản", "Ngày"],
+      ["1", "PDF-01", "Lõi", "1.0.3", "24/12/2026"],
+      ["2", "PDF-02", "Trình xử lý bản vẽ kỹ thuật PDFium", "2.1.0", "25/12/2026"],
+      ["3", "OCR-03", "Nhận dạng tiếng Việt", "5.5.0", "26/12/2026"],
+      ["4", "CMP-04", "Nén ảnh và luồng PDF theo mục tiêu dung lượng", "0.9.4", "27/12/2026"],
+    ];
+    const segs = [];
+    for (let r = 0; r < rows.length; r++) {
+      const y = (80 + r * 28) / ph;
+      const h = 12 / ph;
+      for (let c = 0; c < 5; c++) {
+        const str = rows[r][c];
+        const w = (str.length * 6.5) / pw;
+        segs.push({ str, x: colX[c], y, w, h, tab: c > 0 });
+      }
+    }
+    const tm = buildFromSegments(pw, ph, segs);
+
+    // Drag horizontally from Col 0 to Col 4 of Row 2 (index 2)
+    const y2 = (80 + 2 * 28 + 6) / ph;
+    const iStart = findNearestCharIndex(tm, colX[0] + 0.002, y2, asp);
+    const iEnd = findNearestCharIndex(tm, colX[4] + 0.08, y2, asp);
+    const sel = buildTextSelection(tm, iStart, iEnd, asp);
+    assert.equal(sel.text, "2 PDF-02 Trình xử lý bản vẽ kỹ thuật PDFium 2.1.0 25/12/2026");
+    // Every highlight rect must stay strictly inside Row 2's vertical band (no highlighting Row 1 or Row 3)
+    assert.ok(sel.rects.length >= 5, `expected separate cell highlight rects, got ${sel.rects.length}`);
+    for (const r of sel.rects) {
+      assert.ok(
+        Math.abs(r.y - (80 + 2 * 28) / ph) < 0.01,
+        `Row 2 horizontal drag highlighted another row: rect=${JSON.stringify(r)}`
+      );
+    }
+
+    // Selecting all 5 rows (even when Row 4 has narrow gap < 0.045) keeps all 5 rows on 5 separate lines
+    const allSel = buildTextSelection(tm, 0, tm.rects.length - 1, asp);
+    const allLines = allSel.text.split("\n");
+    assert.equal(allLines.length, 5, `expected 5 separate rows when copying whole 5x5 table, got ${JSON.stringify(allSel.text)}`);
+    assert.equal(allLines[4], "4 CMP-04 Nén ảnh và luồng PDF theo mục tiêu dung lượng 0.9.4 27/12/2026");
+
+    // Compact 5x5 table where EVERY column gap is narrow (0.025 < 0.045): tab separator still keeps rows separate
+    const compactSegs = [];
+    const compactRows = [
+      ["01", "A101", "Hạng mục bê tông cốt thép móng", "1.0", "12/01"],
+      ["02", "A102", "Hạng mục xây tường bao che tầng", "1.2", "15/01"],
+    ];
+    for (let r = 0; r < compactRows.length; r++) {
+      let cx = 0.05;
+      const y = (120 + r * 20) / ph;
+      const h = 11 / ph;
+      for (let c = 0; c < 5; c++) {
+        const str = compactRows[r][c];
+        const w = (str.length * 6.5) / pw;
+        compactSegs.push({ str, x: cx, y, w, h, tab: c > 0 });
+        cx += w + 0.025; // strictly < 0.045 on every gutter
+      }
+    }
+    const compactTm = buildFromSegments(pw, ph, compactSegs);
+    const compactAll = buildTextSelection(compactTm, 0, compactTm.rects.length - 1, asp).text.split("\n");
+    assert.equal(compactAll.length, 2, `compact tab-separated rows must not collapse into 1 line: ${JSON.stringify(compactAll)}`);
+    assert.equal(compactAll[0], "01 A101 Hạng mục bê tông cốt thép móng 1.0 12/01");
+    assert.equal(compactAll[1], "02 A102 Hạng mục xây tường bao che tầng 1.2 15/01");
+  }
+
+  // 2. 3x3 bordered table with a 2-line wrapped cell in Row 1 Col 1
+  {
+    const pw = 595.28;
+    const ph = 841.89;
+    const asp = ph / pw;
+    const h = 11 / ph;
+    const segs = [
+      { str: "STT", x: 40 / pw, y: 120 / ph, w: 24 / pw, h, tab: false },
+      { str: "Nội dung công việc", x: 110 / pw, y: 120 / ph, w: 120 / pw, h, tab: true },
+      { str: "Thành tiền", x: 460 / pw, y: 120 / ph, w: 66 / pw, h, tab: true },
+      { str: "01", x: 40 / pw, y: 152 / ph, w: 16 / pw, h, tab: false },
+      { str: "Thiết kế bản vẽ", x: 110 / pw, y: 152 / ph, w: 105 / pw, h, tab: true },
+      { str: "thi công xây dựng", x: 110 / pw, y: 167 / ph, w: 112 / pw, h, tab: false },
+      { str: "150.000", x: 460 / pw, y: 152 / ph, w: 50 / pw, h, tab: true },
+      { str: "02", x: 40 / pw, y: 202 / ph, w: 16 / pw, h, tab: false },
+      { str: "Giám sát công trình", x: 110 / pw, y: 202 / ph, w: 125 / pw, h, tab: true },
+      { str: "240.000", x: 460 / pw, y: 202 / ph, w: 50 / pw, h, tab: true },
+    ];
+    const tm = buildFromSegments(pw, ph, segs);
+    const iStart = findNearestCharIndex(tm, 42 / pw, 157 / ph, asp);
+    const iEnd = findNearestCharIndex(tm, 508 / pw, 157 / ph, asp);
+    const sel = buildTextSelection(tm, iStart, iEnd, asp);
+    assert.ok(
+      sel.text.includes("01") &&
+        sel.text.includes("Thiết kế bản vẽ") &&
+        sel.text.includes("thi công xây dựng") &&
+        sel.text.includes("150.000"),
+      `Row 1 with 2-line cell missing expected content: ${JSON.stringify(sel.text)}`
+    );
+    assert.ok(
+      !sel.text.includes("02") && !sel.text.includes("Giám sát") && !sel.text.includes("STT"),
+      `Row 1 drag leaked into other rows: ${JSON.stringify(sel.text)}`
+    );
+    for (const r of sel.rects) {
+      assert.ok(r.y >= 145 / ph && r.y <= 185 / ph, `Row 1 rect escaped row band: ${JSON.stringify(r)}`);
+    }
+  }
+
+  // 3. 2-column key-value table (label & value)
+  {
+    const pw = 595.28;
+    const ph = 841.89;
+    const asp = ph / pw;
+    const h = 11.5 / ph;
+    const kv = [
+      ["Họ và tên", "Nguyễn Văn An"],
+      ["Chức vụ", "Kỹ sư xây dựng"],
+      ["Đơn vị công tác", "Ban Quản lý dự án"],
+      ["Ngày ký", "24/12/2026"],
+    ];
+    const segs = [];
+    for (let r = 0; r < kv.length; r++) {
+      const y = (140 + r * 24) / ph;
+      segs.push({ str: kv[r][0], x: 50 / pw, y, w: (kv[r][0].length * 6.0) / pw, h, tab: false });
+      segs.push({ str: kv[r][1], x: 240 / pw, y, w: (kv[r][1].length * 6.0) / pw, h, tab: true });
+    }
+    const tm = buildFromSegments(pw, ph, segs);
+    const yRow1 = (140 + 24 + 6) / ph;
+    const iStart = findNearestCharIndex(tm, 52 / pw, yRow1, asp);
+    const iEnd = findNearestCharIndex(tm, 330 / pw, yRow1, asp);
+    const sel = buildTextSelection(tm, iStart, iEnd, asp);
+    assert.equal(sel.text, "Chức vụ Kỹ sư xây dựng");
+    for (const r of sel.rects) {
+      assert.ok(Math.abs(r.y - (140 + 24) / ph) < 0.01, `2-col KV row drag highlighted another row: ${JSON.stringify(r)}`);
+    }
+    const allKv = buildTextSelection(tm, 0, tm.rects.length - 1, asp).text.split("\n");
+    assert.equal(allKv.length, 4, `expected 4 separate rows for 2-col KV table, got ${JSON.stringify(allKv)}`);
+  }
+
+  // 4. Official Vietnamese letterhead (column-major: left agency block then right national motto block)
+  {
+    const pw = 595.28;
+    const ph = 841.89;
+    const asp = ph / pw;
+    const h = 11.5 / ph;
+    const segs = [
+      { str: "ỦY BAN NHÂN DÂN TỈNH A", x: 40 / pw, y: 60 / ph, w: 180 / pw, h, tab: false },
+      { str: "SỞ XÂY DỰNG", x: 85 / pw, y: 78 / ph, w: 90 / pw, h, tab: false },
+      { str: "Số: 123/QĐ-SXD", x: 75 / pw, y: 102 / ph, w: 110 / pw, h, tab: false },
+      { str: "CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM", x: 315 / pw, y: 60 / ph, w: 240 / pw, h, tab: false },
+      { str: "Độc lập - Tự do - Hạnh phúc", x: 350 / pw, y: 78 / ph, w: 170 / pw, h, tab: false },
+      { str: "Hà Nội, ngày 24 tháng 12 năm 2026", x: 335 / pw, y: 102 / ph, w: 200 / pw, h, tab: false },
+    ];
+    const tm = buildFromSegments(pw, ph, segs);
+    const iStart = findNearestCharIndex(tm, 320 / pw, 65 / ph, asp);
+    const iEnd = findNearestCharIndex(tm, 530 / pw, 108 / ph, asp);
+    const sel = buildTextSelection(tm, iStart, iEnd, asp);
+    assert.equal(
+      sel.text,
+      "CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM\nĐộc lập - Tự do - Hạnh phúc\nHà Nội, ngày 24 tháng 12 năm 2026"
+    );
+    assert.ok(!sel.text.includes("SỞ XÂY DỰNG"), `letterhead drag mixed columns: ${JSON.stringify(sel.text)}`);
+  }
+});
+
+
 
 

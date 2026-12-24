@@ -244,6 +244,10 @@ pub struct PageTextMap {
     pub page_width_pt: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_height_pt: Option<f32>,
+    /// True when the page has at least one visible image region (>= 40 pt) that has not yet been
+    /// recognized into this map, so the viewer can run background OCR on demand.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_unrecognized_images: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

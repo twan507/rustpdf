@@ -4403,6 +4403,7 @@ export const App: React.FC = () => {
             reflowView={reflowView}
             onExitReflow={() => setReflowView(false)}
             onOpenOcr={() => setModal("ocr")}
+            onSwitchToSelect={() => setMode("view")}
             signatures={activeTab.signatures}
             onInspectSignature={handleInspectSignature}
             theme={theme}

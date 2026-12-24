@@ -286,6 +286,8 @@ export interface PageTextMap {
   /** Visual page dimensions in PDF points (used to scale normalized floors on large CAD sheets). */
   page_width_pt?: number;
   page_height_pt?: number;
+  /** True when the page has visible image regions (>= 40 pt) without an existing OCR text layer. */
+  has_unrecognized_images?: boolean;
 }
 
 export interface PrinterInfo {

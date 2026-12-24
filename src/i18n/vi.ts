@@ -242,7 +242,9 @@ export const strings = {
     inspectorTextModeHint:
       "Nhấp vào bất kỳ đoạn văn bản nào trên trang để chỉnh sửa trực tiếp.",
     scannedPageNoTextBanner:
-      "Trang ảnh quét không có văn bản chỉnh sửa trực tiếp. Dùng Nhận dạng OCR để nhận dạng chữ, Sửa đối tượng để chỉnh ảnh, hoặc Thêm văn bản.",
+      "Trang này là ảnh, không sửa chữ trực tiếp được.",
+    selectTextToCopyBtn: "Chọn chữ để copy",
+    imageOcrReading: "Đang đọc chữ trong ảnh…",
     imageMoveResizeHint:
       "Kéo trực tiếp hình ảnh trên trang để di chuyển, hoặc kéo 4 góc để thay đổi kích thước.",
 
@@ -709,6 +711,7 @@ export const strings = {
     reflowBtn: "Đọc cuộn chữ",
     reflowViewTitle: "Chế độ đọc cuộn chữ",
     reflowExitBtn: "Thoát đọc cuộn chữ",
+    reflowEmptyPage: "Trang này không có đoạn văn bản để đọc cuộn.",
     modeEditParagraph: "Sửa đoạn văn",
     pushBelowLabel: "Tự động đẩy nội dung phía dưới khi đoạn văn dài ra",
     toastParagraphUpdated: "Đã cập nhật và dàn lại đoạn văn bản.",
@@ -1235,7 +1238,9 @@ export const strings = {
     inspectorTextModeHint:
       "Click any text block on the page to edit it directly.",
     scannedPageNoTextBanner:
-      "This scanned page has no editable text. Use Quick OCR to recognize text, Edit Objects to adjust images, or Add Text to insert new text.",
+      "This page is an image, so its text cannot be edited.",
+    selectTextToCopyBtn: "Select text to copy",
+    imageOcrReading: "Reading text in the image…",
     imageMoveResizeHint:
       "Drag the image directly on the page to move it, or drag the corner handles to resize.",
 
@@ -1704,6 +1709,7 @@ export const strings = {
     reflowBtn: "Reflow",
     reflowViewTitle: "Reflow Reader Mode",
     reflowExitBtn: "Exit Reflow",
+    reflowEmptyPage: "This page has no text paragraphs to reflow.",
     modeEditParagraph: "Reflow Edit",
     pushBelowLabel: "Push content below when paragraph expands",
     toastParagraphUpdated: "Paragraph updated and reflowed.",

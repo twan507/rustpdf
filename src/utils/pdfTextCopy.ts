@@ -39,6 +39,7 @@ interface ParsedVisualLine {
   firstWordWidth: number;
   endsWithSoftHyphen: boolean;
   hasTabularGap: boolean;
+  precededByTab: boolean;
   groupIdx: number;
 }
 
@@ -225,6 +226,7 @@ interface LineBuilder {
   pendingSpace: boolean;
   endsWithSoftHyphen: boolean;
   hasTabularGap: boolean;
+  precededByTab: boolean;
 }
 
 function projectGlyph(
@@ -296,6 +298,7 @@ function createLineBuilder(
     pendingSpace: false,
     endsWithSoftHyphen: isSoft,
     hasTabularGap: false,
+    precededByTab: false,
   };
 }
 
@@ -493,6 +496,7 @@ function finalizeLine(lb: LineBuilder): ParsedVisualLine | null {
     firstWordWidth,
     endsWithSoftHyphen: lb.endsWithSoftHyphen,
     hasTabularGap: lb.hasTabularGap,
+    precededByTab: lb.precededByTab,
     groupIdx: 0,
   };
 }
@@ -943,14 +947,23 @@ function getParsedLayout(tm: PageTextMap, aspectInput?: number): ParsedPageLayou
     current = null;
   };
 
+  let pendingTabForNextLine = false;
   for (let i = 0; i < len; i++) {
     const raw = codePoints[i] ?? "";
-    if (isIgnorableChar(raw) || isNewlineChar(raw)) {
+    if (isIgnorableChar(raw)) {
+      continue;
+    }
+    if (isNewlineChar(raw)) {
+      pendingTabForNextLine = false;
       continue;
     }
     if (isHorizontalSpace(raw)) {
       if (current) {
         current.pendingSpace = true;
+        if (raw === "\t") {
+          current.hasTabularGap = true;
+          pendingTabForNextLine = true;
+        }
       }
       continue;
     }
@@ -993,6 +1006,7 @@ function getParsedLayout(tm: PageTextMap, aspectInput?: number): ParsedPageLayou
 
     const ang = angles && i < angles.length ? angles[i] : undefined;
     if (current && sameVisualLine(current, rx, ry, rw, rh, aspect, ang)) {
+      pendingTabForNextLine = false;
       pushGlyphToLine(current, i, raw, rx, ry, rw, rh, aspect);
     } else {
       commitCurrent();
@@ -1011,6 +1025,11 @@ function getParsedLayout(tm: PageTextMap, aspectInput?: number): ParsedPageLayou
         floorScale
       );
       current = createLineBuilder(dir, i, raw, rx, ry, rw, rh, floorScale);
+      if (pendingTabForNextLine) {
+        current.precededByTab = true;
+        current.hasTabularGap = true;
+        pendingTabForNextLine = false;
+      }
     }
   }
   commitCurrent();
@@ -1180,7 +1199,8 @@ function getParsedLayout(tm: PageTextMap, aspectInput?: number): ParsedPageLayou
     if (a.dir !== "horizontal" || b.dir !== "horizontal") continue;
     const avgH = (a.refH + b.refH) * 0.5;
     if (
-      Math.abs(b.centerY - a.centerY) <= avgH * 0.5 &&
+      (Math.abs(b.centerY - a.centerY) <= avgH * 0.5 ||
+        (b.precededByTab && Math.abs(b.centerY - a.centerY) <= avgH * 2.5)) &&
       b.left >= a.right - avgH * aspect * 0.2
     ) {
       sameRowWithNext[li] = true;

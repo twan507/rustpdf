@@ -6,6 +6,7 @@ const BACKGROUND_CMDS = new Set([
   "clear_tab_drop_preview",
   "extract_page_text",
   "get_page_text_map",
+  "get_page_image_text_map",
   "take_pending_imported_tabs",
   "set_window_theme",
   "read_image_thumb_png",
