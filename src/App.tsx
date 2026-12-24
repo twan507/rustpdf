@@ -3,8 +3,8 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
-  AlertTriangle,
   CheckCircle2,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -44,6 +44,7 @@ import { pdfApi } from "./api/pdfApi";
 import { isMarkdownPath, isSupportedDocPath, mdApi } from "./api/mdApi";
 import { evictDocRenderCache } from "./api/renderCache";
 import { FileBackstage } from "./components/FileBackstage";
+import { AlreadyOpenDialog, CloseTabsDialog, UnsavedDialog } from "./components/CloseDialogs";
 import { UpdateConfirmModal, UpdatePill, useUpdateController } from "./components/UpdateUi";
 import { useHandoff, type HandoffSnapshot } from "./components/useHandoff";
 import { LeftSidebar } from "./components/LeftSidebar";
@@ -433,7 +434,7 @@ export const App: React.FC = () => {
     }
   });
   const [closePrompt, setClosePrompt] = useState<{
-    kind: "unsaved" | "multi_clean";
+    kind: "unsaved" | "multi";
     targetDocIds: string[];
     dirtyNames: string[];
     isAppExit: boolean;
@@ -1100,37 +1101,38 @@ export const App: React.FC = () => {
     [executeCloseTabs, handleDetachTab, notify]
   );
 
+  /**
+   * Closing the window first asks what to do with several open tabs, then about unsaved changes.
+   * `tabsConfirmed` skips the first question once it has been answered.
+   */
   const requestCloseTabs = useCallback(
-    (targetDocIds: string[], opts?: { isAppExit?: boolean; askMultiClean?: boolean }) => {
+    (
+      targetDocIds: string[],
+      opts?: { isAppExit?: boolean; askMultiClean?: boolean; tabsConfirmed?: boolean }
+    ) => {
       const isAppExit = !!opts?.isAppExit;
       const targets = tabsRef.current.filter((tb) => targetDocIds.includes(tb.doc.doc_id));
       if (targets.length === 0) {
         if (isAppExit) void pdfApi.forceExitApp().catch(() => {});
         return;
       }
-      const dirtyTargets = targets.filter((tb) => tb.doc.dirty);
-      if (dirtyTargets.length > 0) {
+      const ids = targets.map((tb) => tb.doc.doc_id);
+      const dirtyNames = targets.filter((tb) => tb.doc.dirty).map((tb) => tb.doc.file_name);
+      const askTabs =
+        targets.length >= 2 &&
+        !opts?.tabsConfirmed &&
+        !alwaysCloseAllRef.current &&
+        (isAppExit || (!!opts?.askMultiClean && dirtyNames.length === 0));
+      if (askTabs || dirtyNames.length > 0) {
         setClosePrompt({
-          kind: "unsaved",
-          targetDocIds: targets.map((tb) => tb.doc.doc_id),
-          dirtyNames: dirtyTargets.map((tb) => tb.doc.file_name),
+          kind: askTabs ? "multi" : "unsaved",
+          targetDocIds: ids,
+          dirtyNames,
           isAppExit,
         });
         return;
       }
-      if ((isAppExit || opts?.askMultiClean) && targets.length >= 2 && !alwaysCloseAllRef.current) {
-        setClosePrompt({
-          kind: "multi_clean",
-          targetDocIds: targets.map((tb) => tb.doc.doc_id),
-          dirtyNames: [],
-          isAppExit,
-        });
-        return;
-      }
-      executeCloseTabs(
-        targets.map((tb) => tb.doc.doc_id),
-        isAppExit
-      );
+      executeCloseTabs(ids, isAppExit);
     },
     [executeCloseTabs]
   );
@@ -5137,187 +5139,75 @@ export const App: React.FC = () => {
             >
               {t.ctxCloseAll}
             </button>
+            {alwaysCloseAll && (
+              <>
+                <div className="tab-context-sep" />
+                <button
+                  type="button"
+                  className="tab-context-item checked"
+                  data-tool="ctx-always-close-all"
+                  role="menuitemcheckbox"
+                  aria-checked="true"
+                  onClick={() => {
+                    setTabContextMenu(null);
+                    setAlwaysCloseAll(false);
+                  }}
+                >
+                  <Check size={13} />
+                  {t.alwaysCloseAllLabel}
+                </button>
+              </>
+            )}
           </div>
         );
       })()}
 
-      {closePrompt && (
-        <div className="modal-backdrop" onClick={() => setClosePrompt(null)}>
-          <div
-            className="modal-card confirm-dialog"
-            data-tool="close-confirm-modal"
-            style={{ width: "min(470px, 94vw)" }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="modal-head">
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                <AlertTriangle size={16} color="var(--accent)" />
-                {closePrompt.kind === "unsaved" ? t.unsavedTitle : t.multiCloseTitle}
-              </span>
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => setClosePrompt(null)}
-              >
-                ✕
-              </button>
-            </div>
-            <div className="modal-body" style={{ gap: 10 }}>
-              {closePrompt.kind === "unsaved" ? (
-                <>
-                  <div className="confirm-dialog-message" style={{ fontSize: 13, lineHeight: 1.5 }}>
-                    {closePrompt.dirtyNames.length === 1
-                      ? t.unsavedSingleDesc(closePrompt.dirtyNames[0])
-                      : t.unsavedMultiDesc(closePrompt.dirtyNames.length)}
-                  </div>
-                  {closePrompt.dirtyNames.length > 1 && (
-                    <ul className="close-confirm-list">
-                      {closePrompt.dirtyNames.map((n, i) => (
-                        <li key={`${n}-${i}`}>{n}</li>
-                      ))}
-                    </ul>
-                  )}
-                </>
-              ) : (
-                <>
-                  <div className="confirm-dialog-message" style={{ fontSize: 13, lineHeight: 1.5 }}>
-                    {closePrompt.isAppExit
-                      ? t.multiCloseExitDesc(closePrompt.targetDocIds.length)
-                      : t.multiCloseTabsDesc(closePrompt.targetDocIds.length)}
-                  </div>
-                  <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, cursor: "pointer" }}>
-                    <input
-                      type="checkbox"
-                      data-tool="always-close-all-chk"
-                      checked={alwaysCloseAll}
-                      onChange={(e) => setAlwaysCloseAll(e.target.checked)}
-                    />
-                    {t.alwaysCloseAllLabel}
-                  </label>
-                </>
-              )}
-            </div>
-            <div className="modal-foot">
-              <button
-                type="button"
-                className="secondary-btn"
-                data-tool="confirm-cancel"
-                onClick={() => setClosePrompt(null)}
-              >
-                {t.cancel}
-              </button>
-              {closePrompt.kind === "unsaved" ? (
-                <>
-                  <button
-                    type="button"
-                    className="danger-btn"
-                    data-tool="confirm-discard"
-                    onClick={() =>
-                      executeCloseTabs(closePrompt.targetDocIds, closePrompt.isAppExit)
-                    }
-                  >
-                    {t.discardChangesBtn}
-                  </button>
-                  <button
-                    type="button"
-                    className="primary-btn"
-                    data-tool="confirm-save"
-                    onClick={() => void handleSaveAndClosePrompt()}
-                  >
-                    {closePrompt.dirtyNames.length > 1 ? t.saveAllAndCloseBtn : t.saveAndCloseBtn}
-                  </button>
-                </>
-              ) : (
-                <>
-                  {closePrompt.isAppExit && activeTab && (
-                    <button
-                      type="button"
-                      className="secondary-btn"
-                      data-tool="confirm-close-current"
-                      onClick={() => executeCloseTabs([activeTab.doc.doc_id], false)}
-                    >
-                      {t.closeCurrentTabBtn}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="primary-btn"
-                    data-tool="confirm-close-all"
-                    onClick={() =>
-                      executeCloseTabs(closePrompt.targetDocIds, closePrompt.isAppExit)
-                    }
-                  >
-                    {t.closeAllTabsBtn}
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
-        </div>
+      {closePrompt?.kind === "unsaved" && (
+        <UnsavedDialog
+          lang={lang}
+          names={closePrompt.dirtyNames}
+          onSave={() => void handleSaveAndClosePrompt()}
+          onDiscard={() => executeCloseTabs(closePrompt.targetDocIds, closePrompt.isAppExit)}
+          onCancel={() => setClosePrompt(null)}
+        />
+      )}
+
+      {closePrompt?.kind === "multi" && (
+        <CloseTabsDialog
+          lang={lang}
+          count={closePrompt.targetDocIds.length}
+          onCloseAll={(always) => {
+            if (always) setAlwaysCloseAll(true);
+            requestCloseTabs(closePrompt.targetDocIds, {
+              isAppExit: closePrompt.isAppExit,
+              tabsConfirmed: true,
+            });
+          }}
+          onCloseCurrent={
+            closePrompt.isAppExit && activeTab
+              ? () => requestCloseTabs([activeTab.doc.doc_id])
+              : undefined
+          }
+          onCancel={() => setClosePrompt(null)}
+        />
       )}
 
       {dupOpenPrompt && (
-        <div className="modal-backdrop" onClick={() => setDupOpenPrompt(null)}>
-          <div
-            className="modal-card confirm-dialog"
-            data-tool="dup-open-modal"
-            style={{ width: "min(470px, 94vw)" }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="modal-head">
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                <AlertTriangle size={16} color="var(--accent)" />
-                {t.dupOpenTitle}
-              </span>
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => setDupOpenPrompt(null)}
-              >
-                ✕
-              </button>
-            </div>
-            <div className="modal-body">
-              <div className="confirm-dialog-message" style={{ fontSize: 13, lineHeight: 1.5 }}>
-                {t.dupOpenDesc(dupOpenPrompt.fileName)}
-              </div>
-            </div>
-            <div className="modal-foot">
-              <button
-                type="button"
-                className="secondary-btn"
-                data-tool="confirm-cancel"
-                onClick={() => setDupOpenPrompt(null)}
-              >
-                {t.cancel}
-              </button>
-              <button
-                type="button"
-                className="danger-btn"
-                data-tool="dup-reload"
-                onClick={async () => {
-                  const p = dupOpenPrompt;
-                  setDupOpenPrompt(null);
-                  executeCloseTabs([p.existingDocId], false);
-                  await openPath(p.path, undefined, true);
-                }}
-              >
-                {t.dupReloadBtn}
-              </button>
-              <button
-                type="button"
-                className="primary-btn"
-                data-tool="dup-switch"
-                onClick={() => {
-                  setActiveDocId(dupOpenPrompt.existingDocId);
-                  setDupOpenPrompt(null);
-                }}
-              >
-                {t.dupSwitchBtn}
-              </button>
-            </div>
-          </div>
-        </div>
+        <AlreadyOpenDialog
+          lang={lang}
+          name={dupOpenPrompt.fileName}
+          onSwitch={() => {
+            setActiveDocId(dupOpenPrompt.existingDocId);
+            setDupOpenPrompt(null);
+          }}
+          onReload={() => {
+            const p = dupOpenPrompt;
+            setDupOpenPrompt(null);
+            executeCloseTabs([p.existingDocId], false);
+            void openPath(p.path, undefined, true);
+          }}
+          onCancel={() => setDupOpenPrompt(null)}
+        />
       )}
 
       {tabDrag?.isDetaching && (

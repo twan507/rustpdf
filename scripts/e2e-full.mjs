@@ -3209,6 +3209,57 @@ async function main() {
     const cleanTabCount = await evalJs(`document.querySelectorAll('.doc-tab').length`);
     assert(cleanTabCount >= 2, `Suite 23: Expected >= 2 clean tabs, got ${cleanTabCount}`);
 
+    // Closing the window with an unsaved tab: first the tabs question, then the unsaved one. Ticking
+    // "always close all" skips the first question from then on, never the second.
+    const closeModal = `document.querySelector('[data-tool="close-confirm-modal"]')`;
+    const askedFor = () =>
+      evalJs(`${closeModal} ? (${closeModal}.querySelector('[data-tool="confirm-save"]') ? 'unsaved' : 'tabs') : 'none'`);
+    const requestClose = async () => {
+      await evalJs(`window.dispatchEvent(new CustomEvent('rustpdf:close-requested'))`);
+      await sleep(100);
+    };
+    const clickTool = async (tool) => {
+      await evalJs(`document.querySelector('[data-tool="${tool}"]').click()`);
+      await sleep(100);
+    };
+    await clickTool("rotate-right");
+    await sleep(100);
+    await requestClose();
+    assert((await askedFor()) === "tabs", `Suite 23: closing the window must first ask about the tabs, got ${await askedFor()}`);
+    await captureShot("close-1-tabs.png");
+    await clickTool("confirm-close-current");
+    assert((await askedFor()) === "unsaved", "Suite 23: closing the current unsaved tab must ask to save it");
+    await captureShot("close-2-unsaved.png");
+    await clickTool("confirm-cancel");
+    await requestClose();
+    await clickTool("always-close-all-chk");
+    assert(
+      await evalJs(`document.querySelector('[data-tool="confirm-close-current"]').disabled`),
+      "Suite 23: Close Current Tab must be off while 'always close all' is ticked"
+    );
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await clickTool("confirm-close-all");
+    assert((await askedFor()) === "unsaved", "Suite 23: closing all tabs must still ask about unsaved changes");
+    await clickTool("confirm-cancel");
+    await requestClose();
+    assert((await askedFor()) === "unsaved", "Suite 23: 'always close all' must skip the tabs question only");
+    await clickTool("confirm-cancel");
+    assert(
+      (await evalJs(`document.querySelectorAll('.doc-tab').length`)) === cleanTabCount &&
+        !(await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'force_exit_app' || c.cmd === 'close_doc')`)),
+      "Suite 23: Cancel must keep every tab open"
+    );
+    await evalJs(`(() => {
+      const r = document.querySelector('.doc-tab.active').getBoundingClientRect();
+      document.querySelector('.doc-tab.active').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 20, clientY: r.top + 10 }));
+    })()`);
+    await sleep(100);
+    await clickTool("ctx-always-close-all");
+    await requestClose();
+    assert((await askedFor()) === "tabs", "Suite 23: the tab menu must bring the tabs question back");
+    await clickTool("confirm-cancel");
+    await clickTool("qat-save");
+
     await evalJs(`(() => {
       const tab = document.querySelector('.doc-tab.active');
       const r = tab.getBoundingClientRect();

@@ -945,20 +945,6 @@ body,
   margin: 3px 4px;
 }
 
-.close-confirm-list {
-  margin: 4px 0 0;
-  padding: 8px 12px 8px 26px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text);
-  text-align: left;
-  max-height: 130px;
-  overflow-y: auto;
-}
-
 .tool-btn:hover:not(:disabled) {
   background: var(--surface-alt);
   border-color: var(--border);
@@ -2025,6 +2011,152 @@ textarea {
 .modal-card.confirm-dialog .compress-warn-banner {
   justify-content: center;
   text-align: center;
+}
+
+/* Short questions: icon, question, details, then the answers with the usual one first. */
+.modal-card.choice-dialog {
+  width: min(440px, 94vw);
+}
+
+.choice-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 20px 14px 18px 20px;
+  min-height: 0;
+}
+
+.choice-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.choice-content {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.choice-question {
+  display: flex;
+  align-items: center;
+  min-height: 38px;
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.35;
+}
+
+.choice-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  margin-top: 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.choice-foot > button:focus-visible,
+.choice-close:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.choice-close:hover {
+  background: var(--surface-alt);
+  color: var(--text);
+}
+
+.choice-files {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 138px;
+  overflow-y: auto;
+}
+
+.choice-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.choice-file-name {
+  display: flex;
+  min-width: 0;
+}
+
+.choice-file-head {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
+.choice-file-tail {
+  flex-shrink: 0;
+  white-space: pre;
+}
+
+.choice-note {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.choice-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.choice-check input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.choice-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.choice-foot > button {
+  min-width: 84px;
+}
+
+.secondary-btn.choice-discard:hover:not(:disabled) {
+  border-color: var(--danger);
+  color: var(--danger);
+  background: transparent;
+}
+
+.tab-context-item.checked {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .org-toolbar {
