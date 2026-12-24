@@ -50,7 +50,7 @@
     </td>
     <td width="50%" align="center">
       <img src="docs/screenshots/shape-text-inspector.png" alt="Hình khối không màu tô/viền và ghi chữ Unicode căn 2 chiều trong hình" />
-      <br /><sub><strong>Chữ trong hình &amp; Khung trong suốt</strong> — Chọn «Không màu» tô/viền và căn chữ Unicode 2 chiều tự đồng bộ khi di chuyển/co giãn</sub>
+      <br /><sub><strong>Chữ trong hình &amp; Khung trong suốt</strong> — Chọn Không màu cho tô/viền và căn chữ Unicode 2 chiều tự đồng bộ khi di chuyển/co giãn</sub>
     </td>
   </tr>
 </table>
@@ -88,12 +88,12 @@ Phần lớn công cụ PDF trên desktop hiện nay hoặc quá nặng nề do 
 - **Thước kẻ, Lưới khung nhìn & Đường dẫn căn lề:** Bật/tắt thước kẻ mép trang (`Ctrl+R`, hỗ trợ đơn vị `mm`, `cm`, `in`, `pt`) và lưới trên khung nhìn (`Ctrl+U`), kéo đường dẫn dọc/ngang trực tiếp từ thước và tự động bắt dính (snap) vào lưới, đường dẫn cũng như mép trang khi kéo/co giãn đối tượng.
 
 ### 2. Chỉnh sửa nội dung PDF thật
-- **«Sửa đối tượng» hợp nhất & Trình sửa chữ WYSIWYG tại chỗ:** Chọn, rê chuột, kéo thả, co giãn, xoay, lật và khoanh chọn nhiều đối tượng cùng lúc cho **mọi loại đối tượng (gồm cả chữ)** trong **Sửa đối tượng** với viền chọn `1px` sắc nét, tay nắm `7×7px`, kéo ra ngoài mép trang + tự bắt dính mép, hình khối mở rộng (chữ nhật bo góc, elip, đường thẳng, mũi tên, nét đứt/đầu mút/góc nối) và đổi thứ tự lớp; trong khi **Sửa văn bản** và **Sửa đoạn văn** tập trung sửa chữ trực tiếp có mặt nạ che chữ gốc với 8 tay nắm co giãn khung xuống dòng và 4 cạnh viền kéo di chuyển khung, kèm con trỏ thông minh theo ngữ cảnh.
+- **Công cụ Sửa đối tượng hợp nhất & Trình sửa chữ WYSIWYG tại chỗ:** Chọn, rê chuột, kéo thả, co giãn, xoay, lật và khoanh chọn nhiều đối tượng cùng lúc cho **mọi loại đối tượng (gồm cả chữ)** trong **Sửa đối tượng** với viền chọn `1px` sắc nét, tay nắm `7×7px`, kéo ra ngoài mép trang + tự bắt dính mép, hình khối mở rộng (chữ nhật bo góc, elip, đường thẳng, mũi tên, nét đứt/đầu mút/góc nối) và đổi thứ tự lớp; trong khi **Sửa văn bản** và **Sửa đoạn văn** tập trung sửa chữ trực tiếp có mặt nạ che chữ gốc với 8 tay nắm co giãn khung xuống dòng và 4 cạnh viền kéo di chuyển khung, kèm con trỏ thông minh theo ngữ cảnh.
 - **Cắt khối & ghép khối chữ:** Rê chuột vào giữa hai dòng hoặc hai chữ rồi bấm để cắt khối ngay tại đó, hoặc chọn nhiều khối để ghép lại. Sửa một dòng không làm xô các dòng khác, ký tự mà phông không có được lấy từ phông khác trên máy.
 - **Sửa chữ tiếng Việt Unicode thật & Đổi màu chữ không phình tệp:** Xóa hoàn toàn đối tượng văn bản cũ và tạo đối tượng Unicode mới từ phông `.ttf` hệ thống (hỗ trợ đầy đủ dấu tiếng Việt, xuống dòng nhiều dòng `\n`, xóa sạch khi bỏ trống — **tuyệt đối không dùng hộp chữ nhật trắng che chữ cũ**); khi chỉ đổi màu chữ sẽ cập nhật trực tiếp tại chỗ với **0 KB phình phông chữ**.
 - **Tự động dàn đoạn văn (Paragraph Reflow):** Tự ghép liền các mảnh âm tiết tiếng Việt sát nhau không chèn khoảng trắng thừa, gom nhóm thành đoạn văn hoàn chỉnh, tự xuống dòng theo bề rộng cột khi chỉnh sửa và tùy chọn tự đẩy nội dung phía dưới xuống (`push_below`) khi đoạn văn dài ra.
 - **Nhận diện trang ảnh quét (Scan) thông minh:** Tự động lọc bỏ lớp chữ OCR ẩn (`3 Tr`) hoặc chữ bị ảnh che khỏi chế độ *Sửa văn bản* (kèm thanh thông báo trực quan) trong khi vẫn cho phép bôi đen, sao chép và tìm kiếm bình thường.
-- **Tô & Viền «Không màu» (Trong suốt):** Bật/tắt chế độ *Không màu* độc lập cho Màu tô và Màu viền — hỗ trợ tạo khung văn bản hoàn toàn trong suốt không viền và bảo toàn nguyên vẹn khi lưu/mở lại tệp.
+- **Tô & Viền Không màu (Trong suốt):** Bật/tắt chế độ *Không màu* độc lập cho Màu tô và Màu viền — hỗ trợ tạo khung văn bản hoàn toàn trong suốt không viền và bảo toàn nguyên vẹn khi lưu/mở lại tệp.
 - **Ghi chữ Unicode vào hình & Căn 2 chiều:** Nhập văn bản nhiều dòng trực tiếp bên trong hình khối với **9 vị trí căn lề 2 chiều** (`Trái / Giữa / Phải` × `Trên / Giữa / Dưới`), lưu bền vững trong luồng PDF Marked Content (`/RustPDFShape` & `/RustPDFShapeText`). Chữ tự dàn lại khi kéo/co giãn hình, đi theo khi đổi lớp, tự xóa sạch khi xóa hình và có thể **nhấp đúp trực tiếp trên trang** hoặc chỉnh tức thì tại Bảng thuộc tính.
 - **Hỗ trợ mọi định dạng ảnh & Hoàn tác:** Chèn ảnh hỗ trợ đầy đủ **PNG, JPEG/JFIF, WebP, AVIF** (thuần Rust qua `av1oxide`), **BMP, GIF, TIFF, ICO, TGA, PNM, QOI** cùng **HEIC/HEIF** qua Windows WIC; vẽ hình chữ nhật, di chuyển/co giãn 4 góc, đổi thứ tự lớp (*Lên trên / Xuống dưới*) cùng lịch sử **Hoàn tác / Làm lại 20 bước (150 MB)**.
 

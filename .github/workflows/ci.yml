@@ -63,6 +63,9 @@ jobs:
           }
           Write-Host "Static i18n check passed: 0 Vietnamese diacritics in src/**/*.tsx"
 
+      - name: Displayed text check (no angle quotation marks)
+        run: node --test scripts/test-ui-text.mjs
+
       - name: Typecheck & build frontend
         shell: pwsh
         run: pnpm exec tsc --noEmit && pnpm run build

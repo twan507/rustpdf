@@ -30,3 +30,8 @@
   - Do not run `pnpm run test:e2e` concurrently with `cargo test --workspace`.
   - On lower-RAM machines, constrain Cargo parallelism (`cargo test --workspace -j 2`, or `[build] jobs = 2` in local `.cargo/config.toml`).
   - Capture long test logs to a scratch file and inspect `test result` summaries instead of flooding agent context.
+
+## Displayed Text
+
+- Text people read (UI strings, dialogs, tooltips, installer, exported files, README) must not use angle quotation marks (U+00AB, U+00BB, U+2039, U+203A) or doubled angle brackets. Rephrase so that no quotes are needed, write button and file names as they appear, or use curly quotes “ ”.
+- `node --test scripts/test-ui-text.mjs` checks this and runs in CI. Code that handles PDF characters or PDF syntax is exempt.
