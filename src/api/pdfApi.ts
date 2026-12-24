@@ -99,7 +99,7 @@ export const pdfApi = {
   switchToNewVersion: (tabs: SwitchTabInput[], active: number) =>
     invoke<void>("switch_to_new_version", { tabs, active }),
   getResumeTabs: () => invoke<ResumeTabsPayload | null>("get_resume_tabs"),
-  resumeWindowReady: () => invoke<void>("resume_window_ready"),
+  windowReady: () => invoke<void>("window_ready"),
   openPdf: (path: string, password?: string) =>
     invoke<DocInfo>("open_pdf", { path, password: password ?? null }),
   createBlankPdf: (widthPt = 595.28, heightPt = 841.89) =>

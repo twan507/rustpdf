@@ -221,6 +221,12 @@ async function main() {
           0,0,0,13,73,68,65,84,120,156,99,248,255,255,63,0,5,254,2,254,167,53,129,132,0,0,0,0,73,69,78,68,174,66,96,130
         ]);
         window.__E2E_CALLS__ = [];
+        window.__E2E_START_PAGE_SEEN__ = false;
+        new MutationObserver((_, watcher) => {
+          if (!document.querySelector(".welcome-screen")) return;
+          window.__E2E_START_PAGE_SEEN__ = true;
+          watcher.disconnect();
+        }).observe(document, { childList: true, subtree: true });
         window.__E2E_FAIL_ONCE__ = null;
         window.__E2E_FAIL_ALWAYS__ = null;
         window.__E2E_TWO_PARAS__ = false;
@@ -480,7 +486,7 @@ async function main() {
               } catch {}
               return null;
             }
-            if (cmd === "resume_window_ready") return null;
+            if (cmd === "window_ready") return null;
             if (cmd === "switch_to_new_version") {
               if (window.__E2E_SWITCH_ERROR__) throw window.__E2E_SWITCH_ERROR__;
               return null;
@@ -4962,7 +4968,7 @@ async function main() {
     );
     assert(!(await evalJs(`new RegExp("${viRe}").test(document.body.innerText)`)), "Suite 32: VI leak in EN handoff UI");
 
-    // 6. Launch with get_resume_tabs: active tab opens FIRST, resume_window_ready precedes others,
+    // 6. Launch with get_resume_tabs: active tab opens FIRST, window_ready precedes others,
     // remaining tabs preserve exact order, missing file shows toast without dropping other tabs.
     const resumeSpec = {
       active: 1,
@@ -4975,13 +4981,13 @@ async function main() {
     };
     await evalJs(`localStorage.setItem("__e2e_resume_tabs__", ${JSON.stringify(JSON.stringify(resumeSpec))})`);
     assert(
-      await reloadAndWait(`document.querySelectorAll('.doc-tab').length === 3 && window.__E2E_CALLS__.some(c => c.cmd === 'resume_window_ready')`, 8000),
+      await reloadAndWait(`document.querySelectorAll('.doc-tab').length === 3 && window.__E2E_CALLS__.some(c => c.cmd === 'window_ready')`, 8000),
       "Suite 32: resumed tabs did not finish loading"
     );
     const resumeCheck = await evalJs(`(() => {
       const calls = window.__E2E_CALLS__;
       const openCalls = calls.filter(c => c.cmd === 'open_pdf').map(c => c.args.path);
-      const readyIdx = calls.findIndex(c => c.cmd === 'resume_window_ready');
+      const readyIdx = calls.findIndex(c => c.cmd === 'window_ready');
       const betaIdx = calls.findIndex(c => c.cmd === 'open_pdf' && c.args.path === 'C:\\\\Docs\\\\Beta.pdf');
       const alphaIdx = calls.findIndex(c => c.cmd === 'open_pdf' && c.args.path === 'C:\\\\Docs\\\\Alpha.pdf');
       const fontsIdx = calls.findIndex(c => c.cmd === 'list_system_fonts');
@@ -5077,6 +5083,26 @@ async function main() {
         startupDrainCheck.startupIdx > startupDrainCheck.listenIdx &&
         startupDrainCheck.title === "FromExplorer.pdf",
       `Suite 32: startup drain order mismatch: ${JSON.stringify(startupDrainCheck)}`
+    );
+
+    // 8b. Launch with a file from Explorer: the window is asked for once the file is drawn, and the
+    // start page never flashes up. Launch without files: the start page, then the window.
+    await evalJs(`localStorage.setItem("__e2e_startup_files__", ${JSON.stringify(JSON.stringify(["C:\\Docs\\FromExplorer.pdf"]))})`);
+    assert(
+      await reloadAndWait(`document.querySelectorAll('.doc-tab').length === 1 && window.__E2E_CALLS__.some(c => c.cmd === 'window_ready')`, 8000),
+      "Suite 32: launch with a file did not open it and ask for the window"
+    );
+    const launchCheck = await evalJs(`(() => {
+      const at = (cmd) => window.__E2E_CALLS__.findIndex(c => c.cmd === cmd);
+      return { opened: at('open_pdf'), ready: at('window_ready'), startPage: window.__E2E_START_PAGE_SEEN__, readyCalls: window.__E2E_CALLS__.filter(c => c.cmd === 'window_ready').length };
+    })()`);
+    assert(
+      launchCheck.opened >= 0 && launchCheck.ready > launchCheck.opened && !launchCheck.startPage && launchCheck.readyCalls === 1,
+      `Suite 32: the start page must not flash up before a file: ${JSON.stringify(launchCheck)}`
+    );
+    assert(
+      await reloadAndWait(`!!document.querySelector('.welcome-screen') && window.__E2E_CALLS__.some(c => c.cmd === 'window_ready')`, 8000),
+      "Suite 32: launch without files must show the start page"
     );
 
     // 9. Resume preserves Markdown view mode (md_view: "split")

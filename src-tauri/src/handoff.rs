@@ -30,6 +30,8 @@ const MAX_VERSION_STDOUT_BYTES: u64 = 4096;
 pub const TAKE_OVER_TIMEOUT: Duration = Duration::from_secs(60);
 const OLD_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const RESUME_SHOW_FALLBACK: Duration = Duration::from_secs(3);
+/// A normal launch shows the window by then even if its files are still being opened.
+pub const LAUNCH_SHOW_FALLBACK: Duration = Duration::from_millis(1500);
 const POLL: Duration = Duration::from_millis(40);
 
 static STARTUP_EXE: OnceLock<PathBuf> = OnceLock::new();
@@ -795,9 +797,11 @@ fn reveal_window_with_place(win: &tauri::WebviewWindow, place: Option<&WindowPla
     }
 }
 
-pub fn finish_resume_show(app: &tauri::AppHandle) {
+/// Shows the window once, at its old place after an update. Called when the page has drawn the files
+/// it was started with, or by the fallback timer.
+pub fn show_main_window(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
-    if state.resume_shown.swap(true, Ordering::SeqCst) {
+    if state.window_shown.swap(true, Ordering::SeqCst) {
         return;
     }
     let place = state.resume_place.lock().unwrap().take();
@@ -966,8 +970,8 @@ pub fn get_resume_tabs(state: tauri::State<'_, AppState>) -> Option<ResumeTabsPa
 }
 
 #[tauri::command]
-pub fn resume_window_ready(app: tauri::AppHandle) {
-    finish_resume_show(&app);
+pub fn window_ready(app: tauri::AppHandle) {
+    show_main_window(&app);
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ const BACKGROUND_CMDS = new Set([
   "set_window_theme",
   "read_image_thumb_png",
   "verify_pdf_signatures",
-  "resume_window_ready",
+  "window_ready",
   "switch_to_new_version",
   "set_window_busy",
   "take_update_notice",

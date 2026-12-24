@@ -169,6 +169,8 @@ export const App: React.FC = () => {
   const userTouchedPrefsRef = useRef({ theme: false, lang: false });
   const [tabs, setTabs] = useState<TabState[]>([]);
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
+  /** The files the app was started with are still being opened: the start page must not flash up. */
+  const [launching, setLaunching] = useState(true);
   const [ribbonTab, setRibbonTab] = useState<RibbonTab>("home");
   const [ribbonCollapsed, setRibbonCollapsed] = useState(false);
   const [isMaximized, setIsMaximized] = useState(false);
@@ -1585,6 +1587,16 @@ export const App: React.FC = () => {
     };
 
     void (async () => {
+      const showWindow = async () => {
+        setLaunching(false);
+        // The second frame starts after the first one, with the new content, is painted. Raced against
+        // a timer: hidden WebView2 windows may not tick rAF until shown.
+        await Promise.race([
+          new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+          new Promise<void>((r) => window.setTimeout(r, 120)),
+        ]);
+        await pdfApi.windowReady().catch(() => {});
+      };
       const drainStartupFiles = async () => {
         await externalListenerReadyRef.current?.promise;
         const files = await pdfApi.getStartupFiles().catch(() => []);
@@ -1601,9 +1613,9 @@ export const App: React.FC = () => {
         const total = resume.tabs.length;
 
         if (total === 0) {
-          await pdfApi.resumeWindowReady().catch(() => {});
           runDeferredStartup();
           await drainStartupFiles();
+          await showWindow();
           return;
         }
 
@@ -1651,12 +1663,7 @@ export const App: React.FC = () => {
           failedNames.push(baseName(activeSpec.path));
         }
 
-        // Race rAF against 50ms: hidden WebView2 windows may not tick rAF until shown.
-        await Promise.race([
-          new Promise<void>((r) => requestAnimationFrame(() => r())),
-          new Promise<void>((r) => window.setTimeout(r, 50)),
-        ]);
-        await pdfApi.resumeWindowReady().catch(() => {});
+        await showWindow();
 
         // Load remaining tabs sequentially, inserting each into its original slot without touching
         // live tab state (dirty edits, zoom/scroll, closed tabs, or newly opened files).
@@ -1702,8 +1709,7 @@ export const App: React.FC = () => {
       }
 
       runDeferredStartup();
-      void drainStartupFiles();
-      pdfApi
+      const openDetached = pdfApi
         .getDetachedStartupDoc()
         .then(async (info) => {
           if (!info) return;
@@ -1730,6 +1736,8 @@ export const App: React.FC = () => {
           refreshTabSignatures(info.doc_id);
         })
         .catch(() => {});
+      await Promise.all([drainStartupFiles(), openDetached]);
+      await showWindow();
     })();
   }, [openPath, refreshTabSignatures, notify]);
 
@@ -4076,8 +4084,11 @@ export const App: React.FC = () => {
         )}
         <button
           type="button"
-          className={`start-tab-btn ${activeDocId === null ? "active" : ""}`}
-          onClick={() => setActiveDocId(null)}
+          className={`start-tab-btn ${activeDocId === null && !launching ? "active" : ""}`}
+          onClick={() => {
+            setLaunching(false);
+            setActiveDocId(null);
+          }}
         >
           {t.startTab}
         </button>
@@ -4540,6 +4551,8 @@ export const App: React.FC = () => {
             </>
           )}
         </div>
+      ) : launching ? (
+        <div className="launch-blank" data-tool="launch-blank" aria-busy="true" />
       ) : (
         <div className="welcome-screen">
           <div className="welcome-hero">

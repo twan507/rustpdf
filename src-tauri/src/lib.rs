@@ -141,8 +141,6 @@ pub fn run() {
     let md_manager = Arc::new(MarkdownManager::new());
     let md_export_lock = Arc::new(tokio::sync::Mutex::new(()));
     let window_ipc = Arc::new(WindowIpcState::new());
-    let manager_for_setup = Arc::clone(&manager);
-    let window_ipc_for_setup = Arc::clone(&window_ipc);
 
     let state = AppState {
         manager,
@@ -159,7 +157,7 @@ pub fn run() {
         handoff_in_progress: AtomicBool::new(false),
         resume_tabs: Mutex::new(resume_tabs),
         resume_place: Mutex::new(resume_place),
-        resume_shown: AtomicBool::new(!is_resuming),
+        window_shown: AtomicBool::new(false),
         deferred_startup_done: AtomicBool::new(false),
     };
 
@@ -211,29 +209,28 @@ pub fn run() {
             if let Some(win) = app.get_webview_window("main") {
                 let prefs = commands::load_user_preferences();
                 commands::apply_win32_titlebar_theme(&win, prefs.theme == "dark");
-                if is_resuming {
-                    let fallback_handle = app.handle().clone();
-                    let _ = std::thread::Builder::new()
-                        .name("resume-show-fallback".into())
-                        .spawn(move || {
-                            std::thread::sleep(handoff::RESUME_SHOW_FALLBACK);
-                            handoff::finish_resume_show(&fallback_handle);
-                        });
-                } else {
+                if !is_resuming {
                     if let Some((x, y)) = window_pos {
                         let _ = win.set_position(tauri::LogicalPosition::new(
                             (x - 160).max(20) as f64,
                             (y - 30).max(20) as f64,
                         ));
                     }
-                    let _ = win.show();
-                    window_ipc::register_window_and_start_server(
-                        app.handle().clone(),
-                        &win,
-                        Arc::clone(&window_ipc_for_setup),
-                        Arc::clone(&manager_for_setup),
-                    );
                 }
+                // The page asks for the window once it has something to show: showing it here would
+                // flash an empty window and the start page before every file opened from Explorer.
+                let fallback_handle = app.handle().clone();
+                let wait = if is_resuming {
+                    handoff::RESUME_SHOW_FALLBACK
+                } else {
+                    handoff::LAUNCH_SHOW_FALLBACK
+                };
+                let _ = std::thread::Builder::new()
+                    .name("show-fallback".into())
+                    .spawn(move || {
+                        std::thread::sleep(wait);
+                        handoff::show_main_window(&fallback_handle);
+                    });
             }
             if !is_resuming {
                 app.state::<AppState>()
@@ -302,7 +299,7 @@ pub fn run() {
             updater::take_update_notice,
             handoff::switch_to_new_version,
             handoff::get_resume_tabs,
-            handoff::resume_window_ready,
+            handoff::window_ready,
             update_prompt::prompt_info,
             update_prompt::prompt_update,
             update_prompt::prompt_ready,

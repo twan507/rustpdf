@@ -1842,6 +1842,11 @@ textarea {
   user-select: text;
 }
 
+.launch-blank {
+  flex: 1;
+  background: var(--canvas-bg);
+}
+
 .welcome-screen {
   flex: 1;
   display: flex;

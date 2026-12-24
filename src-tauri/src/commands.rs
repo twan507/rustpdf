@@ -211,7 +211,7 @@ pub struct AppState {
     pub handoff_in_progress: AtomicBool,
     pub resume_tabs: Mutex<Option<crate::handoff::ResumeTabsPayload>>,
     pub resume_place: Mutex<Option<crate::handoff::WindowPlace>>,
-    pub resume_shown: AtomicBool,
+    pub window_shown: AtomicBool,
     pub deferred_startup_done: AtomicBool,
 }
 
