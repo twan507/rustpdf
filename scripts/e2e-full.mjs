@@ -2786,7 +2786,22 @@ async function main() {
     await sleep(150);
     assert((await evalJs(`document.querySelectorAll('.obj-box').length`)) === 0, "Suite 19: Expected 0 editable text boxes on scanned/no-text page");
     assert(await evalJs(`!!document.querySelector('.canvas-mode-banner')`), "Suite 19: Scanned-page banner missing in Edit Text mode");
+    // A real click: the banner lets the pointer through to the page, its button must not.
+    const ocrBtn = await evalJs(`(() => {
+      const r = document.querySelector('.canvas-mode-banner button').getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    await mouseDown(ocrBtn.x, ocrBtn.y);
+    await mouseUp(ocrBtn.x, ocrBtn.y);
+    await sleep(200);
+    assert(
+      await evalJs(`!!document.querySelector('[data-tool="ocr-lang-select"]')`),
+      "Suite 19: clicking the banner's OCR button did not open the OCR window"
+    );
+    await keyPress("Escape", "Escape");
+    await sleep(100);
     console.log("SUITE 19 PASS: High-Zoom (>200%) Viewport Tile & Scanned-Page Guard");
+    if (process.env.E2E_STOP_AFTER === "19") return;
 
     // =========================================================================
     // SUITE 20: Persistent Hand & Select Modes on All Ribbon Tabs, Toggle-Off, Esc, Drag-to-Pan & File Backstage

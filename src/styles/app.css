@@ -3810,6 +3810,11 @@ textarea {
   pointer-events: none;
 }
 
+/* The banner floats over the page and lets the pointer through, except on its button. */
+.canvas-mode-banner button {
+  pointer-events: auto;
+}
+
 .inspector-btn-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;

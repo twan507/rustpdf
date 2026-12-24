@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Questions when closing files (`src/components/CloseDialogs.tsx`, `src/App.tsx`):** The save question names each file on one line and lists its answers in the usual Windows order: Save, Don't Save, Cancel. Closing the window with several open tabs now always asks about the tabs first, also when some have unsaved changes, so **Always close all tabs without asking** is offered there too. Ticking it takes effect when the tabs are closed; right-clicking a tab shows it and turns it off again. The question about unsaved changes always stays.
 
 ### Fixed
+- **OCR button on image pages (`src/styles/app.css`):** The **Quick OCR** button on the notice shown over image pages in **Edit Text** did nothing, because clicks went through the notice to the page.
 - **Page buttons in Print and Scan Clean (`src/components/ScanCleanModal.tsx`, `src/styles/app.css`):** The previous and next page buttons are dimmed at the first and last page, like the ones in the status bar, and the two in Scan Clean have tooltips.
 
 ---
