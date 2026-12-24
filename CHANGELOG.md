@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+---
+
+## [1.0.4] - 2026-12-24
+
 ### Added
 - **Add Page, Delete Page, and Delete Blank Pages (`crates/pdf-core/src/organize.rs`, `blank_pages.rs`, `src/components/Ribbon.tsx`, `BlankPagesModal.tsx`):** The **Pages** tab now includes **Add Page** (inserting a blank page after or before the current page matching its visible size and orientation), **Delete Page** (removing the current page in one click, undoable with Ctrl+Z), and **Delete Blank Pages**. Page additions and deletions modify the document in place so bookmarks, form fields, document metadata, and password protection stay intact. Blank page detection excludes pages with visible text, annotations (other than links and popups), form fields, or signatures, compares scanned pages against local paper tone and colour to ignore dust, punch holes, and edge shadows, and shows certain blank pages (pre-checked) alongside nearly blank pages (unchecked for review) in a two-column preview dialog that deletes the chosen pages in one undo step.
 - **Direct text selection and copying from images (`crates/pdf-core/src/ocr.rs`, `text_flow.rs`, `render.rs`, `lib.rs`, `src-tauri/src/commands.rs`, `src/components/PageCanvas.tsx`, `src/utils/busy.ts`):** In **Select**, **Highlight**, and **Underline** modes, pausing briefly on a scanned page or a page containing embedded images recognizes text in the background and makes it directly selectable and copyable (including drag selection, double-click word, triple-click paragraph, `Ctrl+A`, `Ctrl+C`, highlight, and underline) without modifying the PDF or marking it unsaved. Existing page text and previously embedded invisible OCR layers (`3 Tr`) stay untouched, tiny icons below 40 pt are skipped, and starting a drag before recognition finishes shows a small bottom-edge reading status label and applies the selection once ready. Lines of coloured text that the first reading misses, such as pale blue links in a slightly blurred screenshot, are cut out and read again on their own.
