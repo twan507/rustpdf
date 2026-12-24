@@ -468,6 +468,7 @@ export const ScanCleanModal: React.FC<ScanCleanModalProps> = ({
               <button
                 type="button"
                 className="icon-btn"
+                title={t.prevPage}
                 disabled={previewIdx === null || selected.indexOf(previewIdx) <= 0}
                 onClick={() => stepPreview(-1)}
               >
@@ -480,6 +481,7 @@ export const ScanCleanModal: React.FC<ScanCleanModalProps> = ({
               <button
                 type="button"
                 className="icon-btn"
+                title={t.nextPage}
                 disabled={previewIdx === null || selected.indexOf(previewIdx) >= selected.length - 1}
                 onClick={() => stepPreview(1)}
               >
