@@ -1074,3 +1074,53 @@ fn image_text_map_vietnamese_suite_accuracy_boxes_rotation_skew_table_dark_mixed
         let _ = std::fs::remove_file(p);
     }
 }
+
+/// A list as web pages show it, in a slightly blurred screenshot: pale blue codes between black cells.
+#[test]
+fn pale_coloured_text_is_read_next_to_black_text() {
+    let mgr = DocumentManager::new();
+    if mgr.list_ocr_languages().expect("list_ocr_languages").is_empty() {
+        return;
+    }
+    let rows = [
+        ("1", "PR2600000888", "Cơ sở xử lý chất thải nguy hại", "17/08/2026"),
+        ("2", "PR2500000088", "Dự án đầu tư xây dựng sân gôn", "03/06/2025"),
+        ("3", "PR2500000388", "Dự án nạo vét sông Tô Lịch", "06/05/2025"),
+        ("4", "PR2500000369", "Đầu tư xây dựng trường phổ thông", "26/04/2025"),
+    ];
+    let src = mgr.create_blank_pdf(595.28, 300.0).expect("src list");
+    for (i, (no, code, name, date)) in rows.iter().enumerate() {
+        let y = 0.15 + i as f32 * 0.18;
+        for (x, text, rgba) in [
+            (0.06, no, [40, 40, 40, 255]),
+            (0.13, code, [64, 158, 255, 255]),
+            (0.36, name, [40, 40, 40, 255]),
+            (0.82, date, [40, 40, 40, 255]),
+        ] {
+            mgr.add_text_object(&src.doc_id, 0, text, x, y, "Arial", false, false, 10.0, rgba)
+                .expect("add cell");
+        }
+    }
+    // A red frame around the codes, as in annotated screenshots, must not get in the way.
+    let png = render_doc_to_png_file(&mgr, &src.doc_id, 2.4, 0.0, [255, 255, 255, 255], "pale-links");
+    let sharp = image::open(&png).expect("open list").to_rgba8();
+    let mut picture = image::imageops::blur(&sharp, 1.2);
+    let (w, h) = picture.dimensions();
+    for x in w / 10..w * 34 / 100 {
+        for t in 0..3 {
+            picture.put_pixel(x, h / 20 + t, Rgba([200, 20, 30, 255]));
+            picture.put_pixel(x, h * 19 / 20 - t, Rgba([200, 20, 30, 255]));
+        }
+    }
+    picture.save(&png).expect("save list");
+    let scan = embed_full_page_image_pdf(&mgr, 595.28, 300.0, &png);
+    let text = mgr.get_page_image_text_map(&scan, 0).expect("image text").text;
+    let _ = std::fs::remove_file(&png);
+
+    for (_, code, name, date) in rows {
+        let line = text.lines().find(|l| l.contains(code));
+        let line = line.unwrap_or_else(|| panic!("{code} missing in {text:?}"));
+        assert!(line.contains(date), "{code} must stay in its row: {line:?}");
+        assert!(char_accuracy(name, line.split('\t').nth_back(1).unwrap_or("")) >= 0.85, "{line:?}");
+    }
+}

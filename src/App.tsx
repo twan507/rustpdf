@@ -608,9 +608,11 @@ export const App: React.FC = () => {
     setModal("verify_sig");
   }, []);
 
+  const toastTimerRef = useRef<number | undefined>(undefined);
   const notify = useCallback((msg: string) => {
+    window.clearTimeout(toastTimerRef.current);
     setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
 
   const bumpPresentHud = useCallback(() => {

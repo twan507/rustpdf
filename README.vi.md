@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/Framework-Tauri%20v2-24C8DB?logo=tauri&logoColor=white" alt="Khung ứng dụng: Tauri v2" />
     <a href="https://rustpdf.twan.io.vn/"><img src="https://img.shields.io/badge/Download-v1.0.3%20Setup-16A34A?logo=windows&logoColor=white" alt="Tải về v1.0.3" /></a>
     <img src="https://img.shields.io/badge/Installer-~18%20MB-16A34A" alt="Bộ cài: ~18 MB" />
-    <img src="https://img.shields.io/badge/Tests-393%20Rust%20%C2%B7%2037%20E2E-10B981" alt="Kiểm thử: 393 Rust · 37 E2E" />
+    <img src="https://img.shields.io/badge/Tests-394%20Rust%20%C2%B7%2037%20E2E-10B981" alt="Kiểm thử: 394 Rust · 37 E2E" />
   </p>
 
   <p>

@@ -29,12 +29,25 @@ pub struct OcrRunOutput {
 
 /// Bundled offline Tesseract 5.5 C API backend (loaded dynamically from `bin/tesseract55.dll`
 /// + `bin/leptonica-1.87.0.dll` with `tessdata/vie.traineddata` and `eng.traineddata`).
+/// What Tesseract is told about the picture it gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// A page or a part of one, in any arrangement.
+    Page,
+    /// A single line of text.
+    Line,
+    /// A single line, taken as it is.
+    RawLine,
+}
+
 #[cfg(windows)]
 mod tess_ocr {
     use super::*;
     use libloading::{Library, Symbol};
 
     const PSM_AUTO: c_int = 3;
+    const PSM_SINGLE_LINE: c_int = 7;
+    const PSM_RAW_LINE: c_int = 13;
     const RIL_WORD: c_int = 3;
 
     type FnCreate = unsafe extern "C" fn() -> *mut c_void;
@@ -232,7 +245,7 @@ mod tess_ocr {
             rgb.push(px[1]);
             rgb.push(px[0]);
         }
-        recognize_rgb_with_dpi(&rgb, width, height, 0, width, height, 200, lang_tag)
+        recognize_rgb_with_dpi(&rgb, width, height, 0, width, height, 200, lang_tag, Layout::Page)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -245,6 +258,7 @@ mod tess_ocr {
         orig_h: u32,
         dpi: u32,
         lang_tag: &str,
+        layout: Layout,
     ) -> PdfResult<(String, Vec<OcrWordBox>, String)> {
         let rt = runtime().ok_or_else(|| {
             PdfError::Other("Bundled Tesseract OCR runtime is not available".into())
@@ -291,6 +305,14 @@ mod tess_ocr {
         let handle = guard.as_ref().unwrap().handle;
         let clamped_dpi = dpi.clamp(72, 600) as c_int;
         unsafe {
+            (rt.set_psm)(
+                handle,
+                match layout {
+                    Layout::Page => PSM_AUTO,
+                    Layout::Line => PSM_SINGLE_LINE,
+                    Layout::RawLine => PSM_RAW_LINE,
+                },
+            );
             (rt.set_image)(
                 handle,
                 rgb.as_ptr(),
@@ -301,6 +323,8 @@ mod tess_ocr {
             );
             (rt.set_dpi)(handle, clamped_dpi);
             let rec_rc = (rt.recognize)(handle, std::ptr::null_mut());
+            // The handle is shared with the other readings, which expect the usual layout analysis.
+            (rt.set_psm)(handle, PSM_AUTO);
             if rec_rc != 0 {
                 return Err(PdfError::Other(format!("TessBaseAPIRecognize failed ({rec_rc})")));
             }
@@ -397,6 +421,7 @@ mod tess_ocr {
         _width: u32,
         _height: u32,
         _lang_tag: &str,
+        _layout: Layout,
     ) -> PdfResult<(String, Vec<OcrWordBox>, String)> {
         Err(PdfError::Other("Bundled OCR is only supported on Windows".into()))
     }
@@ -410,6 +435,7 @@ mod tess_ocr {
         _orig_h: u32,
         _dpi: u32,
         _lang_tag: &str,
+        _layout: Layout,
     ) -> PdfResult<(String, Vec<OcrWordBox>, String)> {
         Err(PdfError::Other("Bundled OCR is only supported on Windows".into()))
     }
@@ -1324,6 +1350,337 @@ fn prepare_rgb_for_image_text(
     (padded, nw as u32, nh as u32, pad as u32)
 }
 
+/// Sliding maximum (`grow`) or minimum along one line, window `2 * r + 1`.
+fn slide_extreme(line: &[u8], r: usize, grow: bool, out: &mut [u8]) {
+    let n = line.len();
+    let beats = |a: u8, b: u8| if grow { a >= b } else { a <= b };
+    let mut queue = std::collections::VecDeque::<usize>::with_capacity(2 * r + 2);
+    for i in 0..n + r {
+        if i < n {
+            while queue.back().is_some_and(|&j| beats(line[i], line[j])) {
+                queue.pop_back();
+            }
+            queue.push_back(i);
+        }
+        if i >= r {
+            let at = i - r;
+            while queue.front().is_some_and(|&j| j + r < at) {
+                queue.pop_front();
+            }
+            out[at] = queue.front().map_or(line[at], |&j| line[j]);
+        }
+    }
+}
+
+/// Runs `line_op(line, out)` over every row, then over every column.
+fn for_rows_and_columns(plane: &mut [u8], w: usize, h: usize, line_op: impl Fn(&[u8], &mut [u8])) {
+    let mut line = vec![0u8; h];
+    let mut out = vec![0u8; w.max(h)];
+    for row in plane.chunks_exact_mut(w) {
+        line_op(row, &mut out[..w]);
+        row.copy_from_slice(&out[..w]);
+    }
+    for x in 0..w {
+        for y in 0..h {
+            line[y] = plane[y * w + x];
+        }
+        line_op(&line, &mut out[..h]);
+        for y in 0..h {
+            plane[y * w + x] = out[y];
+        }
+    }
+}
+
+fn box_blur_line(line: &[u8], r: usize, out: &mut [u8]) {
+    let n = line.len();
+    let mut sum: u32 = line.iter().take(r).map(|&v| u32::from(v)).sum();
+    for i in 0..n {
+        if i + r < n {
+            sum += u32::from(line[i + r]);
+        }
+        if i > r {
+            sum -= u32::from(line[i - r - 1]);
+        }
+        let count = (i + r).min(n - 1) - i.saturating_sub(r) + 1;
+        out[i] = (sum / count as u32) as u8;
+    }
+}
+
+/// How dark the ink of thin strokes is at each pixel, and whether it is coloured ink.
+struct StrokeInk {
+    strength: Vec<u8>,
+    coloured: Vec<bool>,
+}
+
+/// Keeps a page full of coloured lines from taking much longer than the page itself.
+const MAX_COLOURED_LINES: usize = 80;
+
+/// Contrast from which a pixel counts as ink.
+const INK_MIN: u8 = 60;
+
+/// `None` when the picture has no coloured strokes worth a look.
+fn find_coloured_strokes(rgb: &[u8], w: usize, h: usize, dpi: f32) -> Option<StrokeInk> {
+    let vivid = rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|p| p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]) >= 60)
+        .count();
+    if vivid * 10_000 < w * h {
+        return None;
+    }
+    // Wider than the strokes of ordinary text, narrower than the areas it is printed on.
+    let r = ((dpi * 0.05).round() as usize).clamp(4, 18);
+    let mut strength = vec![0u8; w * h];
+    let drops: Vec<Vec<u8>> = (0..3)
+        .map(|c| {
+            let channel: Vec<u8> = rgb.iter().skip(c).step_by(3).copied().collect();
+            // Closing: grow the light parts over thin dark ones, then shrink them back.
+            let mut paper = channel.clone();
+            for grow in [true, false] {
+                for_rows_and_columns(&mut paper, w, h, |line, out| slide_extreme(line, r, grow, out));
+            }
+            let mut drop: Vec<u8> = paper.iter().zip(&channel).map(|(p, v)| p.saturating_sub(*v)).collect();
+            for (s, d) in strength.iter_mut().zip(&drop) {
+                *s = (*s).max(*d);
+            }
+            // Averaged over a stroke, the colour fringes of screen fonts cancel out.
+            for_rows_and_columns(&mut drop, w, h, |line, out| box_blur_line(line, r, out));
+            drop
+        })
+        .collect();
+    let mut coloured: Vec<u8> = (0..w * h)
+        .map(|i| {
+            let (a, b, c) = (drops[0][i], drops[1][i], drops[2][i]);
+            let (hi, lo) = (a.max(b).max(c), a.min(b).min(c));
+            u8::from(hi >= 12 && u32::from(hi - lo) * 10 >= u32::from(hi) * 3)
+        })
+        .collect();
+    // Picture compression washes the colour out of parts of a stroke.
+    for_rows_and_columns(&mut coloured, w, h, |line, out| slide_extreme(line, r / 2 + 1, true, out));
+    // Frames and rules would only disturb the layout analysis.
+    let longest_stroke = (dpi * 0.35).max(24.0) as usize;
+    let mut rules = vec![0u8; w * h];
+    for (len, steps, step, line_step) in [(w, h, 1, w), (h, w, w, 1)] {
+        for k in 0..steps {
+            let mut run = 0usize;
+            for i in 0..=len {
+                let at = k * line_step + i * step;
+                if i < len && strength[at] >= INK_MIN && coloured[at] == 1 {
+                    run += 1;
+                    continue;
+                }
+                if run > longest_stroke {
+                    for back in 1..=run {
+                        rules[at - back * step] = 1;
+                    }
+                }
+                run = 0;
+            }
+        }
+    }
+    for_rows_and_columns(&mut rules, w, h, |line, out| slide_extreme(line, 2, true, out));
+    let coloured: Vec<bool> = coloured.iter().zip(&rules).map(|(&c, &rule)| c == 1 && rule == 0).collect();
+    let found = coloured.iter().zip(&strength).filter(|(&c, &s)| c && s >= INK_MIN).count();
+    (found * 20_000 >= w * h).then_some(StrokeInk { strength, coloured })
+}
+
+impl StrokeInk {
+    /// Boxes (left, top, right, bottom in pixels) around runs of coloured ink that can be a line of text.
+    fn lines(&self, w: usize, h: usize, dpi: f32) -> Vec<[usize; 4]> {
+        let mut grown: Vec<u8> = (0..w * h)
+            .map(|i| u8::from(self.coloured[i] && self.strength[i] >= INK_MIN))
+            .collect();
+        // Joins the letters of a line, not the cells of a table.
+        let (across, down) = ((dpi * 0.06) as usize, (dpi * 0.015) as usize);
+        let (mut line, mut out) = (vec![0u8; w.max(h)], vec![0u8; w.max(h)]);
+        for row in grown.chunks_exact_mut(w) {
+            slide_extreme(row, across, true, &mut out[..w]);
+            row.copy_from_slice(&out[..w]);
+        }
+        for x in 0..w {
+            for y in 0..h {
+                line[y] = grown[y * w + x];
+            }
+            slide_extreme(&line[..h], down, true, &mut out[..h]);
+            for y in 0..h {
+                grown[y * w + x] = out[y];
+            }
+        }
+        let mut boxes = Vec::new();
+        let mut stack = Vec::new();
+        for start in 0..w * h {
+            if grown[start] != 1 {
+                continue;
+            }
+            let mut b = [w, h, 0, 0];
+            grown[start] = 2;
+            stack.push(start);
+            while let Some(i) = stack.pop() {
+                let (x, y) = (i % w, i / w);
+                b = [b[0].min(x), b[1].min(y), b[2].max(x + 1), b[3].max(y + 1)];
+                let near = [
+                    (x > 0).then(|| i - 1),
+                    (x + 1 < w).then(|| i + 1),
+                    (y > 0).then(|| i - w),
+                    (y + 1 < h).then(|| i + w),
+                ];
+                for n in near.into_iter().flatten() {
+                    if grown[n] == 1 {
+                        grown[n] = 2;
+                        stack.push(n);
+                    }
+                }
+            }
+            let (bw, bh) = ((b[2] - b[0]) as f32 / dpi, (b[3] - b[1]) as f32 / dpi);
+            // Taller shapes are stamps, signatures and drawings.
+            if (0.06..0.5).contains(&bh) && bw >= bh {
+                boxes.push(b);
+            }
+        }
+        boxes
+    }
+
+    /// Black on white, with nothing but the coloured strokes inside `b` and a white margin.
+    fn cut_out(&self, w: usize, b: [usize; 4], margin: usize) -> (Vec<u8>, usize, usize) {
+        let (cw, ch) = (b[2] - b[0] + 2 * margin, b[3] - b[1] + 2 * margin);
+        let mut rgb = vec![255u8; cw * ch * 3];
+        for y in b[1]..b[3] {
+            for x in b[0]..b[2] {
+                let i = y * w + x;
+                if self.coloured[i] {
+                    let v = 255 - (u16::from(self.strength[i]) * 3 / 2).min(255) as u8;
+                    let at = ((y - b[1] + margin) * cw + x - b[0] + margin) * 3;
+                    rgb[at..at + 3].fill(v);
+                }
+            }
+        }
+        (rgb, cw, ch)
+    }
+
+    /// Whether most of the ink inside a word box (in pixels) is coloured.
+    fn mostly_coloured(&self, w: usize, x: std::ops::Range<usize>, y: std::ops::Range<usize>) -> bool {
+        let (mut ink, mut coloured) = (0usize, 0usize);
+        for row in y {
+            for i in row * w + x.start..row * w + x.end {
+                if self.strength[i] >= INK_MIN {
+                    ink += 1;
+                    coloured += usize::from(self.coloured[i]);
+                }
+            }
+        }
+        ink > 0 && coloured * 10 >= ink * 6
+    }
+}
+
+fn overlap_share(a: &NormRect, b: &NormRect) -> f32 {
+    let w = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+    let h = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+    if w <= 0.0 || h <= 0.0 {
+        return 0.0;
+    }
+    w * h / (a.w * a.h).min(b.w * b.h).max(1e-9)
+}
+
+/// How much of the width of `line` is covered by words on it.
+fn share_of_width_read(line: &NormRect, words: &[OcrWordBox]) -> f32 {
+    let mut spans: Vec<(f32, f32)> = words
+        .iter()
+        .map(|w| &w.norm_rect)
+        .filter(|r| {
+            let shared = (r.y + r.h).min(line.y + line.h) - r.y.max(line.y);
+            shared > 0.3 * r.h.min(line.h)
+        })
+        .map(|r| (r.x.max(line.x), (r.x + r.w).min(line.x + line.w)))
+        .filter(|(from, to)| to > from)
+        .collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut covered, mut end) = (0.0, line.x);
+    for (from, to) in spans {
+        covered += (to - from.max(end)).max(0.0);
+        end = end.max(to);
+    }
+    covered / line.w.max(1e-9)
+}
+
+/// Reads coloured text, such as light blue links on white, a second time on its own. The engine
+/// thresholds colour channels one by one, so pale coloured strokes break up or vanish next to black
+/// text. Only lines the first reading mostly missed are read again, and its other words stay.
+fn reread_coloured_words(
+    rgb: &[u8],
+    (pw, ph, pad): (u32, u32, u32),
+    tile: &RenderedOcrTile,
+    tag: &str,
+    words: &mut Vec<OcrWordBox>,
+) -> PdfResult<()> {
+    let (w, h) = (pw as usize, ph as usize);
+    let Some(ink) = find_coloured_strokes(rgb, w, h, tile.dpi as f32) else {
+        return Ok(());
+    };
+    let margin = (tile.dpi as usize / 16).max(6);
+    let (tw, th) = (tile.width.max(1) as f32, tile.height.max(1) as f32);
+    let mut missed = ink.lines(w, h, tile.dpi as f32);
+    missed.retain(|&[left, top, right, bottom]| {
+        let to_tile = |v: usize, size: f32| (v as f32 - pad as f32) / size;
+        let line = NormRect {
+            x: to_tile(left, tw),
+            y: to_tile(top, th),
+            w: (right - left) as f32 / tw,
+            h: (bottom - top) as f32 / th,
+        };
+        share_of_width_read(&line, words) < 0.8
+    });
+    let mut coloured_words = Vec::new();
+    for b in missed.into_iter().take(MAX_COLOURED_LINES) {
+        let (cut, cw, ch) = ink.cut_out(w, b, margin);
+        let (cwu, chu) = (cw as u32, ch as u32);
+        let read = |layout| {
+            tess_ocr::recognize_rgb_with_dpi(&cut, cwu, chu, 0, cwu, chu, tile.dpi, tag, layout)
+                .map(|(_, line, _)| line)
+        };
+        let mut line = read(Layout::Line)?;
+        if line.is_empty() {
+            // The engine sometimes takes a lone line of digits for no text at all.
+            line = read(Layout::RawLine)?;
+        }
+        // From the cut-out back to the tile: undo its margin and the padding of the tile.
+        let (dx, dy) = (
+            b[0] as f32 - margin as f32 - pad as f32,
+            b[1] as f32 - margin as f32 - pad as f32,
+        );
+        coloured_words.extend(line.into_iter().map(|mut word| {
+            let n = word.norm_rect;
+            word.norm_rect = NormRect {
+                x: ((n.x * cw as f32 + dx) / tw).clamp(0.0, 1.0),
+                y: ((n.y * ch as f32 + dy) / th).clamp(0.0, 1.0),
+                w: n.w * cw as f32 / tw,
+                h: n.h * ch as f32 / th,
+            };
+            word
+        }));
+    }
+    let is_coloured = |b: &NormRect| {
+        let to_px = |v: f32, size: u32, max: usize| ((v * size as f32) as usize + pad as usize).min(max);
+        ink.mostly_coloured(
+            w,
+            to_px(b.x, tile.width, w)..to_px(b.x + b.w, tile.width, w),
+            to_px(b.y, tile.height, h)..to_px(b.y + b.h, tile.height, h),
+        )
+    };
+    let found: Vec<OcrWordBox> = coloured_words
+        .into_iter()
+        .filter(|c| c.text.chars().filter(|ch| ch.is_alphanumeric()).count() >= 2)
+        .filter(|c| is_coloured(&c.norm_rect))
+        .filter(|c| {
+            // Black text under a stamp or a signature keeps its first reading.
+            words.iter().all(|w| overlap_share(&w.norm_rect, &c.norm_rect) < 0.3 || is_coloured(&w.norm_rect))
+        })
+        .collect();
+    words.retain(|w| found.iter().all(|c| overlap_share(&w.norm_rect, &c.norm_rect) < 0.3));
+    words.extend(found);
+    Ok(())
+}
+
 fn recognize_tile_words_for_image_text(tile: &RenderedOcrTile) -> PdfResult<Vec<OcrWordBox>> {
     let (rgb, pw, ph, pad) =
         prepare_rgb_for_image_text(&tile.bgra, tile.width, tile.height, tile.pad_border);
@@ -1331,7 +1688,7 @@ fn recognize_tile_words_for_image_text(tile: &RenderedOcrTile) -> PdfResult<Vec<
         return Ok(Vec::new());
     }
     if let Some(tag) = tess_ocr::default_bundled_tag() {
-        let (_, words, _) = tess_ocr::recognize_rgb_with_dpi(
+        let (_, mut words, _) = tess_ocr::recognize_rgb_with_dpi(
             &rgb,
             pw,
             ph,
@@ -1340,7 +1697,9 @@ fn recognize_tile_words_for_image_text(tile: &RenderedOcrTile) -> PdfResult<Vec<
             tile.height,
             tile.dpi,
             tag,
+            Layout::Page,
         )?;
+        reread_coloured_words(&rgb, (pw, ph, pad), tile, tag, &mut words)?;
         return Ok(words);
     }
 
