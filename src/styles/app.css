@@ -995,6 +995,11 @@ body,
   color: var(--accent);
 }
 
+.icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 .icon-btn.active {
   background: var(--accent-soft);
   border-color: var(--accent);

@@ -11,6 +11,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 - **Smaller development builds (`Cargo.toml`, `crates/shell-preview/Cargo.toml`, `scripts/target-sweep.cjs`, `AGENTS.md`):** Debug and test builds keep line numbers for RustPDF's own crates only, the unused direct dependency `windows-implement` is gone, and the `target/` sweep removes variants last used more than one day before the most recent build. Release builds and the installer are unchanged.
 
+### Fixed
+- **Page buttons in Print and Scan Clean (`src/components/ScanCleanModal.tsx`, `src/styles/app.css`):** The previous and next page buttons are dimmed at the first and last page, like the ones in the status bar, and the two in Scan Clean have tooltips.
+
 ---
 
 ## [1.0.3] - 2026-12-23
