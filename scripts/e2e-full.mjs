@@ -187,12 +187,14 @@ async function main() {
       await evalJs(`document.querySelectorAll('.header-actions button')[1].click()`);
       await sleep(120);
     };
-    const captureShot = async (filename) => {
+    const captureShot = async (filename, clip) => {
       if (!shotDir) return null;
       fs.mkdirSync(shotDir, { recursive: true });
       await evalJs(`document.activeElement?.blur?.()`);
       await sleep(60);
-      const res = await send("Page.captureScreenshot", { format: "png", fromSurface: true });
+      const params = { format: "png", fromSurface: true };
+      if (clip) params.clip = clip;
+      const res = await send("Page.captureScreenshot", params);
       const outPath = path.join(shotDir, filename);
       fs.writeFileSync(outPath, Buffer.from(res.data, "base64"));
       console.log(`CAPTURED SCREENSHOT: ${outPath}`);
@@ -241,8 +243,31 @@ async function main() {
         window.__E2E_EMIT__ = (event, payload) => {
           for (const l of [...listeners]) if (l.event === event) callbacks.get(l.handler)?.({ event, id: l.handler, payload });
         };
-        window.__E2E_UPDATE__ = { enabled: true, mode: "self", auto: true, reminders: true, current_version: "0.2.3", state: "up_to_date", new_version: null, error: null };
+        window.__E2E_UPDATE__ = { enabled: true, mode: "self", auto: true, reminders: true, current_version: "0.2.3", state: "up_to_date", new_version: null, error: null, due: false, quiet: false };
         window.__E2E_UPDATE_NEXT__ = {};
+        window.__E2E_MACHINE_IDLE__ = false;
+        window.__E2E_AUTO_INSTALL_DUE__ = false;
+        window.__E2E_WINDOW_BUSY__ = false;
+        window.__E2E_NOTICE_VERSION__ = null;
+        const __origSetInterval = window.setInterval.bind(window);
+        const __origSetTimeout = window.setTimeout.bind(window);
+        window.__E2E_TIMER_SCALE__ = (() => {
+          try {
+            return Number(localStorage.getItem("__e2e_timer_scale__") || "1") || 1;
+          } catch {
+            return 1;
+          }
+        })();
+        window.setInterval = (fn, ms, ...rest) => {
+          const scale = window.__E2E_TIMER_SCALE__ || 1;
+          const eff = scale > 1 && typeof ms === "number" && ms >= 4000 ? Math.max(20, Math.round(ms / scale)) : ms;
+          return __origSetInterval(fn, eff, ...rest);
+        };
+        window.setTimeout = (fn, ms, ...rest) => {
+          const scale = window.__E2E_TIMER_SCALE__ || 1;
+          const eff = scale > 1 && typeof ms === "number" && ms >= 10000 ? Math.max(50, Math.round(ms / scale)) : ms;
+          return __origSetTimeout(fn, eff, ...rest);
+        };
         window.__NEXT_PICK_PDF__ = "C:\\\\Temp\\\\Sample_A.pdf";
         let docCounter = 0;
         let shellPreviewRegistered = false;
@@ -420,6 +445,27 @@ async function main() {
             if (cmd === "set_update_reminders") {
               window.__E2E_UPDATE__ = { ...window.__E2E_UPDATE__, reminders: !!args.on };
               return { ...window.__E2E_UPDATE__ };
+            }
+            if (cmd === "set_window_busy") {
+              window.__E2E_WINDOW_BUSY__ = !!args.busy;
+              return null;
+            }
+            if (cmd === "get_machine_idle") return !!window.__E2E_MACHINE_IDLE__;
+            if (cmd === "get_auto_install_due") return !!window.__E2E_AUTO_INSTALL_DUE__;
+            if (cmd === "take_update_notice") {
+              let ver = window.__E2E_NOTICE_VERSION__;
+              if (!ver) {
+                try {
+                  const raw = localStorage.getItem("__e2e_notice_version__");
+                  if (raw) {
+                    localStorage.removeItem("__e2e_notice_version__");
+                    ver = raw;
+                  }
+                } catch {}
+              } else {
+                window.__E2E_NOTICE_VERSION__ = null;
+              }
+              return ver || null;
             }
             if (cmd === "open_external_url") return null;
             if (cmd === "get_resume_tabs") {
@@ -4492,14 +4538,29 @@ async function main() {
     assert(await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'set_user_preferences' && c.args.autoUpdate === false)`), "Suite 31: switching automatic checks off must be saved");
     assert(!(await evalJs(`new RegExp("${viRe}").test(document.querySelector('[data-tool="update-panel"]').innerText)`)), "Suite 31: VI leak in EN update panel");
 
-    // Service mode: status pill starts silent install directly (no confirm modal), installing progress,
-    // network/service errors with download link, and both toggles call dedicated commands.
+    // Service mode: due-gating on ready pill (hidden when auto+!due, shown when !auto or due),
+    // quiet installing stays hidden on status bar, clicking due pill starts install directly,
+    // File -> Updates uses the service-mode auto label, errors and toggles work as before.
     await evalJs(`document.querySelector('[data-tool="backstage-back"]')?.click()`);
     await sleep(100);
     await evalJs(`window.__E2E_CALLS__ = []; window.__E2E_INSTALL_ERROR__ = null`);
-    await emitUpdate({ mode: "service", auto: true, reminders: true, state: "ready", new_version: "9.8.7", error: null });
+    await emitUpdate({ mode: "service", auto: true, reminders: true, state: "ready", new_version: "9.8.7", error: null, due: false, quiet: false });
     await sleep(100);
-    assert((await evalJs(`${updPill}?.innerText || ""`)).includes("9.8.7"), "Suite 31 (service): pill must show ready version");
+    assert(!(await evalJs(`!!${updPill}`)), "Suite 31 (service): ready pill must stay hidden when auto=true and due=false");
+    await emitUpdate({ mode: "service", auto: false, reminders: true, state: "ready", new_version: "9.8.7", error: null, due: false, quiet: false });
+    await sleep(100);
+    assert((await evalJs(`${updPill}?.innerText || ""`)).includes("9.8.7"), "Suite 31 (service): ready pill must appear when auto=false");
+    await emitUpdate({ mode: "service", auto: true, reminders: true, state: "ready", new_version: "9.8.7", error: null, due: true, quiet: false });
+    await sleep(100);
+    assert((await evalJs(`${updPill}?.innerText || ""`)).includes("9.8.7"), "Suite 31 (service): ready pill must appear when auto=true and due=true");
+
+    // Quiet installing must not show on the status bar.
+    await emitUpdate({ mode: "service", auto: true, reminders: true, state: "installing", new_version: "9.8.7", error: null, due: true, quiet: true });
+    await sleep(80);
+    assert(!(await evalJs(`!!${updPill}`)), "Suite 31 (service): quiet installing must not appear on the status bar");
+
+    await emitUpdate({ mode: "service", auto: true, reminders: true, state: "ready", new_version: "9.8.7", error: null, due: true, quiet: false });
+    await sleep(80);
     await evalJs(`${updPill}.click()`);
     await sleep(100);
     assert(!(await evalJs(`!!${updConfirm}`)), "Suite 31 (service): clicking pill must not open confirm dialog");
@@ -4517,8 +4578,9 @@ async function main() {
     await sleep(100);
     assert(
       (await evalJs(panelText)).includes("Updating to version 9.8.7") &&
+        (await evalJs(panelText)).includes("Download and install new versions automatically") &&
         (await evalJs(`!!document.querySelector('[data-tool="update-check"]')?.disabled`)),
-      "Suite 31 (service): panel must show installing status and disable check button"
+      "Suite 31 (service): panel must show installing status, service auto label, and disable check button"
     );
 
     // Mid-install version jump: both status pill and File -> Updates panel show the newer version
@@ -4890,7 +4952,269 @@ async function main() {
       await reloadAndWait(`!!document.querySelector('.md-split-wrap.mode-split')`, 8000),
       "Suite 32: resumed Markdown tab did not restore split view mode"
     );
-    console.log("SUITE 32 PASS: Seamless Version Handoff (unsaved/modal/busy guards, switching lock, non-destructive resume merge, Explorer drain, Markdown md_view)");
+
+    // 10. Quiet automatic install (useQuietInstall): blocked by unsaved file, undo history, open dialog,
+    // and get_auto_install_due=false; calls install_update({ auto: true }) once when eligible.
+    await evalJs(`
+      localStorage.setItem("rustpdf_lang", "en");
+      localStorage.setItem("rustpdf_theme", "light");
+      localStorage.setItem("__e2e_timer_scale__", "100");
+      localStorage.removeItem("__e2e_resume_tabs__");
+      localStorage.removeItem("__e2e_notice_version__");
+    `);
+    assert(
+      await reloadAndWait(`!!document.querySelector('[data-tool="file-tab"]')`, 8000),
+      "Suite 32 (quiet install): clean reload failed"
+    );
+    await evalJs(`window.dispatchEvent(new CustomEvent("rustpdf:open-external-files", { detail: ["C:\\\\Docs\\\\Quiet.pdf"] }))`);
+    assert(
+      await waitForCond(`document.querySelectorAll('.doc-tab').length === 1`),
+      "Suite 32 (quiet install): Quiet.pdf did not open"
+    );
+    // Make tab dirty + has undo history
+    await evalJs(`document.querySelector('[data-tool="rotate-right"]')?.click()`);
+    assert(
+      await waitForCond(`document.querySelector('.doc-tab.active')?.innerText.includes('*')`),
+      "Suite 32 (quiet install): Quiet.pdf should become dirty"
+    );
+    await evalJs(`window.__E2E_CALLS__ = []; window.__E2E_AUTO_INSTALL_DUE__ = true; window.__E2E_INSTALL_ERROR__ = null;`);
+    await emitUpdate({ mode: "service", auto: true, reminders: true, state: "ready", new_version: "9.8.7", due: false, quiet: false, error: null });
+    // 10a. Unsaved file -> set_window_busy(true), no install_update
+    await sleep(650);
+    assert(
+      await evalJs(`window.__E2E_WINDOW_BUSY__ === true && window.__E2E_CALLS__.filter(c => c.cmd === 'install_update').length === 0`),
+      "Suite 32 (quiet install): must not call install_update while a file has unsaved changes"
+    );
+    // 10b. Saved, but undo history still exists -> still busy, no install_update
+    await evalJs(`document.querySelector('[data-tool="qat-save"]')?.click()`);
+    assert(
+      await waitForCond(`!document.querySelector('.doc-tab.active')?.innerText.includes('*')`),
+      "Suite 32 (quiet install): Quiet.pdf did not save"
+    );
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await sleep(650);
+    assert(
+      await evalJs(`window.__E2E_WINDOW_BUSY__ === true && window.__E2E_CALLS__.filter(c => c.cmd === 'install_update').length === 0`),
+      "Suite 32 (quiet install): must not call install_update while undo history remains"
+    );
+    // Close dirty/undo tab and open a clean tab without undo history
+    await evalJs(`document.querySelector('.doc-tab-close')?.click()`);
+    assert(
+      await waitForCond(`document.querySelectorAll('.doc-tab').length === 0`),
+      "Suite 32 (quiet install): Quiet.pdf did not close"
+    );
+    await evalJs(`window.dispatchEvent(new CustomEvent("rustpdf:open-external-files", { detail: ["C:\\\\Docs\\\\Clean.pdf"] }))`);
+    assert(
+      await waitForCond(`document.querySelectorAll('.doc-tab').length === 1`),
+      "Suite 32 (quiet install): Clean.pdf did not open"
+    );
+    // 10c. Open dialog (File Backstage) -> no install_update
+    await evalJs(`document.querySelector('[data-tool="file-tab"]')?.click()`);
+    assert(
+      await waitForCond(`!!document.querySelector('.file-backstage')`),
+      "Suite 32 (quiet install): File backstage did not open"
+    );
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await sleep(650);
+    assert(
+      await evalJs(`window.__E2E_WINDOW_BUSY__ === true && window.__E2E_CALLS__.filter(c => c.cmd === 'install_update').length === 0`),
+      "Suite 32 (quiet install): must not call install_update while a dialog is open"
+    );
+    // 10d. Close dialog, get_auto_install_due returns false -> busy clears, due polled, no install_update
+    await evalJs(`window.__E2E_AUTO_INSTALL_DUE__ = false; window.__E2E_CALLS__ = []; document.querySelector('[data-tool="backstage-back"]')?.click()`);
+    assert(
+      await waitForCond(`!document.querySelector('.file-backstage')`),
+      "Suite 32 (quiet install): File backstage did not close"
+    );
+    assert(
+      await waitForCond(`window.__E2E_WINDOW_BUSY__ === false && window.__E2E_CALLS__.some(c => c.cmd === 'get_auto_install_due')`, 3000),
+      "Suite 32 (quiet install): expected set_window_busy(false) and get_auto_install_due poll"
+    );
+    await sleep(450);
+    assert(
+      (await evalJs(`window.__E2E_CALLS__.filter(c => c.cmd === 'install_update').length`)) === 0,
+      "Suite 32 (quiet install): must not call install_update when get_auto_install_due is false"
+    );
+    // 10e. get_auto_install_due returns true -> calls install_update({ auto: true }) exactly once
+    await evalJs(`window.__E2E_CALLS__ = []; window.__E2E_AUTO_INSTALL_DUE__ = true;`);
+    assert(
+      await waitForCond(`window.__E2E_CALLS__.some(c => c.cmd === 'install_update')`, 3000),
+      "Suite 32 (quiet install): install_update was not called when eligible"
+    );
+    await sleep(650);
+    const quietInstCalls = await evalJs(`window.__E2E_CALLS__.filter(c => c.cmd === 'install_update')`);
+    assert(
+      quietInstCalls.length === 1 && quietInstCalls[0].args?.auto === true,
+      `Suite 32 (quiet install): expected 1 install_update({ auto: true }), got: ${JSON.stringify(quietInstCalls)}`
+    );
+    // Leaving ready clears window busy
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await emitUpdate({ mode: "service", auto: true, reminders: true, state: "up_to_date", new_version: null, due: false, quiet: false, error: null });
+    assert(
+      await waitForCond(`window.__E2E_CALLS__.some(c => c.cmd === 'set_window_busy' && c.args.busy === false)`, 2000),
+      "Suite 32 (quiet install): leaving ready must call set_window_busy(false)"
+    );
+
+    // 11. Quiet handoff (installed + quiet: true): waits silently while machine is not idle
+    // (status bar stays empty), switches once get_machine_idle returns true, and stays silent on failure.
+    await evalJs(`window.__E2E_TIMER_SCALE__ = 1; localStorage.removeItem("__e2e_timer_scale__"); window.__E2E_MACHINE_IDLE__ = false; window.__E2E_SWITCH_ERROR__ = null; window.__E2E_CALLS__ = [];`);
+    await emitUpdate({ mode: "service", auto: true, reminders: true, state: "installed", new_version: "9.8.7", due: false, quiet: true, error: null });
+    await sleep(2400);
+    const quietNotIdle = await evalJs(`({
+      switches: window.__E2E_CALLS__.filter(c => c.cmd === 'switch_to_new_version').length,
+      idleChecks: window.__E2E_CALLS__.filter(c => c.cmd === 'get_machine_idle').length,
+      pill: !!document.querySelector('[data-tool="update-pill"]'),
+      toast: document.querySelector('.toast')?.innerText || ""
+    })`);
+    assert(
+      quietNotIdle.switches === 0 &&
+        quietNotIdle.idleChecks >= 1 &&
+        !quietNotIdle.pill &&
+        !quietNotIdle.toast,
+      `Suite 32 (quiet handoff): must wait silently when machine is not idle, got: ${JSON.stringify(quietNotIdle)}`
+    );
+    // Machine becomes idle -> switch_to_new_version is called
+    await evalJs(`window.__E2E_MACHINE_IDLE__ = true`);
+    assert(
+      await waitForCond(`window.__E2E_CALLS__.filter(c => c.cmd === 'switch_to_new_version').length === 1`, 3000),
+      "Suite 32 (quiet handoff): must call switch_to_new_version once machine is idle"
+    );
+    // Quiet switch failure stays silent (no toast, no retry pill)
+    await emitUpdate({ mode: "service", auto: true, reminders: true, state: "up_to_date", new_version: null, due: false, quiet: false, error: null });
+    await sleep(350);
+    await evalJs(`window.__E2E_SWITCH_ERROR__ = "takeover_failed"; window.__E2E_CALLS__ = [];`);
+    await emitUpdate({ mode: "service", auto: true, reminders: true, state: "installed", new_version: "9.8.8", due: false, quiet: true, error: null });
+    assert(
+      await waitForCond(`window.__E2E_CALLS__.filter(c => c.cmd === 'switch_to_new_version').length === 1`, 4000),
+      "Suite 32 (quiet handoff): expected switch_to_new_version attempt for quiet failure check"
+    );
+    await sleep(200);
+    assert(
+      await evalJs(`!document.querySelector('[data-tool="update-pill"]') && !(document.querySelector('.toast')?.innerText || '').includes('9.8.8')`),
+      "Suite 32 (quiet handoff): failed quiet handoff must stay silent with empty status bar and no toast"
+    );
+    await evalJs(`window.__E2E_SWITCH_ERROR__ = null; window.__E2E_MACHINE_IDLE__ = false;`);
+
+    // 12. UpdateNotice: not called before first input; on first input shows exact text, calls once,
+    // auto-hides after 20s (scaled in EN test), zero VI leak in EN; captures VI light & dark 1366x768 shots.
+    await evalJs(`
+      localStorage.setItem("rustpdf_lang", "en");
+      localStorage.setItem("rustpdf_theme", "light");
+      localStorage.setItem("__e2e_notice_version__", "1.0.4");
+      localStorage.setItem("__e2e_timer_scale__", "50");
+    `);
+    assert(
+      await reloadAndWait(`!!document.querySelector('[data-tool="file-tab"]')`, 8000),
+      "Suite 32 (notice EN): reload failed"
+    );
+    await sleep(250);
+    assert(
+      await evalJs(`window.__E2E_CALLS__.filter(c => c.cmd === 'take_update_notice').length === 0 && !document.querySelector('[data-tool="update-notice"]')`),
+      "Suite 32 (notice EN): take_update_notice must not be called before first user input"
+    );
+    // A window that appears under a resting pointer gets a mouse move although nobody is there.
+    await evalJs(`window.__E2E_MACHINE_IDLE__ = true`);
+    await mouseMove(230, 230);
+    await sleep(200);
+    assert(
+      await evalJs(`window.__E2E_CALLS__.filter(c => c.cmd === 'take_update_notice').length === 0`),
+      "Suite 32 (notice EN): the notice must wait until somebody is at the computer"
+    );
+    await evalJs(`window.__E2E_MACHINE_IDLE__ = false`);
+    await mouseMove(240, 240);
+    assert(
+      await waitForCond(`!!document.querySelector('[data-tool="update-notice"]')`, 2000),
+      "Suite 32 (notice EN): update notice did not appear on first input"
+    );
+    const noticeEn = await evalJs(`(() => {
+      const el = document.querySelector('[data-tool="update-notice"]');
+      return {
+        text: el?.textContent || "",
+        role: el?.getAttribute("role"),
+        cursor: el ? getComputedStyle(el).cursor : "",
+        hasSvg: !!el?.querySelector("svg")
+      };
+    })()`);
+    assert(
+      noticeEn.text === "Updated to version\u00A01.0.4" &&
+        noticeEn.role === "status" &&
+        noticeEn.cursor === "default" &&
+        noticeEn.hasSvg &&
+        !(await evalJs(`new RegExp("${viRe}").test(document.querySelector('[data-tool="update-notice"]')?.textContent || "")`)),
+      `Suite 32 (notice EN): notice mismatch: ${JSON.stringify(noticeEn)}`
+    );
+    // Further input must not call take_update_notice a second time
+    await keyPress("a", "KeyA");
+    await mouseWheel(240, 240, 120);
+    await sleep(100);
+    assert(
+      (await evalJs(`window.__E2E_CALLS__.filter(c => c.cmd === 'take_update_notice').length`)) === 1,
+      "Suite 32 (notice EN): take_update_notice must be called only once"
+    );
+    // Notice auto-hides after 20s (400ms at scale 50)
+    assert(
+      await waitForCond(`!document.querySelector('[data-tool="update-notice"]')`, 2500),
+      "Suite 32 (notice EN): update notice did not auto-hide"
+    );
+
+    // Vietnamese Light & Dark status bar screenshots at 1366x768
+    await send("Emulation.setDeviceMetricsOverride", {
+      width: 1366,
+      height: 768,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    for (const [theme, shotName, mx, my] of [
+      ["light", "update-notice-vi-light.png", 300, 300],
+      ["dark", "update-notice-vi-dark.png", 320, 310],
+    ]) {
+      await evalJs(`
+        localStorage.setItem("rustpdf_lang", "vi");
+        localStorage.setItem("rustpdf_theme", ${JSON.stringify(theme)});
+        localStorage.setItem("__e2e_backend_prefs__", ${JSON.stringify(JSON.stringify({ theme, lang: "vi" }))});
+        localStorage.setItem("__e2e_notice_version__", "1.0.4");
+        localStorage.removeItem("__e2e_timer_scale__");
+      `);
+      assert(
+        await reloadAndWait(`document.documentElement.lang === "vi" && document.documentElement.getAttribute("data-theme") === ${JSON.stringify(theme)} && !!document.querySelector('[data-tool="file-tab"]')`, 8000),
+        `Suite 32 (notice VI ${theme}): reload failed`
+      );
+      await mouseMove(mx, my);
+      assert(
+        await waitForCond(`!!document.querySelector('[data-tool="update-notice"]')`, 2000),
+        `Suite 32 (notice VI ${theme}): notice did not appear`
+      );
+      const viNoticeText = await evalJs(`document.querySelector('[data-tool="update-notice"]')?.textContent || ""`);
+      assert(
+        viNoticeText === "Đã cập nhật lên bản\u00A01.0.4",
+        `Suite 32 (notice VI ${theme}): expected VI notice text, got: ${JSON.stringify(viNoticeText)}`
+      );
+      const barClip = await evalJs(`(() => {
+        const r = document.querySelector('.status-bar')?.getBoundingClientRect();
+        if (!r) return null;
+        const y = Math.max(0, Math.floor(r.top - 24));
+        return { x: 0, y, width: 1366, height: Math.max(1, 768 - y), scale: 1 };
+      })()`);
+      if (barClip) {
+        await captureShot(shotName, barClip);
+      }
+    }
+
+    // Restore viewport and EN/light defaults before Suite 33
+    await send("Emulation.setDeviceMetricsOverride", {
+      width: 1360,
+      height: 860,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await evalJs(`
+      localStorage.setItem("rustpdf_lang", "en");
+      localStorage.setItem("rustpdf_theme", "light");
+      localStorage.setItem("__e2e_backend_prefs__", JSON.stringify({ theme: "light", lang: "en" }));
+      localStorage.removeItem("__e2e_notice_version__");
+      localStorage.removeItem("__e2e_timer_scale__");
+    `);
+    console.log("SUITE 32 PASS: Seamless Version Handoff (unsaved/modal/busy guards, switching lock, non-destructive resume merge, Explorer drain, Markdown md_view, quiet install, quiet handoff, update notice)");
 
     // =========================================================================
     // SUITE 33: Update Reminder Window (shared 380x188 template: 5 states x VI/EN x Light/Dark, layout metrics, Esc, mid-install version jump)

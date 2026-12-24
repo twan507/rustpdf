@@ -86,9 +86,14 @@ export const pdfApi = {
     }),
   getUpdateInfo: () => invoke<UpdateInfo>("get_update_info"),
   checkForUpdate: () => invoke<UpdateInfo>("check_for_update"),
-  installUpdate: () => invoke<void>("install_update"),
+  installUpdate: (auto?: boolean) =>
+    invoke<void>("install_update", auto !== undefined ? { auto } : undefined),
   setAutoUpdate: (on: boolean) => invoke<UpdateInfo>("set_auto_update", { on }),
   setUpdateReminders: (on: boolean) => invoke<UpdateInfo>("set_update_reminders", { on }),
+  setWindowBusy: (busy: boolean) => invoke<void>("set_window_busy", { busy }),
+  getMachineIdle: () => invoke<boolean>("get_machine_idle"),
+  getAutoInstallDue: () => invoke<boolean>("get_auto_install_due"),
+  takeUpdateNotice: () => invoke<string | null>("take_update_notice"),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   switchToNewVersion: (tabs: SwitchTabInput[], active: number) =>
     invoke<void>("switch_to_new_version", { tabs, active }),

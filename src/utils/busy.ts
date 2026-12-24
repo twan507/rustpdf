@@ -12,6 +12,8 @@ const BACKGROUND_CMDS = new Set([
   "verify_pdf_signatures",
   "resume_window_ready",
   "switch_to_new_version",
+  "set_window_busy",
+  "take_update_notice",
 ]);
 
 export function isBackgroundCommand(cmd: string): boolean {

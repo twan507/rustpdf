@@ -238,6 +238,75 @@ pub fn try_hold_mutex(_name: &str) -> Option<InstanceMutexGuard> {
     Some(InstanceMutexGuard {})
 }
 
+/// Holds a named Windows mutex handle even when other processes already hold it.
+/// The kernel object remains alive until every holder drops its handle or exits.
+#[cfg(windows)]
+pub fn hold_shared_mutex(name: &str) -> Option<InstanceMutexGuard> {
+    let mutex_name = win32::wide(name);
+    let handle = unsafe { win32::CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+    if handle == 0 || handle == win32::INVALID_HANDLE_VALUE {
+        return None;
+    }
+    Some(InstanceMutexGuard { handle })
+}
+
+#[cfg(not(windows))]
+pub fn hold_shared_mutex(_name: &str) -> Option<InstanceMutexGuard> {
+    Some(InstanceMutexGuard {})
+}
+
+/// Exclusive lock guard backed by a named Windows mutex (`WaitForSingleObject` / `ReleaseMutex`).
+pub struct NamedMutexLock {
+    #[cfg(windows)]
+    handle: isize,
+    #[cfg(not(windows))]
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(windows)]
+unsafe impl Send for NamedMutexLock {}
+
+#[cfg(windows)]
+impl Drop for NamedMutexLock {
+    fn drop(&mut self) {
+        if self.handle != 0 && self.handle != win32::INVALID_HANDLE_VALUE {
+            unsafe {
+                win32::ReleaseMutex(self.handle);
+                win32::CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// Acquires exclusive ownership of a named Windows mutex, waiting up to `timeout_ms`.
+#[cfg(windows)]
+pub fn lock_named_mutex(name: &str, timeout_ms: u32) -> Option<NamedMutexLock> {
+    let mutex_name = win32::wide(name);
+    let handle = unsafe { win32::CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+    if handle == 0 || handle == win32::INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let wait = unsafe { win32::WaitForSingleObject(handle, timeout_ms) };
+    if wait == win32::WAIT_OBJECT_0 || wait == win32::WAIT_ABANDONED {
+        Some(NamedMutexLock { handle })
+    } else {
+        unsafe {
+            win32::CloseHandle(handle);
+        }
+        None
+    }
+}
+
+#[cfg(not(windows))]
+pub fn lock_named_mutex(_name: &str, _timeout_ms: u32) -> Option<NamedMutexLock> {
+    static FALLBACK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    let guard = FALLBACK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    Some(NamedMutexLock { _guard: guard })
+}
+
 /// Returns true if a named mutex is currently held by any process (does not create it).
 #[cfg(windows)]
 pub fn is_mutex_held(name: &str) -> bool {
@@ -282,6 +351,8 @@ pub(crate) mod win32 {
     pub const ERROR_PIPE_CONNECTED: u32 = 535;
     pub const SW_RESTORE: i32 = 9;
     pub const SYNCHRONIZE: u32 = 0x0010_0000;
+    pub const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    pub const WAIT_ABANDONED: u32 = 0x0000_0080;
 
     const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
@@ -307,6 +378,8 @@ pub(crate) mod win32 {
             b_inherit_handle: i32,
             lp_name: *const u16,
         ) -> isize;
+        pub fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        pub fn ReleaseMutex(h_mutex: isize) -> i32;
         pub fn GetLastError() -> u32;
         pub fn CreateNamedPipeW(
             lp_name: *const u16,
@@ -523,5 +596,62 @@ pub(crate) mod win32 {
                     handle_incoming_files(&forward_state, files);
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn shared_mutex_stays_held_until_all_holders_drop() {
+        let name = format!(r"Local\RustPDF_TestShared_{}", uuid::Uuid::new_v4());
+        assert!(!is_mutex_held(&name));
+
+        let g1 = hold_shared_mutex(&name).expect("first holder");
+        assert!(is_mutex_held(&name));
+
+        let g2 = hold_shared_mutex(&name).expect("second holder");
+        assert!(is_mutex_held(&name));
+
+        drop(g1);
+        assert!(is_mutex_held(&name), "must stay held while g2 exists");
+
+        drop(g2);
+        assert!(!is_mutex_held(&name), "must be released once all holders drop");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn named_mutex_lock_serializes_threads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let name = format!(r"Local\RustPDF_TestLock_{}", uuid::Uuid::new_v4());
+        let barrier = Arc::new(Barrier::new(2));
+        let in_section = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let n = name.clone();
+                let b = Arc::clone(&barrier);
+                let cur = Arc::clone(&in_section);
+                let max = Arc::clone(&max_concurrent);
+                std::thread::spawn(move || {
+                    b.wait();
+                    let _lock = lock_named_mutex(&n, 5_000).expect("acquire lock");
+                    let prev = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                    max.fetch_max(prev, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    cur.fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
     }
 }

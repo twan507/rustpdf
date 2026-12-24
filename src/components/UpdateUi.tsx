@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Download, RefreshCw } from "lucide-react";
+import { Check, Download, RefreshCw } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { pdfApi } from "../api/pdfApi";
 import { strings, type Lang } from "../i18n/vi";
@@ -65,12 +65,12 @@ export function useUpdateController(): UpdateController {
       setConfirming(true);
       return;
     }
-    setInfo((cur) => (cur ? { ...cur, state: "installing", error: null } : cur));
+    setInfo((cur) => (cur ? { ...cur, state: "installing", quiet: false, error: null } : cur));
     try {
       await pdfApi.installUpdate();
     } catch (err) {
       const code = String(err) === "service" ? "service" : "install";
-      setInfo((cur) => (cur ? { ...cur, state: "error", error: code } : cur));
+      setInfo((cur) => (cur ? { ...cur, state: "error", quiet: false, error: code } : cur));
     }
   }, []);
 
@@ -118,6 +118,75 @@ export function useUpdateController(): UpdateController {
   return { info, confirming, setConfirming, check, install, setAuto, setReminders };
 }
 
+const UPDATE_NOTICE_DURATION_MS = 20_000;
+
+/** One-time status-bar notice shown after a quiet automatic update, on the user's first input. */
+export const UpdateNotice: React.FC<{ lang: Lang }> = ({ lang }) => {
+  const t = strings[lang];
+  const [version, setVersion] = useState<string | null>(null);
+  const requestedRef = useRef(false);
+
+  useEffect(() => {
+    let alive = true;
+    let hideTimer: number | undefined;
+
+    const removeListeners = () => {
+      window.removeEventListener("pointermove", onFirstInput, { capture: true });
+      window.removeEventListener("pointerdown", onFirstInput, { capture: true });
+      window.removeEventListener("keydown", onFirstInput, { capture: true });
+      window.removeEventListener("wheel", onFirstInput, { capture: true });
+    };
+
+    const onFirstInput = () => {
+      if (requestedRef.current) return;
+      requestedRef.current = true;
+      void (async () => {
+        // Windows also reports a mouse move when a window appears under a resting pointer, and
+        // nobody would see the notice then.
+        if (await pdfApi.getMachineIdle().catch(() => false)) {
+          requestedRef.current = false;
+          return;
+        }
+        removeListeners();
+        const ver = await pdfApi.takeUpdateNotice().catch(() => null);
+        if (!alive || !ver) return;
+        setVersion(ver);
+        hideTimer = window.setTimeout(() => {
+          if (alive) setVersion(null);
+        }, UPDATE_NOTICE_DURATION_MS);
+      })();
+    };
+
+    if (!requestedRef.current) {
+      window.addEventListener("pointermove", onFirstInput, { capture: true, passive: true });
+      window.addEventListener("pointerdown", onFirstInput, { capture: true, passive: true });
+      window.addEventListener("keydown", onFirstInput, { capture: true, passive: true });
+      window.addEventListener("wheel", onFirstInput, { capture: true, passive: true });
+    }
+
+    return () => {
+      alive = false;
+      removeListeners();
+      if (hideTimer !== undefined) {
+        window.clearTimeout(hideTimer);
+      }
+    };
+  }, []);
+
+  if (!version) return null;
+  return (
+    <span
+      className="status-pill-btn active"
+      data-tool="update-notice"
+      role="status"
+      style={{ cursor: "default" }}
+    >
+      <Check size={12} />
+      <span>{t.updateNotice(version)}</span>
+    </span>
+  );
+};
+
 /** Status-bar button/indicator for pending, installing, or installed updates. */
 export const UpdatePill: React.FC<{
   lang: Lang;
@@ -128,6 +197,7 @@ export const UpdatePill: React.FC<{
   const { info } = updates;
   if (!info?.new_version) return null;
   if (info.state === "installing") {
+    if (info.quiet) return null;
     return (
       <span className="status-pill-btn active" data-tool="update-pill" data-state="installing" role="status">
         <RefreshCw size={12} />
@@ -136,6 +206,7 @@ export const UpdatePill: React.FC<{
     );
   }
   if (info.state === "installed") {
+    if (info.quiet) return null;
     const hs: HandoffStatus = handoff?.status ?? "waiting_unsaved";
     if (hs === "failed") {
       return (
@@ -170,6 +241,7 @@ export const UpdatePill: React.FC<{
     );
   }
   if (info.state !== "ready") return null;
+  if (info.mode === "service" && info.auto && !info.due) return null;
   return (
     <button
       type="button"
@@ -382,7 +454,7 @@ export const UpdatePanel: React.FC<{ lang: Lang; updates: UpdateController; onIn
                 checked={info.auto}
                 onChange={(e) => void updates.setAuto(e.target.checked)}
               />
-              {t.updateAutoLabel}
+              {info.mode === "service" ? t.updateAutoLabelService : t.updateAutoLabel}
             </label>
             <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, cursor: "pointer" }}>
               <input

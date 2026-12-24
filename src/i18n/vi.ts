@@ -780,6 +780,8 @@ export const strings = {
     updateUnavailable: "Bản dựng này không có tự động cập nhật.",
     updateCheckNow: "Kiểm tra cập nhật",
     updateAutoLabel: "Tự động kiểm tra và tải bản mới",
+    updateAutoLabelService: "Tự động tải và cài bản mới",
+    updateNotice: (v: string) => `Đã cập nhật lên bản\u00A0${v}`,
     updateRemindersLabel: "Nhắc khi có bản mới",
     updatePrivacy:
       "RustPDF chỉ tải thông tin phiên bản và bộ cài từ\u00A0rustpdf.twan.io.vn, không gửi dữ liệu của người dùng.",
@@ -1743,6 +1745,8 @@ export const strings = {
     updateUnavailable: "This build has no automatic updates.",
     updateCheckNow: "Check for updates",
     updateAutoLabel: "Check for and download new versions automatically",
+    updateAutoLabelService: "Download and install new versions automatically",
+    updateNotice: (v: string) => `Updated to version\u00A0${v}`,
     updateRemindersLabel: "Remind me when a new version is available",
     updatePrivacy:
       "RustPDF only downloads version information and installers from rustpdf.twan.io.vn. None of your data is sent.",

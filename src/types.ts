@@ -621,6 +621,8 @@ export interface UpdateInfo {
   state: "idle" | "checking" | "up_to_date" | "ready" | "installing" | "installed" | "error";
   new_version: string | null;
   error: "network" | "service" | "install" | "bad_data" | "disk" | null;
+  due?: boolean;
+  quiet?: boolean;
 }
 
 export interface ResumeTab {

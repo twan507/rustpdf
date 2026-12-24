@@ -45,8 +45,14 @@ import { isMarkdownPath, isSupportedDocPath, mdApi } from "./api/mdApi";
 import { evictDocRenderCache } from "./api/renderCache";
 import { FileBackstage } from "./components/FileBackstage";
 import { AlreadyOpenDialog, CloseTabsDialog, UnsavedDialog } from "./components/CloseDialogs";
-import { UpdateConfirmModal, UpdatePill, useUpdateController } from "./components/UpdateUi";
+import {
+  UpdateConfirmModal,
+  UpdateNotice,
+  UpdatePill,
+  useUpdateController,
+} from "./components/UpdateUi";
 import { useHandoff, type HandoffSnapshot } from "./components/useHandoff";
+import { useQuietInstall } from "./components/useQuietInstall";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { OrganizeStudio } from "./components/OrganizeStudio";
 import { PageCanvas } from "./components/PageCanvas";
@@ -816,6 +822,8 @@ export const App: React.FC = () => {
       docId: tb.doc.doc_id,
       filePath: tb.doc.file_path,
       dirty: tb.doc.dirty,
+      canUndo: tb.doc.can_undo,
+      canRedo: tb.doc.can_redo,
       currentPage: tb.currentPage,
       zoom: tb.zoom,
       mdViewMode: tb.kind === "markdown" ? (tb.mdViewMode ?? "reader") : null,
@@ -840,6 +848,7 @@ export const App: React.FC = () => {
     [notify]
   );
   const handoff = useHandoff(getHandoffSnapshot, handleHandoffFailed);
+  useQuietInstall(getHandoffSnapshot, updates.info);
   const appShellRef = useRef<HTMLDivElement | null>(null);
   const [showSwitchingOverlay, setShowSwitchingOverlay] = useState(false);
 
@@ -4770,6 +4779,7 @@ export const App: React.FC = () => {
           )}
         </div>
         <div className="status-bar-group">
+          <UpdateNotice lang={lang} />
           <UpdatePill lang={lang} updates={updates} handoff={handoff} />
           {activeTab && (
             <>

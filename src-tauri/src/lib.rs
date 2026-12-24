@@ -1,5 +1,6 @@
 mod commands;
 mod handoff;
+mod idle;
 mod markdown;
 mod md_export;
 mod single_instance;
@@ -294,6 +295,10 @@ pub fn run() {
             updater::install_update,
             updater::set_auto_update,
             updater::set_update_reminders,
+            updater::set_window_busy,
+            idle::get_machine_idle,
+            updater::get_auto_install_due,
+            updater::take_update_notice,
             handoff::switch_to_new_version,
             handoff::get_resume_tabs,
             handoff::resume_window_ready,

@@ -13,6 +13,8 @@ pub const SERVICE_TASK: &str = "RustPDF Update";
 pub const REMINDER_TASK: &str = "RustPDF Update Reminder";
 
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
+const WAITING_FILE: &str = "waiting.json";
+pub const AUTO_WINDOW_SECS: i64 = 24 * 60 * 60;
 
 #[derive(Debug, Clone)]
 pub struct MachineDirs {
@@ -49,12 +51,39 @@ impl MachineDirs {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waiting {
+    pub since: i64,
+    pub from: String,
+}
+
+/// Observes that an update is waiting while `current` is running.
+/// Keeps the existing timestamp when `from == current` and `since <= now`, otherwise resets.
+pub fn observe_waiting(existing: Option<&Waiting>, current: &str, now: i64) -> Waiting {
+    if let Some(w) = existing {
+        if w.from == current && w.since <= now {
+            return w.clone();
+        }
+    }
+    Waiting {
+        since: now,
+        from: current.to_string(),
+    }
+}
+
+/// Returns the waiting start timestamp if it was recorded for `current`.
+pub fn waiting_since(waiting: Option<&Waiting>, current: &str) -> Option<i64> {
+    waiting.filter(|w| w.from == current).map(|w| w.since)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineState {
     pub last_check: Option<i64>,
     pub last_ok: Option<i64>,
     pub ready: Option<Release>,
     pub installed: Option<InstallOutcome>,
+    #[serde(default)]
+    pub waiting: Option<Waiting>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +91,29 @@ pub struct InstallOutcome {
     pub at: i64,
     pub version: String,
     pub ok: bool,
+    #[serde(default)]
+    pub auto: bool,
+}
+
+/// True when `version` failed to install within the last 24 hours.
+/// A future failure timestamp (clock moved backwards) does not block retries.
+pub fn is_retry_blocked(installed: Option<&InstallOutcome>, version: &str, now: i64) -> bool {
+    let Some(outcome) = installed else {
+        return false;
+    };
+    !outcome.ok
+        && outcome.version == version
+        && outcome.at <= now
+        && now.saturating_sub(outcome.at) < AUTO_WINDOW_SECS
+}
+
+/// True when the download site confirmed the release within the last 24 hours.
+/// A future timestamp (clock moved backwards) counts as not confirmed.
+pub fn is_confirmed_recently(last_ok: Option<i64>, now: i64) -> bool {
+    let Some(ok_at) = last_ok else {
+        return false;
+    };
+    ok_at <= now && now.saturating_sub(ok_at) <= AUTO_WINDOW_SECS
 }
 
 pub(crate) fn is_plain_file(meta: &fs::Metadata) -> bool {
@@ -165,18 +217,64 @@ pub fn write_state(dirs: &MachineDirs, s: &MachineState) -> io::Result<()> {
     Err(last_err.unwrap_or_else(|| io::Error::other("rename failed")))
 }
 
+pub fn read_waiting_file(dir: &Path) -> Option<Waiting> {
+    let path = dir.join(WAITING_FILE);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !is_plain_file(&meta) || meta.len() > MAX_STATE_BYTES {
+        return None;
+    }
+    let raw = fs::read(&path).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+pub fn write_waiting_file(dir: &Path, waiting: &Waiting) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let bytes = serde_json::to_vec(waiting)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let dest = dir.join(WAITING_FILE);
+    let tmp = dir.join(format!(
+        "{WAITING_FILE}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let write_res = (|| -> io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if fs::rename(&tmp, &dest).is_ok() {
+        return Ok(());
+    }
+    let _ = fs::remove_file(&tmp);
+    fs::write(&dest, &bytes)
+}
+
+pub fn clear_waiting_file(dir: &Path) {
+    let path = dir.join(WAITING_FILE);
+    if fs::symlink_metadata(&path).is_ok_and(|meta| is_plain_file(&meta)) {
+        let _ = fs::remove_file(&path);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Marker {
     Check,
     Install,
+    InstallAuto,
     AutoOff,
 }
 
 impl Marker {
-    fn file_name(self) -> &'static str {
+    pub(crate) fn file_name(self) -> &'static str {
         match self {
             Marker::Check => "check",
             Marker::Install => "install",
+            Marker::InstallAuto => "install-auto",
             Marker::AutoOff => "auto-off",
         }
     }
@@ -328,11 +426,17 @@ mod tests {
                 file: "RustPDF_1.0.1_x64-setup.exe".into(),
                 sha256: "a".repeat(64),
                 size: 12345,
+                urgent_before: None,
             }),
             installed: Some(InstallOutcome {
                 at: 1_700_000_000,
                 version: "1.0.0".into(),
                 ok: true,
+                auto: false,
+            }),
+            waiting: Some(Waiting {
+                since: 1_700_000_050,
+                from: "1.0.0".into(),
             }),
         };
         write_state(&dirs, &state).unwrap();
@@ -366,6 +470,7 @@ mod tests {
         for (marker, name) in [
             (Marker::Check, "check"),
             (Marker::Install, "install"),
+            (Marker::InstallAuto, "install-auto"),
             (Marker::AutoOff, "auto-off"),
         ] {
             assert!(!has_marker(&dirs, marker));
@@ -464,5 +569,139 @@ mod tests {
         let file = tmp.path().join("plain.txt");
         fs::write(&file, b"x").unwrap();
         assert!(!is_trusted_dir(&file));
+    }
+
+    #[test]
+    fn reads_legacy_103_update_json() {
+        let tmp = TempDir::new("legacy-103");
+        let dirs = MachineDirs::at(tmp.path().to_path_buf());
+        let h = "b".repeat(64);
+        let raw = format!(
+            r#"{{
+                "last_check": 1700000100,
+                "last_ok": 1700000050,
+                "ready": {{
+                    "version": "1.0.4",
+                    "file": "RustPDF_1.0.4_x64-setup.exe",
+                    "sha256": "{h}",
+                    "size": 999
+                }},
+                "installed": {{
+                    "at": 1700000000,
+                    "version": "1.0.3",
+                    "ok": true
+                }}
+            }}"#
+        );
+        fs::write(dirs.state_file(), raw).unwrap();
+
+        let state = read_state(&dirs);
+        assert_eq!(state.last_check, Some(1_700_000_100));
+        assert_eq!(state.last_ok, Some(1_700_000_050));
+        assert_eq!(state.waiting, None);
+        let ready = state.ready.expect("ready release");
+        assert_eq!(ready.version, "1.0.4");
+        assert_eq!(ready.urgent_before, None);
+        let inst = state.installed.expect("installed outcome");
+        assert!(inst.ok);
+        assert!(!inst.auto);
+        assert_eq!(inst.version, "1.0.3");
+    }
+
+    #[test]
+    fn waiting_observe_and_read_rules() {
+        let first = observe_waiting(None, "1.0.3", 1_000);
+        assert_eq!(
+            first,
+            Waiting {
+                since: 1_000,
+                from: "1.0.3".into()
+            }
+        );
+
+        // Keeps original timestamp while running version matches and clock does not go backwards.
+        assert_eq!(observe_waiting(Some(&first), "1.0.3", 1_000), first);
+        assert_eq!(observe_waiting(Some(&first), "1.0.3", 5_000), first);
+
+        // Running version changed -> reset.
+        let new_cur = observe_waiting(Some(&first), "1.0.4", 5_000);
+        assert_eq!(
+            new_cur,
+            Waiting {
+                since: 5_000,
+                from: "1.0.4".into()
+            }
+        );
+
+        // Clock moved backwards (`since > now`) -> reset to `now`.
+        let rewound = observe_waiting(Some(&first), "1.0.3", 999);
+        assert_eq!(
+            rewound,
+            Waiting {
+                since: 999,
+                from: "1.0.3".into()
+            }
+        );
+
+        // Reading waiting timestamp requires matching running version.
+        assert_eq!(waiting_since(Some(&first), "1.0.3"), Some(1_000));
+        assert_eq!(waiting_since(Some(&first), "1.0.4"), None);
+        assert_eq!(waiting_since(None, "1.0.3"), None);
+    }
+
+    #[test]
+    fn waiting_file_roundtrip_clear_and_corrupt() {
+        let tmp = TempDir::new("waiting-file");
+        assert_eq!(read_waiting_file(tmp.path()), None);
+
+        let w = Waiting {
+            since: 1_700_000_000,
+            from: "1.0.3".into(),
+        };
+        write_waiting_file(tmp.path(), &w).unwrap();
+        assert_eq!(read_waiting_file(tmp.path()), Some(w));
+
+        clear_waiting_file(tmp.path());
+        assert_eq!(read_waiting_file(tmp.path()), None);
+
+        fs::write(tmp.path().join("waiting.json"), b"{bad").unwrap();
+        assert_eq!(read_waiting_file(tmp.path()), None);
+    }
+
+    #[test]
+    fn retry_blocked_and_confirmed_recently_rules() {
+        const NOW: i64 = 1_700_100_000;
+        const DAY: i64 = 24 * 60 * 60;
+
+        // Retry backoff
+        assert!(!is_retry_blocked(None, "1.0.1", NOW));
+        let ok_outcome = InstallOutcome {
+            at: NOW - 60,
+            version: "1.0.1".into(),
+            ok: true,
+            auto: true,
+        };
+        assert!(!is_retry_blocked(Some(&ok_outcome), "1.0.1", NOW));
+
+        let failed = InstallOutcome {
+            at: NOW,
+            version: "1.0.1".into(),
+            ok: false,
+            auto: true,
+        };
+        assert!(is_retry_blocked(Some(&failed), "1.0.1", NOW));
+        assert!(is_retry_blocked(Some(&failed), "1.0.1", NOW + DAY - 1));
+        assert!(!is_retry_blocked(Some(&failed), "1.0.1", NOW + DAY));
+        assert!(!is_retry_blocked(Some(&failed), "1.0.2", NOW + 60));
+        // Future timestamp (clock moved backwards) must not keep retrying blocked.
+        assert!(!is_retry_blocked(Some(&failed), "1.0.1", NOW - 1));
+
+        // 24h confirmation window
+        assert!(!is_confirmed_recently(None, NOW));
+        assert!(is_confirmed_recently(Some(NOW), NOW));
+        assert!(is_confirmed_recently(Some(NOW - DAY), NOW));
+        assert!(!is_confirmed_recently(Some(NOW - DAY - 1), NOW));
+        // Future timestamp (clock moved backwards) counts as not confirmed.
+        assert!(!is_confirmed_recently(Some(NOW + 1), NOW));
     }
 }
