@@ -1056,7 +1056,7 @@ body,
 }
 
 .sidebar-left {
-  width: var(--left-sidebar-w, 288px);
+  width: var(--left-sidebar-w, 200px);
   background: var(--surface);
   border-right: 1px solid var(--border);
   display: flex;
@@ -1065,6 +1065,7 @@ body,
   min-width: 200px;
   max-width: 480px;
   contain: layout style;
+  container: left-panel / inline-size;
 }
 
 .sidebar-right {
@@ -1162,6 +1163,18 @@ body,
 .sidebar-tab.active {
   color: var(--accent);
   border-bottom: 2px solid var(--accent);
+}
+
+/* Three tabs in a narrow panel: the names stay whole, the counts give way. */
+@container left-panel (max-width: 270px) {
+  .sidebar-tabs.with-signatures .sidebar-tab {
+    padding-inline: 2px;
+    font-size: 11px;
+  }
+
+  .sidebar-tabs.with-signatures .sidebar-tab-count {
+    display: none;
+  }
 }
 
 .thumb-list {

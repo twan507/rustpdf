@@ -143,6 +143,11 @@ function mdInfoToDocShim(info: MdDocInfo, prev?: DocInfo): DocInfo {
   };
 }
 
+/** The left panel starts as narrow as it can be dragged (`min-width` of `.sidebar-left`). */
+const LEFT_PANEL_MIN = 200;
+/** Narrower than this, the details of a signature no longer read well. */
+const SIGNATURES_PANEL_WIDTH = 288;
+
 export const App: React.FC = () => {
   const [lang, setLang] = useState<Lang>(() => {
     try {
@@ -355,7 +360,7 @@ export const App: React.FC = () => {
   const hudTimerRef = useRef<number | null>(null);
   const fsFitTimersRef = useRef<number[]>([]);
   const [leftOpen, setLeftOpen] = useState(true);
-  const [leftWidth, setLeftWidth] = useState(288);
+  const [leftWidth, setLeftWidth] = useState(LEFT_PANEL_MIN);
   const leftTabSeqRef = useRef(0);
   const [leftRequestedTab, setLeftRequestedTab] = useState<{
     tab: "thumbs" | "bookmarks" | "signatures";
@@ -1789,21 +1794,23 @@ export const App: React.FC = () => {
     if (!activeDocId) setReflowView(false);
   }, [activeDocId]);
 
-  // Persistent RightInspector: auto-open on relevant PDF context, NEVER auto-close
+  // The right panel opens only when asked for, by its button or by a search. Crop and Redact are
+  // applied from it, so they bring it up and put it away again.
+  const rightOpenRef = useRef(rightOpen);
+  rightOpenRef.current = rightOpen;
+  const openedForModeRef = useRef(false);
+  const modeNeedsPanel = activeTab?.kind !== "markdown" && (mode === "crop" || mode === "redact");
   useEffect(() => {
-    if (activeTab?.kind === "markdown") return;
-    const shouldOpen =
-      selectedObjIndex !== null ||
-      selectedAnnotIndex !== null ||
-      mode === "edit_object" ||
-      mode === "crop" ||
-      mode === "annotate" ||
-      mode === "measure" ||
-      mode === "redact";
-    if (shouldOpen) {
-      setRightOpen(true);
+    if (modeNeedsPanel) {
+      if (!rightOpenRef.current) {
+        openedForModeRef.current = true;
+        setRightOpen(true);
+      }
+    } else if (openedForModeRef.current) {
+      openedForModeRef.current = false;
+      setRightOpen(false);
     }
-  }, [activeTab?.kind, selectedObjIndex, selectedAnnotIndex, mode]);
+  }, [modeNeedsPanel]);
 
   const startResize = useCallback(
     (side: "left" | "right", startX: number, resizerEl: HTMLDivElement | null) => {
@@ -1820,7 +1827,7 @@ export const App: React.FC = () => {
         const dx = ev.clientX - startX;
         latestWidth =
           side === "left"
-            ? Math.max(200, Math.min(480, Math.round(initWidth + dx)))
+            ? Math.max(LEFT_PANEL_MIN, Math.min(480, Math.round(initWidth + dx)))
             : Math.max(280, Math.min(480, Math.round(initWidth - dx)));
         if (latestWidth !== lastAppliedWidth) {
           lastAppliedWidth = latestWidth;
@@ -4036,6 +4043,7 @@ export const App: React.FC = () => {
                 data-tool="sig-banner-panel"
                 onClick={() => {
                   setLeftOpen(true);
+                  setLeftWidth((w) => Math.max(w, SIGNATURES_PANEL_WIDTH));
                   setLeftRequestedTab({ tab: "signatures", seq: ++leftTabSeqRef.current });
                 }}
               >

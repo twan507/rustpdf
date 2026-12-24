@@ -13,6 +13,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Questions when closing files (`src/components/CloseDialogs.tsx`, `src/App.tsx`):** The save question names each file on one line and lists its answers in the usual Windows order: Save, Don't Save, Cancel. Closing the window with several open tabs now always asks about the tabs first, also when some have unsaved changes, so **Always close all tabs without asking** is offered there too. Ticking it takes effect when the tabs are closed; right-clicking a tab shows it and turns it off again. The question about unsaved changes always stays.
 
+- **Side panels (`src/App.tsx`, `src/components/LeftSidebar.tsx`, `src/styles/app.css`):** The properties panel on the right no longer opens by itself when an object is selected or an editing, comment or measuring tool is chosen; its buttons in the title bar and the status bar open it, and so does a search with results. Crop and Redact are applied from it, so they bring it up and put it away afterwards. The left panel starts at its narrowest width.
+
 ### Fixed
 - **OCR button on image pages (`src/styles/app.css`):** The **Quick OCR** button on the notice shown over image pages in **Edit Text** did nothing, because clicks went through the notice to the page.
 - **Page buttons in Print and Scan Clean (`src/components/ScanCleanModal.tsx`, `src/styles/app.css`):** The previous and next page buttons are dimmed at the first and last page, like the ones in the status bar, and the two in Scan Clean have tooltips.

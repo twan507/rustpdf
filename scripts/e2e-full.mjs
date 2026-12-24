@@ -181,6 +181,12 @@ async function main() {
       await send("Input.dispatchKeyEvent", { type: "keyUp", key, code, modifiers });
     };
     const shotDir = process.env.E2E_SCREENSHOT_DIR || "";
+    // The right panel opens only on request, so suites that work in it ask for it first.
+    const openRightPanel = async () => {
+      if (await evalJs(`!!document.querySelector('.sidebar-right')`)) return;
+      await evalJs(`document.querySelectorAll('.header-actions button')[1].click()`);
+      await sleep(120);
+    };
     const captureShot = async (filename) => {
       if (!shotDir) return null;
       fs.mkdirSync(shotDir, { recursive: true });
@@ -1950,7 +1956,7 @@ async function main() {
     // =========================================================================
     // SUITE 8: Strict Text Editing Separation & Add Text
     // =========================================================================
-    await evalJs(`document.querySelector('.sidebar-right .sidebar-head .icon-btn')?.click()`); // close right inspector from Suite 6 if open
+    await evalJs(`document.querySelector('.sidebar-right .sidebar-close-btn')?.click()`); // opened by the search in Suite 6
     await sleep(80);
     await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[1].click()`); // Edit tab
     await sleep(100);
@@ -2028,9 +2034,13 @@ async function main() {
     await mouseDown(o1.x, o1.y);
     await mouseUp(o1.x, o1.y);
     await sleep(120);
-    assert(await evalJs(`!!document.querySelector('.sidebar-right')`), "Suite 9: RightInspector did not open");
+    assert(
+      (await evalJs(`!!document.querySelector('.obj-box.selected')`)) && !(await evalJs(`!!document.querySelector('.sidebar-right')`)),
+      "Suite 9: selecting an object must not open the right panel by itself"
+    );
+    await openRightPanel();
 
-    // Click empty canvas -> RightInspector STAYS open and shows .inspector-empty-state
+    // Click empty canvas -> the panel, once opened, stays open and shows .inspector-empty-state
     const emptySpot = await evalJs(`(() => { const r = document.querySelector('.page-stage').getBoundingClientRect(); return { x: r.left + r.width*0.1, y: r.top + Math.min(r.height*0.5, 240) }; })()`);
     await mouseDown(emptySpot.x, emptySpot.y);
     await mouseUp(emptySpot.x, emptySpot.y);
@@ -2175,13 +2185,21 @@ async function main() {
     // =========================================================================
     await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[3].click()`); // Page tab
     await sleep(80);
+    await evalJs(`document.querySelector('.sidebar-right .sidebar-close-btn')?.click()`);
+    await sleep(80);
     await evalJs(`document.querySelector('[data-tool="mode-crop"]').click()`); // Crop
     await sleep(150);
     assert((await evalJs(`document.querySelectorAll('.crop-handle').length`)) === 4, "Suite 10: Expected 4 crop handles");
+    assert(await evalJs(`!!document.querySelector('.sidebar-right')`), "Suite 10: Crop is applied from the right panel, so it must bring it up");
     await evalJs(`window.__E2E_CALLS__ = []`);
     await evalJs(`document.querySelector('.sidebar-right .primary-btn').click()`); // Apply Crop
     await sleep(150);
     assert((await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'crop_pages')`)), "Suite 10: crop_pages not called");
+    assert(
+      !(await evalJs(`!!document.querySelector('.crop-handle')`)) && !(await evalJs(`!!document.querySelector('.sidebar-right')`)),
+      "Suite 10: leaving Crop must put the panel away again"
+    );
+    await openRightPanel();
     console.log("SUITE 10 PASS: Interactive Crop mode & Apply");
 
     // =========================================================================
@@ -5726,6 +5744,7 @@ async function main() {
         s35AssertNotice(label, lang, vp, m, expectedText, opts);
       };
 
+      await openRightPanel();
       // Edit tab toasts
       await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[1].click()`);
       await sleep(60);
