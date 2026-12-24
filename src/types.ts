@@ -268,6 +268,7 @@ export type ModalKind =
   | "verify_sig"
   | "ocr"
   | "scan_clean"
+  | "blank_pages"
   | "md_export";
 
 export interface RecentFileEntry {
@@ -702,4 +703,18 @@ export interface ScanCleanResult {
   skipped_pages?: number[];
   original_bytes: number;
   new_bytes: number;
+}
+
+// ── Blank page detection ──────────────────────────────────────
+export type BlankPageKind = "blank" | "nearly";
+
+export interface BlankPage {
+  page_index: number;
+  kind: BlankPageKind;
+}
+
+export interface BlankPagesProgress {
+  done: number;
+  total: number;
+  page_index: number;
 }

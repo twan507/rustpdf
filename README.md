@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/Framework-Tauri%20v2-24C8DB?logo=tauri&logoColor=white" alt="Framework: Tauri v2" />
     <a href="https://rustpdf.twan.io.vn/"><img src="https://img.shields.io/badge/Download-v1.0.3%20Setup-16A34A?logo=windows&logoColor=white" alt="Download v1.0.3" /></a>
     <img src="https://img.shields.io/badge/Installer-~18%20MB-16A34A" alt="Installer: ~18 MB" />
-    <img src="https://img.shields.io/badge/Tests-341%20Rust%20%C2%B7%2035%20E2E-10B981" alt="Tests: 341 Rust · 35 E2E" />
+    <img src="https://img.shields.io/badge/Tests-358%20Rust%20%C2%B7%2036%20E2E-10B981" alt="Tests: 358 Rust · 36 E2E" />
   </p>
 
   <p>
@@ -104,6 +104,7 @@ Most desktop PDF tools either bundle hundreds of megabytes of Electron and JavaS
 
 ### 4. Page Organization, Imposition, Compression & Conversion
 - **Organize Studio:** Visual multi-page thumbnail workspace featuring a Ribbon-style **icon toolbar with hover tooltips**, standard **single-click / `Ctrl+Click` / `Shift+Click`** selection, smooth **drag-and-drop reordering** with floating ghost shadow & vertical insertion beam, **Before / After popover** for blank A4/A3 insertion (single-selection only), real thumbnails for inserted external PDFs & images (including AVIF/WebP), in-studio **Auto-Rotate**, batch rotate (`±90°`) & delete, and **Extract Selected** opening directly in a new unsaved tab.
+- **Quick Add Page, Delete Page & Delete Blank Pages:** Insert a blank page directly after or before the current page (matching its visible paper size and orientation), delete the current page in one click, or scan the document for blank and nearly blank pages (ignoring dust, punch holes, and scanner edge shadows while preserving pages with text, faint ink/stamps, annotations, forms, or signatures) and review them in a two-column preview before removing them in a single undoable step — all performed in place while preserving bookmarks, forms, metadata, and password protection.
 - **Crop, Split Grid & Paper Resize:** Interactive visual `CropBox` cropping (current page or all pages), lossless vector **Split Grid** (`A3 → 2×A4`, vertical split, `2×2`), **Resize Paper** (`A4`, `A3`, `US Letter` with Fit / Fill / Stretch), and **Smart Auto-Rotate** based on text orientation.
 - **Split, Merge & Extract:** Split documents every *N* pages, extract page ranges directly to a new tab, and merge multiple PDFs and images (all formats including AVIF/WebP) either losslessly (vector) or flattened at 200 DPI (preserving visual signatures).
 - **Imposition Live Previews & Rich Page Numbers:**
@@ -158,14 +159,15 @@ flowchart LR
 rustpdf/
 ├── crates/
 │   ├── pdf-core/            # Pure-Rust PDF engine (FFI, coords, render, image_decode, search,
-│   │                        # text_edit, objects, reflow, annotations, organize, document_ops,
-│   │                        # printing, security, compress, signing, redact, ocr)
+│   │                        # text_edit, objects, reflow, annotations, organize, blank_pages,
+│   │                        # document_ops, printing, security, compress, signing, redact, ocr)
 │   └── shell-preview/       # Pure-Rust Windows Explorer COM DLL (IThumbnailProvider + IPreviewHandler)
 ├── src-tauri/               # Tauri v2 shell, async IPC, markdown.rs, md_export.rs, window_ipc, DWM, NSIS
 ├── src/                     # React 18 + TypeScript + Vite frontend
 │   ├── api/                 # pdfApi.ts, mdApi.ts & renderCache.ts (cross-tab LRU Blob cache)
 │   ├── components/          # Ribbon, FileBackstage, PageCanvas, LeftSidebar, RightInspector,
-│   │                        # OrganizeStudio, PrintModal, SignSecurityModal, CompressPanel, ToolModals
+│   │                        # OrganizeStudio, BlankPagesModal, ScanCleanModal, PrintModal,
+│   │                        # SignSecurityModal, CompressPanel, ToolModals
 │   ├── markdown/            # MarkdownWorkspace, MarkdownEditor, MarkdownExportModal, mdParser, mdPrintTemplate
 │   ├── i18n/vi.ts           # Complete bilingual (VI / EN) string dictionary
 │   └── styles/app.css       # Light/Dark themes & 60fps CSS-variable layout
@@ -222,7 +224,7 @@ pnpm exec tsc --noEmit && pnpm run build
 # Note: run from VS 2022 x64 Native Tools prompt or load vcvars64.bat first
 cargo test --workspace -- --nocapture
 
-# Full headless Microsoft Edge CDP end-to-end suite (35 suites, 0 uncaught JS errors)
+# Full headless Microsoft Edge CDP end-to-end suite (36 suites, 0 uncaught JS errors)
 pnpm run test:e2e
 ```
 

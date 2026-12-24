@@ -16416,3 +16416,297 @@ fn build_two_color_stamp_png() -> Vec<u8> {
             assert_eq!(mgr.get_raw_bytes(&info.doc_id).unwrap(), pdf);
         }
     }
+
+#[test]
+fn test_delete_pages_and_insert_blank_page_in_place_preserves_outlines_forms_meta_undo_enc_sig() {
+    use crate::types::{SignCertSource, SignPdfReq};
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    // Build a 4-page PDF with text on every page, /Outlines bookmarks, /Info metadata, and an AcroForm field
+    let build_rich_pdf = || -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+
+        let mut page_ids = Vec::new();
+        for i in 0..4usize {
+            let content = Stream::new(
+                lopdf::Dictionary::new(),
+                format!("BT /F1 16 Tf 72 720 Td (PAGE_MARKER_{i}) Tj ET\n").into_bytes(),
+            );
+            let content_id = doc.add_object(content);
+            let pid = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "F1" => font_id },
+                },
+                "Contents" => content_id,
+            });
+            page_ids.push(pid);
+        }
+
+        // Attach a Widget form field on page 0
+        let field_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("ContractNo"),
+            "V" => Object::string_literal("HD-2026-01"),
+            "Rect" => vec![72.into(), 600.into(), 260.into(), 625.into()],
+            "P" => page_ids[0],
+        });
+        doc.get_dictionary_mut(page_ids[0])
+            .unwrap()
+            .set(b"Annots", vec![field_id.into()]);
+        let acroform_id = doc.add_object(dictionary! {
+            "Fields" => vec![field_id.into()],
+        });
+
+        // Build Outlines pointing to page 0 ("Intro") and page 3 ("Appendix")
+        let outlines_id = doc.new_object_id();
+        let bm0_id = doc.new_object_id();
+        let bm3_id = doc.new_object_id();
+        doc.objects.insert(
+            bm0_id,
+            Object::Dictionary(dictionary! {
+                "Title" => Object::string_literal("Intro"),
+                "Parent" => outlines_id,
+                "Next" => bm3_id,
+                "Dest" => vec![page_ids[0].into(), Object::Name(b"Fit".to_vec())],
+            }),
+        );
+        doc.objects.insert(
+            bm3_id,
+            Object::Dictionary(dictionary! {
+                "Title" => Object::string_literal("Appendix"),
+                "Parent" => outlines_id,
+                "Prev" => bm0_id,
+                "Dest" => vec![page_ids[3].into(), Object::Name(b"Fit".to_vec())],
+            }),
+        );
+        doc.objects.insert(
+            outlines_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Outlines",
+                "First" => bm0_id,
+                "Last" => bm3_id,
+                "Count" => 2i64,
+            }),
+        );
+
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => page_ids.iter().map(|&id| Object::Reference(id)).collect::<Vec<_>>(),
+                "Count" => 4i64,
+            }),
+        );
+        let root_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "Outlines" => outlines_id,
+            "AcroForm" => acroform_id,
+        });
+        let info_id = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("Contract Master"),
+            "Author" => Object::string_literal("Legal Team"),
+        });
+        doc.trailer.set(b"Root", root_id);
+        doc.trailer.set(b"Info", info_id);
+
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    };
+
+    let pdf = build_rich_pdf();
+    let mgr = DocumentManager::new();
+    let info = mgr.open_bytes("rich.pdf", pdf).expect("open rich pdf");
+    assert_eq!(info.page_count, 4);
+
+    // 1. Error cases leave document completely unchanged
+    let snap_before_err = mgr.get_raw_bytes(&info.doc_id).unwrap();
+    assert!(mgr.delete_pages(&info.doc_id, &[]).is_err(), "empty delete must fail");
+    assert!(
+        mgr.delete_pages(&info.doc_id, &[1, 99]).is_err(),
+        "out-of-range delete must fail without deleting page 1"
+    );
+    assert!(
+        mgr.delete_pages(&info.doc_id, &[0, 1, 2, 3]).is_err(),
+        "deleting all pages must fail"
+    );
+    assert!(
+        mgr.insert_blank_page(&info.doc_id, 5, 0).is_err(),
+        "insert at > total must fail"
+    );
+    assert!(
+        mgr.insert_blank_page(&info.doc_id, 0, 4).is_err(),
+        "insert like >= total must fail"
+    );
+    assert_eq!(mgr.get_raw_bytes(&info.doc_id).unwrap(), snap_before_err);
+    assert_eq!(mgr.get_doc_info(&info.doc_id).unwrap().page_count, 4);
+
+    // 2. Delete pages with duplicates and unsorted order: &[2, 1, 2] deletes pages 1 and 2
+    let after_del = mgr
+        .delete_pages(&info.doc_id, &[2, 1, 2])
+        .expect("delete pages 1 and 2");
+    assert_eq!(after_del.page_count, 2);
+    assert!(after_del.can_undo);
+    assert!(mgr.extract_page_text(&info.doc_id, 0).unwrap().contains("PAGE_MARKER_0"));
+    assert!(mgr.extract_page_text(&info.doc_id, 1).unwrap().contains("PAGE_MARKER_3"));
+
+    // Outlines, metadata, and AcroForm MUST survive in-place mutation
+    let bms = mgr.get_bookmarks(&info.doc_id).unwrap();
+    assert_eq!(bms.len(), 2, "Bookmarks must survive delete_pages: {bms:?}");
+    assert_eq!(bms[0].title, "Intro");
+    assert_eq!(bms[0].page_index, Some(0));
+    assert_eq!(bms[1].title, "Appendix");
+    assert_eq!(bms[1].page_index, Some(1));
+    let meta = mgr.get_doc_metadata(&info.doc_id).unwrap();
+    assert_eq!(meta.title, "Contract Master");
+    assert_eq!(meta.author, "Legal Team");
+    let raw_after_del = mgr.get_raw_bytes(&info.doc_id).unwrap();
+    let parsed_del = Document::load_mem(&raw_after_del).unwrap();
+    assert!(
+        parsed_del.catalog().unwrap().has(b"AcroForm"),
+        "AcroForm must survive delete_pages"
+    );
+
+    // 3. Undo & Redo for delete_pages
+    let after_undo = mgr.undo(&info.doc_id).expect("undo delete");
+    assert_eq!(after_undo.page_count, 4);
+    assert!(mgr.extract_page_text(&info.doc_id, 1).unwrap().contains("PAGE_MARKER_1"));
+    assert!(mgr.extract_page_text(&info.doc_id, 2).unwrap().contains("PAGE_MARKER_2"));
+    let after_redo = mgr.redo(&info.doc_id).expect("redo delete");
+    assert_eq!(after_redo.page_count, 2);
+    assert!(mgr.extract_page_text(&info.doc_id, 1).unwrap().contains("PAGE_MARKER_3"));
+
+    // 4. Insert blank page matching a cropped + 90°-rotated page's visual display size
+    // Page 0 starts 595x842; crop to 60% width x 75% height, then rotate +90°
+    let cropped = mgr
+        .crop_pages(
+            &info.doc_id,
+            &[0],
+            NormRect {
+                x: 0.1,
+                y: 0.1,
+                w: 0.6,
+                h: 0.75,
+            },
+        )
+        .expect("crop page 0");
+    let rotated = mgr.rotate_pages(&info.doc_id, &[0], 1).expect("rotate page 0");
+    let like_w = rotated.pages[0].width_pt;
+    let like_h = rotated.pages[0].height_pt;
+    assert!((like_w - 842.0 * 0.75).abs() < 2.0, "expected rotated width ~631.5, got {like_w} (cropped={:?})", cropped.pages[0]);
+    assert!((like_h - 595.0 * 0.6).abs() < 2.0, "expected rotated height ~357.0, got {like_h}");
+    assert_eq!(rotated.pages[0].rotation, 1);
+
+    // Insert blank page at index 1 (after page 0) like page 0
+    let after_ins = mgr
+        .insert_blank_page(&info.doc_id, 1, 0)
+        .expect("insert blank page at 1 like 0");
+    assert_eq!(after_ins.page_count, 3);
+    assert!((after_ins.pages[1].width_pt - like_w).abs() < 1.0);
+    assert!((after_ins.pages[1].height_pt - like_h).abs() < 1.0);
+    assert_eq!(after_ins.pages[1].rotation, 0, "new blank page should not need /Rotate");
+    assert!(mgr.extract_page_text(&info.doc_id, 1).unwrap().trim().is_empty());
+    assert!(mgr.extract_page_text(&info.doc_id, 2).unwrap().contains("PAGE_MARKER_3"));
+
+    // Outlines MUST still survive and shift Appendix from 1 -> 2
+    let bms2 = mgr.get_bookmarks(&info.doc_id).unwrap();
+    assert_eq!(bms2.len(), 2, "Bookmarks must survive insert_blank_page: {bms2:?}");
+    assert_eq!(bms2[0].page_index, Some(0));
+    assert_eq!(bms2[1].page_index, Some(2));
+
+    // Also test insert at 0 and insert at end (page_count)
+    let after_ins0 = mgr.insert_blank_page(&info.doc_id, 0, 2).expect("insert at 0");
+    assert_eq!(after_ins0.page_count, 4);
+    let after_ins_end = mgr.insert_blank_page(&info.doc_id, 4, 0).expect("insert at end");
+    assert_eq!(after_ins_end.page_count, 5);
+
+    // Undo / Redo insert_blank_page
+    let u1 = mgr.undo(&info.doc_id).expect("undo insert end");
+    assert_eq!(u1.page_count, 4);
+    let r1 = mgr.redo(&info.doc_id).expect("redo insert end");
+    assert_eq!(r1.page_count, 5);
+
+    // 5. Password-protected PDF preserves encryption across insert_blank_page & delete_pages
+    let enc_doc = mgr.open_bytes("enc_src.pdf", build_rich_pdf()).unwrap();
+    mgr.set_doc_password(&enc_doc.doc_id, Some("pw-nut-trang".into()))
+        .expect("encrypt pdf");
+    let enc_ins = mgr
+        .insert_blank_page(&enc_doc.doc_id, 1, 0)
+        .expect("insert on encrypted");
+    assert_eq!(enc_ins.page_count, 5);
+    let enc_del = mgr
+        .delete_pages(&enc_doc.doc_id, &[2])
+        .expect("delete on encrypted");
+    assert_eq!(enc_del.page_count, 4);
+    let enc_bytes = mgr.get_raw_bytes(&enc_doc.doc_id).unwrap();
+    assert!(
+        crate::security::is_pdf_encrypted(&enc_bytes),
+        "encrypted PDF must stay encrypted"
+    );
+    let mgr_reopen = DocumentManager::new();
+    assert!(
+        mgr_reopen
+            .open_detached_bytes(enc_bytes.clone(), "enc.pdf".into(), None, false, None)
+            .is_err(),
+        "encrypted PDF must still reject empty password"
+    );
+    let reopened_enc = mgr_reopen
+        .open_detached_bytes(
+            enc_bytes,
+            "enc.pdf".into(),
+            None,
+            false,
+            Some("pw-nut-trang".into()),
+        )
+        .expect("reopen encrypted with password");
+    assert_eq!(reopened_enc.page_count, 4);
+
+    // 6. Digitally signed PDF handles insert_blank_page & delete_pages like rotate_pages (incremental save)
+    let sig_doc = mgr.open_bytes("signed_src.pdf", build_rich_pdf()).unwrap();
+    mgr.sign_pdf(
+        &sig_doc.doc_id,
+        &SignPdfReq {
+            source: SignCertSource::SelfSigned {
+                common_name: "NutTrang Signer".into(),
+            },
+            page_index: 0,
+            rect: NormRect {
+                x: 0.6,
+                y: 0.8,
+                w: 0.3,
+                h: 0.1,
+            },
+            signer_label: "NutTrang Signer".into(),
+            reason: "Approve".into(),
+            location: "VN".into(),
+            stamp_png_bytes: None,
+        },
+    )
+    .expect("sign pdf");
+    let sig_ins = mgr
+        .insert_blank_page(&sig_doc.doc_id, 4, 0)
+        .expect("insert on signed pdf");
+    assert_eq!(sig_ins.page_count, 5);
+    let sig_del = mgr
+        .delete_pages(&sig_doc.doc_id, &[3])
+        .expect("delete on signed pdf");
+    assert_eq!(sig_del.page_count, 4);
+    let sigs = mgr.verify_pdf_signatures(&sig_doc.doc_id).expect("verify sigs");
+    assert_eq!(sigs.len(), 1);
+    assert!(
+        sigs[0].signed_revision_end.is_some(),
+        "incremental save on signed PDF must preserve recoverable signed revision"
+    );
+}

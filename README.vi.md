@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/Framework-Tauri%20v2-24C8DB?logo=tauri&logoColor=white" alt="Khung ứng dụng: Tauri v2" />
     <a href="https://rustpdf.twan.io.vn/"><img src="https://img.shields.io/badge/Download-v1.0.3%20Setup-16A34A?logo=windows&logoColor=white" alt="Tải về v1.0.3" /></a>
     <img src="https://img.shields.io/badge/Installer-~18%20MB-16A34A" alt="Bộ cài: ~18 MB" />
-    <img src="https://img.shields.io/badge/Tests-341%20Rust%20%C2%B7%2035%20E2E-10B981" alt="Kiểm thử: 341 Rust · 35 E2E" />
+    <img src="https://img.shields.io/badge/Tests-358%20Rust%20%C2%B7%2036%20E2E-10B981" alt="Kiểm thử: 358 Rust · 36 E2E" />
   </p>
 
   <p>
@@ -104,6 +104,7 @@ Phần lớn công cụ PDF trên desktop hiện nay hoặc quá nặng nề do 
 
 ### 4. Tổ chức trang, Dàn trang in ấn, Nén & Chuyển đổi
 - **Xưởng tổ chức trang (Organize Studio):** Giao diện lưới trực quan với **thanh công cụ icon đồng bộ Ribbon** (hover hiện tên đầy đủ), chọn trang chuẩn (**nhấp thường chọn 1 trang, giữ `Ctrl` chọn nhiều trang, giữ `Shift` chọn dải trang**), kéo thả đổi vị trí kèm **bóng đổ nổi & đường kẻ chèn dọc sắc nét**, **popover chèn trang trắng A4/A3 trước hoặc sau trang đang chọn**, hiển thị ảnh thu nhỏ thật cho tệp PDF/ảnh chèn vào (gồm cả AVIF/WebP), **Xoay tự động** ngay trong xưởng và **Trích xuất trang mở trực tiếp thành thẻ mới chưa lưu**.
+- **Thêm trang, Xóa trang & Xóa trang trắng trực tiếp:** Chèn trang trắng ngay sau hoặc trước trang đang xem theo đúng khổ và chiều hiển thị, xóa nhanh trang đang xem bằng một lần bấm, hoặc tự động tìm trang trắng và trang gần trắng (bỏ qua bụi giấy, lỗ đục, bóng mép scan nhưng luôn giữ trang có chữ, chữ ký/dấu mờ, ghi chú, ô biểu mẫu hay chữ ký số) để xem trước hai cột rồi xóa trong một bước hoàn tác — sửa ngay trong tệp nên giữ nguyên mục lục, biểu mẫu, thông tin tệp và mật khẩu.
 - **Cắt xén, Chia trang & Đổi khổ giấy:** Cắt lề trực quan (`CropBox`) cho một hoặc toàn bộ trang, **Chia lưới vector** (`A3 → 2×A4`, cắt đôi dọc, chia `2×2`), **Đổi khổ giấy** (`A4`, `A3`, `US Letter` theo chế độ Vừa khít / Phủ kín / Kéo giãn) và **Xoay tự động thông minh** theo chiều văn bản.
 - **Tách, Gộp & Trích xuất:** Tách tệp PDF theo số trang cố định, trích xuất vùng trang ra thẻ mới và gộp nhiều tệp PDF/ảnh (đủ mọi định dạng gồm AVIF/WebP) theo chế độ giữ nguyên vector gốc hoặc gộp dạng ảnh 200 DPI (bảo toàn chữ ký số trực quan).
 - **Dàn trang in ấn có xem trước trực tiếp & Đánh số trang phong phú:**
@@ -158,14 +159,15 @@ flowchart LR
 rustpdf/
 ├── crates/
 │   ├── pdf-core/            # Lõi xử lý PDF thuần Rust (FFI, tọa độ, render, image_decode, search,
-│   │                        # sửa chữ/đối tượng, reflow, chú thích, tổ chức trang, dàn trang,
-│   │                        # in, bảo mật, nén < X, ký số, xóa mật, OCR)
+│   │                        # sửa chữ/đối tượng, reflow, chú thích, tổ chức trang, tìm trang trắng,
+│   │                        # dàn trang, in, bảo mật, nén < X, ký số, xóa mật, OCR)
 │   └── shell-preview/       # Tiện ích COM DLL cho Windows Explorer (IThumbnailProvider & IPreviewHandler)
 ├── src-tauri/               # Vỏ Tauri v2, IPC bất đồng bộ, markdown.rs, md_export.rs, window_ipc, NSIS
 ├── src/                     # Giao diện React 18 + TypeScript + Vite
 │   ├── api/                 # pdfApi.ts, mdApi.ts & renderCache.ts (bộ đệm Blob LRU xuyên thẻ)
 │   ├── components/          # Ribbon, FileBackstage, PageCanvas, LeftSidebar, RightInspector,
-│   │                        # OrganizeStudio, PrintModal, SignSecurityModal, CompressPanel, ToolModals
+│   │                        # OrganizeStudio, BlankPagesModal, ScanCleanModal, PrintModal,
+│   │                        # SignSecurityModal, CompressPanel, ToolModals
 │   ├── markdown/            # MarkdownWorkspace, MarkdownEditor, MarkdownExportModal, mdParser, mdPrintTemplate
 │   ├── i18n/vi.ts           # Từ điển song ngữ hoàn chỉnh (Việt / Anh)
 │   └── styles/app.css       # Giao diện Sáng/Tối & bố cục co giãn 60fps bằng biến CSS
@@ -222,7 +224,7 @@ pnpm exec tsc --noEmit && pnpm run build
 # Lưu ý: chạy trong VS 2022 x64 Native Tools Command Prompt hoặc nạp vcvars64.bat trước
 cargo test --workspace -- --nocapture
 
-# Chạy bộ kiểm thử E2E toàn diện qua Edge CDP không giao diện (35 bộ kiểm thử, 0 lỗi JS)
+# Chạy bộ kiểm thử E2E toàn diện qua Edge CDP không giao diện (36 bộ kiểm thử, 0 lỗi JS)
 pnpm run test:e2e
 ```
 

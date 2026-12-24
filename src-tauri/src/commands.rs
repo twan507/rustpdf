@@ -1,5 +1,5 @@
 use pdf_core::types::{
-    AnnotationInfo, BookmarkNode, CompressPdfReq, CompressPreset, CompressResult,
+    AnnotationInfo, BlankPage, BookmarkNode, CompressPdfReq, CompressPreset, CompressResult,
     CreateAnnotationReq, DefaultPdfAppStatus, DocInfo, FitMode, FontFamilyInfo, InsertShapeReq,
     MergeInput, NormRect, ObjectStyleExtReq, OcrLangInfo, OcrPagesReq, OcrPagesResult,
     OrganizeStep, PageNumberConfig, PageObjectInfo, PageTextMap, ParagraphInfo, PdfMetadataInfo,
@@ -206,6 +206,7 @@ pub struct AppState {
     pub detached_manifest: Mutex<Option<String>>,
     pub compress_cancel: Arc<AtomicBool>,
     pub scan_clean_cancel: Arc<AtomicBool>,
+    pub blank_pages_cancel: Arc<AtomicBool>,
     pub instance_guard: Mutex<Option<InstanceMutexGuard>>,
     pub handoff_in_progress: AtomicBool,
     pub resume_tabs: Mutex<Option<crate::handoff::ResumeTabsPayload>>,
@@ -1286,6 +1287,31 @@ pub async fn rotate_pages(
 }
 
 #[tauri::command]
+pub async fn delete_pages(
+    state: State<'_, AppState>,
+    doc_id: String,
+    pages: Vec<usize>,
+) -> Result<DocInfo, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.delete_pages(&doc_id, &pages).map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn insert_blank_page(
+    state: State<'_, AppState>,
+    doc_id: String,
+    at: usize,
+    like: usize,
+) -> Result<DocInfo, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.insert_blank_page(&doc_id, at, like).map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn split_page_grid(
     state: State<'_, AppState>,
     doc_id: String,
@@ -1816,6 +1842,30 @@ pub async fn clean_scanned_pages(
 #[tauri::command]
 pub fn cancel_clean_scanned_pages(state: State<'_, AppState>) {
     state.scan_clean_cancel.store(true, Ordering::Relaxed);
+}
+
+#[tauri::command]
+pub async fn detect_blank_pages(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    doc_id: String,
+) -> Result<Vec<BlankPage>, String> {
+    let cancel = Arc::clone(&state.blank_pages_cancel);
+    cancel.store(false, Ordering::Relaxed);
+    let mgr = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || {
+        mgr.detect_blank_pages(&doc_id, &cancel, |progress| {
+            let _ = app.emit("blank-pages-progress", &progress);
+        })
+        .map_err(err_str)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+pub fn cancel_detect_blank_pages(state: State<'_, AppState>) {
+    state.blank_pages_cancel.store(true, Ordering::Relaxed);
 }
 
 #[tauri::command]

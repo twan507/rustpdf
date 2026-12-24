@@ -47,6 +47,63 @@ pub fn rotate_pages(
     Ok(())
 }
 
+/// Delete pages in place via `FPDFPage_Delete`, preserving outlines, forms and metadata.
+/// Deduplicates indices, validates all indices before deleting anything, and keeps >= 1 page.
+pub fn delete_pages(api: &PdfiumApi, doc: &OwnedDoc, pages: &[usize]) -> PdfResult<()> {
+    let total = doc.page_count();
+    let mut uniq: Vec<usize> = pages.to_vec();
+    uniq.sort_unstable();
+    uniq.dedup();
+    if uniq.is_empty() {
+        return Err(PdfError::Other("No pages specified for deletion".into()));
+    }
+    for &p_idx in &uniq {
+        if p_idx >= total {
+            return Err(PdfError::PageOutOfRange(p_idx, total));
+        }
+    }
+    if uniq.len() >= total {
+        return Err(PdfError::Other("Document must retain at least 1 page".into()));
+    }
+    for &p_idx in uniq.iter().rev() {
+        unsafe {
+            (api.fpdf_page_delete)(doc.doc, p_idx as c_int);
+        }
+    }
+    Ok(())
+}
+
+/// Insert a blank page in place at `at` matching the visual display size of page `like`
+/// (accounting for `CropBox` and `/Rotate`, with rotation 0 on the new page).
+pub fn insert_blank_page(
+    api: &PdfiumApi,
+    doc: &OwnedDoc,
+    at: usize,
+    like: usize,
+) -> PdfResult<()> {
+    let total = doc.page_count();
+    if like >= total {
+        return Err(PdfError::PageOutOfRange(like, total));
+    }
+    if at > total {
+        return Err(PdfError::PageOutOfRange(at, total));
+    }
+    let (disp_w, disp_h) = {
+        let src = OwnedPage::load(api, doc.doc, like)?;
+        src.geometry().display_size()
+    };
+    let new_page = unsafe {
+        (api.fpdf_page_new)(doc.doc, at as c_int, disp_w as c_double, disp_h as c_double)
+    };
+    if new_page.is_null() {
+        return Err(PdfError::Other("FPDFPage_New failed".into()));
+    }
+    unsafe {
+        (api.fpdf_close_page)(new_page);
+    }
+    Ok(())
+}
+
 /// Split selected pages into a `cols x rows` vector grid (e.g. A3 landscape -> 2 x A4 portrait with cols=2, rows=1).
 pub fn split_page_grid(
     api: &PdfiumApi,

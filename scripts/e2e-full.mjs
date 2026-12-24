@@ -231,6 +231,8 @@ async function main() {
           { page_index: 1, width: 1200, height: 1600, dpi: 300, photo_like: true }
         ];
         window.__E2E_SCAN_STRAIGHTEN_SKIPPED__ = true;
+        window.__E2E_BLANK_PAGES__ = [];
+        window.__E2E_BLANK_PAGES_DELAY__ = 0;
         const callbacks = new Map();
         const listeners = [];
         let callbackSeq = 0;
@@ -1006,6 +1008,60 @@ async function main() {
               }
               mutate(st);
               return toDocInfo(st);
+            }
+            if (cmd === "delete_pages") {
+              const st = docs.get(args.docId);
+              const uniq = Array.from(new Set(args.pages || [])).sort((a, b) => a - b);
+              if (uniq.length === 0) return toDocInfo(st);
+              if (uniq.some((p) => p < 0 || p >= st.pages.length)) {
+                throw new Error("Page index out of range");
+              }
+              if (uniq.length >= st.pages.length) {
+                throw new Error("Cannot delete all pages");
+              }
+              const delSet = new Set(uniq);
+              st.pages = st.pages
+                .filter((_, i) => !delSet.has(i))
+                .map((p, i) => ({ ...p, index: i }));
+              mutate(st);
+              return toDocInfo(st);
+            }
+            if (cmd === "insert_blank_page") {
+              const st = docs.get(args.docId);
+              const at = args.at ?? 0;
+              const like = args.like ?? 0;
+              if (at < 0 || at > st.pages.length || like < 0 || like >= st.pages.length) {
+                throw new Error("Page index out of range");
+              }
+              const src = st.pages[like];
+              const swapped = (src.rotation % 2) !== 0;
+              st.pages.splice(at, 0, {
+                index: at,
+                width_pt: swapped ? src.height_pt : src.width_pt,
+                height_pt: swapped ? src.width_pt : src.height_pt,
+                rotation: 0
+              });
+              st.pages = st.pages.map((p, i) => ({ ...p, index: i }));
+              mutate(st);
+              return toDocInfo(st);
+            }
+            if (cmd === "detect_blank_pages") {
+              const st = docs.get(args.docId);
+              const total = st?.pages?.length || 0;
+              if (total > 0) {
+                window.__E2E_EMIT__("blank-pages-progress", {
+                  done: total,
+                  total,
+                  page_index: total - 1
+                });
+              }
+              if (window.__E2E_BLANK_PAGES_DELAY__) {
+                await new Promise((r) => setTimeout(r, window.__E2E_BLANK_PAGES_DELAY__));
+              }
+              return (window.__E2E_BLANK_PAGES__ || []).map((x) => ({ ...x }));
+            }
+            if (cmd === "cancel_detect_blank_pages") {
+              return null;
             }
             if (cmd === "smart_auto_rotate") {
               const st = docs.get(args.docId);
@@ -6496,7 +6552,415 @@ async function main() {
     await send("Emulation.setDeviceMetricsOverride", { width: 1360, height: 860, deviceScaleFactor: 1, mobile: false });
     assert(exceptions.length === 0, `Suite 35: Uncaught JS exceptions: ${JSON.stringify(exceptions)}`);
     console.log(`SUITE 35 PASS: ${s35Checked} UI Notification & Error Checks at 1360x860 & 960x620 VI/EN (${((Date.now() - s35Start) / 1000).toFixed(1)}s)`);
-    console.log("\nALL 35 E2E SUITES PASSED!");
+
+    // =========================================================================
+    // SUITE 36: Add Page, Delete Page & Delete Blank Pages (VI/EN, 1366x768)
+    // =========================================================================
+    const VI_DIACRITICS_RE = /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i;
+    await send("Emulation.setDeviceMetricsOverride", {
+      width: 1366,
+      height: 768,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    // Ensure light theme and Select (View) mode for visual consistency and screenshots
+    const curTheme36 = await evalJs(`document.documentElement.getAttribute('data-theme') || 'light'`);
+    if (curTheme36 !== "light") {
+      await evalJs(`document.querySelector('[data-tool="toggle-theme"]')?.click()`);
+      await sleep(80);
+    }
+    await evalJs(`document.querySelector('[data-tool="mode-view"]')?.click()`);
+    await sleep(60);
+
+    for (const lang of ["vi", "en"]) {
+      const wantLang = lang;
+      const curLang = await evalJs(`document.querySelector('[data-tool="toggle-lang"]')?.textContent?.trim()?.toLowerCase() === 'vi' ? 'vi' : 'en'`);
+      if (curLang !== wantLang) {
+        await evalJs(`document.querySelector('[data-tool="toggle-lang"]')?.click()`);
+        await sleep(100);
+      }
+
+      // Open a fresh 10-page document
+      await evalJs(`window.__NEXT_PICK_PDF__ = "C:\\\\Temp\\\\PageTools_${lang}.pdf"`);
+      await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[0]?.click()`);
+      await sleep(60);
+      await evalJs(`document.querySelector('[data-tool="open-file"]')?.click()`);
+      assert(
+        await waitForCond(`document.querySelector('.status-page-nav')?.textContent?.includes('/ 10')`, 2500, 30),
+        `Suite 36 [${lang}]: Failed to open 10-page document`
+      );
+
+      // Switch to Pages tab and check 3 buttons order + zero horizontal overflow at 1366x768
+      await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[3]?.click()`);
+      await sleep(100);
+
+      const ribbonInfo = await evalJs(`(() => {
+        const bar = document.querySelector('.ribbon-bar');
+        const barRect = bar.getBoundingClientRect();
+        const btns = Array.from(bar.querySelectorAll('button[data-tool]'));
+        const tools = btns.map(b => b.getAttribute('data-tool'));
+        const clipped = btns.filter(b => b.getBoundingClientRect().right > barRect.right + 1).map(b => b.getAttribute('data-tool'));
+        return {
+          scrollWidth: Math.round(bar.scrollWidth),
+          clientWidth: Math.round(bar.clientWidth),
+          clipped,
+          tools,
+          barText: bar.innerText,
+          addLabel: document.querySelector('[data-tool="add-page"]')?.innerText?.trim(),
+          delLabel: document.querySelector('[data-tool="delete-page"]')?.innerText?.trim(),
+          blankLabel: document.querySelector('[data-tool="blank-pages"]')?.innerText?.trim(),
+          addTip: document.querySelector('[data-tool="add-page"]')?.getAttribute('title') || document.querySelector('[data-tool="add-page"]')?.getAttribute('data-tooltip') || '',
+          delTip: document.querySelector('[data-tool="delete-page"]')?.getAttribute('title') || document.querySelector('[data-tool="delete-page"]')?.getAttribute('data-tooltip') || '',
+          blankTip: document.querySelector('[data-tool="blank-pages"]')?.getAttribute('title') || document.querySelector('[data-tool="blank-pages"]')?.getAttribute('data-tooltip') || '',
+          delDisabled: !!document.querySelector('[data-tool="delete-page"]')?.disabled,
+          blankDisabled: !!document.querySelector('[data-tool="blank-pages"]')?.disabled,
+        };
+      })()`);
+
+      assert(
+        ribbonInfo.scrollWidth <= ribbonInfo.clientWidth && ribbonInfo.clipped.length === 0,
+        `Suite 36 [${lang}]: Pages ribbon overflows horizontally at 1366x768: ${JSON.stringify(ribbonInfo)}`
+      );
+      const orgPos = ribbonInfo.tools.indexOf("organize");
+      assert(
+        orgPos >= 0 &&
+          ribbonInfo.tools[orgPos + 1] === "add-page" &&
+          ribbonInfo.tools[orgPos + 2] === "add-page-menu-btn" &&
+          ribbonInfo.tools[orgPos + 3] === "delete-page" &&
+          ribbonInfo.tools[orgPos + 4] === "blank-pages",
+        `Suite 36 [${lang}]: Unexpected Pages ribbon button order: ${JSON.stringify(ribbonInfo.tools)}`
+      );
+      assert(
+        !ribbonInfo.delDisabled && !ribbonInfo.blankDisabled,
+        `Suite 36 [${lang}]: Delete Page and Delete Blank Pages must be enabled on 10-page PDF`
+      );
+      if (lang === "vi") {
+        assert(ribbonInfo.addLabel === "Thêm trang", `Suite 36 [vi]: addLabel=${ribbonInfo.addLabel}`);
+        assert(ribbonInfo.delLabel === "Xóa trang", `Suite 36 [vi]: delLabel=${ribbonInfo.delLabel}`);
+        assert(ribbonInfo.blankLabel === "Xóa trang trắng", `Suite 36 [vi]: blankLabel=${ribbonInfo.blankLabel}`);
+        assert(ribbonInfo.addTip === "Thêm trang trắng sau trang đang xem", `Suite 36 [vi]: addTip=${ribbonInfo.addTip}`);
+        assert(ribbonInfo.delTip === "Xóa trang đang xem", `Suite 36 [vi]: delTip=${ribbonInfo.delTip}`);
+        assert(ribbonInfo.blankTip === "Tìm trang trắng và xem lại trước khi xóa", `Suite 36 [vi]: blankTip=${ribbonInfo.blankTip}`);
+        if (shotDir) await waitForCond(`!document.querySelector('.toast')`, 4500, 50);
+        await captureShot("ribbon-page-tab-vi.png");
+      } else {
+        assert(ribbonInfo.addLabel === "Add Page", `Suite 36 [en]: addLabel=${ribbonInfo.addLabel}`);
+        assert(ribbonInfo.delLabel === "Delete Page", `Suite 36 [en]: delLabel=${ribbonInfo.delLabel}`);
+        assert(ribbonInfo.blankLabel === "Delete Blank Pages", `Suite 36 [en]: blankLabel=${ribbonInfo.blankLabel}`);
+        assert(ribbonInfo.addTip === "Add a blank page after the current page", `Suite 36 [en]: addTip=${ribbonInfo.addTip}`);
+        assert(ribbonInfo.delTip === "Delete the current page", `Suite 36 [en]: delTip=${ribbonInfo.delTip}`);
+        assert(ribbonInfo.blankTip === "Find blank pages and review them before deleting", `Suite 36 [en]: blankTip=${ribbonInfo.blankTip}`);
+        assert(!VI_DIACRITICS_RE.test(ribbonInfo.barText), `Suite 36 [en]: Vietnamese text leaked into EN Pages ribbon: ${ribbonInfo.barText}`);
+      }
+
+      // Add Page dropdown menu: not clipped, closes on Esc and outside click
+      await evalJs(`document.querySelector('[data-tool="add-page-menu-btn"]')?.click()`);
+      assert(await waitForCond(`!!document.querySelector('[data-tool="add-page-menu"]')`, 1200, 20), `Suite 36 [${lang}]: Add Page menu did not open`);
+      const menuGeom = await evalJs(`(() => {
+        const menu = document.querySelector('[data-tool="add-page-menu"]');
+        const bar = document.querySelector('.ribbon-bar');
+        const mr = menu.getBoundingClientRect();
+        const br = bar.getBoundingClientRect();
+        return {
+          left: mr.left, top: mr.top, right: mr.right, bottom: mr.bottom,
+          barBottom: br.bottom,
+          afterText: document.querySelector('[data-tool="add-page-after"]')?.textContent?.trim(),
+          beforeText: document.querySelector('[data-tool="add-page-before"]')?.textContent?.trim(),
+          menuText: menu.innerText,
+        };
+      })()`);
+      assert(
+        menuGeom.top >= menuGeom.barBottom - 4 &&
+          menuGeom.bottom > menuGeom.barBottom + 20 &&
+          menuGeom.left >= 0 &&
+          menuGeom.right <= 1366 &&
+          menuGeom.bottom <= 768,
+        `Suite 36 [${lang}]: Add Page menu clipped or misplaced: ${JSON.stringify(menuGeom)}`
+      );
+      if (lang === "vi") {
+        assert(menuGeom.afterText === "Thêm trang trắng phía sau", `Suite 36 [vi]: afterText=${menuGeom.afterText}`);
+        assert(menuGeom.beforeText === "Thêm trang trắng phía trước", `Suite 36 [vi]: beforeText=${menuGeom.beforeText}`);
+        await captureShot("add-page-menu-vi.png");
+      } else {
+        assert(menuGeom.afterText === "Blank page after this one", `Suite 36 [en]: afterText=${menuGeom.afterText}`);
+        assert(menuGeom.beforeText === "Blank page before this one", `Suite 36 [en]: beforeText=${menuGeom.beforeText}`);
+        assert(!VI_DIACRITICS_RE.test(menuGeom.menuText), `Suite 36 [en]: Vietnamese leaked in Add Page menu: ${menuGeom.menuText}`);
+      }
+
+      // Close menu via Escape
+      await keyPress("Escape", "Escape");
+      assert(await waitForCond(`!document.querySelector('[data-tool="add-page-menu"]')`, 1000, 20), `Suite 36 [${lang}]: Esc did not close Add Page menu`);
+
+      // Re-open menu and close via outside click
+      await evalJs(`document.querySelector('[data-tool="add-page-menu-btn"]')?.click()`);
+      assert(await waitForCond(`!!document.querySelector('[data-tool="add-page-menu"]')`, 1000, 20), `Suite 36 [${lang}]: Add Page menu did not reopen`);
+      await mouseDown(900, 500);
+      await mouseUp(900, 500);
+      assert(await waitForCond(`!document.querySelector('[data-tool="add-page-menu"]')`, 1000, 20), `Suite 36 [${lang}]: Outside click did not close Add Page menu`);
+
+      // Insert blank page BEFORE page 1 via menu -> stays on page 1, count becomes 11
+      await evalJs(`window.__E2E_CALLS__ = []`);
+      await evalJs(`document.querySelector('[data-tool="add-page-menu-btn"]')?.click()`);
+      await sleep(50);
+      await evalJs(`document.querySelector('[data-tool="add-page-before"]')?.click()`);
+      assert(
+        await waitForCond(`document.querySelector('.status-page-nav')?.textContent?.includes('/ 11')`, 1500, 25),
+        `Suite 36 [${lang}]: Page count did not update to 11 after insert before`
+      );
+      const afterInsertBefore = await evalJs(`({
+        call: window.__E2E_CALLS__.find(c => c.cmd === 'insert_blank_page')?.args,
+        page: document.querySelector('.status-page-input')?.value,
+        toast: document.querySelector('.toast')?.textContent?.trim(),
+      })`);
+      assert(
+        afterInsertBefore.call?.at === 0 && afterInsertBefore.call?.like === 0 && afterInsertBefore.page === "1",
+        `Suite 36 [${lang}]: Insert before mismatch: ${JSON.stringify(afterInsertBefore)}`
+      );
+      const expAdd1 = lang === "vi" ? "Đã thêm trang\u00A01" : "Page\u00A01 added";
+      assert(afterInsertBefore.toast === expAdd1, `Suite 36 [${lang}]: Expected toast '${expAdd1}', got '${afterInsertBefore.toast}'`);
+
+      // Click Add Page main button -> inserts AFTER page 1 (at index 1), jumps to page 2, count becomes 12
+      await evalJs(`window.__E2E_CALLS__ = []`);
+      await evalJs(`document.querySelector('[data-tool="add-page"]')?.click()`);
+      assert(
+        await waitForCond(`document.querySelector('.status-page-nav')?.textContent?.includes('/ 12')`, 1500, 25),
+        `Suite 36 [${lang}]: Page count did not update to 12 after Add Page`
+      );
+      const afterInsertAfter = await evalJs(`({
+        call: window.__E2E_CALLS__.find(c => c.cmd === 'insert_blank_page')?.args,
+        page: document.querySelector('.status-page-input')?.value,
+        toast: document.querySelector('.toast')?.textContent?.trim(),
+      })`);
+      assert(
+        afterInsertAfter.call?.at === 1 && afterInsertAfter.call?.like === 0 && afterInsertAfter.page === "2",
+        `Suite 36 [${lang}]: Add Page after mismatch: ${JSON.stringify(afterInsertAfter)}`
+      );
+      const expAdd2 = lang === "vi" ? "Đã thêm trang\u00A02" : "Page\u00A02 added";
+      assert(afterInsertAfter.toast === expAdd2, `Suite 36 [${lang}]: Expected toast '${expAdd2}', got '${afterInsertAfter.toast}'`);
+
+      // Click Delete Page on page 2 -> no confirm modal, count becomes 11, stands on page 2 (next page)
+      await evalJs(`window.__E2E_CALLS__ = []`);
+      await evalJs(`document.querySelector('[data-tool="delete-page"]')?.click()`);
+      assert(
+        await waitForCond(`document.querySelector('.status-page-nav')?.textContent?.includes('/ 11')`, 1500, 25),
+        `Suite 36 [${lang}]: Page count did not update to 11 after deleting page 2`
+      );
+      const afterDelMid = await evalJs(`({
+        call: window.__E2E_CALLS__.find(c => c.cmd === 'delete_pages')?.args,
+        page: document.querySelector('.status-page-input')?.value,
+        toast: document.querySelector('.toast')?.textContent?.trim(),
+      })`);
+      assert(
+        JSON.stringify(afterDelMid.call?.pages) === "[1]" && afterDelMid.page === "2",
+        `Suite 36 [${lang}]: Delete middle page mismatch: ${JSON.stringify(afterDelMid)}`
+      );
+      const expDel2 = lang === "vi" ? "Đã xóa trang\u00A02" : "Page\u00A02 deleted";
+      assert(afterDelMid.toast === expDel2, `Suite 36 [${lang}]: Expected toast '${expDel2}', got '${afterDelMid.toast}'`);
+
+      // Jump to last page (11) and delete it -> count becomes 10, stands on new last page (10)
+      await evalJs(`(() => {
+        const inp = document.querySelector('.status-page-input');
+        const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        set.call(inp, '11');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      })()`);
+      assert(
+        await waitForCond(`document.querySelector('.status-page-input')?.value === '11'`, 1500, 25),
+        `Suite 36 [${lang}]: Could not jump to page 11`
+      );
+      await evalJs(`window.__E2E_CALLS__ = []`);
+      await evalJs(`document.querySelector('[data-tool="delete-page"]')?.click()`);
+      assert(
+        await waitForCond(`document.querySelector('.status-page-nav')?.textContent?.includes('/ 10')`, 1500, 25),
+        `Suite 36 [${lang}]: Page count did not update to 10 after deleting last page`
+      );
+      const afterDelLast = await evalJs(`({
+        call: window.__E2E_CALLS__.find(c => c.cmd === 'delete_pages')?.args,
+        page: document.querySelector('.status-page-input')?.value,
+        toast: document.querySelector('.toast')?.textContent?.trim(),
+      })`);
+      assert(
+        JSON.stringify(afterDelLast.call?.pages) === "[10]" && afterDelLast.page === "10",
+        `Suite 36 [${lang}]: Delete last page mismatch: ${JSON.stringify(afterDelLast)}`
+      );
+
+      // BlankPagesModal: mix of blank (2, 5, 6) + nearly (9)
+      await evalJs(`window.__E2E_CALLS__ = []`);
+      await evalJs(`window.__E2E_BLANK_PAGES__ = [
+        { page_index: 1, kind: "blank" },
+        { page_index: 4, kind: "blank" },
+        { page_index: 5, kind: "blank" },
+        { page_index: 8, kind: "nearly" }
+      ]`);
+      await evalJs(`document.querySelector('[data-tool="blank-pages"]')?.click()`);
+      assert(
+        await waitForCond(`!!document.querySelector('[data-tool="blankpages-found"]')`, 2000, 25),
+        `Suite 36 [${lang}]: BlankPagesModal did not display results`
+      );
+      await sleep(160);
+
+      const modalState = await evalJs(`(() => {
+        const modal = document.querySelector('[data-tool="blankpages-modal"]');
+        return {
+          foundText: document.querySelector('[data-tool="blankpages-found"]')?.textContent?.trim(),
+          nearlyText: document.querySelector('[data-tool="blankpages-nearly-summary"]')?.textContent?.trim(),
+          nearlyTag: document.querySelector('[data-tool="blankpages-nearly-tag"]')?.textContent?.trim(),
+          delBtnText: document.querySelector('[data-tool="blankpages-delete"]')?.textContent?.trim(),
+          delBtnDisabled: !!document.querySelector('[data-tool="blankpages-delete"]')?.disabled,
+          c2: !!document.querySelector('[data-tool="blankpages-check-2"]')?.checked,
+          c5: !!document.querySelector('[data-tool="blankpages-check-5"]')?.checked,
+          c6: !!document.querySelector('[data-tool="blankpages-check-6"]')?.checked,
+          c9: !!document.querySelector('[data-tool="blankpages-check-9"]')?.checked,
+          markedSheets: document.querySelectorAll('.blankpages-sheet-marked').length,
+          deleteBadges: document.querySelectorAll('[data-tool="blankpages-delete-badge"]').length,
+          modalText: modal?.innerText || '',
+        };
+      })()`);
+
+      assert(
+        modalState.c2 && modalState.c5 && modalState.c6 && !modalState.c9 && !modalState.delBtnDisabled,
+        `Suite 36 [${lang}]: Pre-checked blank vs unchecked nearly failed: ${JSON.stringify(modalState)}`
+      );
+      assert(
+        modalState.markedSheets === 3 && modalState.deleteBadges === 3,
+        `Suite 36 [${lang}]: Expected 3 marked preview sheets, got ${JSON.stringify(modalState)}`
+      );
+      if (lang === "vi") {
+        assert(modalState.foundText === "Tìm thấy\u00A03 trang trắng:\u00A02, 5–6", `Suite 36 [vi]: foundText=${modalState.foundText}`);
+        assert(modalState.nearlyText === "Gần trắng, cần xem lại:\u00A09", `Suite 36 [vi]: nearlyText=${modalState.nearlyText}`);
+        assert(modalState.nearlyTag === "Gần trắng", `Suite 36 [vi]: nearlyTag=${modalState.nearlyTag}`);
+        assert(modalState.delBtnText === "Xóa\u00A03 trang", `Suite 36 [vi]: delBtnText=${modalState.delBtnText}`);
+        if (shotDir) await waitForCond(`!document.querySelector('.toast')`, 4500, 50);
+        await captureShot("blank-pages-modal-vi.png");
+      } else {
+        assert(modalState.foundText === "3 blank pages found:\u00A02, 5–6", `Suite 36 [en]: foundText=${modalState.foundText}`);
+        assert(modalState.nearlyText === "Nearly blank, please check:\u00A09", `Suite 36 [en]: nearlyText=${modalState.nearlyText}`);
+        assert(modalState.nearlyTag === "Nearly blank", `Suite 36 [en]: nearlyTag=${modalState.nearlyTag}`);
+        assert(modalState.delBtnText === "Delete\u00A03 pages", `Suite 36 [en]: delBtnText=${modalState.delBtnText}`);
+        assert(!VI_DIACRITICS_RE.test(modalState.modalText), `Suite 36 [en]: Vietnamese text leaked into EN BlankPagesModal: ${modalState.modalText}`);
+      }
+
+      // Uncheck 5 and 6 -> 1 page selected (checks EN singular 'Delete 1 page'), then uncheck 2 -> 0 selected disables Delete
+      await evalJs(`document.querySelector('[data-tool="blankpages-check-5"]')?.click()`);
+      await evalJs(`document.querySelector('[data-tool="blankpages-check-6"]')?.click()`);
+      await sleep(50);
+      const oneSelected = await evalJs(`({
+        text: document.querySelector('[data-tool="blankpages-delete"]')?.textContent?.trim(),
+        disabled: !!document.querySelector('[data-tool="blankpages-delete"]')?.disabled,
+      })`);
+      const expDel1 = lang === "vi" ? "Xóa\u00A01 trang" : "Delete\u00A01 page";
+      assert(oneSelected.text === expDel1 && !oneSelected.disabled, `Suite 36 [${lang}]: 1-selected button mismatch: ${JSON.stringify(oneSelected)}`);
+
+      await evalJs(`document.querySelector('[data-tool="blankpages-check-2"]')?.click()`);
+      await sleep(50);
+      const zeroSelected = await evalJs(`({
+        disabled: !!document.querySelector('[data-tool="blankpages-delete"]')?.disabled,
+      })`);
+      assert(zeroSelected.disabled, `Suite 36 [${lang}]: Delete button must be disabled when 0 pages selected`);
+
+      // Click row 9 -> jumps right preview to page 9
+      await evalJs(`document.querySelector('[data-tool="blankpages-row-9"]')?.click()`);
+      await sleep(50);
+      assert(
+        await evalJs(`document.querySelector('[data-tool="blankpages-row-9"]')?.classList.contains('active')`),
+        `Suite 36 [${lang}]: Clicking row 9 did not activate it`
+      );
+
+      // Select all 4 found pages and delete in ONE delete_pages call
+      await evalJs(`document.querySelector('[data-tool="blankpages-select-all"]')?.click()`);
+      await sleep(50);
+      await evalJs(`window.__E2E_CALLS__ = []`);
+      await evalJs(`document.querySelector('[data-tool="blankpages-delete"]')?.click()`);
+      assert(
+        await waitForCond(`!document.querySelector('[data-tool="blankpages-modal"]') && document.querySelector('.status-page-nav')?.textContent?.includes('/ 6')`, 2000, 25),
+        `Suite 36 [${lang}]: BlankPagesModal delete failed to close or update page count to 6`
+      );
+      const bulkDelInfo = await evalJs(`({
+        calls: window.__E2E_CALLS__.filter(c => c.cmd === 'delete_pages').map(c => c.args.pages),
+        toast: document.querySelector('.toast')?.textContent?.trim(),
+      })`);
+      assert(
+        bulkDelInfo.calls.length === 1 && JSON.stringify(bulkDelInfo.calls[0]) === "[1,4,5,8]",
+        `Suite 36 [${lang}]: Expected single delete_pages([1,4,5,8]), got ${JSON.stringify(bulkDelInfo)}`
+      );
+      const expBulkToast = lang === "vi" ? "Đã xóa\u00A04 trang trắng" : "4 blank pages deleted";
+      assert(bulkDelInfo.toast === expBulkToast, `Suite 36 [${lang}]: Expected toast '${expBulkToast}', got '${bulkDelInfo.toast}'`);
+
+      // Select-all-pages-of-doc guard: 6 pages left, mark all 6 found (5 blank + 1 nearly)
+      await evalJs(`window.__E2E_BLANK_PAGES__ = [
+        { page_index: 0, kind: "blank" },
+        { page_index: 1, kind: "blank" },
+        { page_index: 2, kind: "blank" },
+        { page_index: 3, kind: "blank" },
+        { page_index: 4, kind: "blank" },
+        { page_index: 5, kind: "nearly" }
+      ]`);
+      await evalJs(`document.querySelector('[data-tool="blank-pages"]')?.click()`);
+      assert(await waitForCond(`!!document.querySelector('[data-tool="blankpages-select-all"]')`, 1500, 25), `Suite 36 [${lang}]: BlankPagesModal did not open for keep-one test`);
+      await evalJs(`document.querySelector('[data-tool="blankpages-select-all"]')?.click()`);
+      await sleep(50);
+      const keepOneState = await evalJs(`({
+        disabled: !!document.querySelector('[data-tool="blankpages-delete"]')?.disabled,
+        msg: document.querySelector('[data-tool="blankpages-keep-one"]')?.textContent?.trim(),
+      })`);
+      const expKeepOne = lang === "vi" ? "Tệp phải còn ít nhất một trang." : "The file must keep at least one page.";
+      assert(
+        keepOneState.disabled && keepOneState.msg === expKeepOne,
+        `Suite 36 [${lang}]: Keep-at-least-one guard failed: ${JSON.stringify(keepOneState)}`
+      );
+
+      // Uncheck 1 page (page 6) -> delete 5 pages -> 1 page remains -> Delete Page ribbon button becomes disabled!
+      await evalJs(`document.querySelector('[data-tool="blankpages-check-6"]')?.click()`);
+      await sleep(40);
+      await evalJs(`document.querySelector('[data-tool="blankpages-delete"]')?.click()`);
+      assert(
+        await waitForCond(`!document.querySelector('[data-tool="blankpages-modal"]') && document.querySelector('.status-page-nav')?.textContent?.includes('/ 1')`, 2000, 25),
+        `Suite 36 [${lang}]: Failed to reduce document to 1 page`
+      );
+      assert(
+        await evalJs(`!!document.querySelector('[data-tool="delete-page"]')?.disabled`),
+        `Suite 36 [${lang}]: Delete Page button must be disabled when only 1 page remains`
+      );
+
+      // No blank pages found state: clear message + ONLY Close button
+      await evalJs(`window.__E2E_BLANK_PAGES__ = []`);
+      await evalJs(`document.querySelector('[data-tool="blank-pages"]')?.click()`);
+      assert(await waitForCond(`!!document.querySelector('[data-tool="blankpages-empty"]')`, 1500, 25), `Suite 36 [${lang}]: Empty state did not render`);
+      const emptyState = await evalJs(`({
+        msg: document.querySelector('[data-tool="blankpages-empty"]')?.textContent?.trim(),
+        footBtns: Array.from(document.querySelectorAll('[data-tool="blankpages-modal"] .modal-foot button')).map(b => ({
+          tool: b.getAttribute('data-tool'),
+          text: b.textContent?.trim()
+        })),
+        modalText: document.querySelector('[data-tool="blankpages-modal"]')?.innerText || '',
+      })`);
+      const expNone = lang === "vi" ? "Không tìm thấy trang trắng" : "No blank pages found";
+      const expClose = lang === "vi" ? "Đóng" : "Close";
+      assert(
+        emptyState.msg === expNone &&
+          emptyState.footBtns.length === 1 &&
+          emptyState.footBtns[0].tool === "blankpages-close" &&
+          emptyState.footBtns[0].text === expClose,
+        `Suite 36 [${lang}]: Empty state mismatch: ${JSON.stringify(emptyState)}`
+      );
+      if (lang === "en") {
+        assert(!VI_DIACRITICS_RE.test(emptyState.modalText), `Suite 36 [en]: Vietnamese text leaked in empty BlankPagesModal: ${emptyState.modalText}`);
+      }
+      await evalJs(`document.querySelector('[data-tool="blankpages-close"]')?.click()`);
+      assert(await waitForCond(`!document.querySelector('[data-tool="blankpages-modal"]')`, 1000, 20), `Suite 36 [${lang}]: Close button did not close empty BlankPagesModal`);
+
+      // Close test tab (discard changes)
+      await evalJs(`document.querySelectorAll('.doc-tab-close')[document.querySelectorAll('.doc-tab-close').length - 1]?.click()`);
+      await sleep(70);
+      await evalJs(`document.querySelector('[data-tool="confirm-discard"]')?.click()`);
+      await sleep(80);
+    }
+
+    await send("Emulation.setDeviceMetricsOverride", { width: 1360, height: 860, deviceScaleFactor: 1, mobile: false });
+    assert(exceptions.length === 0, `Suite 36: Uncaught JS exceptions: ${JSON.stringify(exceptions)}`);
+    console.log("SUITE 36 PASS: Add Page, Delete Page & Delete Blank Pages (VI/EN, 1366x768, 0 overflow, 0 VI leak)");
+    console.log("\nALL 36 E2E SUITES PASSED!");
     ws.close();
   } finally {
     try { await closeBrowser(); } catch {}

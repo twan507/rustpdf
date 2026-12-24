@@ -2,6 +2,7 @@ import { invokeTracked as invoke, trackPromise } from "../utils/busy";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AnnotationInfo,
+  BlankPage,
   BookmarkNode,
   CompressPdfReq,
   CompressPreset,
@@ -368,6 +369,10 @@ export const pdfApi = {
     invoke<DocInfo>("crop_pages", { docId, pages, cropNorm }),
   rotatePages: (docId: string, pages: number[], deltaSteps90: number) =>
     invoke<DocInfo>("rotate_pages", { docId, pages, deltaSteps90 }),
+  deletePages: (docId: string, pages: number[]) =>
+    invoke<DocInfo>("delete_pages", { docId, pages }),
+  insertBlankPage: (docId: string, at: number, like: number) =>
+    invoke<DocInfo>("insert_blank_page", { docId, at, like }),
   splitPageGrid: (docId: string, pages: number[], cols: number, rows: number) =>
     invoke<DocInfo>("split_page_grid", { docId, pages, cols, rows }),
   resizePages: (
@@ -552,6 +557,9 @@ export const pdfApi = {
   cleanScannedPages: (docId: string, opts: ScanCleanOptions) =>
     invoke<ScanCleanResult>("clean_scanned_pages", { docId, opts }),
   cancelCleanScannedPages: () => invoke<void>("cancel_clean_scanned_pages"),
+  detectBlankPages: (docId: string) =>
+    invoke<BlankPage[]>("detect_blank_pages", { docId }),
+  cancelDetectBlankPages: () => invoke<void>("cancel_detect_blank_pages"),
 
   // Save Variants, Digital Signing & Permanent Redaction
   saveDocVariant: (

@@ -1,5 +1,6 @@
 pub mod annotations;
 pub mod atomic_io;
+pub mod blank_pages;
 pub mod compress;
 pub mod coords;
 pub mod document_ops;
@@ -37,7 +38,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use types::{
-    AnnotationInfo, BookmarkNode, CompressMode, CompressPdfReq, CompressPreset, CompressProgress,
+    AnnotationInfo, BlankPage, BlankPagesProgress, BookmarkNode, CompressMode, CompressPdfReq,
+    CompressPreset, CompressProgress,
     CompressResult, CreateAnnotationReq, DocInfo, DocSearchResult, FitMode, FontFamilyInfo,
     InsertShapeReq, MergeInput, NormRect, ObjectStyleExtReq, OcrLangInfo, OcrPagesReq,
     OcrPagesResult, OrganizeStep, PageDimensionInfo, PageNumberConfig, PageObjectInfo,
@@ -1672,6 +1674,23 @@ impl DocumentManager {
         })
     }
 
+    pub fn delete_pages(&self, doc_id: &str, pages: &[usize]) -> PdfResult<DocInfo> {
+        self.mutate_in_place_ex(doc_id, true, |api, doc| {
+            organize::delete_pages(api, doc, pages)
+        })
+    }
+
+    pub fn insert_blank_page(
+        &self,
+        doc_id: &str,
+        at: usize,
+        like: usize,
+    ) -> PdfResult<DocInfo> {
+        self.mutate_in_place_ex(doc_id, true, |api, doc| {
+            organize::insert_blank_page(api, doc, at, like)
+        })
+    }
+
     pub fn split_page_grid(
         &self,
         doc_id: &str,
@@ -2440,6 +2459,31 @@ impl DocumentManager {
     pub fn detect_scanned_pages(&self, doc_id: &str) -> PdfResult<Vec<ScanPageInfo>> {
         let bytes = self.plain_read_snapshot(doc_id)?;
         scan_clean::detect_scanned_pages(&bytes)
+    }
+
+    /// Detect blank and nearly-blank pages without holding the session lock while rendering.
+    pub fn detect_blank_pages<F>(
+        &self,
+        doc_id: &str,
+        cancel: &AtomicBool,
+        on_progress: F,
+    ) -> PdfResult<Vec<BlankPage>>
+    where
+        F: FnMut(BlankPagesProgress),
+    {
+        let (rev, bytes, password, page_count) = {
+            let guard = self.sessions.lock().unwrap();
+            let s = guard
+                .get(doc_id)
+                .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
+            (
+                s.revision,
+                Arc::clone(&s.bytes),
+                s.password.clone(),
+                s.cached_pages.len(),
+            )
+        };
+        blank_pages::detect_blank_pages(doc_id, rev, bytes, password, page_count, cancel, on_progress)
     }
 
     /// Before/after PNG preview of cleaning one scanned page (document unchanged).

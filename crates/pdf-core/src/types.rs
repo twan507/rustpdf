@@ -759,3 +759,25 @@ pub struct ScanCleanResult {
     pub original_bytes: usize,
     pub new_bytes: usize,
 }
+
+// ── Blank page detection ────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BlankPageKind {
+    Blank,
+    Nearly,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlankPage {
+    pub page_index: usize,
+    pub kind: BlankPageKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlankPagesProgress {
+    pub done: usize,
+    pub total: usize,
+    pub page_index: usize,
+}

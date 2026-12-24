@@ -62,6 +62,7 @@ import { RightInspector } from "./components/RightInspector";
 import { SignSecurityModal } from "./components/SignSecurityModal";
 import { ToolModals } from "./components/ToolModals";
 import { ScanCleanModal } from "./components/ScanCleanModal";
+import { BlankPagesModal } from "./components/BlankPagesModal";
 import { strings, type Lang } from "./i18n/vi";
 import type { MarkdownEditorHandle, MdFormatKind } from "./markdown/MarkdownEditor";
 import { MarkdownExportModal } from "./markdown/MarkdownExportModal";
@@ -583,6 +584,19 @@ export const App: React.FC = () => {
         setTabs((prev) =>
           prev.map((tb) =>
             tb.doc.doc_id === docId ? { ...tb, signatures: sigs } : tb
+          )
+        );
+      })
+      .catch(() => {});
+  }, []);
+
+  const refreshTabBookmarks = useCallback((docId: string) => {
+    pdfApi
+      .getBookmarks(docId)
+      .then((bookmarks) => {
+        setTabs((prev) =>
+          prev.map((tb) =>
+            tb.doc.doc_id === docId ? { ...tb, bookmarks } : tb
           )
         );
       })
@@ -1874,8 +1888,165 @@ export const App: React.FC = () => {
     });
   }, []);
 
+  const pageOpBusyRef = useRef(false);
+
+  const applyPageMutation = useCallback(
+    (
+      updated: DocInfo,
+      opts: {
+        kind: "delete" | "insert" | "reorganize";
+        deletedPages?: number[];
+        insertedAt?: number;
+        targetPage?: number;
+        msg?: string;
+      }
+    ) => {
+      const docId = updated.doc_id;
+      const delSet = new Set(opts.deletedPages ?? []);
+      const mapPageIndex = (idx: number): number | null => {
+        if (opts.kind === "delete") {
+          if (delSet.has(idx)) return null;
+          let before = 0;
+          for (const d of delSet) {
+            if (d < idx) before += 1;
+          }
+          return idx - before;
+        }
+        if (opts.kind === "insert" && opts.insertedAt !== undefined) {
+          return idx >= opts.insertedAt ? idx + 1 : idx;
+        }
+        return null;
+      };
+
+      const prevTab = tabsRef.current.find((tb) => tb.doc.doc_id === docId);
+      const maxPage = Math.max(0, updated.page_count - 1);
+      const nextPage =
+        opts.targetPage !== undefined
+          ? Math.max(0, Math.min(maxPage, opts.targetPage))
+          : prevTab
+          ? opts.kind === "delete"
+            ? (() => {
+                let before = 0;
+                for (const d of delSet) {
+                  if (d < prevTab.currentPage) before += 1;
+                }
+                return Math.max(0, Math.min(maxPage, prevTab.currentPage - before));
+              })()
+            : Math.min(prevTab.currentPage, maxPage)
+          : 0;
+
+      if (activeTabRef.current?.doc.doc_id === docId) {
+        selectObjects([]);
+        setSelectedAnnotIndex(null);
+        if (opts.kind === "reorganize") {
+          setPendingRedactions([]);
+          setMeasurements([]);
+        } else {
+          setPendingRedactions((prev) =>
+            prev.flatMap((r) => {
+              const mapped = mapPageIndex(r.pageIndex);
+              return mapped === null ? [] : [{ ...r, pageIndex: mapped }];
+            })
+          );
+          setMeasurements((prev) =>
+            prev.flatMap((m) => {
+              const mapped = mapPageIndex(m.pageIndex);
+              return mapped === null ? [] : [{ ...m, pageIndex: mapped }];
+            })
+          );
+        }
+      }
+
+      setSearchAllResults((prev) => prev.filter((r) => r.doc_id !== docId));
+      evictDocRenderCache(docId);
+
+      setTabs((prev) =>
+        prev.map((tb) => {
+          if (tb.doc.doc_id !== docId) return tb;
+          const nextGuides =
+            opts.kind === "reorganize"
+              ? []
+              : (tb.guides ?? []).flatMap((g) => {
+                  const mapped = mapPageIndex(g.pageIndex);
+                  return mapped === null ? [] : [{ ...g, pageIndex: mapped }];
+                });
+          return {
+            ...tb,
+            doc: updated,
+            currentPage: nextPage,
+            pageRevisions: {},
+            globalRenderRev: tb.globalRenderRev + 1,
+            searchMatches: [],
+            guides: nextGuides,
+          };
+        })
+      );
+
+      if (activeTabRef.current?.doc.doc_id === docId) {
+        setScrollRequest({ page: nextPage, seq: ++scrollSeqRef.current });
+      }
+
+      refreshTabSignatures(docId);
+      refreshTabBookmarks(docId);
+      if (opts.msg) notify(opts.msg);
+    },
+    [selectObjects, refreshTabSignatures, refreshTabBookmarks, notify]
+  );
+
+  const handleInsertBlankPage = useCallback(
+    async (position: "after" | "before") => {
+      const tb = activeTabRef.current;
+      if (!tb || tb.kind !== "pdf" || pageOpBusyRef.current) return;
+      const docId = tb.doc.doc_id;
+      const cur = tb.currentPage;
+      const at = position === "after" ? cur + 1 : cur;
+      pageOpBusyRef.current = true;
+      try {
+        const updated = await pdfApi.insertBlankPage(docId, at, cur);
+        applyPageMutation(updated, {
+          kind: "insert",
+          insertedAt: at,
+          targetPage: at,
+          msg: tRef.current.toastPageAdded(at + 1),
+        });
+      } catch (err) {
+        notify(tRef.current.errAddPage(String(err)));
+      } finally {
+        pageOpBusyRef.current = false;
+      }
+    },
+    [applyPageMutation, notify]
+  );
+
+  const handleDeleteCurrentPage = useCallback(async () => {
+    const tb = activeTabRef.current;
+    if (!tb || tb.kind !== "pdf" || tb.doc.page_count <= 1 || pageOpBusyRef.current) return;
+    const docId = tb.doc.doc_id;
+    const cur = tb.currentPage;
+    pageOpBusyRef.current = true;
+    try {
+      const updated = await pdfApi.deletePages(docId, [cur]);
+      const nextPage = Math.min(cur, Math.max(0, updated.page_count - 1));
+      applyPageMutation(updated, {
+        kind: "delete",
+        deletedPages: [cur],
+        targetPage: nextPage,
+        msg: tRef.current.toastPageDeleted(cur + 1),
+      });
+    } catch (err) {
+      notify(tRef.current.errDeletePage(String(err)));
+    } finally {
+      pageOpBusyRef.current = false;
+    }
+  }, [applyPageMutation, notify]);
+
   const updateActiveDoc = useCallback(
     (updated: DocInfo, msg?: string, editedPageIndex?: number) => {
+      const prevTab = tabsRef.current.find((tb) => tb.doc.doc_id === updated.doc_id);
+      if (prevTab && prevTab.doc.page_count !== updated.page_count) {
+        applyPageMutation(updated, { kind: "reorganize", msg });
+        return;
+      }
       setTabs((prev) =>
         prev.map((tb) => {
           if (tb.doc.doc_id !== updated.doc_id) return tb;
@@ -1900,7 +2071,7 @@ export const App: React.FC = () => {
       refreshTabSignatures(updated.doc_id);
       if (msg) notify(msg);
     },
-    [notify, refreshTabSignatures]
+    [applyPageMutation, notify, refreshTabSignatures]
   );
 
   const activeDocKind = activeTab?.kind ?? null;
@@ -3822,6 +3993,8 @@ export const App: React.FC = () => {
             notify(t.errAutoRotate(String(err)));
           }
         }}
+        onInsertBlankPage={(position) => void handleInsertBlankPage(position)}
+        onDeleteCurrentPage={() => void handleDeleteCurrentPage()}
         onInsertImage={async () => {
           if (!activeTab) return;
           const img = await pdfApi.pickImageFile();
@@ -4951,6 +5124,21 @@ export const App: React.FC = () => {
         />
       )}
 
+      {modal === "blank_pages" && activeTab && activeTab.kind !== "markdown" && (
+        <BlankPagesModal
+          key={activeTab.doc.doc_id}
+          lang={lang}
+          doc={activeTab.doc}
+          signed={activeTab.signatures.length > 0}
+          globalRenderRev={activeTab.globalRenderRev}
+          onClose={() => setModal(null)}
+          onDeleted={(updated, deletedPages, msg) => {
+            applyPageMutation(updated, { kind: "delete", deletedPages, msg });
+          }}
+          onNotify={notify}
+        />
+      )}
+
       {modal === "print" && activeTab && (
         <PrintModal
           lang={lang}
@@ -4988,7 +5176,7 @@ export const App: React.FC = () => {
           onNotify={notify}
           onApply={async (steps) => {
             const updated = await pdfApi.organizePages(activeTab.doc.doc_id, steps);
-            updateActiveDoc(updated, t.toastOrganized);
+            applyPageMutation(updated, { kind: "reorganize", msg: t.toastOrganized });
           }}
           onExtractSelected={async (pages) => {
             const created = await pdfApi.extractPagesToDoc(activeTab.doc.doc_id, pages);
@@ -5017,6 +5205,8 @@ export const App: React.FC = () => {
       {modal !== "organize" &&
         modal !== "print" &&
         modal !== "md_export" &&
+        modal !== "scan_clean" &&
+        modal !== "blank_pages" &&
         modal !== "digital_sign" &&
         modal !== "verify_sig" && (
           <ToolModals

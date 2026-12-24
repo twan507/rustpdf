@@ -1,4 +1,5 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlignLeft,
   ArrowDown,
@@ -6,13 +7,17 @@ import {
   ArrowUpRight,
   BadgeCheck,
   BookOpen,
+  ChevronDown,
   Circle,
   Compass,
   Crop,
   Eraser,
   FileArchive,
+  FileMinus2,
   FileOutput,
+  FilePlus2,
   FileText,
+  FileX2,
   Files,
   FolderOpen,
   GalleryVertical,
@@ -91,6 +96,8 @@ interface RibbonProps {
   onOpen: () => void;
   onRotateCurrent: (delta: number) => void;
   onAutoRotate: () => void;
+  onInsertBlankPage: (position: "after" | "before") => void;
+  onDeleteCurrentPage: () => void;
   onInsertImage: () => void;
   onInsertRect: () => void;
   onInsertShape?: (kind: "rect" | "round_rect" | "ellipse" | "line" | "arrow") => void;
@@ -114,7 +121,65 @@ interface RibbonProps {
 export const Ribbon: React.FC<RibbonProps> = React.memo((p) => {
   const t = strings[p.lang];
   const hasDoc = !!p.doc;
+  const canDeletePage = hasDoc && (p.doc?.page_count ?? 0) > 1;
   const toggleMode = (target: InteractionMode) => p.setMode(p.mode === target ? "view" : target);
+
+  const [addPageMenuOpen, setAddPageMenuOpen] = useState(false);
+  const [addPageMenuPos, setAddPageMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const addPageSplitRef = useRef<HTMLDivElement | null>(null);
+  const addPageMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!hasDoc || p.activeTab !== "page" || p.collapsed || p.fileMenuOpen) {
+      setAddPageMenuOpen(false);
+    }
+  }, [hasDoc, p.activeTab, p.collapsed, p.fileMenuOpen]);
+
+  useEffect(() => {
+    if (!addPageMenuOpen) return;
+    const close = () => setAddPageMenuOpen(false);
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (
+        (target && addPageSplitRef.current?.contains(target)) ||
+        (target && addPageMenuRef.current?.contains(target))
+      ) {
+        return;
+      }
+      close();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        close();
+      }
+    };
+    window.addEventListener("mousedown", onMouseDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("resize", close);
+    window.addEventListener("blur", close);
+    return () => {
+      window.removeEventListener("mousedown", onMouseDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("blur", close);
+    };
+  }, [addPageMenuOpen]);
+
+  const toggleAddPageMenu = () => {
+    if (!hasDoc) return;
+    setAddPageMenuOpen((open) => {
+      if (open) return false;
+      const rect = addPageSplitRef.current?.getBoundingClientRect();
+      if (rect) {
+        const menuW = 228;
+        const left = Math.max(8, Math.min(rect.left, window.innerWidth - menuW - 8));
+        setAddPageMenuPos({ left, top: rect.bottom + 4 });
+      }
+      return true;
+    });
+  };
 
   return (
     <div className="ribbon">
@@ -746,6 +811,63 @@ export const Ribbon: React.FC<RibbonProps> = React.memo((p) => {
                 <LayoutGrid size={17} />
                 <span>{t.organizeStudio}</span>
               </button>
+              <div className="tool-split" ref={addPageSplitRef}>
+                <button
+                  type="button"
+                  data-tool="add-page"
+                  className="tool-btn tool-split-main"
+                  disabled={!hasDoc}
+                  title={t.addPageTip}
+                  onClick={() => {
+                    setAddPageMenuOpen(false);
+                    p.onInsertBlankPage("after");
+                  }}
+                >
+                  <FilePlus2 size={17} />
+                  <span>{t.addPageBtn}</span>
+                </button>
+                <button
+                  type="button"
+                  data-tool="add-page-menu-btn"
+                  className={`tool-btn tool-split-arrow ${addPageMenuOpen ? "active" : ""}`}
+                  disabled={!hasDoc}
+                  title={t.addPageMenuTip}
+                  aria-label={t.addPageMenuTip}
+                  aria-haspopup="menu"
+                  aria-expanded={addPageMenuOpen}
+                  onClick={toggleAddPageMenu}
+                >
+                  <ChevronDown size={13} />
+                </button>
+              </div>
+              <button
+                type="button"
+                data-tool="delete-page"
+                className="tool-btn"
+                disabled={!canDeletePage}
+                title={t.deletePageTip}
+                onClick={() => {
+                  setAddPageMenuOpen(false);
+                  p.onDeleteCurrentPage();
+                }}
+              >
+                <FileMinus2 size={17} />
+                <span>{t.deletePageBtn}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="blank-pages"
+                className="tool-btn"
+                disabled={!hasDoc}
+                title={t.deleteBlankPagesTip}
+                onClick={() => {
+                  setAddPageMenuOpen(false);
+                  p.onOpenModal("blank_pages");
+                }}
+              >
+                <FileX2 size={17} />
+                <span>{t.deleteBlankPagesBtn}</span>
+              </button>
               <button
                 type="button"
                 data-tool="mode-crop"
@@ -933,6 +1055,45 @@ export const Ribbon: React.FC<RibbonProps> = React.memo((p) => {
           </>
         )}
       </div>}
+      {addPageMenuOpen &&
+        addPageMenuPos &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={addPageMenuRef}
+            className="tab-context-menu ribbon-dropdown-menu"
+            data-tool="add-page-menu"
+            role="menu"
+            style={{ left: addPageMenuPos.left, top: addPageMenuPos.top }}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="tab-context-item"
+              data-tool="add-page-after"
+              role="menuitem"
+              onClick={() => {
+                setAddPageMenuOpen(false);
+                p.onInsertBlankPage("after");
+              }}
+            >
+              {t.addPageAfter}
+            </button>
+            <button
+              type="button"
+              className="tab-context-item"
+              data-tool="add-page-before"
+              role="menuitem"
+              onClick={() => {
+                setAddPageMenuOpen(false);
+                p.onInsertBlankPage("before");
+              }}
+            >
+              {t.addPageBefore}
+            </button>
+          </div>,
+          document.body
+        )}
     </div>
   );
 });

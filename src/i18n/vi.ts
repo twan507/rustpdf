@@ -150,6 +150,15 @@ export const strings = {
     splitPage: "Chia trang",
     resizePage: "Đổi khổ giấy",
     organizeStudio: "Tổ chức trang",
+    addPageBtn: "Thêm trang",
+    addPageTip: "Thêm trang trắng sau trang đang xem",
+    addPageMenuTip: "Chọn vị trí thêm trang",
+    addPageAfter: "Thêm trang trắng phía sau",
+    addPageBefore: "Thêm trang trắng phía trước",
+    deletePageBtn: "Xóa trang",
+    deletePageTip: "Xóa trang đang xem",
+    deleteBlankPagesBtn: "Xóa trang trắng",
+    deleteBlankPagesTip: "Tìm trang trắng và xem lại trước khi xóa",
     splitFile: "Tách PDF",
     mergeFiles: "Gộp tệp",
 
@@ -616,6 +625,9 @@ export const strings = {
     toastTextAdded: "Đã thêm văn bản mới.",
     toastCropped: "Đã cắt xén trang.",
     toastOrganized: "Đã cập nhật thứ tự trang.",
+    toastPageDeleted: (page: number) => `Đã xóa trang\u00A0${page}`,
+    toastPageAdded: (page: number) => `Đã thêm trang\u00A0${page}`,
+    toastBlankPagesDeleted: (n: number) => `Đã xóa\u00A0${n} trang trắng`,
     toastSplitGrid: (c: number, r: number, total: number) => `Đã chia lưới ${c}×${r} (${total}\u00A0trang).`,
     toastResized: "Đã đổi khổ giấy.",
     toastSplitFiles: (count: number, dir: string) => `Đã tách thành ${count}\u00A0tệp vào ${baseName(dir)}`,
@@ -673,6 +685,19 @@ export const strings = {
     scanCleanSigWarning:
       "Tệp có chữ ký số. Làm sạch sẽ làm mất hiệu lực chữ ký và không khôi phục lại bản đã ký được sau khi lưu đè. Nên lưu thành tệp\u00A0khác.",
     scanCleanNoPages: "Không có trang scan nào trong phạm vi đã chọn.",
+    blankPagesTitle: "Xóa trang trắng",
+    blankPagesDetecting: "Đang tìm trang trắng…",
+    blankPagesFound: (n: number, ranges: string) =>
+      `Tìm thấy\u00A0${n} trang trắng:\u00A0${ranges}`,
+    blankPagesNearlySummary: (ranges: string) =>
+      `Gần trắng, cần xem lại:\u00A0${ranges}`,
+    blankPagesNone: "Không tìm thấy trang trắng",
+    blankPagesNearlyBadge: "Gần trắng",
+    blankPagesSelectAll: "Chọn tất cả",
+    blankPagesDeleteBtn: (n: number) => `Xóa\u00A0${n} trang`,
+    blankPagesKeepOne: "Tệp phải còn ít nhất một trang.",
+    blankPagesSigWarning:
+      "Tệp có chữ ký số. Xóa trang sẽ làm thay đổi nội dung sau khi ký. Nên lưu thành tệp\u00A0khác.",
     ocrLangLabel: "Ngôn ngữ nhận dạng",
     ocrViMissingHint:
       "Windows chưa cài gói nhận dạng tiếng Việt (Settings → Time & Language → Language). Chọn ngôn ngữ có sẵn bên dưới.",
@@ -863,6 +888,9 @@ export const strings = {
     errInsertFiles: (e: string) => formatUserError("Không chèn được tệp.", e, "vi"),
     errExtract: (e: string) => formatUserError("Không trích xuất được trang.", e, "vi", true),
     errOrganize: (e: string) => formatUserError("Không sắp xếp được trang.", e, "vi"),
+    errDeletePage: (e: string) => formatUserError("Không xóa được trang.", e, "vi"),
+    errAddPage: (e: string) => formatUserError("Không thêm được trang.", e, "vi"),
+    errBlankPagesDetect: (e: string) => formatUserError("Không tìm được trang trắng.", e, "vi"),
     errScanClean: (e: string) => formatUserError("Không làm sạch được trang scan.", e, "vi", true),
     errScanCleanDetect: (e: string) => formatUserError("Không kiểm tra được trang scan.", e, "vi"),
     errScanCleanPreview: (e: string) => formatUserError("Không tạo được ảnh xem trước.", e, "vi"),
@@ -1115,6 +1143,15 @@ export const strings = {
     splitPage: "Split Grid",
     resizePage: "Resize Paper",
     organizeStudio: "Organize Pages",
+    addPageBtn: "Add Page",
+    addPageTip: "Add a blank page after the current page",
+    addPageMenuTip: "Choose where to add a page",
+    addPageAfter: "Blank page after this one",
+    addPageBefore: "Blank page before this one",
+    deletePageBtn: "Delete Page",
+    deletePageTip: "Delete the current page",
+    deleteBlankPagesBtn: "Delete Blank Pages",
+    deleteBlankPagesTip: "Find blank pages and review them before deleting",
     splitFile: "Split PDF",
     mergeFiles: "Merge Files",
 
@@ -1581,6 +1618,10 @@ export const strings = {
     toastTextAdded: "Text added.",
     toastCropped: "Page(s) cropped.",
     toastOrganized: "Pages reorganized.",
+    toastPageDeleted: (page: number) => `Page\u00A0${page} deleted`,
+    toastPageAdded: (page: number) => `Page\u00A0${page} added`,
+    toastBlankPagesDeleted: (n: number) =>
+      `${n} blank ${n === 1 ? "page" : "pages"} deleted`,
     toastSplitGrid: (c: number, r: number, total: number) => `Split into ${c}×${r} grid (${total}\u00A0pages).`,
     toastResized: "Paper size updated.",
     toastSplitFiles: (count: number, dir: string) => `Split into ${count}\u00A0files in ${baseName(dir)}`,
@@ -1638,6 +1679,20 @@ export const strings = {
     scanCleanSigWarning:
       "Signed PDF. Cleaning invalidates the signatures, and once saved over the original the signed version cannot be restored. Save to a new file instead.",
     scanCleanNoPages: "No scanned pages in the selected scope.",
+    blankPagesTitle: "Delete Blank Pages",
+    blankPagesDetecting: "Looking for blank pages…",
+    blankPagesFound: (n: number, ranges: string) =>
+      `${n} blank ${n === 1 ? "page" : "pages"} found:\u00A0${ranges}`,
+    blankPagesNearlySummary: (ranges: string) =>
+      `Nearly blank, please check:\u00A0${ranges}`,
+    blankPagesNone: "No blank pages found",
+    blankPagesNearlyBadge: "Nearly blank",
+    blankPagesSelectAll: "Select all",
+    blankPagesDeleteBtn: (n: number) =>
+      `Delete\u00A0${n} ${n === 1 ? "page" : "pages"}`,
+    blankPagesKeepOne: "The file must keep at least one page.",
+    blankPagesSigWarning:
+      "Signed PDF. Deleting pages modifies the signed content. Save to a new file instead.",
     ocrLangLabel: "Recognition Language",
     ocrViMissingHint:
       "The Vietnamese OCR language pack is not installed in Windows Settings (Time & Language → Language). You can use an installed language below.",
@@ -1829,6 +1884,9 @@ export const strings = {
     errInsertFiles: (e: string) => formatUserError("Could not insert file.", e, "en"),
     errExtract: (e: string) => formatUserError("Could not extract pages.", e, "en", true),
     errOrganize: (e: string) => formatUserError("Could not organize pages.", e, "en"),
+    errDeletePage: (e: string) => formatUserError("Could not delete the page.", e, "en"),
+    errAddPage: (e: string) => formatUserError("Could not add the page.", e, "en"),
+    errBlankPagesDetect: (e: string) => formatUserError("Could not look for blank pages.", e, "en"),
     errScanClean: (e: string) => formatUserError("Could not clean scanned pages.", e, "en", true),
     errScanCleanDetect: (e: string) => formatUserError("Could not detect scanned pages.", e, "en"),
     errScanCleanPreview: (e: string) => formatUserError("Could not render preview.", e, "en"),

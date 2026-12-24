@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Add Page, Delete Page, and Delete Blank Pages (`crates/pdf-core/src/organize.rs`, `blank_pages.rs`, `src/components/Ribbon.tsx`, `BlankPagesModal.tsx`):** The **Pages** tab now includes **Add Page** (inserting a blank page after or before the current page matching its visible size and orientation), **Delete Page** (removing the current page in one click, undoable with Ctrl+Z), and **Delete Blank Pages**. Page additions and deletions modify the document in place so bookmarks, form fields, document metadata, and password protection stay intact. Blank page detection excludes pages with visible text, annotations (other than links and popups), form fields, or signatures, compares scanned pages against local paper tone and colour to ignore dust, punch holes, and edge shadows, and shows certain blank pages (pre-checked) alongside nearly blank pages (unchecked for review) in a two-column preview dialog that deletes the chosen pages in one undo step.
+
 ### Changed
 - **Smaller development builds (`Cargo.toml`, `crates/shell-preview/Cargo.toml`, `scripts/target-sweep.cjs`, `AGENTS.md`):** Debug and test builds keep line numbers for RustPDF's own crates only, the unused direct dependency `windows-implement` is gone, and the `target/` sweep removes variants last used more than one day before the most recent build. Release builds and the installer are unchanged.
 
