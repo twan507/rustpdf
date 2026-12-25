@@ -11,6 +11,7 @@ pub mod objects;
 pub mod ocr;
 pub mod organize;
 pub mod pdfium_ffi;
+pub mod photo_light;
 pub mod printing;
 pub mod redact;
 pub mod reflow;
