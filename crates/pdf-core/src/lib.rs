@@ -13,6 +13,7 @@ pub mod organize;
 pub mod pdfium_ffi;
 pub mod photo_light;
 pub mod photo_rectify;
+pub mod photo_scan;
 pub mod printing;
 pub mod redact;
 pub mod reflow;
@@ -50,7 +51,8 @@ use types::{
     InsertShapeReq, MergeInput, NormRect, ObjectStyleExtReq, OcrLangInfo, OcrPagesReq,
     OcrPagesResult, OrganizeStep, PageDimensionInfo, PageNumberConfig, PageObjectInfo,
     PageTextMap, ParagraphInfo, PdfError, PdfMetadataInfo, PdfMetadataUpdate, PdfResult,
-    PdfSignatureStatus, PdfSpaceAudit, PrintConfig, PrinterInfo, ReplaceParagraphReq, ScanCleanOptions,
+    PdfSignatureStatus, PdfSpaceAudit, PhotoScanInfo, PhotoScanItem, PhotoScanOptions,
+    PhotoScanProgress, PrintConfig, PrinterInfo, ReplaceParagraphReq, ScanCleanOptions,
     ScanCleanPageReport, ScanCleanProgress, ScanCleanResult, ScanPageInfo, SearchMatch,
     ShapeTextSpec, SignPdfReq, SigningCertInfo, SmartSearchResponse, WatermarkConfig,
 };
@@ -366,6 +368,9 @@ pub struct DocumentManager {
     /// Serializes on-demand image-text OCR so at most one page is recognized at a time while
     /// keeping `sessions` and `PDFIUM_LOCK` completely free during recognition.
     ocr_run_lock: Mutex<()>,
+    photo_decode_cache: Mutex<photo_scan::PhotoDecodeCache>,
+    photo_preview_cancels: Mutex<HashMap<String, (u64, Arc<AtomicBool>)>>,
+    photo_preview_seq: std::sync::atomic::AtomicU64,
 }
 
 impl Default for DocumentManager {
@@ -381,7 +386,20 @@ impl DocumentManager {
             thumb_cache: Mutex::new(ThumbLruCache::default()),
             ocr_page_cache: Mutex::new(OcrLruCache::default()),
             ocr_run_lock: Mutex::new(()),
+            photo_decode_cache: Mutex::new(photo_scan::PhotoDecodeCache::default()),
+            photo_preview_cancels: Mutex::new(HashMap::new()),
+            photo_preview_seq: std::sync::atomic::AtomicU64::new(1),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn photo_cache_stats(&self) -> (usize, usize) {
+        self.photo_decode_cache.lock().unwrap().stats()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn photo_observer_stats(&self) -> (usize, usize, usize) {
+        self.photo_decode_cache.lock().unwrap().observer_stats()
     }
 
     #[cfg(test)]
@@ -2798,6 +2816,78 @@ impl DocumentManager {
             original_bytes,
             new_bytes,
         })
+    }
+
+    pub fn analyze_photo(&self, path: &str) -> PdfResult<PhotoScanInfo> {
+        photo_scan::analyze_photo_cached(&self.photo_decode_cache, path)
+    }
+
+    pub fn photo_display_jpeg(&self, path: &str, max_side: u32) -> PdfResult<Vec<u8>> {
+        photo_scan::photo_display_jpeg_cached(&self.photo_decode_cache, path, max_side)
+    }
+
+    pub fn preview_photo_scan(
+        &self,
+        item: &PhotoScanItem,
+        opts: &PhotoScanOptions,
+        max_side: u32,
+    ) -> PdfResult<Vec<u8>> {
+        let seq = self.photo_preview_seq.fetch_add(1, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut map = self.photo_preview_cancels.lock().unwrap();
+            if let Some((_, prev)) = map.insert(item.path.clone(), (seq, Arc::clone(&cancel))) {
+                prev.store(true, Ordering::Relaxed);
+            }
+        }
+        let res = photo_scan::preview_photo_scan_cached(
+            &self.photo_decode_cache,
+            item,
+            opts,
+            max_side,
+            &cancel,
+        );
+        {
+            let mut map = self.photo_preview_cancels.lock().unwrap();
+            if map.get(&item.path).is_some_and(|(s, _)| *s == seq) {
+                map.remove(&item.path);
+            }
+        }
+        res
+    }
+
+    pub fn clear_photo_scan_cache(&self) {
+        {
+            let mut map = self.photo_preview_cancels.lock().unwrap();
+            for (_, (_, cancel)) in map.drain() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        self.photo_decode_cache.lock().unwrap().clear();
+    }
+
+    pub fn photos_to_scan_pdf<F>(
+        &self,
+        items: &[PhotoScanItem],
+        opts: &PhotoScanOptions,
+        cancel: &AtomicBool,
+        on_progress: F,
+    ) -> PdfResult<DocInfo>
+    where
+        F: FnMut(PhotoScanProgress),
+    {
+        let bytes = photo_scan::build_photos_scan_pdf(
+            &self.photo_decode_cache,
+            items,
+            opts,
+            cancel,
+            on_progress,
+        )?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PdfError::Other("cancelled".into()));
+        }
+        let name = photo_scan::local_scan_pdf_name();
+        self.open_detached_bytes(bytes, name, None, true, None)
     }
 
     pub fn apply_redactions(

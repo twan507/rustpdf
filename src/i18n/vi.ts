@@ -607,7 +607,7 @@ export const strings = {
     // Toasts & errors
     toastSaved: "Đã lưu.",
     toastSavedAt: (path: string) => `Đã lưu: ${baseName(path)}`,
-    toastOnlyPdfDrop: "Chỉ mở được tệp PDF và Markdown.",
+    toastOnlyPdfDrop: "Chỉ mở được tệp PDF, Markdown và ảnh.",
     toastSearchEmpty: "Không có kết quả phù hợp.",
     toastAutoRotated: (n: number) => `Đã tự xoay ${n}\u00A0trang theo chiều chữ.`,
     toastImageInserted: "Đã chèn ảnh vào trang.",
@@ -677,6 +677,36 @@ export const strings = {
     scanCleanSigWarning:
       "Tệp có chữ ký số. Làm sạch sẽ làm mất hiệu lực chữ ký và không khôi phục lại bản đã ký được sau khi lưu đè. Nên lưu thành tệp\u00A0khác.",
     scanCleanNoPages: "Không có trang scan nào trong phạm vi đã chọn.",
+    photoScanBtn: "Ảnh thành scan",
+    photoScanTip: "Nắn thẳng và làm sạch ảnh chụp giấy tờ, xuất thành PDF",
+    photoScanCreateDesc: "Chuyển ảnh chụp giấy tờ thành PDF như bản scan.",
+    photoScanEmptyHint: "Chọn ảnh chụp giấy tờ, hoặc kéo ảnh thả vào đây.",
+    photoScanPickBtn: "Chọn ảnh",
+    photoScanAddBtn: "Thêm ảnh",
+    photoScanAnalyzing: "Đang tìm mép giấy…",
+    photoScanCheckCorners: "Xem lại góc",
+    photoScanReadError: "Không đọc được ảnh này.",
+    photoScanStyle: "Kiểu trang",
+    photoScanStyleScan: "Như bản scan",
+    photoScanStylePhoto: "Giữ ảnh màu",
+    photoScanPanePhoto: "Ảnh chụp",
+    photoScanPaneResult: "Kết quả",
+    photoScanDragHint: "Kéo bốn góc cho khớp mép giấy",
+    photoScanRedetect: "Tìm lại góc",
+    photoScanWholePhoto: "Lấy cả ảnh",
+    photoScanNeedCheck: (n: number) => `Có\u00A0${n} ảnh nên xem lại góc.`,
+    photoScanCreateBtn: (n: number) => `Tạo PDF\u00A0${n} trang`,
+    photoScanProgress: (cur: number, total: number) => `Đang xử lý ảnh\u00A0${cur}/${total}…`,
+    photoScanDone: (n: number) => `Đã tạo PDF\u00A0${n} trang từ ảnh`,
+    photoScanDiscardQuestion: "Bỏ các ảnh đang chỉnh?",
+    photoScanDiscardBtn: "Bỏ",
+    photoScanStayBtn: "Ở lại",
+    photoScanCloseDialogFirst: "Đóng hộp thoại đang mở rồi thả ảnh lại.",
+    errPhotoScan: (e: string) => {
+      const m = e.match(/^(?:Error:\s*)?(?:Operation failed:\s*)?([^:\r\n]+\.[a-z0-9]{2,5}):/i);
+      const base = formatUserError("Không tạo được PDF từ ảnh.", e, "vi");
+      return m ? `${base} (${m[1].trim()})` : base;
+    },
     blankPagesTitle: "Xóa trang trắng",
     blankPagesDetecting: "Đang tìm trang trắng…",
     blankPagesFound: (n: number, ranges: string) =>
@@ -1593,7 +1623,7 @@ export const strings = {
     // Toasts & errors
     toastSaved: "PDF saved.",
     toastSavedAt: (path: string) => `Saved: ${baseName(path)}`,
-    toastOnlyPdfDrop: "Only PDF (.pdf) and Markdown (.md, .markdown) files are supported.",
+    toastOnlyPdfDrop: "Only PDF, Markdown and image files can be opened.",
     toastSearchEmpty: "No matches found.",
     toastAutoRotated: (n: number) => `Auto-rotated ${n}\u00A0page(s) by text orientation.`,
     toastImageInserted: "Image inserted.",
@@ -1664,6 +1694,40 @@ export const strings = {
     scanCleanSigWarning:
       "Signed PDF. Cleaning invalidates the signatures, and once saved over the original the signed version cannot be restored. Save to a new file instead.",
     scanCleanNoPages: "No scanned pages in the selected scope.",
+    photoScanBtn: "Photos to Scan",
+    photoScanTip: "Straighten and clean photos of documents into a PDF",
+    photoScanCreateDesc: "Turn photos of documents into a scan-like PDF.",
+    photoScanEmptyHint: "Choose photos of documents, or drop them here.",
+    photoScanPickBtn: "Choose photos",
+    photoScanAddBtn: "Add photos",
+    photoScanAnalyzing: "Finding the paper edges…",
+    photoScanCheckCorners: "Check corners",
+    photoScanReadError: "This photo could not be read.",
+    photoScanStyle: "Page style",
+    photoScanStyleScan: "Like a scan",
+    photoScanStylePhoto: "Keep the photo",
+    photoScanPanePhoto: "Photo",
+    photoScanPaneResult: "Result",
+    photoScanDragHint: "Drag the corners to match the paper",
+    photoScanRedetect: "Find corners again",
+    photoScanWholePhoto: "Use the whole photo",
+    photoScanNeedCheck: (n: number) =>
+      n === 1 ? "1 photo needs a corner check." : `${n} photos need a corner check.`,
+    photoScanCreateBtn: (n: number) =>
+      n === 1 ? "Create\u00A01-page PDF" : `Create\u00A0${n}-page PDF`,
+    photoScanProgress: (cur: number, total: number) =>
+      `Processing photo\u00A0${cur} of\u00A0${total}…`,
+    photoScanDone: (n: number) =>
+      n === 1 ? "Created a\u00A01-page PDF from photos" : `Created a\u00A0${n}-page PDF from photos`,
+    photoScanDiscardQuestion: "Discard these photos?",
+    photoScanDiscardBtn: "Discard",
+    photoScanStayBtn: "Stay",
+    photoScanCloseDialogFirst: "Close the open dialog, then drop the photos again.",
+    errPhotoScan: (e: string) => {
+      const m = e.match(/^(?:Error:\s*)?(?:Operation failed:\s*)?([^:\r\n]+\.[a-z0-9]{2,5}):/i);
+      const base = formatUserError("Could not create a PDF from the photos.", e, "en");
+      return m ? `${base} (${m[1].trim()})` : base;
+    },
     blankPagesTitle: "Delete Blank Pages",
     blankPagesDetecting: "Looking for blank pages…",
     blankPagesFound: (n: number, ranges: string) =>

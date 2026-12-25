@@ -7,6 +7,7 @@ import {
   ArrowUpRight,
   BadgeCheck,
   BookOpen,
+  Camera,
   ChevronDown,
   Circle,
   Compass,
@@ -908,6 +909,16 @@ export const Ribbon: React.FC<RibbonProps> = React.memo((p) => {
               >
                 <ScanLine size={17} />
                 <span>{t.scanCleanBtn}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="page-photo-scan"
+                className="tool-btn"
+                title={t.photoScanTip}
+                onClick={() => p.onOpenModal("photo_scan")}
+              >
+                <Camera size={17} />
+                <span>{t.photoScanBtn}</span>
               </button>
             </div>
 

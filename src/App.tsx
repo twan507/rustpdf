@@ -36,7 +36,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import { pdfApi } from "./api/pdfApi";
+import { isImagePath, pdfApi } from "./api/pdfApi";
 import { isMarkdownPath, isSupportedDocPath, mdApi } from "./api/mdApi";
 import { evictDocRenderCache } from "./api/renderCache";
 import { FileBackstage } from "./components/FileBackstage";
@@ -58,6 +58,7 @@ import { RightInspector } from "./components/RightInspector";
 import { SignSecurityModal } from "./components/SignSecurityModal";
 import { ToolModals } from "./components/ToolModals";
 import { ScanCleanModal } from "./components/ScanCleanModal";
+import { PhotoScanModal } from "./components/PhotoScanModal";
 import { BlankPagesModal } from "./components/BlankPagesModal";
 import { strings, type Lang } from "./i18n/vi";
 import type { MarkdownEditorHandle, MdFormatKind } from "./markdown/MarkdownEditor";
@@ -177,6 +178,8 @@ export const App: React.FC = () => {
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
   const [mode, setMode] = useState<InteractionMode>("view");
   const [modal, setModal] = useState<ModalKind>(null);
+  const [photoScanDrop, setPhotoScanDrop] = useState<{ paths: string[]; seq: number } | null>(null);
+  const photoScanDropSeqRef = useRef(0);
   const [fonts, setFonts] = useState<FontFamilyInfo[]>([]);
 
   const [objects, setObjects] = useState<PageObjectInfo[]>([]);
@@ -823,6 +826,22 @@ export const App: React.FC = () => {
   }, []);
 
   const updates = useUpdateController();
+  const dialogOpenRefs = useRef({
+    modal: null as ModalKind,
+    fileMenuOpen: false,
+    passwordPrompt: false,
+    closePrompt: false,
+    dupOpenPrompt: false,
+    updatesConfirming: false,
+  });
+  dialogOpenRefs.current = {
+    modal,
+    fileMenuOpen,
+    passwordPrompt: Boolean(passwordPrompt),
+    closePrompt: Boolean(closePrompt),
+    dupOpenPrompt: Boolean(dupOpenPrompt),
+    updatesConfirming: Boolean(updates.confirming),
+  };
   const handoffStateRef = useRef<HandoffSnapshot>({
     updateInfo: null,
     tabs: [],
@@ -1784,9 +1803,11 @@ export const App: React.FC = () => {
     if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
       return;
     }
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     void getCurrentWebview()
       .onDragDropEvent((event) => {
+        if (cancelled) return;
         const payload = event.payload;
         if (payload.type === "enter" || payload.type === "over") {
           setIsDraggingFile(true);
@@ -1794,21 +1815,43 @@ export const App: React.FC = () => {
           setIsDraggingFile(false);
         } else if (payload.type === "drop") {
           setIsDraggingFile(false);
-          const supported = payload.paths.filter((p) => isSupportedDocPath(p));
-          if (supported.length === 0) {
+          const docPaths = payload.paths.filter((p) => isSupportedDocPath(p));
+          const imgPaths = payload.paths.filter((p) => isImagePath(p));
+          if (docPaths.length === 0 && imgPaths.length === 0) {
             notify(tRef.current.toastOnlyPdfDrop);
             return;
           }
-          for (const p of supported) {
+          for (const p of docPaths) {
             void openPath(p);
+          }
+          if (imgPaths.length > 0) {
+            const dlg = dialogOpenRefs.current;
+            const otherDialogOpen =
+              (dlg.modal !== null && dlg.modal !== "photo_scan") ||
+              dlg.fileMenuOpen ||
+              dlg.passwordPrompt ||
+              dlg.closePrompt ||
+              dlg.dupOpenPrompt ||
+              dlg.updatesConfirming;
+            if (otherDialogOpen) {
+              notify(tRef.current.photoScanCloseDialogFirst);
+              return;
+            }
+            setPhotoScanDrop({ paths: imgPaths, seq: ++photoScanDropSeqRef.current });
+            setModal("photo_scan");
           }
         }
       })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       })
       .catch(() => {});
     return () => {
+      cancelled = true;
       if (unlisten) unlisten();
     };
   }, [openPath, notify]);
@@ -5028,6 +5071,19 @@ export const App: React.FC = () => {
         />
       )}
 
+      {modal === "photo_scan" && (
+        <PhotoScanModal
+          lang={lang}
+          incomingDrop={photoScanDrop}
+          onClose={() => {
+            setModal(null);
+            setPhotoScanDrop(null);
+          }}
+          onCreated={(created, msg) => handleOpenGeneratedPdfTab(created, msg)}
+          onNotify={notify}
+        />
+      )}
+
       {modal === "blank_pages" && activeTab && activeTab.kind !== "markdown" && (
         <BlankPagesModal
           key={activeTab.doc.doc_id}
@@ -5110,6 +5166,7 @@ export const App: React.FC = () => {
         modal !== "print" &&
         modal !== "md_export" &&
         modal !== "scan_clean" &&
+        modal !== "photo_scan" &&
         modal !== "blank_pages" &&
         modal !== "digital_sign" &&
         modal !== "verify_sig" && (

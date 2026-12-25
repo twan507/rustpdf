@@ -30,6 +30,9 @@ import type {
   PdfSignatureStatus,
   PdfSpaceAudit,
   PeerWindowTarget,
+  PhotoScanInfo,
+  PhotoScanItem,
+  PhotoScanOptions,
   PrintConfig,
   PrinterInfo,
   RecentFileEntry,
@@ -52,9 +55,41 @@ import type {
   WatermarkConfig,
 } from "../types";
 
+export const IMAGE_FILE_EXTENSIONS = [
+  "png",
+  "jpg",
+  "jpeg",
+  "jfif",
+  "webp",
+  "avif",
+  "bmp",
+  "gif",
+  "tif",
+  "tiff",
+  "ico",
+  "heic",
+  "heif",
+  "tga",
+  "qoi",
+] as const;
+
+const IMAGE_EXT_SET = new Set<string>(IMAGE_FILE_EXTENSIONS);
+
+export function isImagePath(path: string): boolean {
+  const cleaned = path.trim().replace(/[\\/]+$/, "");
+  const dot = cleaned.lastIndexOf(".");
+  if (dot < 0) return false;
+  return IMAGE_EXT_SET.has(cleaned.slice(dot + 1).toLowerCase());
+}
+
 function bytesToImageUrl(buf: ArrayBuffer): string {
   const u8 = new Uint8Array(buf);
-  const mime = u8.length >= 2 && u8[0] === 0x42 && u8[1] === 0x4d ? "image/bmp" : "image/png";
+  const mime =
+    u8.length >= 2 && u8[0] === 0x42 && u8[1] === 0x4d
+      ? "image/bmp"
+      : u8.length >= 2 && u8[0] === 0xff && u8[1] === 0xd8
+        ? "image/jpeg"
+        : "image/png";
   return URL.createObjectURL(new Blob([buf], { type: mime }));
 }
 
@@ -559,6 +594,23 @@ export const pdfApi = {
   cleanScannedPages: (docId: string, opts: ScanCleanOptions) =>
     invoke<ScanCleanResult>("clean_scanned_pages", { docId, opts }),
   cancelCleanScannedPages: () => invoke<void>("cancel_clean_scanned_pages"),
+  analyzePhoto: (path: string) => invoke<PhotoScanInfo>("analyze_photo", { path }),
+  photoDisplayJpegUrl: async (path: string, maxSide = 1600): Promise<string> => {
+    const buf = await invoke<ArrayBuffer>("photo_display_jpeg", { path, maxSide });
+    return bytesToImageUrl(buf);
+  },
+  previewPhotoScanUrl: async (
+    item: PhotoScanItem,
+    opts: PhotoScanOptions,
+    maxSide = 1200,
+  ): Promise<string> => {
+    const buf = await invoke<ArrayBuffer>("preview_photo_scan", { item, opts, maxSide });
+    return bytesToImageUrl(buf);
+  },
+  photosToScanPdf: (items: PhotoScanItem[], opts: PhotoScanOptions) =>
+    invoke<DocInfo>("photos_to_scan_pdf", { items, opts }),
+  cancelPhotosToScanPdf: () => invoke<void>("cancel_photos_to_scan_pdf"),
+  clearPhotoScanCache: () => invoke<void>("clear_photo_scan_cache"),
   detectBlankPages: (docId: string) =>
     invoke<BlankPage[]>("detect_blank_pages", { docId }),
   cancelDetectBlankPages: () => invoke<void>("cancel_detect_blank_pages"),
@@ -627,24 +679,7 @@ export const pdfApi = {
         filters: [
           {
             name: "PDF & Images",
-            extensions: [
-              "pdf",
-              "png",
-              "jpg",
-              "jpeg",
-              "jfif",
-              "webp",
-              "avif",
-              "bmp",
-              "gif",
-              "tif",
-              "tiff",
-              "ico",
-              "heic",
-              "heif",
-              "tga",
-              "qoi",
-            ],
+            extensions: ["pdf", ...IMAGE_FILE_EXTENSIONS],
           },
           { name: "All Files", extensions: ["*"] },
         ],
@@ -657,23 +692,20 @@ export const pdfApi = {
         filters: [
           {
             name: "Images",
-            extensions: [
-              "png",
-              "jpg",
-              "jpeg",
-              "jfif",
-              "webp",
-              "avif",
-              "bmp",
-              "gif",
-              "tif",
-              "tiff",
-              "ico",
-              "heic",
-              "heif",
-              "tga",
-              "qoi",
-            ],
+            extensions: [...IMAGE_FILE_EXTENSIONS],
+          },
+          { name: "All Files", extensions: ["*"] },
+        ],
+      })
+    ),
+  pickImageFiles: () =>
+    trackPromise(
+      open({
+        multiple: true,
+        filters: [
+          {
+            name: "Images",
+            extensions: [...IMAGE_FILE_EXTENSIONS],
           },
           { name: "All Files", extensions: ["*"] },
         ],

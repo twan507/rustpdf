@@ -785,3 +785,8 @@ pub struct BlankPagesProgress {
     pub total: usize,
     pub page_index: usize,
 }
+
+// ── Photo to Scan ───────────────────────────────────────────────────────────
+pub use crate::photo_scan::{
+    PhotoPageStyle, PhotoScanInfo, PhotoScanItem, PhotoScanOptions, PhotoScanProgress,
+};

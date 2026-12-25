@@ -153,6 +153,7 @@ pub fn run() {
         compress_cancel: Arc::new(AtomicBool::new(false)),
         scan_clean_cancel: Arc::new(AtomicBool::new(false)),
         blank_pages_cancel: Arc::new(AtomicBool::new(false)),
+        photo_scan_cancel: Arc::new(AtomicBool::new(false)),
         instance_guard: Mutex::new(instance_guard),
         handoff_in_progress: AtomicBool::new(false),
         resume_tabs: Mutex::new(resume_tabs),
@@ -385,6 +386,12 @@ pub fn run() {
             commands::preview_scan_clean,
             commands::clean_scanned_pages,
             commands::cancel_clean_scanned_pages,
+            commands::analyze_photo,
+            commands::photo_display_jpeg,
+            commands::preview_photo_scan,
+            commands::photos_to_scan_pdf,
+            commands::cancel_photos_to_scan_pdf,
+            commands::clear_photo_scan_cache,
             commands::detect_blank_pages,
             commands::cancel_detect_blank_pages,
             commands::list_signing_certs,
@@ -475,6 +482,30 @@ mod tests {
         assert!(!full.include_annotations);
         assert_eq!(full.nup_per_sheet, 4);
         assert_eq!(full.duplex, "long_edge");
+    }
+
+    #[test]
+    fn test_photo_scan_options_serde_snake_case_roundtrip() {
+        use pdf_core::types::{PhotoPageStyle, PhotoScanItem, PhotoScanOptions};
+        let opts = PhotoScanOptions {
+            style: PhotoPageStyle::Photo,
+            keep_color: false,
+            text_weight: -1,
+        };
+        let json = serde_json::to_string(&opts).expect("serialize PhotoScanOptions");
+        assert!(json.contains("\"style\":\"photo\""), "got {json}");
+        let parsed: PhotoScanOptions =
+            serde_json::from_str(r#"{"style":"scan","keep_color":true,"text_weight":2}"#)
+                .expect("deserialize PhotoScanOptions");
+        assert_eq!(parsed.style, PhotoPageStyle::Scan);
+        assert!(parsed.keep_color);
+        assert_eq!(parsed.text_weight, 2);
+
+        let item: PhotoScanItem = serde_json::from_str(
+            r#"{"path":"a.jpg","quad":[[0,0],[1,0],[1,1],[0,1]],"rotate_quarter":1}"#,
+        )
+        .expect("deserialize PhotoScanItem");
+        assert_eq!(item.rotate_quarter, 1);
     }
 
     #[test]

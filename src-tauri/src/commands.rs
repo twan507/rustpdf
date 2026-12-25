@@ -3,8 +3,9 @@ use pdf_core::types::{
     CreateAnnotationReq, DefaultPdfAppStatus, DocInfo, FitMode, FontFamilyInfo, InsertShapeReq,
     MergeInput, NormRect, ObjectStyleExtReq, OcrLangInfo, OcrPagesReq, OcrPagesResult,
     OrganizeStep, PageNumberConfig, PageObjectInfo, PageTextMap, ParagraphInfo, PdfMetadataInfo,
-    PdfMetadataUpdate, PdfSignatureStatus, PdfSpaceAudit, PrintConfig, PrinterInfo,
-    ReplaceParagraphReq, ScanCleanOptions, ScanCleanResult, ScanPageInfo, SearchMatch, ShapeTextSpec, ShellPreviewStatus, SignPdfReq,
+    PdfMetadataUpdate, PdfSignatureStatus, PdfSpaceAudit, PhotoScanInfo, PhotoScanItem,
+    PhotoScanOptions, PrintConfig, PrinterInfo, ReplaceParagraphReq, ScanCleanOptions,
+    ScanCleanResult, ScanPageInfo, SearchMatch, ShapeTextSpec, ShellPreviewStatus, SignPdfReq,
     SigningCertInfo, SmartSearchResponse, WatermarkConfig,
 };
 use crate::markdown::{MarkdownManager, MdDiskChangeInfo, MdDocInfo};
@@ -207,6 +208,7 @@ pub struct AppState {
     pub compress_cancel: Arc<AtomicBool>,
     pub scan_clean_cancel: Arc<AtomicBool>,
     pub blank_pages_cancel: Arc<AtomicBool>,
+    pub photo_scan_cancel: Arc<AtomicBool>,
     pub instance_guard: Mutex<Option<InstanceMutexGuard>>,
     pub handoff_in_progress: AtomicBool,
     pub resume_tabs: Mutex<Option<crate::handoff::ResumeTabsPayload>>,
@@ -1855,6 +1857,73 @@ pub async fn clean_scanned_pages(
 #[tauri::command]
 pub fn cancel_clean_scanned_pages(state: State<'_, AppState>) {
     state.scan_clean_cancel.store(true, Ordering::Relaxed);
+}
+
+#[tauri::command]
+pub async fn analyze_photo(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<PhotoScanInfo, String> {
+    run_blocking(&state, move |mgr| mgr.analyze_photo(&path).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn photo_display_jpeg(
+    state: State<'_, AppState>,
+    path: String,
+    max_side: Option<u32>,
+) -> Result<Response, String> {
+    let side = max_side.unwrap_or(1600).clamp(64, 4096);
+    let bytes = run_blocking(&state, move |mgr| {
+        mgr.photo_display_jpeg(&path, side).map_err(err_str)
+    })
+    .await?;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+pub async fn preview_photo_scan(
+    state: State<'_, AppState>,
+    item: PhotoScanItem,
+    opts: PhotoScanOptions,
+    max_side: Option<u32>,
+) -> Result<Response, String> {
+    let side = max_side.unwrap_or(1200).clamp(64, 4096);
+    let bytes = run_blocking(&state, move |mgr| {
+        mgr.preview_photo_scan(&item, &opts, side).map_err(err_str)
+    })
+    .await?;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+pub async fn photos_to_scan_pdf(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    items: Vec<PhotoScanItem>,
+    opts: PhotoScanOptions,
+) -> Result<DocInfo, String> {
+    let cancel = Arc::clone(&state.photo_scan_cancel);
+    cancel.store(false, Ordering::Relaxed);
+    let mgr = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || {
+        mgr.photos_to_scan_pdf(&items, &opts, &cancel, |progress| {
+            let _ = app.emit("photo-scan-progress", &progress);
+        })
+        .map_err(err_str)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+pub fn cancel_photos_to_scan_pdf(state: State<'_, AppState>) {
+    state.photo_scan_cancel.store(true, Ordering::Relaxed);
+}
+
+#[tauri::command]
+pub fn clear_photo_scan_cache(state: State<'_, AppState>) {
+    state.manager.clear_photo_scan_cache();
 }
 
 #[tauri::command]

@@ -268,6 +268,7 @@ export type ModalKind =
   | "verify_sig"
   | "ocr"
   | "scan_clean"
+  | "photo_scan"
   | "blank_pages"
   | "md_export";
 
@@ -716,6 +717,41 @@ export interface BlankPage {
 }
 
 export interface BlankPagesProgress {
+  done: number;
+  total: number;
+  page_index: number;
+}
+
+// ── Photo to Scan ─────────────────────────────────────────────
+export type PageQuad = [
+  [number, number],
+  [number, number],
+  [number, number],
+  [number, number],
+];
+
+export interface PhotoScanInfo {
+  width_px: number;
+  height_px: number;
+  quad: PageQuad;
+  confident: boolean;
+}
+
+export type PhotoPageStyle = "scan" | "photo";
+
+export interface PhotoScanItem {
+  path: string;
+  quad: PageQuad;
+  rotate_quarter: number;
+}
+
+export interface PhotoScanOptions {
+  style: PhotoPageStyle;
+  keep_color: boolean;
+  text_weight: number;
+}
+
+export interface PhotoScanProgress {
   done: number;
   total: number;
   page_index: number;

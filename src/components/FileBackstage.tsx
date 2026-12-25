@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   ArrowLeft,
+  Camera,
   FileArchive,
   FileOutput,
   FilePlus2,
@@ -273,6 +274,7 @@ export const FileBackstage: React.FC<FileBackstageProps> = ({
 
           <button
             type="button"
+            data-tool="backstage-create"
             className={`backstage-item ${section === "create" ? "active" : ""}`}
             onClick={() => setSection("create")}
           >
@@ -507,6 +509,20 @@ export const FileBackstage: React.FC<FileBackstageProps> = ({
                   <Layers size={20} />
                   <div className="backstage-browse-title">{t.bsCreateMerge}</div>
                   <div className="backstage-browse-sub">{t.bsCreateMergeDesc}</div>
+                </button>
+
+                <button
+                  type="button"
+                  data-tool="backstage-create-photo-scan"
+                  className="backstage-variant-card"
+                  onClick={() => {
+                    onClose();
+                    onOpenModal("photo_scan");
+                  }}
+                >
+                  <Camera size={20} />
+                  <div className="backstage-browse-title">{t.photoScanBtn}</div>
+                  <div className="backstage-browse-sub">{t.photoScanCreateDesc}</div>
                 </button>
               </div>
             </>

@@ -3,6 +3,53 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
+
+function makeSolidPng(w, h, r = 240, g = 240, b = 240) {
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type, data) => {
+    const t = Buffer.from(type, "ascii");
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const body = Buffer.concat([t, data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body), 0);
+    return Buffer.concat([len, body, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const row = Buffer.alloc(1 + w * 3);
+  row[0] = 0;
+  for (let x = 0; x < w; x++) {
+    row[1 + x * 3] = r;
+    row[2 + x * 3] = g;
+    row[3 + x * 3] = b;
+  }
+  const raw = Buffer.concat(Array.from({ length: h }, () => row));
+  const idat = zlib.deflateSync(raw);
+  return Array.from(Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", idat),
+    chunk("IEND", Buffer.alloc(0)),
+  ]));
+}
+const PNG_PHOTO_THUMB_ARR = makeSolidPng(120, 160, 218, 218, 218);
+const PNG_PHOTO_HIRES_ARR = makeSolidPng(320, 440, 232, 236, 244);
+const PNG_PHOTO_PREVIEW_ARR = makeSolidPng(200, 320, 248, 248, 248);
 
 const EDGE_EXE = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
 
@@ -220,6 +267,17 @@ async function main() {
           137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,6,0,0,0,31,21,196,137,
           0,0,0,13,73,68,65,84,120,156,99,248,255,255,63,0,5,254,2,254,167,53,129,132,0,0,0,0,73,69,78,68,174,66,96,130
         ]);
+        const PNG_PHOTO_THUMB = new Uint8Array(${JSON.stringify(PNG_PHOTO_THUMB_ARR)});
+        const PNG_PHOTO_HIRES = new Uint8Array(${JSON.stringify(PNG_PHOTO_HIRES_ARR)});
+        const PNG_PHOTO_PREVIEW = new Uint8Array(${JSON.stringify(PNG_PHOTO_PREVIEW_ARR)});
+        window.__E2E_HOLD_PHOTO_DISPLAY__ = false;
+        window.__E2E_PHOTO_DISPLAY_WAITERS__ = [];
+        window.__E2E_RELEASE_PHOTO_DISPLAY__ = () => {
+          while (window.__E2E_PHOTO_DISPLAY_WAITERS__.length) {
+            window.__E2E_PHOTO_DISPLAY_WAITERS__.shift()();
+          }
+        };
+        window.__E2E_PHOTO_PREVIEW_FAIL__ = false;
         window.__E2E_CALLS__ = [];
         window.__E2E_START_PAGE_SEEN__ = false;
         new MutationObserver((_, watcher) => {
@@ -239,6 +297,12 @@ async function main() {
         window.__E2E_SCAN_STRAIGHTEN_SKIPPED__ = true;
         window.__E2E_BLANK_PAGES__ = [];
         window.__E2E_BLANK_PAGES_DELAY__ = 0;
+        window.__NEXT_PICK_IMAGES__ = ["C:\\\\Temp\\\\photo_a.jpg", "C:\\\\Temp\\\\photo_b.jpg"];
+        window.__E2E_PHOTO_ANALYZE__ = {};
+        window.__E2E_PHOTO_CREATE_HOLD__ = false;
+        window.__E2E_PHOTO_CREATE_FAIL__ = null;
+        let photoCreateReject = null;
+        let photoCreateResolve = null;
         const callbacks = new Map();
         const listeners = [];
         let callbackSeq = 0;
@@ -551,7 +615,12 @@ async function main() {
               if (opts?.directory) return "C:\\\\Temp\\\\OutDir";
               const exts = opts?.filters?.[0]?.extensions || [];
               if (exts.includes("pfx") || exts.includes("p12")) return "C:\\\\Temp\\\\cert.pfx";
-              if (exts.includes("png") && !exts.includes("pdf")) return "C:\\\\Temp\\\\pic.png";
+              if (exts.includes("png") && !exts.includes("pdf")) {
+                if (opts?.multiple) {
+                  return Array.isArray(window.__NEXT_PICK_IMAGES__) ? window.__NEXT_PICK_IMAGES__ : [window.__NEXT_PICK_IMAGES__];
+                }
+                return "C:\\\\Temp\\\\pic.png";
+              }
               if (opts?.multiple) return Array.isArray(window.__NEXT_PICK_PDF__) ? window.__NEXT_PICK_PDF__ : [window.__NEXT_PICK_PDF__];
               return window.__NEXT_PICK_PDF__;
             }
@@ -1485,6 +1554,67 @@ async function main() {
               };
             }
             if (cmd === "cancel_clean_scanned_pages") {
+              return null;
+            }
+            if (cmd === "analyze_photo") {
+              const cfg = (window.__E2E_PHOTO_ANALYZE__ && window.__E2E_PHOTO_ANALYZE__[args.path]) || {};
+              if (cfg.delayMs > 0) await new Promise((r) => __origSetTimeout(r, cfg.delayMs));
+              if (cfg.fail) throw new Error((String(args.path).split(/[\\\\/]/).pop() || "photo") + ": corrupt image");
+              return {
+                width_px: cfg.width_px || 1200,
+                height_px: cfg.height_px || 1600,
+                quad: cfg.quad || [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]],
+                confident: cfg.confident !== undefined ? !!cfg.confident : true
+              };
+            }
+            if (cmd === "photo_display_jpeg") {
+              const maxSide = Number(args.maxSide || 0);
+              if (maxSide > 200) {
+                if (window.__E2E_HOLD_PHOTO_DISPLAY__) {
+                  await new Promise((resolve) => window.__E2E_PHOTO_DISPLAY_WAITERS__.push(resolve));
+                }
+                return PNG_PHOTO_HIRES.buffer.slice(0);
+              }
+              return PNG_PHOTO_THUMB.buffer.slice(0);
+            }
+            if (cmd === "preview_photo_scan") {
+              if (window.__E2E_PHOTO_PREVIEW_FAIL__) {
+                throw new Error("preview failed");
+              }
+              return PNG_PHOTO_PREVIEW.buffer.slice(0);
+            }
+            if (cmd === "photos_to_scan_pdf") {
+              const items = Array.isArray(args.items) ? args.items : [];
+              if (window.__E2E_PHOTO_CREATE_FAIL__) {
+                const err = window.__E2E_PHOTO_CREATE_FAIL__;
+                window.__E2E_PHOTO_CREATE_FAIL__ = null;
+                throw new Error(err);
+              }
+              window.__E2E_EMIT__("photo-scan-progress", { done: 0, total: items.length, page_index: 0 });
+              if (window.__E2E_PHOTO_CREATE_HOLD__) {
+                await new Promise((resolve, reject) => {
+                  photoCreateResolve = resolve;
+                  photoCreateReject = reject;
+                });
+                photoCreateResolve = null;
+                photoCreateReject = null;
+              }
+              window.__E2E_EMIT__("photo-scan-progress", { done: items.length, total: items.length, page_index: Math.max(0, items.length - 1) });
+              docCounter += 1;
+              const st = createDocState("doc-" + docCounter, "Scan 2026-12-25.pdf", null, Math.max(1, items.length));
+              st.dirty = true;
+              return toDocInfo(st);
+            }
+            if (cmd === "cancel_photos_to_scan_pdf") {
+              if (photoCreateReject) {
+                const rej = photoCreateReject;
+                photoCreateReject = null;
+                photoCreateResolve = null;
+                rej(new Error("cancelled"));
+              }
+              return null;
+            }
+            if (cmd === "clear_photo_scan_cache") {
               return null;
             }
             if (cmd === "replace_paragraph_text" || cmd === "split_text_block" || cmd === "join_text_blocks") {
@@ -7309,7 +7439,549 @@ async function main() {
     await sleep(80);
     assert(exceptions.length === 0, `Suite 37: Uncaught JS exceptions: ${JSON.stringify(exceptions)}`);
     console.log("SUITE 37 PASS: In-Page Image Text Selection (Dwell, Fast Flip, Drag-Copy, Pending Drag Label & Silent Errors)");
-    console.log("\nALL 37 E2E SUITES PASSED!");
+
+    // =========================================================================
+    // SUITE 38: Photos to Scan Modal (3 Entry Points, Quad Drag & Keyboard, Self-Intersection Guard,
+    //           Style Toggle, Progress/Cancel/Error, Discard Confirm, 1366x768 Ribbon Fit, VI/EN)
+    // =========================================================================
+    await send("Emulation.setDeviceMetricsOverride", { width: 1366, height: 768, deviceScaleFactor: 1, mobile: false });
+    await sleep(80);
+
+    // Close all currently open tabs so we start on the empty Start screen
+    while ((await evalJs(`document.querySelectorAll('.doc-tab').length`)) > 0) {
+      await evalJs(`document.querySelector('.doc-tab-close')?.click()`);
+      await sleep(70);
+      if (await evalJs(`!!document.querySelector('[data-tool="confirm-discard"]')`)) {
+        await evalJs(`document.querySelector('[data-tool="confirm-discard"]')?.click()`);
+        await sleep(70);
+      }
+    }
+
+    const VI_RE_38 = /[àáảãạăắằẳẵặâấầẩẫậèéẻẽẹêếềểễệìíỉĩịòóỏõọôốồổỗộơớờởỡợùúủũụưứừửữựỳýỷỹỵđĐ]/;
+
+    for (const lang of ["vi", "en"]) {
+      const curLang = await evalJs(`document.documentElement.lang`);
+      if (curLang !== lang) {
+        await evalJs(`document.querySelector('[data-tool="toggle-lang"]')?.click()`);
+        await sleep(80);
+      }
+
+      // 1. Entry point #1: Pages ribbon visible with NO open file, zero horizontal overflow at 1366x768
+      await evalJs(`document.querySelectorAll('.ribbon-tab-btn')[3]?.click()`);
+      await sleep(100);
+      const ribbon38 = await evalJs(`(() => {
+        const bar = document.querySelector('.ribbon-bar');
+        const barRect = bar.getBoundingClientRect();
+        const btns = Array.from(bar.querySelectorAll('button[data-tool]'));
+        const tools = btns.map(b => b.getAttribute('data-tool'));
+        const clipped = btns.filter(b => b.getBoundingClientRect().right > barRect.right + 1).map(b => b.getAttribute('data-tool'));
+        const ps = document.querySelector('[data-tool="page-photo-scan"]');
+        return {
+          openTabs: document.querySelectorAll('.doc-tab').length,
+          scrollWidth: Math.round(bar.scrollWidth),
+          clientWidth: Math.round(bar.clientWidth),
+          clipped,
+          tools,
+          barText: bar.innerText,
+          label: ps?.innerText?.trim(),
+          tip: ps?.getAttribute('title') || ps?.getAttribute('data-tooltip') || '',
+          disabled: !!ps?.disabled,
+        };
+      })()`);
+      assert(ribbon38.openTabs === 0, `Suite 38 [${lang}]: Expected 0 open tabs on Start screen`);
+      assert(
+        ribbon38.scrollWidth <= ribbon38.clientWidth && ribbon38.clipped.length === 0,
+        `Suite 38 [${lang}]: Pages ribbon overflows at 1366x768: ${JSON.stringify(ribbon38)}`
+      );
+      const scPos = ribbon38.tools.indexOf("page-scan-clean");
+      assert(
+        scPos >= 0 && ribbon38.tools[scPos + 1] === "page-photo-scan" && !ribbon38.disabled,
+        `Suite 38 [${lang}]: page-photo-scan must be enabled right after page-scan-clean: ${JSON.stringify(ribbon38)}`
+      );
+      if (lang === "vi") {
+        assert(ribbon38.label === "Ảnh thành scan", `Suite 38 [vi]: ribbon label=${ribbon38.label}`);
+      } else {
+        assert(ribbon38.label === "Photos to Scan", `Suite 38 [en]: ribbon label=${ribbon38.label}`);
+        assert(!VI_RE_38.test(ribbon38.barText), `Suite 38 [en]: VI leak in Pages ribbon: ${ribbon38.barText}`);
+      }
+
+      // Click Pages ribbon button -> opens empty PhotoScanModal -> Cancel closes directly (no confirm)
+      await evalJs(`document.querySelector('[data-tool="page-photo-scan"]')?.click()`);
+      assert(await waitForCond(`!!document.querySelector('[data-tool="photoscan-modal"]')`, 1500, 25), `Suite 38 [${lang}]: Modal did not open from Pages ribbon`);
+      assert(await evalJs(`!!document.querySelector('[data-tool="photoscan-pick"]') && !!document.querySelector('[data-tool="photoscan-create"]')?.disabled`), `Suite 38 [${lang}]: Empty state broken`);
+      await evalJs(`document.querySelector('[data-tool="photoscan-cancel"]')?.click()`);
+      assert(await waitForCond(`!document.querySelector('[data-tool="photoscan-modal"]')`, 1000, 25), `Suite 38 [${lang}]: Empty modal did not close on Cancel`);
+
+      // 2. Entry point #2: File -> Create card after Merge PDF
+      await evalJs(`document.querySelector('[data-tool="file-tab"]')?.click()`);
+      await sleep(70);
+      await evalJs(`document.querySelector('[data-tool="backstage-create"]')?.click()`);
+      await sleep(70);
+      const createCard = await evalJs(`(() => {
+        const card = document.querySelector('[data-tool="backstage-create-photo-scan"]');
+        return { exists: !!card, text: card?.innerText?.trim() || '' };
+      })()`);
+      assert(createCard.exists, `Suite 38 [${lang}]: Create -> Photos to Scan card missing`);
+      if (lang === "en") assert(!VI_RE_38.test(createCard.text), `Suite 38 [en]: VI leak in Create card: ${createCard.text}`);
+
+      // Drop image while FileBackstage dialog is open -> must NOT open modal on top, shows toast
+      await evalJs(`window.__E2E_EMIT__("tauri://drag-drop", { paths: ["C:\\\\Temp\\\\blocked.jpg"], position: { x: 400, y: 400 } })`);
+      await sleep(100);
+      const blockedDrop = await evalJs(`({
+        modalOpen: !!document.querySelector('[data-tool="photoscan-modal"]'),
+        toast: document.querySelector('.toast')?.textContent?.trim() || '',
+      })`);
+      const expBlockedToast = lang === "vi" ? "Đóng hộp thoại đang mở rồi thả ảnh lại." : "Close the open dialog, then drop the photos again.";
+      assert(!blockedDrop.modalOpen && blockedDrop.toast === expBlockedToast, `Suite 38 [${lang}]: Drop while backstage open failed: ${JSON.stringify(blockedDrop)}`);
+
+      // Click Create card -> opens PhotoScanModal -> close
+      await evalJs(`document.querySelector('[data-tool="backstage-create-photo-scan"]')?.click()`);
+      assert(await waitForCond(`!!document.querySelector('[data-tool="photoscan-modal"]')`, 1500, 25), `Suite 38 [${lang}]: Modal did not open from Create`);
+      await evalJs(`document.querySelector('[data-tool="photoscan-cancel"]')?.click()`);
+      assert(await waitForCond(`!document.querySelector('[data-tool="photoscan-modal"]')`, 1000, 25), `Suite 38 [${lang}]: Modal did not close`);
+
+      // 3. Entry point #3: Drop unsupported file -> updated toast; then drop mixed PDF + photos
+      await evalJs(`window.__E2E_EMIT__("tauri://drag-drop", { paths: ["C:\\\\Temp\\\\notes.txt"], position: { x: 400, y: 400 } })`);
+      await sleep(100);
+      const badDropToast = await evalJs(`document.querySelector('.toast')?.textContent?.trim() || ''`);
+      const expBadToast = lang === "vi" ? "Chỉ mở được tệp PDF, Markdown và ảnh." : "Only PDF, Markdown and image files can be opened.";
+      assert(badDropToast === expBadToast, `Suite 38 [${lang}]: Unsupported drop toast mismatch: ${badDropToast}`);
+
+      await evalJs(`window.__E2E_PHOTO_ANALYZE__ = {
+        "C:\\\\Temp\\\\doc1.jpg": { width_px: 1200, height_px: 1600, quad: [[0.12, 0.12], [0.88, 0.12], [0.88, 0.88], [0.12, 0.88]], confident: false },
+        "C:\\\\Temp\\\\doc2.jpg": { width_px: 1200, height_px: 1600, quad: [[0.08, 0.08], [0.92, 0.08], [0.92, 0.92], [0.08, 0.92]], confident: true },
+        "C:\\\\Temp\\\\doc3_broken.jpg": { fail: true },
+        "C:\\\\Temp\\\\doc4.jpg": { width_px: 1600, height_px: 1200, quad: [[0.15, 0.08], [0.85, 0.08], [0.85, 0.92], [0.15, 0.92]], confident: false },
+        "C:\\\\Temp\\\\doc_slow.jpg": { width_px: 1600, height_px: 1200, quad: [[0.15, 0.08], [0.85, 0.08], [0.85, 0.92], [0.15, 0.92]], confident: true }
+      };`);
+      await evalJs(`window.__E2E_CALLS__ = []`);
+      await evalJs(`window.__E2E_EMIT__("tauri://drag-drop", { paths: ["C:\\\\Temp\\\\MixedDrop.pdf", "C:\\\\Temp\\\\doc1.jpg", "C:\\\\Temp\\\\doc2.jpg"], position: { x: 400, y: 400 } })`);
+      assert(
+        await waitForCond(`!!document.querySelector('[data-tool="photoscan-modal"]') && document.querySelectorAll('[data-tool="photoscan-item"][data-status="ready"]').length === 2`, 2500, 30),
+        `Suite 38 [${lang}]: Mixed drop did not open modal with 2 ready photos`
+      );
+      assert(
+        await waitForCond(`document.querySelectorAll('.doc-tab').length === 1 && document.querySelector('.doc-tab')?.textContent?.includes('MixedDrop.pdf')`, 2000, 30),
+        `Suite 38 [${lang}]: Mixed drop did not open MixedDrop.pdf tab`
+      );
+
+      // Drop a 3rd broken image while modal is open -> appended, shows error, excluded from page count
+      await evalJs(`window.__E2E_EMIT__("tauri://drag-drop", { paths: ["C:\\\\Temp\\\\doc3_broken.jpg"], position: { x: 400, y: 400 } })`);
+      assert(
+        await waitForCond(`document.querySelectorAll('[data-tool="photoscan-item"][data-status="error"]').length === 1`, 2000, 30),
+        `Suite 38 [${lang}]: Dropped broken photo did not show error state`
+      );
+      const listState1 = await evalJs(`({
+        totalItems: document.querySelectorAll('[data-tool="photoscan-item"]').length,
+        pageBadges: Array.from(document.querySelectorAll('[data-tool="photoscan-pageno"]')).map(el => el.textContent.trim()),
+        checkBadges: Array.from(document.querySelectorAll('[data-tool="photoscan-check-badge"]')).map(el => el.textContent.trim()),
+        reminder: document.querySelector('[data-tool="photoscan-check-reminder"]')?.textContent?.trim() || '',
+        createText: document.querySelector('[data-tool="photoscan-create"]')?.textContent?.trim() || '',
+        createDisabled: !!document.querySelector('[data-tool="photoscan-create"]')?.disabled,
+        modalText: document.querySelector('[data-tool="photoscan-modal"]')?.innerText || '',
+      })`);
+      assert(
+        listState1.totalItems === 3 &&
+          JSON.stringify(listState1.pageBadges) === '["1","2"]' &&
+          listState1.checkBadges.length === 1 &&
+          !listState1.createDisabled,
+        `Suite 38 [${lang}]: List/check-badge/count mismatch: ${JSON.stringify(listState1)}`
+      );
+      if (lang === "vi") {
+        assert(listState1.checkBadges[0] === "Xem lại góc", `Suite 38 [vi]: checkBadge=${listState1.checkBadges[0]}`);
+        assert(listState1.reminder === "Có\u00A01 ảnh nên xem lại góc.", `Suite 38 [vi]: reminder=${listState1.reminder}`);
+        assert(listState1.createText === "Tạo PDF\u00A02 trang", `Suite 38 [vi]: createText=${listState1.createText}`);
+      } else {
+        assert(listState1.checkBadges[0] === "Check corners", `Suite 38 [en]: checkBadge=${listState1.checkBadges[0]}`);
+        assert(listState1.reminder === "1 photo needs a corner check.", `Suite 38 [en]: reminder=${listState1.reminder}`);
+        assert(listState1.createText === "Create\u00A02-page PDF", `Suite 38 [en]: createText=${listState1.createText}`);
+        assert(!VI_RE_38.test(listState1.modalText), `Suite 38 [en]: VI leak in PhotoScanModal: ${listState1.modalText}`);
+      }
+
+      // 4. Reorder with Alt+ArrowDown and delete broken item
+      await evalJs(`document.querySelector('[data-tool="photoscan-item"][data-index="0"]')?.focus()`);
+      await sleep(40);
+      await keyPress("ArrowDown", "ArrowDown", 1 /* Alt */);
+      await sleep(80);
+      const orderAfterAlt = await evalJs(`Array.from(document.querySelectorAll('[data-tool="photoscan-item"] .photoscan-row-name')).map(el => el.textContent.trim())`);
+      assert(
+        orderAfterAlt[0] === "doc2.jpg" && orderAfterAlt[1] === "doc1.jpg",
+        `Suite 38 [${lang}]: Alt+ArrowDown did not reorder items: ${JSON.stringify(orderAfterAlt)}`
+      );
+      // Remove broken item (index 2)
+      await evalJs(`document.querySelector('[data-tool="photoscan-item"][data-index="2"] [data-tool="photoscan-remove"]')?.click()`);
+      await sleep(60);
+      assert(
+        (await evalJs(`document.querySelectorAll('[data-tool="photoscan-item"]').length`)) === 2,
+        `Suite 38 [${lang}]: Remove button did not delete broken item`
+      );
+
+      // 4b. Pointer-drag reorder (DOWN & UP), Esc cancel during drag, compact row height, & clickable reminder jump
+      await evalJs(`window.__E2E_EMIT__("tauri://drag-drop", { paths: ["C:\\\\Temp\\\\doc4.jpg"], position: { x: 400, y: 400 } })`);
+      assert(
+        await waitForCond(`document.querySelectorAll('[data-tool="photoscan-item"][data-status="ready"]').length === 3`, 2000, 30),
+        `Suite 38 [${lang}]: doc4.jpg did not reach ready state`
+      );
+      // Verify no HTML5 draggable attribute on list rows and compact height (52-56px target)
+      const rowMetrics38 = await evalJs(`(() => {
+        const rows = Array.from(document.querySelectorAll('[data-tool="photoscan-item"]'));
+        return {
+          anyHtml5Draggable: rows.some(r => r.getAttribute('draggable') === 'true'),
+          heights: rows.map(r => Math.round(r.getBoundingClientRect().height)),
+          reminderTag: document.querySelector('[data-tool="photoscan-check-reminder"]')?.tagName || '',
+        };
+      })()`);
+      assert(
+        !rowMetrics38.anyHtml5Draggable,
+        `Suite 38 [${lang}]: List rows must not use HTML5 draggable: ${JSON.stringify(rowMetrics38)}`
+      );
+      assert(
+        rowMetrics38.heights.every((h) => h >= 48 && h <= 58),
+        `Suite 38 [${lang}]: List row heights out of compact 52-56px range: ${JSON.stringify(rowMetrics38.heights)}`
+      );
+      assert(
+        rowMetrics38.reminderTag === "BUTTON",
+        `Suite 38 [${lang}]: Check-corners reminder must be a clickable <button>: ${rowMetrics38.reminderTag}`
+      );
+
+      // Order right now is [doc2.jpg (ok), doc1.jpg (unreviewed), doc4.jpg (unreviewed)]
+      // Click reminder from index 0 (doc2.jpg) -> jumps to doc1.jpg -> click again -> doc4.jpg -> click again -> wraps to doc1.jpg
+      await evalJs(`document.querySelector('[data-tool="photoscan-item"][data-index="0"]')?.click()`);
+      await sleep(40);
+      await evalJs(`document.querySelector('[data-tool="photoscan-check-reminder"]')?.click()`);
+      await sleep(40);
+      const jump1 = await evalJs(`document.querySelector('[data-tool="photoscan-item"].active .photoscan-row-name')?.textContent?.trim()`);
+      assert(jump1 === "doc1.jpg", `Suite 38 [${lang}]: First reminder click expected doc1.jpg, got ${jump1}`);
+      await evalJs(`document.querySelector('[data-tool="photoscan-check-reminder"]')?.click()`);
+      await sleep(40);
+      const jump2 = await evalJs(`document.querySelector('[data-tool="photoscan-item"].active .photoscan-row-name')?.textContent?.trim()`);
+      assert(jump2 === "doc4.jpg", `Suite 38 [${lang}]: Second reminder click expected doc4.jpg, got ${jump2}`);
+      await evalJs(`document.querySelector('[data-tool="photoscan-check-reminder"]')?.click()`);
+      await sleep(40);
+      const jump3 = await evalJs(`document.querySelector('[data-tool="photoscan-item"].active .photoscan-row-name')?.textContent?.trim()`);
+      assert(jump3 === "doc1.jpg", `Suite 38 [${lang}]: Wrap-around reminder click expected doc1.jpg, got ${jump3}`);
+
+      // Real mouse pointer drag DOWN: drag index 0 (doc2.jpg) to bottom half of index 2 (doc4.jpg)
+      const rowRectsDown = await evalJs(`Array.from(document.querySelectorAll('[data-tool="photoscan-item"]')).map(el => { const r = el.getBoundingClientRect(); return { cx: r.left + r.width / 2, top: r.top, bottom: r.bottom, cy: r.top + r.height / 2 }; })`);
+      await mouseMove(rowRectsDown[0].cx, rowRectsDown[0].cy, 0);
+      await mouseDown(rowRectsDown[0].cx, rowRectsDown[0].cy);
+      await mouseMove(rowRectsDown[2].cx, rowRectsDown[2].bottom - 4, 1);
+      await sleep(50);
+      const downEdge = await evalJs(`document.querySelector('[data-tool="photoscan-item"][data-index="2"]')?.getAttribute('data-drop-edge')`);
+      assert(downEdge === "after", `Suite 38 [${lang}]: Expected drop-after indicator on index 2 while dragging down, got ${downEdge}`);
+      await mouseUp(rowRectsDown[2].cx, rowRectsDown[2].bottom - 4);
+      await sleep(60);
+      const orderAfterDown = await evalJs(`Array.from(document.querySelectorAll('[data-tool="photoscan-item"] .photoscan-row-name')).map(el => el.textContent.trim())`);
+      assert(
+        JSON.stringify(orderAfterDown) === '["doc1.jpg","doc4.jpg","doc2.jpg"]',
+        `Suite 38 [${lang}]: Pointer drag down produced wrong order: ${JSON.stringify(orderAfterDown)}`
+      );
+
+      // Real mouse pointer drag UP: drag index 2 (doc2.jpg) to top half of index 0 (doc1.jpg)
+      const rowRectsUp = await evalJs(`Array.from(document.querySelectorAll('[data-tool="photoscan-item"]')).map(el => { const r = el.getBoundingClientRect(); return { cx: r.left + r.width / 2, top: r.top, bottom: r.bottom, cy: r.top + r.height / 2 }; })`);
+      await mouseMove(rowRectsUp[2].cx, rowRectsUp[2].cy, 0);
+      await mouseDown(rowRectsUp[2].cx, rowRectsUp[2].cy);
+      await mouseMove(rowRectsUp[0].cx, rowRectsUp[0].top + 4, 1);
+      await sleep(50);
+      const upEdge = await evalJs(`document.querySelector('[data-tool="photoscan-item"][data-index="0"]')?.getAttribute('data-drop-edge')`);
+      assert(upEdge === "before", `Suite 38 [${lang}]: Expected drop-before indicator on index 0 while dragging up, got ${upEdge}`);
+      await mouseUp(rowRectsUp[0].cx, rowRectsUp[0].top + 4);
+      await sleep(60);
+      const orderAfterUp = await evalJs(`Array.from(document.querySelectorAll('[data-tool="photoscan-item"] .photoscan-row-name')).map(el => el.textContent.trim())`);
+      assert(
+        JSON.stringify(orderAfterUp) === '["doc2.jpg","doc1.jpg","doc4.jpg"]',
+        `Suite 38 [${lang}]: Pointer drag up produced wrong order: ${JSON.stringify(orderAfterUp)}`
+      );
+
+      // Esc during pointer drag cancels drag cleanly WITHOUT closing modal or opening discard confirm
+      const rowRectsEsc = await evalJs(`Array.from(document.querySelectorAll('[data-tool="photoscan-item"]')).map(el => { const r = el.getBoundingClientRect(); return { cx: r.left + r.width / 2, top: r.top, bottom: r.bottom, cy: r.top + r.height / 2 }; })`);
+      await mouseMove(rowRectsEsc[0].cx, rowRectsEsc[0].cy, 0);
+      await mouseDown(rowRectsEsc[0].cx, rowRectsEsc[0].cy);
+      await mouseMove(rowRectsEsc[2].cx, rowRectsEsc[2].bottom - 4, 1);
+      await sleep(50);
+      await keyPress("Escape", "Escape");
+      await sleep(50);
+      await mouseUp(rowRectsEsc[2].cx, rowRectsEsc[2].bottom - 4);
+      await sleep(60);
+      const escDragState = await evalJs(`({
+        modalOpen: !!document.querySelector('[data-tool="photoscan-modal"]'),
+        discardOpen: !!document.querySelector('[data-tool="photoscan-discard-confirm"]'),
+        anyDropEdge: !!document.querySelector('[data-drop-edge]'),
+        order: Array.from(document.querySelectorAll('[data-tool="photoscan-item"] .photoscan-row-name')).map(el => el.textContent.trim()),
+      })`);
+      assert(
+        escDragState.modalOpen &&
+          !escDragState.discardOpen &&
+          !escDragState.anyDropEdge &&
+          JSON.stringify(escDragState.order) === '["doc2.jpg","doc1.jpg","doc4.jpg"]',
+        `Suite 38 [${lang}]: Esc during pointer drag did not cancel cleanly: ${JSON.stringify(escDragState)}`
+      );
+
+      // 4c. Slow 1600px display load + immediate rotate (must NOT get stuck at 120px thumb),
+      //     result sheet aspect ratio matches preview naturalWidth/naturalHeight, & preview error clears busy badge
+      await evalJs(`window.__E2E_HOLD_PHOTO_DISPLAY__ = true; window.__E2E_PHOTO_DISPLAY_WAITERS__ = [];`);
+      await evalJs(`window.__E2E_EMIT__("tauri://drag-drop", { paths: ["C:\\\\Temp\\\\doc_slow.jpg"], position: { x: 400, y: 400 } })`);
+      assert(
+        await waitForCond(`document.querySelectorAll('[data-tool="photoscan-item"][data-status="ready"]').length === 4`, 2000, 30),
+        `Suite 38 [${lang}]: doc_slow.jpg did not reach ready state`
+      );
+      await evalJs(`document.querySelector('[data-tool="photoscan-item"][data-index="3"]')?.click()`);
+      assert(
+        await waitForCond(`window.__E2E_PHOTO_DISPLAY_WAITERS__.length > 0 && document.querySelector('[data-tool="photoscan-photo-box"] img')?.naturalWidth === 120`, 2000, 25),
+        `Suite 38 [${lang}]: doc_slow.jpg did not start held 1600px load over 120px thumb`
+      );
+      // Rotate immediately while 1600px display JPEG is still in flight
+      await evalJs(`document.querySelector('[data-tool="photoscan-rotate-right"]')?.click()`);
+      await sleep(60);
+      await evalJs(`window.__E2E_HOLD_PHOTO_DISPLAY__ = false; window.__E2E_RELEASE_PHOTO_DISPLAY__();`);
+      assert(
+        await waitForCond(`document.querySelector('[data-tool="photoscan-photo-box"] img')?.naturalWidth === 320`, 2000, 25),
+        `Suite 38 [${lang}]: Photo stayed stuck on 120px thumbnail after rotating during 1600px load`
+      );
+
+      // Rotate back to 0 (raw photo is 1600x1200 landscape, preview PNG is 200x320 portrait) -> result sheet must match 200/320 with zero side bars
+      await evalJs(`document.querySelector('[data-tool="photoscan-rotate-left"]')?.click()`);
+      assert(
+        await waitForCond(`(() => { const img = document.querySelector('[data-tool="photoscan-result-sheet"] img'); return !!img && img.complete && img.naturalWidth === 200 && img.naturalHeight === 320 && !document.querySelector('[data-tool="photoscan-preview-busy"]'); })()`, 2500, 30),
+        `Suite 38 [${lang}]: Preview image 200x320 did not load cleanly`
+      );
+      const aspectCheck = await evalJs(`(() => {
+        const sheet = document.querySelector('[data-tool="photoscan-result-sheet"]').getBoundingClientRect();
+        const img = document.querySelector('[data-tool="photoscan-result-sheet"] img').getBoundingClientRect();
+        return { sheetW: sheet.width, sheetH: sheet.height, imgW: img.width, imgH: img.height, ratio: sheet.width / sheet.height };
+      })()`);
+      assert(
+        Math.abs(aspectCheck.ratio - 200 / 320) < 0.04 &&
+          Math.abs(aspectCheck.imgW - aspectCheck.sheetW) <= 2 &&
+          Math.abs(aspectCheck.imgH - aspectCheck.sheetH) <= 2,
+        `Suite 38 [${lang}]: Result sheet aspect ratio did not match preview 200x320: ${JSON.stringify(aspectCheck)}`
+      );
+
+      // Preview failure -> busy badge must turn off, old image replaced by photoScanReadError, and rotating retries cleanly
+      await evalJs(`window.__E2E_PHOTO_PREVIEW_FAIL__ = true;`);
+      await evalJs(`document.querySelector('[data-tool="photoscan-rotate-right"]')?.click()`);
+      assert(
+        await waitForCond(`!!document.querySelector('[data-tool="photoscan-preview-error"]') && !document.querySelector('[data-tool="photoscan-preview-busy"]')`, 2000, 30),
+        `Suite 38 [${lang}]: Preview failure stayed stuck on busy or did not show error`
+      );
+      const prevErrState = await evalJs(`({
+        errText: document.querySelector('[data-tool="photoscan-preview-error"]')?.textContent?.trim() || '',
+        hasOldImg: !!document.querySelector('[data-tool="photoscan-result-sheet"] img'),
+      })`);
+      const expPrevErr = lang === "vi" ? "Không đọc được ảnh này." : "This photo could not be read.";
+      assert(
+        prevErrState.errText === expPrevErr && !prevErrState.hasOldImg,
+        `Suite 38 [${lang}]: Preview error mismatch: ${JSON.stringify(prevErrState)}`
+      );
+      await evalJs(`window.__E2E_PHOTO_PREVIEW_FAIL__ = false;`);
+      await evalJs(`document.querySelector('[data-tool="photoscan-rotate-left"]')?.click()`);
+      assert(
+        await waitForCond(`!document.querySelector('[data-tool="photoscan-preview-error"]') && !!document.querySelector('[data-tool="photoscan-result-sheet"] img')`, 2000, 30),
+        `Suite 38 [${lang}]: Rotating after preview error did not retry and recover`
+      );
+
+      // Remove temporary doc_slow.jpg (index 3) and doc4.jpg (index 2) so remaining steps operate on [doc2.jpg, doc1.jpg]
+      await evalJs(`document.querySelector('[data-tool="photoscan-item"][data-index="3"] [data-tool="photoscan-remove"]')?.click()`);
+      await sleep(50);
+      await evalJs(`document.querySelector('[data-tool="photoscan-item"][data-index="2"] [data-tool="photoscan-remove"]')?.click()`);
+      await sleep(50);
+      assert(
+        (await evalJs(`document.querySelectorAll('[data-tool="photoscan-item"]').length`)) === 2,
+        `Suite 38 [${lang}]: Cleanup of temporary doc4/doc_slow failed`
+      );
+
+      // Select doc1.jpg (index 1, which has confident=false)
+      await evalJs(`document.querySelector('[data-tool="photoscan-item"][data-index="1"]')?.click()`);
+      await sleep(320);
+
+      // 5. Mouse drag corner 0: magnifier appears opposite corner, dragging out to backdrop does NOT close modal,
+      //    check-corners badge clears, and preview_photo_scan receives updated quad!
+      const geom38 = await evalJs(`(() => {
+        const box = document.querySelector('[data-tool="photoscan-photo-box"]').getBoundingClientRect();
+        const c0 = document.querySelector('[data-tool="photoscan-corner-0"]').getBoundingClientRect();
+        const c2 = document.querySelector('[data-tool="photoscan-corner-2"]').getBoundingClientRect();
+        return {
+          box: { left: box.left, top: box.top, w: box.width, h: box.height },
+          c0: { x: c0.left + c0.width / 2, y: c0.top + c0.height / 2, w: c0.width, h: c0.height },
+          c2: { x: c2.left + c2.width / 2, y: c2.top + c2.height / 2 },
+        };
+      })()`);
+      assert(geom38.c0.w >= 24 && geom38.c0.h >= 24, `Suite 38 [${lang}]: Corner handle smaller than 24px: ${JSON.stringify(geom38.c0)}`);
+
+      await evalJs(`window.__E2E_CALLS__ = []`);
+      await mouseMove(geom38.c0.x, geom38.c0.y, 0);
+      await mouseDown(geom38.c0.x, geom38.c0.y);
+      await mouseMove(geom38.c0.x + 24, geom38.c0.y + 20, 1);
+      await sleep(60);
+      const magState = await evalJs(`({
+        exists: !!document.querySelector('[data-tool="photoscan-magnifier"]'),
+        pos: document.querySelector('[data-tool="photoscan-magnifier"]')?.getAttribute('data-pos'),
+      })`);
+      assert(magState.exists && magState.pos === "bottom-right", `Suite 38 [${lang}]: Magnifier missing or covering corner 0: ${JSON.stringify(magState)}`);
+
+      // Drag cursor outside the modal card onto the backdrop and release -> modal MUST stay open
+      await mouseMove(10, 10, 1);
+      await mouseUp(10, 10);
+      await sleep(360);
+      assert(await evalJs(`!!document.querySelector('[data-tool="photoscan-modal"]')`), `Suite 38 [${lang}]: Releasing corner drag outside modal closed the modal`);
+      assert(
+        (await evalJs(`document.querySelectorAll('[data-tool="photoscan-check-badge"]').length`)) === 0 &&
+          !(await evalJs(`!!document.querySelector('[data-tool="photoscan-check-reminder"]')`)),
+        `Suite 38 [${lang}]: Check corners badge/reminder did not disappear after editing quad`
+      );
+      const dragPreviewCall = await evalJs(`[...window.__E2E_CALLS__].reverse().find(c => c.cmd === 'preview_photo_scan')`);
+      assert(
+        dragPreviewCall && dragPreviewCall.args?.item?.quad?.[0]?.[0] >= 0 && dragPreviewCall.args?.item?.quad?.[0]?.[1] >= 0,
+        `Suite 38 [${lang}]: preview_photo_scan not invoked with clamped quad after drag: ${JSON.stringify(dragPreviewCall)}`
+      );
+
+      // 6. Self-intersection guard: drag corner 0 past corner 2 (BR) -> quad must stay valid & non-self-intersecting
+      await evalJs(`window.__E2E_CALLS__ = []`);
+      const c0Now = await evalJs(`(() => { const r = document.querySelector('[data-tool="photoscan-corner-0"]').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+      await mouseMove(c0Now.x, c0Now.y, 0);
+      await mouseDown(c0Now.x, c0Now.y);
+      await mouseMove(geom38.c2.x + 25, geom38.c2.y + 25, 1);
+      await mouseUp(geom38.c2.x + 25, geom38.c2.y + 25);
+      await sleep(340);
+      const safeQuadCall = await evalJs(`[...window.__E2E_CALLS__].reverse().find(c => c.cmd === 'preview_photo_scan')`);
+      const q = safeQuadCall?.args?.item?.quad;
+      assert(
+        q && q[0][0] < q[2][0] && q[0][1] < q[2][1] && q[0][0] < q[1][0] && q[0][1] < q[3][1],
+        `Suite 38 [${lang}]: Self-intersection guard failed: ${JSON.stringify(q)}`
+      );
+
+      // 7. Keyboard nudge on corner 1 (Tab/focus + Shift+ArrowLeft) sends updated quad
+      await evalJs(`document.querySelector('[data-tool="photoscan-whole"]')?.click()`);
+      await sleep(320);
+      await evalJs(`window.__E2E_CALLS__ = []`);
+      await evalJs(`document.querySelector('[data-tool="photoscan-corner-1"]')?.focus()`);
+      await sleep(40);
+      await keyPress("ArrowLeft", "ArrowLeft", 8 /* Shift */);
+      await sleep(340);
+      const keyPreviewCall = await evalJs(`[...window.__E2E_CALLS__].reverse().find(c => c.cmd === 'preview_photo_scan')`);
+      assert(
+        keyPreviewCall && keyPreviewCall.args?.item?.quad?.[1]?.[0] < 0.99 && keyPreviewCall.args?.item?.quad?.[1]?.[0] > 0.90,
+        `Suite 38 [${lang}]: Shift+ArrowLeft on corner 1 did not send shifted quad: ${JSON.stringify(keyPreviewCall)}`
+      );
+
+      // 8. Switch page style Scan <-> Photo
+      await evalJs(`window.__E2E_CALLS__ = []`);
+      await evalJs(`document.querySelector('[data-tool="photoscan-style-photo"]')?.click()`);
+      await sleep(340);
+      const photoStyleState = await evalJs(`({
+        keepColorVisible: !!document.querySelector('[data-tool="photoscan-keep-color"]'),
+        weightVisible: !!document.querySelector('[data-tool="photoscan-weight"]'),
+        call: [...window.__E2E_CALLS__].reverse().find(c => c.cmd === 'preview_photo_scan'),
+      })`);
+      assert(
+        !photoStyleState.keepColorVisible &&
+          !photoStyleState.weightVisible &&
+          photoStyleState.call?.args?.opts?.style === "photo",
+        `Suite 38 [${lang}]: Photo style toggle failed: ${JSON.stringify(photoStyleState)}`
+      );
+      await evalJs(`document.querySelector('[data-tool="photoscan-style-scan"]')?.click()`);
+      await sleep(80);
+      assert(await evalJs(`!!document.querySelector('[data-tool="photoscan-keep-color"]')`), `Suite 38 [${lang}]: Scan style did not restore keep-color`);
+
+      // 9. Progress + Cancel while creating -> invokes cancel_photos_to_scan_pdf, keeps modal & items open
+      await evalJs(`window.__E2E_PHOTO_CREATE_HOLD__ = true; window.__E2E_CALLS__ = []`);
+      await evalJs(`document.querySelector('[data-tool="photoscan-create"]')?.click()`);
+      assert(
+        await waitForCond(`!!document.querySelector('[data-tool="photoscan-progress"]')`, 1500, 25),
+        `Suite 38 [${lang}]: Progress bar did not appear during create`
+      );
+      const progText = await evalJs(`document.querySelector('[data-tool="photoscan-progress"]')?.textContent?.trim() || ''`);
+      const expProg = lang === "vi" ? "Đang xử lý ảnh\u00A01/2…" : "Processing photo\u00A01 of\u00A02…";
+      assert(progText === expProg, `Suite 38 [${lang}]: Progress text mismatch: ${progText}`);
+      await evalJs(`document.querySelector('[data-tool="photoscan-cancel"]')?.click()`);
+      assert(
+        await waitForCond(`!document.querySelector('[data-tool="photoscan-progress"]') && !!document.querySelector('[data-tool="photoscan-modal"]')`, 1500, 25),
+        `Suite 38 [${lang}]: Cancel during create did not stop cleanly`
+      );
+      assert(
+        await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'cancel_photos_to_scan_pdf') && document.querySelectorAll('[data-tool="photoscan-item"]').length === 2`),
+        `Suite 38 [${lang}]: Cancel did not call cancel_photos_to_scan_pdf or lost items`
+      );
+
+      // 10. Error on one photo during create -> mentions filename, keeps items intact
+      await evalJs(`window.__E2E_PHOTO_CREATE_HOLD__ = false; window.__E2E_PHOTO_CREATE_FAIL__ = "doc2.jpg: file not found";`);
+      await evalJs(`document.querySelector('[data-tool="photoscan-create"]')?.click()`);
+      assert(
+        await waitForCond(`!!document.querySelector('[data-tool="photoscan-error"]')`, 1500, 25),
+        `Suite 38 [${lang}]: Create failure did not show error banner`
+      );
+      const errText = await evalJs(`document.querySelector('[data-tool="photoscan-error"]')?.textContent?.trim() || ''`);
+      assert(
+        errText.includes("doc2.jpg") && (await evalJs(`document.querySelectorAll('[data-tool="photoscan-item"]').length`)) === 2,
+        `Suite 38 [${lang}]: Create failure must include filename and keep items: ${errText}`
+      );
+
+      // 11. Discard confirmation on close (Cancel -> Stay keeps modal; then Create succeeds -> opens unsaved dirty tab)
+      await evalJs(`document.querySelector('[data-tool="photoscan-cancel"]')?.click()`);
+      assert(
+        await waitForCond(`!!document.querySelector('[data-tool="photoscan-discard-confirm"]')`, 1000, 25),
+        `Suite 38 [${lang}]: Discard confirm dialog did not appear`
+      );
+      const confirmText = await evalJs(`document.querySelector('[data-tool="photoscan-discard-confirm"]')?.innerText || ''`);
+      if (lang === "vi") {
+        assert(confirmText.includes("Bỏ các ảnh đang chỉnh?"), `Suite 38 [vi]: confirmText=${confirmText}`);
+      } else {
+        assert(confirmText.includes("Discard these photos?") && !VI_RE_38.test(confirmText), `Suite 38 [en]: confirmText=${confirmText}`);
+      }
+      await evalJs(`document.querySelector('[data-tool="photoscan-discard-stay"]')?.click()`);
+      assert(
+        await waitForCond(`!document.querySelector('[data-tool="photoscan-discard-confirm"]') && !!document.querySelector('[data-tool="photoscan-modal"]')`, 1000, 25),
+        `Suite 38 [${lang}]: Stay button did not keep modal open`
+      );
+
+      // Now finish Create -> modal closes, new unsaved dirty tab opens with toast
+      await evalJs(`document.querySelector('[data-tool="photoscan-create"]')?.click()`);
+      assert(
+        await waitForCond(`!document.querySelector('[data-tool="photoscan-modal"]') && document.querySelector('.doc-tab.active')?.textContent?.includes('Scan 2026-12-25.pdf')`, 2500, 30),
+        `Suite 38 [${lang}]: Successful create did not open Scan PDF tab`
+      );
+      const createdCheck = await evalJs(`({
+        tabText: document.querySelector('.doc-tab.active')?.textContent?.trim() || '',
+        toast: document.querySelector('.toast')?.textContent?.trim() || '',
+      })`);
+      const expDoneToast = lang === "vi" ? "Đã tạo PDF\u00A02 trang từ ảnh" : "Created a\u00A02-page PDF from photos";
+      assert(
+        createdCheck.tabText.includes("*") && createdCheck.toast === expDoneToast,
+        `Suite 38 [${lang}]: Created tab must be dirty with toast: ${JSON.stringify(createdCheck)}`
+      );
+
+      // 12. Drop 2 photos -> Esc triggers discard confirm -> Discard closes modal cleanly
+      await evalJs(`window.__E2E_EMIT__("tauri://drag-drop", { paths: ["C:\\\\Temp\\\\doc1.jpg", "C:\\\\Temp\\\\doc2.jpg"], position: { x: 400, y: 400 } })`);
+      assert(
+        await waitForCond(`!!document.querySelector('[data-tool="photoscan-modal"]') && document.querySelectorAll('[data-tool="photoscan-item"][data-status="ready"]').length === 2`, 2000, 30),
+        `Suite 38 [${lang}]: Drop 2 photos for Esc-discard test did not open modal`
+      );
+      await keyPress("Escape", "Escape");
+      assert(
+        await waitForCond(`!!document.querySelector('[data-tool="photoscan-discard-confirm"]')`, 1000, 25),
+        `Suite 38 [${lang}]: Escape with 2 photos did not trigger discard confirm`
+      );
+      await evalJs(`document.querySelector('[data-tool="photoscan-discard-yes"]')?.click()`);
+      assert(
+        await waitForCond(`!document.querySelector('[data-tool="photoscan-modal"]')`, 1000, 25),
+        `Suite 38 [${lang}]: Discard button did not close modal`
+      );
+
+      // Clean up open tabs for next language pass
+      while ((await evalJs(`document.querySelectorAll('.doc-tab').length`)) > 0) {
+        await evalJs(`document.querySelector('.doc-tab-close')?.click()`);
+        await sleep(70);
+        if (await evalJs(`!!document.querySelector('[data-tool="confirm-discard"]')`)) {
+          await evalJs(`document.querySelector('[data-tool="confirm-discard"]')?.click()`);
+          await sleep(70);
+        }
+      }
+    }
+
+    await send("Emulation.setDeviceMetricsOverride", { width: 1360, height: 860, deviceScaleFactor: 1, mobile: false });
+    assert(exceptions.length === 0, `Suite 38: Uncaught JS exceptions: ${JSON.stringify(exceptions)}`);
+    console.log("SUITE 38 PASS: Photos to Scan Modal (3 Entry Points, Quad Drag & Keyboard, Self-Intersection, Style, Progress/Cancel/Error, Discard Confirm, 1366x768, VI/EN)");
+    console.log("\nALL 38 E2E SUITES PASSED!");
     ws.close();
   } finally {
     try { await closeBrowser(); } catch {}
