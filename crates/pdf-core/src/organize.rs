@@ -1,8 +1,9 @@
 use crate::coords::xobject_placement_matrix;
-use crate::pdfium_ffi::{OwnedDoc, OwnedPage, PdfiumApi, FPDF_BITMAP_BGRA};
+use crate::image_decode::{load_prepared_image_into_obj, prepare_image_for_pdf};
+use crate::pdfium_ffi::{OwnedDoc, OwnedPage, PdfiumApi};
 use crate::types::{FitMode, NormRect, OrganizeStep, PdfError, PdfResult};
 use std::collections::HashMap;
-use std::ffi::{c_double, c_int, c_void};
+use std::ffi::{c_double, c_int};
 
 pub fn crop_pages(
     api: &PdfiumApi,
@@ -374,12 +375,8 @@ pub fn append_image_page(
     page_w: f32,
     page_h: f32,
 ) -> PdfResult<()> {
-    let rgba = crate::image_decode::decode_image_to_rgba(img_bytes)?;
-    let (iw, ih) = rgba.dimensions();
-    let mut bgra = rgba.into_raw();
-    for px in bgra.chunks_exact_mut(4) {
-        px.swap(0, 2);
-    }
+    let mut prepared = prepare_image_for_pdf(img_bytes)?;
+    let (iw, ih) = (prepared.width, prepared.height);
 
     let pw = page_w.max(72.0);
     let ph = page_h.max(72.0);
@@ -393,32 +390,28 @@ pub fn append_image_page(
     let oy = ((ph as f64) - draw_h) * 0.5;
 
     unsafe {
-        let mut page = (api.fpdf_page_new)(out_doc.doc, out_idx, pw as c_double, ph as c_double);
+        let page = (api.fpdf_page_new)(out_doc.doc, out_idx, pw as c_double, ph as c_double);
         if page.is_null() {
             return Err(PdfError::Other("FPDFPage_New failed".into()));
         }
-        let bmp = (api.fpdf_bitmap_create_ex)(
-            iw as c_int,
-            ih as c_int,
-            FPDF_BITMAP_BGRA,
-            bgra.as_mut_ptr() as *mut c_void,
-            (iw * 4) as c_int,
-        );
-        if !bmp.is_null() {
-            let img_obj = (api.fpdf_page_obj_new_image_obj)(out_doc.doc);
-            if !img_obj.is_null() {
-                let ok = (api.fpdf_image_obj_set_bitmap)(&mut page, 1, img_obj, bmp);
-                if ok != 0 {
-                    (api.fpdf_image_obj_set_matrix)(img_obj, draw_w, 0.0, 0.0, draw_h, ox, oy);
-                    (api.fpdf_page_insert_object)(page, img_obj);
-                    (api.fpdf_page_generate_content)(page);
-                } else {
-                    (api.fpdf_page_obj_destroy)(img_obj);
-                }
-            }
-            (api.fpdf_bitmap_destroy)(bmp);
+        let img_obj = (api.fpdf_page_obj_new_image_obj)(out_doc.doc);
+        if img_obj.is_null() {
+            (api.fpdf_close_page)(page);
+            return Err(PdfError::Other("FPDFPageObj_NewImageObj failed".into()));
         }
+        let res = load_prepared_image_into_obj(api, page, img_obj, &mut prepared, img_bytes);
+        if let Err(e) = res {
+            (api.fpdf_page_obj_destroy)(img_obj);
+            (api.fpdf_close_page)(page);
+            return Err(e);
+        }
+        (api.fpdf_image_obj_set_matrix)(img_obj, draw_w, 0.0, 0.0, draw_h, ox, oy);
+        (api.fpdf_page_insert_object)(page, img_obj);
+        let gen_ok = (api.fpdf_page_generate_content)(page);
         (api.fpdf_close_page)(page);
+        if gen_ok == 0 {
+            return Err(PdfError::Other("FPDFPage_GenerateContent failed".into()));
+        }
     }
     Ok(())
 }

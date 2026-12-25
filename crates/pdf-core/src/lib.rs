@@ -28,6 +28,8 @@ pub use atomic_io::atomic_write_file;
 pub use security::enrich_pdf_metadata_and_outlines;
 
 #[cfg(test)]
+mod image_embed_tests;
+#[cfg(test)]
 mod image_text_tests;
 #[cfg(test)]
 mod tests;

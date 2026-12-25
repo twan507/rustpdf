@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Phone photos rotated on their side (`crates/pdf-core/src/image_decode.rs`):** Photos and images carrying an EXIF Orientation tag (1 through 8) now stand upright when previewed as thumbnails or placed into a PDF, without double-rotating AVIF or HEIC files.
+- **Image pages recognized by Scan Clean (`crates/pdf-core/src/image_decode.rs`, `organize.rs`, `objects.rs`):** Opaque images inserted, replaced, or merged into a PDF no longer carry an unused soft mask (`/SMask`), so Scan Clean detects and cleans pages created from JPEG, PNG, and WebP images while transparent images such as PNG stamps stay see-through.
+- **Smaller PDFs from JPEG and lossy images (`crates/pdf-core/src/image_decode.rs`, `organize.rs`, `objects.rs`):** Upright 8-bit grayscale and 3-channel JPEGs are now embedded directly as `/DCTDecode` streams instead of being re-compressed with Flate, stripping EXIF, GPS, XMP, embedded thumbnails, comments, and trailing post-EOI data first while preserving colour profiles and Adobe markers. Oriented JPEGs (EXIF 2–8) and opaque lossy sources (HEIC, AVIF, lossy WebP) are encoded at JPEG quality 92, while CMYK/uncertain JPEGs and lossless formats keep their decoded pixel values.
+
 ---
 
 ## [1.0.4] - 2026-12-24

@@ -1,9 +1,10 @@
 use crate::coords::PageGeometry;
 use crate::draw_font::{along, DrawFont, FontSet};
 use crate::fonts;
+use crate::image_decode::{load_prepared_image_into_obj, prepare_image_for_pdf};
 use crate::pdfium_ffi::{
     FpdfDocument, FpdfFont, FpdfPageObject, FpdfPageObjectMark, FpdfTextPage,
-    FsMatrix, FsQuadPointsF, OwnedDoc, OwnedPage, PdfiumApi, FPDF_BITMAP_BGRA,
+    FsMatrix, FsQuadPointsF, OwnedDoc, OwnedPage, PdfiumApi,
     FPDF_FILLMODE_ALTERNATE, FPDF_FILLMODE_NONE, FPDF_LINECAP_BUTT,
     FPDF_LINEJOIN_MITER, FPDF_PAGEOBJ_FORM, FPDF_PAGEOBJ_IMAGE, FPDF_PAGEOBJ_PATH,
     FPDF_PAGEOBJ_SHADING, FPDF_PAGEOBJ_TEXT, FPDF_SEGMENT_BEZIERTO, FPDF_SEGMENT_LINETO,
@@ -2225,12 +2226,7 @@ pub fn insert_image_object(
     img_bytes: &[u8],
     norm_rect: NormRect,
 ) -> PdfResult<()> {
-    let rgba = crate::image_decode::decode_image_to_rgba(img_bytes)?;
-    let (iw, ih) = rgba.dimensions();
-    let mut bgra = rgba.into_raw();
-    for px in bgra.chunks_exact_mut(4) {
-        px.swap(0, 2);
-    }
+    let mut prepared = prepare_image_for_pdf(img_bytes)?;
 
     let page = OwnedPage::load(api, doc.doc, page_index)?;
     let geom = page.geometry();
@@ -2239,27 +2235,15 @@ pub fn insert_image_object(
     let ph = (pt - pb).max(1.0) as f64;
 
     unsafe {
-        let bmp = (api.fpdf_bitmap_create_ex)(
-            iw as c_int,
-            ih as c_int,
-            FPDF_BITMAP_BGRA,
-            bgra.as_mut_ptr() as *mut c_void,
-            (iw * 4) as c_int,
-        );
-        if bmp.is_null() {
-            return Err(PdfError::Other("FPDFBitmap_CreateEx failed".into()));
-        }
         let img_obj = (api.fpdf_page_obj_new_image_obj)(doc.doc);
         if img_obj.is_null() {
-            (api.fpdf_bitmap_destroy)(bmp);
             return Err(PdfError::Other("FPDFPageObj_NewImageObj failed".into()));
         }
-        let mut p_handle = page.page;
-        let ok = (api.fpdf_image_obj_set_bitmap)(&mut p_handle, 1, img_obj, bmp);
-        (api.fpdf_bitmap_destroy)(bmp);
-        if ok == 0 {
+        if let Err(e) =
+            load_prepared_image_into_obj(api, page.page, img_obj, &mut prepared, img_bytes)
+        {
             (api.fpdf_page_obj_destroy)(img_obj);
-            return Err(PdfError::Other("FPDFImageObj_SetBitmap failed".into()));
+            return Err(e);
         }
         (api.fpdf_image_obj_set_matrix)(img_obj, pw, 0.0, 0.0, ph, pl as f64, pb as f64);
         (api.fpdf_page_insert_object)(page.page, img_obj);
@@ -2277,12 +2261,7 @@ pub fn replace_image_object(
     obj_index: usize,
     img_bytes: &[u8],
 ) -> PdfResult<()> {
-    let rgba = crate::image_decode::decode_image_to_rgba(img_bytes)?;
-    let (iw, ih) = rgba.dimensions();
-    let mut bgra = rgba.into_raw();
-    for px in bgra.chunks_exact_mut(4) {
-        px.swap(0, 2);
-    }
+    let mut prepared = prepare_image_for_pdf(img_bytes)?;
 
     let page = OwnedPage::load(api, doc.doc, page_index)?;
     let count = unsafe { (api.fpdf_page_count_objects)(page.page) }.max(0) as usize;
@@ -2309,23 +2288,8 @@ pub fn replace_image_object(
         (api.fpdf_page_obj_get_matrix)(img_obj, &mut mat);
     }
 
+    load_prepared_image_into_obj(api, page.page, img_obj, &mut prepared, img_bytes)?;
     unsafe {
-        let bmp = (api.fpdf_bitmap_create_ex)(
-            iw as c_int,
-            ih as c_int,
-            FPDF_BITMAP_BGRA,
-            bgra.as_mut_ptr() as *mut c_void,
-            (iw * 4) as c_int,
-        );
-        if bmp.is_null() {
-            return Err(PdfError::Other("FPDFBitmap_CreateEx failed".into()));
-        }
-        let mut p_handle = page.page;
-        let ok = (api.fpdf_image_obj_set_bitmap)(&mut p_handle, 1, img_obj, bmp);
-        (api.fpdf_bitmap_destroy)(bmp);
-        if ok == 0 {
-            return Err(PdfError::Other("FPDFImageObj_SetBitmap failed".into()));
-        }
         (api.fpdf_image_obj_set_matrix)(
             img_obj,
             mat.a as f64,
