@@ -16710,3 +16710,1152 @@ fn test_delete_pages_and_insert_blank_page_in_place_preserves_outlines_forms_met
         "incremental save on signed PDF must preserve recoverable signed revision"
     );
 }
+
+fn build_text_pages_pdf(labels: &[&str], initial_rotations: &[i32]) -> Vec<u8> {
+    use lopdf::{dictionary, Document, Object, Stream};
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let mut page_ids = Vec::with_capacity(labels.len());
+    for (i, label) in labels.iter().enumerate() {
+        let content = Stream::new(
+            lopdf::Dictionary::new(),
+            format!("BT /F1 18 Tf 72 720 Td ({label}) Tj ET\n").into_bytes(),
+        );
+        let content_id = doc.add_object(content);
+        let mut pdict = dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => font_id },
+            },
+            "Contents" => content_id,
+        };
+        let rot = initial_rotations.get(i).copied().unwrap_or(0).rem_euclid(4);
+        if rot != 0 {
+            pdict.set(b"Rotate", Object::Integer((rot * 90) as i64));
+        }
+        page_ids.push(doc.add_object(pdict));
+    }
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => page_ids.iter().map(|&id| Object::Reference(id)).collect::<Vec<_>>(),
+            "Count" => page_ids.len() as i64,
+        }),
+    );
+    let root_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set(b"Root", root_id);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn test_combine_interleaved_repeated_and_rotations() {
+    use crate::types::CombinePage;
+
+    let mgr = DocumentManager::new();
+    let a = mgr
+        .open_bytes(
+            "source_a.pdf",
+            build_text_pages_pdf(&["A_PAGE_1", "A_PAGE_2", "A_PAGE_3"], &[0, 1, 0]),
+        )
+        .expect("open A");
+    let b = mgr
+        .open_bytes(
+            "source_b.pdf",
+            build_text_pages_pdf(&["B_PAGE_1", "B_PAGE_2"], &[0, 2]),
+        )
+        .expect("open B");
+
+    let picks = vec![
+        CombinePage { doc_id: a.doc_id.clone(), page_index: 1, rotate_delta: 1 },  // rot 1+1=2
+        CombinePage { doc_id: b.doc_id.clone(), page_index: 0, rotate_delta: 3 },  // rot 0+3=3
+        CombinePage { doc_id: a.doc_id.clone(), page_index: 0, rotate_delta: -1 }, // rot 0-1=3
+        CombinePage { doc_id: b.doc_id.clone(), page_index: 1, rotate_delta: 0 },  // rot 2+0=2
+        CombinePage { doc_id: a.doc_id.clone(), page_index: 1, rotate_delta: 0 },  // repeated A p1, rot 1
+        CombinePage { doc_id: a.doc_id.clone(), page_index: 2, rotate_delta: 2 },  // rot 0+2=2
+    ];
+
+    let combined = mgr
+        .combine_pages_to_doc(&picks, "Combined 2026-12-25.pdf")
+        .expect("combine pages");
+
+    assert_eq!(combined.file_name, "Combined 2026-12-25.pdf");
+    assert!(combined.file_path.is_none());
+    assert!(combined.dirty);
+    assert!(!combined.is_encrypted);
+    assert_eq!(combined.page_count, 6);
+
+    let expected_texts = [
+        "A_PAGE_2", "B_PAGE_1", "A_PAGE_1", "B_PAGE_2", "A_PAGE_2", "A_PAGE_3",
+    ];
+    let expected_rots = [2, 3, 3, 2, 1, 2];
+    for i in 0..6 {
+        let txt = mgr.extract_page_text(&combined.doc_id, i).expect("extract text");
+        assert!(
+            txt.contains(expected_texts[i]),
+            "page {i}: expected {}, got {txt:?}",
+            expected_texts[i]
+        );
+        assert_eq!(
+            combined.pages[i].rotation.rem_euclid(4),
+            expected_rots[i],
+            "page {i} rotation mismatch"
+        );
+    }
+
+    // Source tabs must remain completely unchanged
+    let a_after = mgr.get_doc_info(&a.doc_id).unwrap();
+    let b_after = mgr.get_doc_info(&b.doc_id).unwrap();
+    assert_eq!(a_after.page_count, 3);
+    assert_eq!(a_after.pages[1].rotation, 1);
+    assert_eq!(a_after.revision, a.revision);
+    assert_eq!(b_after.page_count, 2);
+    assert_eq!(b_after.pages[1].rotation, 2);
+    assert_eq!(b_after.revision, b.revision);
+}
+
+#[test]
+fn test_combine_carries_unsaved_edits() {
+    use crate::types::CombinePage;
+
+    let mgr = DocumentManager::new();
+    let a = mgr
+        .open_bytes("draft_a.pdf", build_text_pages_pdf(&["ORIG_A"], &[0]))
+        .expect("open a");
+    let b = mgr
+        .open_bytes("draft_b.pdf", build_text_pages_pdf(&["ORIG_B"], &[0]))
+        .expect("open b");
+
+    let a_edited = mgr
+        .add_text_object(
+            &a.doc_id,
+            0,
+            "UNSAVED_EDIT_ALPHA",
+            0.15,
+            0.35,
+            "Arial",
+            false,
+            false,
+            16.0,
+            [0, 0, 0, 255],
+        )
+        .expect("edit a");
+    let b_edited = mgr
+        .add_text_object(
+            &b.doc_id,
+            0,
+            "UNSAVED_EDIT_BETA",
+            0.15,
+            0.35,
+            "Arial",
+            false,
+            false,
+            16.0,
+            [0, 0, 0, 255],
+        )
+        .expect("edit b");
+    assert!(a_edited.dirty && b_edited.dirty);
+
+    let combined = mgr
+        .combine_pages_to_doc(
+            &[
+                CombinePage { doc_id: b.doc_id.clone(), page_index: 0, rotate_delta: 0 },
+                CombinePage { doc_id: a.doc_id.clone(), page_index: 0, rotate_delta: 0 },
+            ],
+            "UnsavedMerged.pdf",
+        )
+        .expect("combine unsaved");
+
+    assert_eq!(combined.page_count, 2);
+    assert!(mgr.extract_page_text(&combined.doc_id, 0).unwrap().contains("UNSAVED_EDIT_BETA"));
+    assert!(mgr.extract_page_text(&combined.doc_id, 1).unwrap().contains("UNSAVED_EDIT_ALPHA"));
+}
+
+#[test]
+fn test_combine_password_protection_first_protected_source() {
+    use crate::types::CombinePage;
+
+    let mgr = DocumentManager::new();
+    let plain_bytes = build_text_pages_pdf(&["PLAIN_P1"], &[0]);
+    let enc1_bytes = crate::security::encrypt_pdf_bytes(
+        &build_text_pages_pdf(&["ENC1_P1"], &[0]),
+        "pw-alpha",
+        "pw-alpha",
+    )
+    .expect("encrypt 1");
+    let enc2_bytes = crate::security::encrypt_pdf_bytes(
+        &build_text_pages_pdf(&["ENC2_P1"], &[0]),
+        "pw-beta",
+        "pw-beta",
+    )
+    .expect("encrypt 2");
+
+    let plain = mgr.open_bytes("plain.pdf", plain_bytes).expect("open plain");
+    let enc1 = mgr
+        .open_detached_bytes(
+            enc1_bytes,
+            "enc1.pdf".into(),
+            None,
+            false,
+            Some("pw-alpha".into()),
+        )
+        .expect("open enc1");
+    let enc2 = mgr
+        .open_detached_bytes(
+            enc2_bytes,
+            "enc2.pdf".into(),
+            None,
+            false,
+            Some("pw-beta".into()),
+        )
+        .expect("open enc2");
+    assert!(!plain.is_encrypted);
+    assert!(enc1.is_encrypted);
+    assert!(enc2.is_encrypted);
+
+    // Order: plain -> enc2 -> enc1 => protection must come from enc2 ("pw-beta")
+    let out_enc = mgr
+        .combine_pages_to_doc(
+            &[
+                CombinePage { doc_id: plain.doc_id.clone(), page_index: 0, rotate_delta: 0 },
+                CombinePage { doc_id: enc2.doc_id.clone(), page_index: 0, rotate_delta: 0 },
+                CombinePage { doc_id: enc1.doc_id.clone(), page_index: 0, rotate_delta: 0 },
+            ],
+            "ProtectedCombined.pdf",
+        )
+        .expect("combine protected");
+    assert!(out_enc.is_encrypted);
+    assert_eq!(out_enc.page_count, 3);
+
+    let raw = mgr.get_raw_bytes(&out_enc.doc_id).unwrap();
+    assert!(crate::security::is_pdf_encrypted(&raw));
+    let verifier = DocumentManager::new();
+    assert!(
+        verifier
+            .open_detached_bytes(raw.clone(), "check.pdf".into(), None, false, None)
+            .is_err(),
+        "protected combined PDF must reject empty password"
+    );
+    assert!(
+        verifier
+            .open_detached_bytes(
+                raw.clone(),
+                "check.pdf".into(),
+                None,
+                false,
+                Some("pw-alpha".into()),
+            )
+            .is_err(),
+        "protected combined PDF must use FIRST protected source password (pw-beta), not pw-alpha"
+    );
+    let reopened = verifier
+        .open_detached_bytes(
+            raw,
+            "check.pdf".into(),
+            None,
+            false,
+            Some("pw-beta".into()),
+        )
+        .expect("reopen with pw-beta");
+    assert_eq!(reopened.page_count, 3);
+    assert!(verifier.extract_page_text(&reopened.doc_id, 0).unwrap().contains("PLAIN_P1"));
+    assert!(verifier.extract_page_text(&reopened.doc_id, 1).unwrap().contains("ENC2_P1"));
+    assert!(verifier.extract_page_text(&reopened.doc_id, 2).unwrap().contains("ENC1_P1"));
+
+    // Unprotected sources only => unprotected output
+    let out_plain = mgr
+        .combine_pages_to_doc(
+            &[
+                CombinePage { doc_id: plain.doc_id.clone(), page_index: 0, rotate_delta: 0 },
+                CombinePage { doc_id: plain.doc_id.clone(), page_index: 0, rotate_delta: 0 },
+            ],
+            "PlainCombined.pdf",
+        )
+        .expect("combine plain");
+    assert!(!out_plain.is_encrypted);
+    let raw_plain = mgr.get_raw_bytes(&out_plain.doc_id).unwrap();
+    assert!(!crate::security::is_pdf_encrypted(&raw_plain));
+}
+
+#[test]
+fn test_combine_preserves_annotations_form_fields_and_signature_visuals_pixels() {
+    use crate::types::{CombinePage, CreateAnnotationReq, SignCertSource, SignPdfReq};
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    // Helper: build a PDF with filled form field (no /AP, relies on /AcroForm /DR + /NeedAppearances),
+    // a hierarchical parent/child form field, and an external-style /Sig widget with visual /AP /N.
+    let build_form_and_ext_sig_pdf = |field_val: &str, with_ext_sig: bool| -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let content_id = doc.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            format!("BT /F1 16 Tf 72 760 Td (FORM_BASE_{field_val}) Tj ET\n").into_bytes(),
+        ));
+        let page_id = doc.new_object_id();
+
+        // Filled text widget WITHOUT /AP stream (needs /AcroForm to render in PDFium!)
+        let tx_widget_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("ContractNo"),
+            "V" => Object::string_literal(field_val),
+            "DA" => Object::string_literal("/Helv 14 Tf 0 0 0.8 rg"),
+            "Rect" => vec![72.into(), 650.into(), 320.into(), 680.into()],
+            "F" => 4i64,
+            "P" => page_id,
+        });
+
+        // Hierarchical parent field + child widget
+        let parent_id = doc.new_object_id();
+        let child_widget_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "Parent" => parent_id,
+            "Rect" => vec![72.into(), 590.into(), 320.into(), 620.into()],
+            "F" => 4i64,
+            "P" => page_id,
+        });
+        doc.objects.insert(
+            parent_id,
+            Object::Dictionary(dictionary! {
+                "FT" => "Tx",
+                "T" => Object::string_literal("Department"),
+                "V" => Object::string_literal("ENG-2026"),
+                "DA" => Object::string_literal("/Helv 12 Tf 0.1 0.5 0.1 rg"),
+                "Kids" => vec![child_widget_id.into()],
+            }),
+        );
+
+        let mut annots: Vec<Object> = vec![tx_widget_id.into(), child_widget_id.into()];
+        let mut fields: Vec<Object> = vec![tx_widget_id.into(), parent_id.into()];
+
+        if with_ext_sig {
+            // External-style digital signature widget whose visible badge is ONLY inside /AP /N
+            let ap_stream = Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "BBox" => vec![0.into(), 0.into(), 180.into(), 60.into()],
+                    "Resources" => dictionary! {
+                        "Font" => dictionary! { "F1" => font_id },
+                    },
+                },
+                b"q 0.85 0.1 0.1 rg 0 0 180 60 re f 1 1 1 rg BT /F1 14 Tf 14 24 Td (DIGITALLY SIGNED) Tj ET Q\n"
+                    .to_vec(),
+            );
+            let ap_id = doc.add_object(ap_stream);
+            let sig_val_id = doc.add_object(dictionary! {
+                "Type" => "Sig",
+                "Filter" => "Adobe.PPKLite",
+                "SubFilter" => "adbe.pkcs7.detached",
+                "ByteRange" => vec![0.into(), 10.into(), 20.into(), 30.into()],
+                "Contents" => Object::String(vec![0u8; 32], lopdf::StringFormat::Hexadecimal),
+            });
+            let sig_widget_id = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Widget",
+                "FT" => "Sig",
+                "T" => Object::string_literal("ExtSig1"),
+                "V" => sig_val_id,
+                "Rect" => vec![350.into(), 500.into(), 530.into(), 560.into()],
+                "F" => 132i64,
+                "P" => page_id,
+                "AP" => dictionary! { "N" => ap_id },
+            });
+            annots.push(sig_widget_id.into());
+            fields.push(sig_widget_id.into());
+        }
+
+        doc.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "F1" => font_id },
+                },
+                "Contents" => content_id,
+                "Annots" => annots,
+            }),
+        );
+        let acroform_id = doc.add_object(dictionary! {
+            "Fields" => fields,
+            "NeedAppearances" => true,
+            "DR" => dictionary! {
+                "Font" => dictionary! { "Helv" => font_id },
+            },
+            "DA" => Object::string_literal("/Helv 12 Tf 0 g"),
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1i64,
+            }),
+        );
+        let root_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "AcroForm" => acroform_id,
+        });
+        doc.trailer.set(b"Root", root_id);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    };
+
+    let mgr = DocumentManager::new();
+    let doc1 = mgr
+        .open_bytes("form_annot.pdf", build_form_and_ext_sig_pdf("HD-ALPHA-01", false))
+        .expect("open doc1");
+    // Add Highlight + Note + Ink annotations to doc1 page 0
+    mgr.add_page_annotation(
+        &doc1.doc_id,
+        0,
+        &CreateAnnotationReq::Highlight {
+            rects: vec![NormRect { x: 0.12, y: 0.08, w: 0.35, h: 0.04 }],
+            color_rgba: [255, 230, 0, 160],
+        },
+    )
+    .expect("add highlight");
+    mgr.add_page_annotation(
+        &doc1.doc_id,
+        0,
+        &CreateAnnotationReq::Note {
+            x: 0.8,
+            y: 0.15,
+            contents: "Check this clause".into(),
+            color_rgba: [255, 190, 20, 255],
+        },
+    )
+    .expect("add note");
+    mgr.add_page_annotation(
+        &doc1.doc_id,
+        0,
+        &CreateAnnotationReq::Ink {
+            strokes: vec![vec![[0.15, 0.45], [0.35, 0.48], [0.45, 0.43]]],
+            color_rgba: [200, 20, 20, 255],
+            stroke_width: 3.0,
+        },
+    )
+    .expect("add ink");
+
+    // Source 2: colliding field name "ContractNo" = "HD-BETA-02" + external /Sig /AP widget
+    let doc2 = mgr
+        .open_bytes("ext_sig_form.pdf", build_form_and_ext_sig_pdf("HD-BETA-02", true))
+        .expect("open doc2");
+
+    // Source 3: signed with RustPDF's own sign_pdf
+    let doc3 = mgr
+        .open_bytes("rustpdf_signed.pdf", build_text_pages_pdf(&["SIGNED_CONTRACT"], &[0]))
+        .expect("open doc3");
+    mgr.sign_pdf(
+        &doc3.doc_id,
+        &SignPdfReq {
+            source: SignCertSource::SelfSigned {
+                common_name: "Combine Signer".into(),
+            },
+            page_index: 0,
+            rect: NormRect { x: 0.55, y: 0.78, w: 0.35, h: 0.12 },
+            signer_label: "Combine Signer".into(),
+            reason: "Approved".into(),
+            location: "VN".into(),
+            stamp_png_bytes: None,
+        },
+    )
+    .expect("sign doc3");
+
+    let render_doc_page = |doc_id: &str, p_idx: usize| -> (u32, u32, Vec<u8>) {
+        let bytes = mgr.get_raw_bytes(doc_id).unwrap();
+        with_pdfium(|api| {
+            let d = OwnedDoc::from_bytes(api, bytes, None)?;
+            render_page_bgra(api, &d, p_idx, 1.0, 1200)
+        })
+        .unwrap()
+    };
+
+    let orig1 = render_doc_page(&doc1.doc_id, 0);
+    let orig2 = render_doc_page(&doc2.doc_id, 0);
+    let orig3 = render_doc_page(&doc3.doc_id, 0);
+
+    // Combine: [doc1 p0, doc2 p0, doc3 p0, doc1 p0 (repeated!)]
+    let combined = mgr
+        .combine_pages_to_doc(
+            &[
+                CombinePage { doc_id: doc1.doc_id.clone(), page_index: 0, rotate_delta: 0 },
+                CombinePage { doc_id: doc2.doc_id.clone(), page_index: 0, rotate_delta: 0 },
+                CombinePage { doc_id: doc3.doc_id.clone(), page_index: 0, rotate_delta: 0 },
+                CombinePage { doc_id: doc1.doc_id.clone(), page_index: 0, rotate_delta: 0 },
+            ],
+            "RichCombined.pdf",
+        )
+        .expect("combine rich");
+    assert_eq!(combined.page_count, 4);
+
+    let assert_pixels_match = |label: &str, a: &(u32, u32, Vec<u8>), b: &(u32, u32, Vec<u8>)| {
+        assert_eq!((a.0, a.1), (b.0, b.1), "{label}: dimensions mismatch");
+        let total_px = (a.0 as usize) * (a.1 as usize);
+        let mut diff_px = 0usize;
+        for (pa, pb) in a.2.as_chunks::<4>().0.iter().zip(b.2.as_chunks::<4>().0.iter()) {
+            let d = (pa[0] as i32 - pb[0] as i32)
+                .abs()
+                .max((pa[1] as i32 - pb[1] as i32).abs())
+                .max((pa[2] as i32 - pb[2] as i32).abs());
+            if d > 8 {
+                diff_px += 1;
+            }
+        }
+        let ratio = (diff_px as f64) / (total_px.max(1) as f64);
+        assert!(
+            ratio < 0.002,
+            "{label}: pixel diff too large: {diff_px}/{total_px} ({:.4}%)",
+            ratio * 100.0
+        );
+    };
+
+    let assert_non_white_in_pdf_rect = |label: &str, img: &(u32, u32, Vec<u8>), rect_pdf: [f32; 4]| {
+        let (w, h, ref bgra) = *img;
+        // PDF media box is 595 x 842; image is rendered at scale 1.0 (top-down Y)
+        let x0 = ((rect_pdf[0] / 595.0) * w as f32).floor().max(0.0) as u32;
+        let x1 = ((rect_pdf[2] / 595.0) * w as f32).ceil().min(w as f32) as u32;
+        let y0 = (((842.0 - rect_pdf[3]) / 842.0) * h as f32).floor().max(0.0) as u32;
+        let y1 = (((842.0 - rect_pdf[1]) / 842.0) * h as f32).ceil().min(h as f32) as u32;
+        let mut non_white = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let off = ((y * w + x) * 4) as usize;
+                if bgra[off] < 245 || bgra[off + 1] < 245 || bgra[off + 2] < 245 {
+                    non_white += 1;
+                }
+            }
+        }
+        assert!(
+            non_white >= 20,
+            "{label}: expected visible pixels in rect {:?}, found only {non_white}",
+            rect_pdf
+        );
+    };
+
+    // Sanity-check that original pages genuinely rendered visible form fields and signature visuals
+    assert_non_white_in_pdf_rect("orig1 tx field", &orig1, [72.0, 650.0, 320.0, 680.0]);
+    assert_non_white_in_pdf_rect("orig1 hierarchical field", &orig1, [72.0, 590.0, 320.0, 620.0]);
+    assert_non_white_in_pdf_rect("orig2 ext sig AP", &orig2, [350.0, 500.0, 530.0, 560.0]);
+    assert_non_white_in_pdf_rect("orig3 rustpdf sig", &orig3, [320.0, 70.0, 540.0, 190.0]);
+
+    let comb0 = render_doc_page(&combined.doc_id, 0);
+    let comb1 = render_doc_page(&combined.doc_id, 1);
+    let comb2 = render_doc_page(&combined.doc_id, 2);
+    let comb3 = render_doc_page(&combined.doc_id, 3);
+
+    assert_pixels_match("page 0 (doc1 form+annots)", &orig1, &comb0);
+    assert_pixels_match("page 1 (doc2 ext sig+colliding form)", &orig2, &comb1);
+    assert_pixels_match("page 2 (doc3 rustpdf signed)", &orig3, &comb2);
+    assert_pixels_match("page 3 (doc1 repeated)", &orig1, &comb3);
+
+    // Ensure form fields & signature visuals are visibly rendered in the combined pages too
+    assert_non_white_in_pdf_rect("comb0 tx field", &comb0, [72.0, 650.0, 320.0, 680.0]);
+    assert_non_white_in_pdf_rect("comb1 ext sig AP", &comb1, [350.0, 500.0, 530.0, 560.0]);
+    assert_non_white_in_pdf_rect("comb2 rustpdf sig", &comb2, [320.0, 70.0, 540.0, 190.0]);
+
+    // Verify no spurious invalid-signature entries were carried over
+    let comb_sigs = mgr.verify_pdf_signatures(&combined.doc_id).unwrap();
+    assert!(
+        comb_sigs.is_empty(),
+        "combined doc should not carry broken signature dicts, got {comb_sigs:?}"
+    );
+
+    // Verify the highlight/note/ink annotations also still exist in metadata on page 0
+    let annots_p0 = mgr.list_page_annotations(&combined.doc_id, 0).unwrap();
+    assert!(
+        annots_p0.len() >= 3,
+        "expected highlight+note+ink annotations to survive, got {}",
+        annots_p0.len()
+    );
+}
+
+#[test]
+fn test_combine_errors_report_file_name_and_create_no_doc() {
+    use crate::types::CombinePage;
+
+    let mgr = DocumentManager::new();
+    let a = mgr
+        .open_bytes("alpha_report.pdf", build_text_pages_pdf(&["P1", "P2"], &[0, 0]))
+        .expect("open a");
+    let before_ids = mgr.open_doc_ids().0;
+
+    // 1. Empty list
+    assert!(mgr.combine_pages_to_doc(&[], "Empty.pdf").is_err());
+    assert_eq!(mgr.open_doc_ids().0, before_ids);
+
+    // 2. Non-existent / closed doc_id
+    assert!(
+        mgr.combine_pages_to_doc(
+            &[CombinePage { doc_id: "missing-doc-id".into(), page_index: 0, rotate_delta: 0 }],
+            "Missing.pdf",
+        )
+        .is_err()
+    );
+    assert_eq!(mgr.open_doc_ids().0, before_ids);
+
+    // 3. Out-of-range page index must include source file name
+    let err = mgr
+        .combine_pages_to_doc(
+            &[
+                CombinePage { doc_id: a.doc_id.clone(), page_index: 0, rotate_delta: 0 },
+                CombinePage { doc_id: a.doc_id.clone(), page_index: 5, rotate_delta: 0 },
+            ],
+            "OutOfRange.pdf",
+        )
+        .expect_err("out of range must fail");
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("alpha_report.pdf"),
+        "out-of-range error must mention file name, got: {err_msg}"
+    );
+    assert_eq!(mgr.open_doc_ids().0, before_ids);
+}
+
+#[test]
+fn test_combine_no_file_bloat_30_pages_each_interleaved() {
+    use crate::types::CombinePage;
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    // Build a 30-page PDF where all 30 pages share ONE large embedded font stream (~160 KB)
+    // and ONE large high-entropy JPEG image XObject (~160 KB).
+    let build_heavy_shared_pdf = |tag: &str, seed: u32| -> Vec<u8> {
+        // Generate a noisy 384x384 RGB image encoded as high-quality JPEG (~120-200 KB)
+        let w: u32 = 384;
+        let h: u32 = 384;
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        let mut state: u32 = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        for px in rgb.as_chunks_mut::<3>().0 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            px[0] = (state >> 24) as u8;
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            px[1] = (state >> 24) as u8;
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            px[2] = (state >> 24) as u8;
+        }
+        let mut jpeg_bytes = Vec::new();
+        {
+            use image::codecs::jpeg::JpegEncoder;
+            let mut enc = JpegEncoder::new_with_quality(&mut jpeg_bytes, 95);
+            enc.encode(&rgb, w, h, image::ColorType::Rgb8.into()).unwrap();
+        }
+        assert!(jpeg_bytes.len() > 80_000, "expected large JPEG, got {}", jpeg_bytes.len());
+
+        // Real embedded TrueType font bytes from Windows Fonts (or large synthetic TTF payload)
+        let font_bytes: Vec<u8> = std::fs::read(r"C:\Windows\Fonts\arial.ttf")
+            .or_else(|_| std::fs::read(r"C:\Windows\Fonts\segoeui.ttf"))
+            .or_else(|_| std::fs::read(r"C:\Windows\Fonts\consola.ttf"))
+            .unwrap_or_else(|_| {
+                let mut v = vec![0u8; 180_000];
+                let mut s = seed ^ 0x9E37_79B9;
+                for b in &mut v {
+                    s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *b = (s >> 24) as u8;
+                }
+                v
+            });
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+
+        let font_stream_id = doc.add_object(Stream::new(
+            dictionary! { "Length1" => font_bytes.len() as i64 },
+            font_bytes,
+        ));
+        let font_desc_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => format!("EmbFont{tag}"),
+            "Flags" => 32i64,
+            "FontBBox" => vec![(-200).into(), (-200).into(), 1000.into(), 900.into()],
+            "ItalicAngle" => 0i64,
+            "Ascent" => 800i64,
+            "Descent" => -200i64,
+            "CapHeight" => 700i64,
+            "StemV" => 80i64,
+            "FontFile2" => font_stream_id,
+        });
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => format!("EmbFont{tag}"),
+            "FirstChar" => 32i64,
+            "LastChar" => 126i64,
+            "Widths" => (32..=126).map(|_| Object::Integer(550)).collect::<Vec<_>>(),
+            "Encoding" => "WinAnsiEncoding",
+            "FontDescriptor" => font_desc_id,
+        });
+        let img_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => w as i64,
+                "Height" => h as i64,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8i64,
+                "Filter" => "DCTDecode",
+            },
+            jpeg_bytes,
+        ));
+        let shared_res_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+            "XObject" => dictionary! { "Im1" => img_id },
+        });
+
+        let mut page_ids = Vec::with_capacity(30);
+        for i in 0..30usize {
+            let content = Stream::new(
+                lopdf::Dictionary::new(),
+                format!(
+                    "q 240 0 0 240 72 420 cm /Im1 Do Q\nBT /F1 16 Tf 72 720 Td ({tag}_PAGE_{i:02}) Tj ET\n"
+                )
+                .into_bytes(),
+            );
+            let content_id = doc.add_object(content);
+            page_ids.push(doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => shared_res_id,
+                "Contents" => content_id,
+            }));
+        }
+
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => page_ids.iter().map(|&id| Object::Reference(id)).collect::<Vec<_>>(),
+                "Count" => 30i64,
+            }),
+        );
+        let root_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set(b"Root", root_id);
+
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    };
+
+    let bytes_a = build_heavy_shared_pdf("SRC_A", 11);
+    let bytes_b = build_heavy_shared_pdf("SRC_B", 97);
+    let sum_sources = bytes_a.len() + bytes_b.len();
+
+    let mgr = DocumentManager::new();
+    let doc_a = mgr.open_bytes("heavy_a.pdf", bytes_a).expect("open heavy A");
+    let doc_b = mgr.open_bytes("heavy_b.pdf", bytes_b).expect("open heavy B");
+
+    let mut picks = Vec::with_capacity(60);
+    for i in 0..30usize {
+        picks.push(CombinePage { doc_id: doc_a.doc_id.clone(), page_index: i, rotate_delta: 0 });
+        picks.push(CombinePage { doc_id: doc_b.doc_id.clone(), page_index: i, rotate_delta: 0 });
+    }
+
+    let combined = mgr
+        .combine_pages_to_doc(&picks, "Interleaved60.pdf")
+        .expect("combine 60 interleaved pages");
+    assert_eq!(combined.page_count, 60);
+
+    // Spot-check interleaved text ordering
+    assert!(mgr.extract_page_text(&combined.doc_id, 0).unwrap().contains("SRC_A_PAGE_00"));
+    assert!(mgr.extract_page_text(&combined.doc_id, 1).unwrap().contains("SRC_B_PAGE_00"));
+    assert!(mgr.extract_page_text(&combined.doc_id, 28).unwrap().contains("SRC_A_PAGE_14"));
+    assert!(mgr.extract_page_text(&combined.doc_id, 29).unwrap().contains("SRC_B_PAGE_14"));
+    assert!(mgr.extract_page_text(&combined.doc_id, 58).unwrap().contains("SRC_A_PAGE_29"));
+    assert!(mgr.extract_page_text(&combined.doc_id, 59).unwrap().contains("SRC_B_PAGE_29"));
+
+    let out_bytes = mgr.get_raw_bytes(&combined.doc_id).unwrap();
+    let max_allowed = ((sum_sources as f64) * 1.2) as usize;
+    assert!(
+        out_bytes.len() <= max_allowed,
+        "combined PDF bloated: {} bytes > 1.2x ({} bytes) of source sum {} bytes (ratio {:.2}x)",
+        out_bytes.len(),
+        max_allowed,
+        sum_sources,
+        (out_bytes.len() as f64) / (sum_sources as f64)
+    );
+}
+
+#[test]
+fn test_combine_repeated_page_annotations_are_independent() {
+    use crate::types::{CombinePage, CreateAnnotationReq};
+    use lopdf::{dictionary, Document, Object, ObjectId, Stream};
+    use std::collections::HashSet;
+
+    // Build a widget-free PDF page with Highlight + linked /Popup (/Parent),
+    // Note + reply (/IRT), and Stamp referencing a shared /AP /N form stream.
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let page_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let content_id = doc.add_object(Stream::new(
+        lopdf::Dictionary::new(),
+        b"BT /F1 16 Tf 72 760 Td (REPEAT_ANNOT_BASE) Tj ET\n".to_vec(),
+    ));
+
+    let hl_id = doc.new_object_id();
+    let popup_id = doc.new_object_id();
+    doc.objects.insert(
+        hl_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Highlight",
+            "Rect" => vec![72.into(), 700.into(), 280.into(), 722.into()],
+            "QuadPoints" => vec![
+                72.into(), 722.into(), 280.into(), 722.into(),
+                72.into(), 700.into(), 280.into(), 700.into(),
+            ],
+            "C" => vec![1.0f32.into(), 0.92f32.into(), 0.0f32.into()],
+            "Contents" => Object::string_literal("Highlight linked to popup"),
+            "F" => 4i64,
+            "P" => page_id,
+            "Popup" => popup_id,
+        }),
+    );
+    doc.objects.insert(
+        popup_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Popup",
+            "Rect" => vec![300.into(), 650.into(), 480.into(), 730.into()],
+            "Parent" => hl_id,
+            "Open" => false,
+            "P" => page_id,
+        }),
+    );
+
+    let note_id = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Text",
+        "Rect" => vec![420.into(), 700.into(), 444.into(), 724.into()],
+        "C" => vec![1.0f32.into(), 0.7f32.into(), 0.1f32.into()],
+        "Contents" => Object::string_literal("Original note text"),
+        "Name" => "Comment",
+        "F" => 4i64,
+        "P" => page_id,
+    });
+    let reply_id = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Text",
+        "Rect" => vec![450.into(), 700.into(), 474.into(), 724.into()],
+        "C" => vec![0.2f32.into(), 0.6f32.into(), 1.0f32.into()],
+        "Contents" => Object::string_literal("Reply to original note"),
+        "IRT" => note_id,
+        "RT" => "R",
+        "F" => 4i64,
+        "P" => page_id,
+    });
+
+    let stamp_ap_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 140.into(), 50.into()],
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => font_id },
+            },
+        },
+        b"q 0.85 0.12 0.12 rg 0 0 140 50 re f 1 1 1 rg BT /F1 14 Tf 12 18 Td (APPROVED) Tj ET Q\n"
+            .to_vec(),
+    ));
+    let stamp_id = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Stamp",
+        "Rect" => vec![72.into(), 540.into(), 212.into(), 590.into()],
+        "F" => 4i64,
+        "P" => page_id,
+        "AP" => dictionary! { "N" => stamp_ap_id },
+    });
+
+    let annots_arr_id = doc.add_object(Object::Array(vec![
+        hl_id.into(),
+        popup_id.into(),
+        note_id.into(),
+        reply_id.into(),
+        stamp_id.into(),
+    ]));
+
+    doc.objects.insert(
+        page_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => font_id },
+            },
+            "Contents" => content_id,
+            "Annots" => annots_arr_id,
+        }),
+    );
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1i64,
+        }),
+    );
+    let root_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set(b"Root", root_id);
+    let mut base_bytes = Vec::new();
+    doc.save_to(&mut base_bytes).unwrap();
+
+    let mgr = DocumentManager::new();
+    let src = mgr
+        .open_bytes("annot_repeat.pdf", base_bytes)
+        .expect("open source");
+
+    // Also add RustPDF-native Highlight + Note (still zero form widgets!)
+    mgr.add_page_annotation(
+        &src.doc_id,
+        0,
+        &CreateAnnotationReq::Highlight {
+            rects: vec![NormRect { x: 0.12, y: 0.42, w: 0.35, h: 0.04 }],
+            color_rgba: [255, 220, 0, 170],
+        },
+    )
+    .expect("add native highlight");
+    mgr.add_page_annotation(
+        &src.doc_id,
+        0,
+        &CreateAnnotationReq::Note {
+            x: 0.72,
+            y: 0.42,
+            contents: "RustPDF native note".into(),
+            color_rgba: [255, 160, 20, 255],
+        },
+    )
+    .expect("add native note");
+
+    let orig_annots = mgr.list_page_annotations(&src.doc_id, 0).expect("list orig");
+    assert!(orig_annots.len() >= 7, "expected >= 7 annots, got {}", orig_annots.len());
+
+    let render_page = |doc_id: &str, p_idx: usize| -> (u32, u32, Vec<u8>) {
+        let raw = mgr.get_raw_bytes(doc_id).unwrap();
+        with_pdfium(|api| {
+            let d = OwnedDoc::from_bytes(api, raw, None)?;
+            render_page_bgra(api, &d, p_idx, 1.0, 1200)
+        })
+        .unwrap()
+    };
+    let orig_px = render_page(&src.doc_id, 0);
+
+    // Pick the same annotated page TWICE
+    let combined = mgr
+        .combine_pages_to_doc(
+            &[
+                CombinePage { doc_id: src.doc_id.clone(), page_index: 0, rotate_delta: 0 },
+                CombinePage { doc_id: src.doc_id.clone(), page_index: 0, rotate_delta: 0 },
+            ],
+            "RepeatedAnnots.pdf",
+        )
+        .expect("combine repeated annots");
+    assert_eq!(combined.page_count, 2);
+
+    // 1. Structural checks via lopdf: /Annots arrays, annot dicts, /Popup, /Parent, /IRT, /P are independent;
+    //    heavy /AP /N stream remains shared.
+    {
+        let comb_bytes = mgr.get_raw_bytes(&combined.doc_id).unwrap();
+        let lo = Document::load_mem(&comb_bytes).expect("load combined with lopdf");
+        let pages = lo.get_pages();
+        let p1_id = *pages.get(&1).expect("page 1");
+        let p2_id = *pages.get(&2).expect("page 2");
+
+        let extract_page_annots = |pid: ObjectId| -> (Option<ObjectId>, Vec<ObjectId>) {
+            let pd = lo.get_dictionary(pid).unwrap();
+            let entry = pd.get(b"Annots").expect("page must have /Annots");
+            let (arr_id, arr) = match entry {
+                Object::Reference(id) => (Some(*id), lo.get_object(*id).unwrap().as_array().unwrap()),
+                Object::Array(a) => (None, a),
+                other => panic!("unexpected /Annots object: {other:?}"),
+            };
+            let ids = arr
+                .iter()
+                .filter_map(|o| o.as_reference().ok())
+                .collect::<Vec<_>>();
+            (arr_id, ids)
+        };
+
+        let (arr1_id, p1_annots) = extract_page_annots(p1_id);
+        let (arr2_id, p2_annots) = extract_page_annots(p2_id);
+        if let (Some(a1), Some(a2)) = (arr1_id, arr2_id) {
+            assert_ne!(a1, a2, "page 1 and page 2 must not share the same /Annots array");
+        }
+        let p1_set: HashSet<ObjectId> = p1_annots.iter().copied().collect();
+        let p2_set: HashSet<ObjectId> = p2_annots.iter().copied().collect();
+        assert_eq!(p1_annots.len(), p2_annots.len(), "both copies must have same annot count");
+        assert!(
+            p1_set.is_disjoint(&p2_set),
+            "page 1 and page 2 must not share any annotation ObjectId"
+        );
+
+        let mut p1_stamp_ap: Option<ObjectId> = None;
+        let mut p2_stamp_ap: Option<ObjectId> = None;
+        let mut found_p2_popup_link = false;
+        let mut found_p2_irt_link = false;
+
+        for (&pid, annots, own_set, is_p2) in [
+            (&p1_id, &p1_annots, &p1_set, false),
+            (&p2_id, &p2_annots, &p2_set, true),
+        ] {
+            for &aid in annots {
+                let d = lo.get_dictionary(aid).unwrap();
+                if let Ok(Object::Reference(p_ref)) = d.get(b"P") {
+                    assert_eq!(*p_ref, pid, "annot {aid:?} /P must point to its own page {pid:?}");
+                }
+                if let Ok(Object::Reference(pop_id)) = d.get(b"Popup") {
+                    assert!(
+                        own_set.contains(pop_id),
+                        "annot {aid:?} /Popup {pop_id:?} must belong to same page"
+                    );
+                    let pop_d = lo.get_dictionary(*pop_id).unwrap();
+                    assert_eq!(
+                        pop_d.get(b"Parent").ok().and_then(|o| o.as_reference().ok()),
+                        Some(aid),
+                        "popup {pop_id:?} /Parent must point back to its page's markup annot {aid:?}"
+                    );
+                    if is_p2 {
+                        found_p2_popup_link = true;
+                    }
+                }
+                if let Ok(Object::Reference(irt_id)) = d.get(b"IRT") {
+                    assert!(
+                        own_set.contains(irt_id),
+                        "reply annot {aid:?} /IRT {irt_id:?} must point inside the same page"
+                    );
+                    if is_p2 {
+                        found_p2_irt_link = true;
+                    }
+                }
+                if d.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) == Some(b"Stamp") {
+                    let ap_n = d
+                        .get(b"AP")
+                        .ok()
+                        .and_then(|o| match o {
+                            Object::Dictionary(ad) => Some(ad),
+                            Object::Reference(id) => lo.get_dictionary(*id).ok(),
+                            _ => None,
+                        })
+                        .and_then(|ad| ad.get(b"N").ok())
+                        .and_then(|o| o.as_reference().ok());
+                    if is_p2 {
+                        p2_stamp_ap = ap_n;
+                    } else {
+                        p1_stamp_ap = ap_n;
+                    }
+                }
+            }
+        }
+        assert!(found_p2_popup_link, "page 2 must preserve linked /Popup <-> /Parent");
+        assert!(found_p2_irt_link, "page 2 must preserve intra-page /IRT link");
+        assert!(p1_stamp_ap.is_some(), "stamp /AP /N ref missing on page 1");
+        assert_eq!(
+            p1_stamp_ap, p2_stamp_ap,
+            "heavy /AP /N appearance stream must remain shared between copies"
+        );
+    }
+
+    // 2. Delete ALL annotations on copy 1 (page 0); copy 2 (page 1) must remain untouched!
+    loop {
+        let list = mgr.list_page_annotations(&combined.doc_id, 0).expect("list p0");
+        if list.is_empty() {
+            break;
+        }
+        mgr.delete_page_annotation(&combined.doc_id, 0, 0)
+            .expect("delete annot on page 0");
+    }
+
+    assert!(
+        mgr.list_page_annotations(&combined.doc_id, 0)
+            .expect("list p0 after delete")
+            .is_empty(),
+        "page 0 should have 0 annotations after deleting all of them"
+    );
+    let p1_after = mgr
+        .list_page_annotations(&combined.doc_id, 1)
+        .expect("list p1 after delete on p0");
+    assert_eq!(
+        p1_after.len(),
+        orig_annots.len(),
+        "page 1 annotations must remain completely intact after deleting page 0 annotations"
+    );
+    assert!(
+        p1_after
+            .iter()
+            .any(|a| a.contents.as_deref() == Some("Original note text")),
+        "page 1 must keep original note contents"
+    );
+    assert!(
+        p1_after
+            .iter()
+            .any(|a| a.contents.as_deref() == Some("RustPDF native note")),
+        "page 1 must keep native note contents"
+    );
+
+    // 3. Pixel comparison: copy 2 matches original; copy 1 differs because annotations were removed
+    let px0 = render_page(&combined.doc_id, 0);
+    let px1 = render_page(&combined.doc_id, 1);
+
+    let count_diff = |a: &(u32, u32, Vec<u8>), b: &(u32, u32, Vec<u8>)| -> (usize, usize) {
+        assert_eq!((a.0, a.1), (b.0, b.1));
+        let total = (a.0 as usize) * (a.1 as usize);
+        let mut diff = 0usize;
+        for (pa, pb) in a.2.as_chunks::<4>().0.iter().zip(b.2.as_chunks::<4>().0.iter()) {
+            let d = (pa[0] as i32 - pb[0] as i32)
+                .abs()
+                .max((pa[1] as i32 - pb[1] as i32).abs())
+                .max((pa[2] as i32 - pb[2] as i32).abs());
+            if d > 8 {
+                diff += 1;
+            }
+        }
+        (diff, total)
+    };
+
+    let (diff_p1, total_p1) = count_diff(&orig_px, &px1);
+    let ratio_p1 = (diff_p1 as f64) / (total_p1.max(1) as f64);
+    assert!(
+        ratio_p1 < 0.002,
+        "copy 2 (page 1) must match original pixels after deleting copy 1 annotations: {diff_p1}/{total_p1} ({:.4}%)",
+        ratio_p1 * 100.0
+    );
+
+    let (diff_p0, _) = count_diff(&orig_px, &px0);
+    assert!(
+        diff_p0 > 500,
+        "copy 1 (page 0) should visibly differ from original after deleting annotations, got only {diff_p0} diff px"
+    );
+}

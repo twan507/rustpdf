@@ -108,6 +108,7 @@ Phần lớn công cụ PDF trên desktop hiện nay hoặc quá nặng nề do 
 - **Thêm trang, Xóa trang & Xóa trang trắng trực tiếp:** Chèn trang trắng ngay sau hoặc trước trang đang xem theo đúng khổ và chiều hiển thị, xóa nhanh trang đang xem bằng một lần bấm, hoặc tự động tìm trang trắng và trang gần trắng (bỏ qua bụi giấy, lỗ đục, bóng mép scan nhưng luôn giữ trang có chữ, chữ ký/dấu mờ, ghi chú, ô biểu mẫu hay chữ ký số) để xem trước hai cột rồi xóa từng trang hoặc xóa hết trong một bước hoàn tác — sửa ngay trong tệp nên giữ nguyên mục lục, biểu mẫu, thông tin tệp và mật khẩu.
 - **Cắt xén, Chia trang & Đổi khổ giấy:** Cắt lề trực quan (`CropBox`) cho một hoặc toàn bộ trang, **Chia lưới vector** (`A3 → 2×A4`, cắt đôi dọc, chia `2×2`), **Đổi khổ giấy** (`A4`, `A3`, `US Letter` theo chế độ Vừa khít / Phủ kín / Kéo giãn) và **Xoay tự động thông minh** theo chiều văn bản.
 - **Tách, Gộp & Trích xuất:** Tách tệp PDF theo số trang cố định, trích xuất vùng trang ra thẻ mới và gộp nhiều tệp PDF/ảnh (đủ mọi định dạng gồm AVIF/WebP) theo chế độ giữ nguyên vector gốc hoặc gộp dạng ảnh 200 DPI (bảo toàn chữ ký số trực quan).
+- **Ghép trang từ các thẻ đang mở:** Mở cửa sổ hai cột từ **Trang → Ghép trang**, nhấp phải vào thẻ PDF hoặc **Tệp → Tạo mới** để nhặt, lặp lại, xoay và kéo thả trang từ nhiều thẻ PDF đang mở thành một thẻ mới chưa lưu (`Ghép yyyy-mm-dd.pdf`) mà không thay đổi các thẻ nguồn — giữ nguyên sửa đổi chưa lưu, chú thích, ô biểu mẫu đã điền, hình chữ ký và mật khẩu của nguồn được bảo vệ đầu tiên theo thứ tự trang, đồng thời không phình dung lượng khi ghép xen kẽ.
 - **Ảnh thành scan:** Chuyển ảnh chụp giấy tờ bằng điện thoại thành tệp PDF sạch như bản scan (mở thẳng trong thẻ mới chưa lưu) với tự động tìm bốn góc tờ giấy, kéo chỉnh góc/cạnh kèm kính lúp phóng to, khử bóng tay và ánh sáng lệch, làm sạch sắc nét (giữ màu dấu đỏ, chữ ký xanh) hoặc giữ ảnh màu, đồng thời loại bỏ hoàn toàn siêu dữ liệu EXIF/GPS — mở nhanh từ **Trang → Ảnh thành scan**, **Tệp → Tạo mới**, hoặc kéo thả ảnh trực tiếp vào cửa sổ.
 - **Dàn trang in ấn có xem trước trực tiếp & Đánh số trang phong phú:**
   - **Nhiều trang/tờ (N-Up `2 / 4 / 6 / 9`) & Đóng sách gấp đôi (Booklet):** Hộp thoại 2 cột tràn hết chiều cao có **xem trước trực tiếp toàn bộ tờ in** (nạp đầy đủ thumbnail cả trang đầu lẫn trang cuối ở chế độ Đóng sách), thẻ chọn bố cục trực quan, chọn khổ giấy (`A4 / A3 / Letter`), chỉnh lề/khe trang, thanh trượt lề gáy, đường gấp nét đứt và chiều đóng gáy Trái→Phải / Phải→Trái — tạo thẳng ra thẻ mới.
@@ -168,8 +169,9 @@ rustpdf/
 ├── src/                     # Giao diện React 18 + TypeScript + Vite
 │   ├── api/                 # pdfApi.ts, mdApi.ts & renderCache.ts (bộ đệm Blob LRU xuyên thẻ)
 │   ├── components/          # Ribbon, FileBackstage, PageCanvas, LeftSidebar, RightInspector,
-│   │                        # OrganizeStudio, BlankPagesModal, ScanCleanModal, PrintModal,
-│   │                        # SignSecurityModal, CompressPanel, ToolModals
+│   │                        # OrganizeStudio, CombinePagesStudio, pageGridShared, BlankPagesModal,
+│   │                        # ScanCleanModal, PhotoScanModal, PrintModal, SignSecurityModal,
+│   │                        # CompressPanel, ToolModals
 │   ├── markdown/            # MarkdownWorkspace, MarkdownEditor, MarkdownExportModal, mdParser, mdPrintTemplate
 │   ├── i18n/vi.ts           # Từ điển song ngữ hoàn chỉnh (Việt / Anh)
 │   └── styles/app.css       # Giao diện Sáng/Tối & bố cục co giãn 60fps bằng biến CSS

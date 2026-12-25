@@ -353,6 +353,7 @@ pub fn run() {
             commands::split_pdf_to_folder,
             commands::extract_pages_to_file,
             commands::extract_pages_to_doc,
+            commands::combine_pages_to_doc,
             commands::merge_files_to_pdf,
             commands::build_nup_to_file,
             commands::build_nup_to_doc,
@@ -506,6 +507,21 @@ mod tests {
         )
         .expect("deserialize PhotoScanItem");
         assert_eq!(item.rotate_quarter, 1);
+    }
+
+    #[test]
+    fn test_combine_page_serde_roundtrip() {
+        use pdf_core::types::CombinePage;
+        let p: CombinePage =
+            serde_json::from_str(r#"{"doc_id":"d1","page_index":3,"rotate_delta":1}"#)
+                .expect("deserialize CombinePage");
+        assert_eq!(p.doc_id, "d1");
+        assert_eq!(p.page_index, 3);
+        assert_eq!(p.rotate_delta, 1);
+        let p_default: CombinePage =
+            serde_json::from_str(r#"{"doc_id":"d2","page_index":0}"#)
+                .expect("deserialize CombinePage default rotate_delta");
+        assert_eq!(p_default.rotate_delta, 0);
     }
 
     #[test]

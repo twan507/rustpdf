@@ -51,6 +51,7 @@ import { useHandoff, type HandoffSnapshot } from "./components/useHandoff";
 import { useQuietInstall } from "./components/useQuietInstall";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { OrganizeStudio } from "./components/OrganizeStudio";
+import { CombinePagesStudio } from "./components/CombinePagesStudio";
 import { PageCanvas } from "./components/PageCanvas";
 import { PrintModal } from "./components/PrintModal";
 import { Ribbon } from "./components/Ribbon";
@@ -178,6 +179,7 @@ export const App: React.FC = () => {
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
   const [mode, setMode] = useState<InteractionMode>("view");
   const [modal, setModal] = useState<ModalKind>(null);
+  const [combineInitialDocId, setCombineInitialDocId] = useState<string | null>(null);
   const [photoScanDrop, setPhotoScanDrop] = useState<{ paths: string[]; seq: number } | null>(null);
   const photoScanDropSeqRef = useRef(0);
   const [fonts, setFonts] = useState<FontFamilyInfo[]>([]);
@@ -462,6 +464,7 @@ export const App: React.FC = () => {
     x: number;
     y: number;
   } | null>(null);
+  const tabContextMenuRef = useRef<HTMLDivElement | null>(null);
   const docTabsBarRef = useRef<HTMLDivElement | null>(null);
   const docTabsRef = useRef<HTMLDivElement | null>(null);
   const suppressNextClickRef = useRef(false);
@@ -531,6 +534,20 @@ export const App: React.FC = () => {
       window.removeEventListener("click", closeMenu);
       window.removeEventListener("blur", closeMenu);
     };
+  }, [tabContextMenu]);
+
+  useLayoutEffect(() => {
+    if (!tabContextMenu) return;
+    const menuEl = tabContextMenuRef.current;
+    if (!menuEl) return;
+    const rect = menuEl.getBoundingClientRect();
+    const clampedX = Math.max(8, Math.min(tabContextMenu.x, window.innerWidth - rect.width - 8));
+    const clampedY = Math.max(8, Math.min(tabContextMenu.y, window.innerHeight - rect.height - 8));
+    if (Math.abs(clampedX - tabContextMenu.x) >= 1 || Math.abs(clampedY - tabContextMenu.y) >= 1) {
+      setTabContextMenu((prev) =>
+        prev ? { ...prev, x: Math.round(clampedX), y: Math.round(clampedY) } : null
+      );
+    }
   }, [tabContextMenu]);
 
   useEffect(() => {
@@ -2282,6 +2299,13 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (modal === "combine_pages") {
+        if (e.key === "Escape" && passwordPrompt) {
+          setPasswordPrompt(null);
+        }
+        return;
+      }
+
       const target = e.target as HTMLElement | null;
       const isEditable =
         !!target &&
@@ -3212,6 +3236,13 @@ export const App: React.FC = () => {
     const arr = Array.isArray(picked) ? picked : [picked];
     for (const p of arr) await openPath(p);
   };
+
+  const handleOpenPdfFilesForCombine = useCallback(async () => {
+    const picked = await pdfApi.pickPdfFiles(true);
+    if (!picked) return;
+    const arr = Array.isArray(picked) ? picked : [picked];
+    for (const p of arr) await openPath(p);
+  }, [openPath]);
 
   const handleNewBlank = async () => {
     try {
@@ -4172,8 +4203,8 @@ export const App: React.FC = () => {
                   e.preventDefault();
                   setTabContextMenu({
                     docId: tb.doc.doc_id,
-                    x: Math.min(e.clientX, window.innerWidth - 220),
-                    y: Math.min(e.clientY, window.innerHeight - 200),
+                    x: Math.max(8, Math.min(e.clientX, window.innerWidth - 260)),
+                    y: Math.max(8, Math.min(e.clientY, window.innerHeight - 260)),
                   });
                 }}
               >
@@ -5162,7 +5193,27 @@ export const App: React.FC = () => {
         />
       )}
 
+      {modal === "combine_pages" && (
+        <CombinePagesStudio
+          lang={lang}
+          pdfDocs={tabs.filter((tb) => tb.kind === "pdf").map((tb) => tb.doc)}
+          initialDocId={
+            combineInitialDocId ??
+            (activeTab?.kind === "pdf" ? activeTab.doc.doc_id : null)
+          }
+          passwordPromptOpen={Boolean(passwordPrompt)}
+          onClose={() => {
+            setModal(null);
+            setCombineInitialDocId(null);
+          }}
+          onOpenMoreFiles={handleOpenPdfFilesForCombine}
+          onCreated={(created, msg) => handleOpenGeneratedPdfTab(created, msg)}
+          onNotify={notify}
+        />
+      )}
+
       {modal !== "organize" &&
+        modal !== "combine_pages" &&
         modal !== "print" &&
         modal !== "md_export" &&
         modal !== "scan_clean" &&
@@ -5184,7 +5235,11 @@ export const App: React.FC = () => {
         )}
 
       {passwordPrompt && (
-        <div className="modal-backdrop" onClick={() => setPasswordPrompt(null)}>
+        <div
+          className="modal-backdrop password-prompt-backdrop"
+          data-tool="password-prompt-backdrop"
+          onClick={() => setPasswordPrompt(null)}
+        >
           <div className="modal-card confirm-dialog" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
               <span>{t.passwordTitle}</span>
@@ -5238,11 +5293,13 @@ export const App: React.FC = () => {
 
       {tabContextMenu && (() => {
         const idx = tabs.findIndex((x) => x.doc.doc_id === tabContextMenu.docId);
+        const ctxTab = idx >= 0 ? tabs[idx] : null;
         const othersIds = tabs.filter((x) => x.doc.doc_id !== tabContextMenu.docId).map((x) => x.doc.doc_id);
         const rightIds = idx >= 0 ? tabs.slice(idx + 1).map((x) => x.doc.doc_id) : [];
         const allIds = tabs.map((x) => x.doc.doc_id);
         return (
           <div
+            ref={tabContextMenuRef}
             className="tab-context-menu"
             style={{ left: tabContextMenu.x, top: tabContextMenu.y }}
             onClick={(e) => e.stopPropagation()}
@@ -5260,6 +5317,24 @@ export const App: React.FC = () => {
             >
               {t.ctxMoveToNewWindow}
             </button>
+            {ctxTab?.kind === "pdf" && (
+              <>
+                <div className="tab-context-sep" />
+                <button
+                  type="button"
+                  className="tab-context-item"
+                  data-tool="ctx-combine-pages"
+                  onClick={() => {
+                    const id = tabContextMenu.docId;
+                    setTabContextMenu(null);
+                    setCombineInitialDocId(id);
+                    setModal("combine_pages");
+                  }}
+                >
+                  {t.ctxCombinePages}
+                </button>
+              </>
+            )}
             <div className="tab-context-sep" />
             <button
               type="button"

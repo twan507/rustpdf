@@ -1,5 +1,6 @@
 use pdf_core::types::{
-    AnnotationInfo, BlankPage, BookmarkNode, CompressPdfReq, CompressPreset, CompressResult,
+    AnnotationInfo, BlankPage, BookmarkNode, CombinePage, CompressPdfReq, CompressPreset,
+    CompressResult,
     CreateAnnotationReq, DefaultPdfAppStatus, DocInfo, FitMode, FontFamilyInfo, InsertShapeReq,
     MergeInput, NormRect, ObjectStyleExtReq, OcrLangInfo, OcrPagesReq, OcrPagesResult,
     OrganizeStep, PageNumberConfig, PageObjectInfo, PageTextMap, ParagraphInfo, PdfMetadataInfo,
@@ -1477,6 +1478,18 @@ pub async fn extract_pages_to_doc(
 ) -> Result<DocInfo, String> {
     run_blocking(&state, move |mgr| {
         mgr.extract_pages_to_doc(&doc_id, &pages).map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn combine_pages_to_doc(
+    state: State<'_, AppState>,
+    pages: Vec<CombinePage>,
+    file_name: String,
+) -> Result<DocInfo, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.combine_pages_to_doc(&pages, &file_name).map_err(err_str)
     })
     .await
 }

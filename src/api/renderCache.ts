@@ -94,6 +94,35 @@ const tileInflight = new Map<string, Promise<string>>();
 const thumbCache = new Map<string, string>();
 const thumbInflight = new Map<string, Promise<string>>();
 
+type ThumbEvictListener = (key: string, url: string) => void;
+const thumbEvictListeners = new Set<ThumbEvictListener>();
+
+export function onThumbCacheEvict(listener: ThumbEvictListener): () => void {
+  thumbEvictListeners.add(listener);
+  return () => {
+    thumbEvictListeners.delete(listener);
+  };
+}
+
+function notifyThumbEvict(key: string, url: string): void {
+  for (const fn of thumbEvictListeners) {
+    try {
+      fn(key, url);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+export function makeThumbCacheKey(
+  docId: string,
+  pageRev: number,
+  pageIdx: number,
+  maxWidth: number
+): string {
+  return `${docId}:${pageRev}:${pageIdx}:${maxWidth}`;
+}
+
 function lruGet(cache: Map<string, string>, key: string): string | undefined {
   const val = cache.get(key);
   if (val !== undefined) {
@@ -103,7 +132,14 @@ function lruGet(cache: Map<string, string>, key: string): string | undefined {
   return val;
 }
 
-function lruSet(cache: Map<string, string>, key: string, url: string, maxEntries: number, revokeDelayMs: number): void {
+function lruSet(
+  cache: Map<string, string>,
+  key: string,
+  url: string,
+  maxEntries: number,
+  revokeDelayMs: number,
+  onEvict?: (k: string, u: string) => void
+): void {
   const existing = cache.get(key);
   if (existing && existing !== url) {
     window.setTimeout(() => URL.revokeObjectURL(existing), revokeDelayMs);
@@ -116,6 +152,7 @@ function lruSet(cache: Map<string, string>, key: string, url: string, maxEntries
     const oldestUrl = cache.get(oldestKey);
     cache.delete(oldestKey);
     if (oldestUrl) {
+      onEvict?.(oldestKey, oldestUrl);
       window.setTimeout(() => URL.revokeObjectURL(oldestUrl), revokeDelayMs);
     }
   }
@@ -208,7 +245,7 @@ export function getCachedThumbUrl(
   pageIdx: number,
   maxWidth: number
 ): string | null {
-  const key = `${docId}:${pageRev}:${pageIdx}:${maxWidth}`;
+  const key = makeThumbCacheKey(docId, pageRev, pageIdx, maxWidth);
   return lruGet(thumbCache, key) ?? null;
 }
 
@@ -219,7 +256,7 @@ export function fetchCachedThumbUrl(
   maxWidth: number,
   isCancelled?: () => boolean
 ): Promise<string> {
-  const key = `${docId}:${pageRev}:${pageIdx}:${maxWidth}`;
+  const key = makeThumbCacheKey(docId, pageRev, pageIdx, maxWidth);
   const hit = lruGet(thumbCache, key);
   if (hit) return Promise.resolve(hit);
   const existing = thumbInflight.get(key);
@@ -232,7 +269,7 @@ export function fetchCachedThumbUrl(
   )
     .then((url) => {
       thumbInflight.delete(key);
-      lruSet(thumbCache, key, url, MAX_THUMB_ENTRIES, 2000);
+      lruSet(thumbCache, key, url, MAX_THUMB_ENTRIES, 2000, notifyThumbEvict);
       return url;
     })
     .catch((err) => {
@@ -243,10 +280,15 @@ export function fetchCachedThumbUrl(
   return p;
 }
 
-function evictPrefix(cache: Map<string, string>, prefix: string): void {
+function evictPrefix(
+  cache: Map<string, string>,
+  prefix: string,
+  onEvict?: (k: string, u: string) => void
+): void {
   for (const [k, url] of Array.from(cache.entries())) {
     if (k.startsWith(prefix)) {
       cache.delete(k);
+      onEvict?.(k, url);
       window.setTimeout(() => URL.revokeObjectURL(url), 1500);
     }
   }
@@ -256,5 +298,5 @@ export function evictDocRenderCache(docId: string): void {
   const prefix = `${docId}:`;
   evictPrefix(pageCache, prefix);
   evictPrefix(tileCache, prefix);
-  evictPrefix(thumbCache, prefix);
+  evictPrefix(thumbCache, prefix, notifyThumbEvict);
 }

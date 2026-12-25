@@ -22,6 +22,7 @@ export interface DocInfo {
   can_undo: boolean;
   can_redo: boolean;
   revision: number;
+  is_encrypted?: boolean;
 }
 
 export interface BookmarkNode {
@@ -135,6 +136,12 @@ export type OrganizeStep =
       height_pt: number;
       rotate_delta?: number;
     };
+
+export interface CombinePage {
+  doc_id: string;
+  page_index: number;
+  rotate_delta: number;
+}
 
 export type MergeInput =
   | { kind: "pdf"; path: string }
@@ -251,6 +258,7 @@ export type RibbonTab = "home" | "edit" | "review" | "page" | "impose" | "protec
 export type ModalKind =
   | null
   | "organize"
+  | "combine_pages"
   | "split_file"
   | "merge"
   | "split_page"

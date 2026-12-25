@@ -54,6 +54,8 @@ pub struct DocInfo {
     pub can_undo: bool,
     pub can_redo: bool,
     pub revision: u64,
+    #[serde(default)]
+    pub is_encrypted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,6 +194,14 @@ pub enum OrganizeStep {
         #[serde(default)]
         rotate_delta: i32,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CombinePage {
+    pub doc_id: String,
+    pub page_index: usize,
+    #[serde(default)]
+    pub rotate_delta: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

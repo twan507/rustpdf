@@ -11,6 +11,7 @@ import {
   ChevronDown,
   Circle,
   Compass,
+  CopyPlus,
   Crop,
   Eraser,
   FileArchive,
@@ -941,6 +942,16 @@ export const Ribbon: React.FC<RibbonProps> = React.memo((p) => {
               >
                 <Files size={17} />
                 <span>{t.mergeFiles}</span>
+              </button>
+              <button
+                type="button"
+                data-tool="combine-pages"
+                className="tool-btn"
+                title={t.combinePagesTip}
+                onClick={() => p.onOpenModal("combine_pages")}
+              >
+                <CopyPlus size={17} />
+                <span>{t.combinePagesBtn}</span>
               </button>
               <button
                 type="button"

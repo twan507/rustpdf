@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   ArrowLeft,
   Camera,
+  CopyPlus,
   FileArchive,
   FileOutput,
   FilePlus2,
@@ -509,6 +510,20 @@ export const FileBackstage: React.FC<FileBackstageProps> = ({
                   <Layers size={20} />
                   <div className="backstage-browse-title">{t.bsCreateMerge}</div>
                   <div className="backstage-browse-sub">{t.bsCreateMergeDesc}</div>
+                </button>
+
+                <button
+                  type="button"
+                  data-tool="backstage-create-combine-pages"
+                  className="backstage-variant-card"
+                  onClick={() => {
+                    onClose();
+                    onOpenModal("combine_pages");
+                  }}
+                >
+                  <CopyPlus size={20} />
+                  <div className="backstage-browse-title">{t.combinePagesBtn}</div>
+                  <div className="backstage-browse-sub">{t.combinePagesCreateDesc}</div>
                 </button>
 
                 <button

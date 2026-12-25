@@ -4,6 +4,7 @@ import type {
   AnnotationInfo,
   BlankPage,
   BookmarkNode,
+  CombinePage,
   CompressPdfReq,
   CompressPreset,
   CompressResult,
@@ -428,6 +429,8 @@ export const pdfApi = {
     invoke<string>("extract_pages_to_file", { docId, pages, outputPath }),
   extractPagesToDoc: (docId: string, pages: number[]) =>
     invoke<DocInfo>("extract_pages_to_doc", { docId, pages }),
+  combinePagesToDoc: (pages: CombinePage[], fileName: string) =>
+    invoke<DocInfo>("combine_pages_to_doc", { pages, fileName }),
   readImageThumbUrl: async (path: string, maxWidth = 240): Promise<string> => {
     const buf = await invoke<ArrayBuffer>("read_image_thumb_png", { path, maxWidth });
     return bytesToImageUrl(buf);

@@ -3319,6 +3319,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
   useEffect(() => {
     const onSpaceDown = (e: KeyboardEvent) => {
       if (e.code !== "Space" || e.repeat) return;
+      if (document.querySelector('[data-tool="combine-modal"]')) return;
       if (document.querySelector(".app-shell.is-fullscreen")) return;
       const el = document.activeElement as HTMLElement | null;
       const tag = (el?.tagName ?? "").toLowerCase();
@@ -3700,6 +3701,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
   // Keyboard shortcuts: Ctrl+C copy, Ctrl+A select page text, Enter commit CAD polygon, Backspace undo vertex, Escape cancel
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector('[data-tool="combine-modal"]')) return;
       const el = document.activeElement as HTMLElement | null;
       const activeTag = (el?.tagName ?? "").toLowerCase();
       const isTextInput =

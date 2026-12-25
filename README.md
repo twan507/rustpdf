@@ -108,6 +108,7 @@ Most desktop PDF tools either bundle hundreds of megabytes of Electron and JavaS
 - **Quick Add Page, Delete Page & Delete Blank Pages:** Insert a blank page directly after or before the current page (matching its visible paper size and orientation), delete the current page in one click, or scan the document for blank and nearly blank pages (ignoring dust, punch holes, and scanner edge shadows while preserving pages with text, faint ink/stamps, annotations, forms, or signatures) and review them in a two-column preview before removing them one by one or in a single undoable step — all performed in place while preserving bookmarks, forms, metadata, and password protection.
 - **Crop, Split Grid & Paper Resize:** Interactive visual `CropBox` cropping (current page or all pages), lossless vector **Split Grid** (`A3 → 2×A4`, vertical split, `2×2`), **Resize Paper** (`A4`, `A3`, `US Letter` with Fit / Fill / Stretch), and **Smart Auto-Rotate** based on text orientation.
 - **Split, Merge & Extract:** Split documents every *N* pages, extract page ranges directly to a new tab, and merge multiple PDFs and images (all formats including AVIF/WebP) either losslessly (vector) or flattened at 200 DPI (preserving visual signatures).
+- **Combine Pages Across Open Tabs:** Open a two-column workspace from **Pages → Combine Pages**, right-clicking any PDF tab, or **File → Create** to pick, repeat, rotate, and drag pages from multiple open PDF tabs into a new unsaved tab (`Combined yyyy-mm-dd.pdf`) without touching the source tabs — carrying unsaved edits, annotations, filled form fields, signature visuals, and encryption from the first protected source while avoiding resource duplication across interleaved pages.
 - **Photos to Scan:** Turn phone photos of paper documents into clean, scan-like PDFs (opened directly as an unsaved tab) with automatic four-corner detection, interactive corner/edge adjustment and magnifier loupe, shadow and uneven-lighting removal, crisp scan cleanup (preserving coloured stamps and signatures) or keep-photo mode, and full EXIF/GPS privacy stripping — openable from **Pages → Photos to Scan**, **File → Create**, or by dragging images onto the window.
 - **Imposition Live Previews & Rich Page Numbers:**
   - **N-Up (`2 / 4 / 6 / 9`) & Saddle-Stitch Booklet:** Full-height 2-column live sheet previews (preloading front & back page thumbnails), visual layout preset cards, paper size (`A4 / A3 / Letter`), margin/gap, gutter slider, center fold line, and LTR/RTL binding controls — generating directly into a new unsaved tab.
@@ -168,8 +169,9 @@ rustpdf/
 ├── src/                     # React 18 + TypeScript + Vite frontend
 │   ├── api/                 # pdfApi.ts, mdApi.ts & renderCache.ts (cross-tab LRU Blob cache)
 │   ├── components/          # Ribbon, FileBackstage, PageCanvas, LeftSidebar, RightInspector,
-│   │                        # OrganizeStudio, BlankPagesModal, ScanCleanModal, PrintModal,
-│   │                        # SignSecurityModal, CompressPanel, ToolModals
+│   │                        # OrganizeStudio, CombinePagesStudio, pageGridShared, BlankPagesModal,
+│   │                        # ScanCleanModal, PhotoScanModal, PrintModal, SignSecurityModal,
+│   │                        # CompressPanel, ToolModals
 │   ├── markdown/            # MarkdownWorkspace, MarkdownEditor, MarkdownExportModal, mdParser, mdPrintTemplate
 │   ├── i18n/vi.ts           # Complete bilingual (VI / EN) string dictionary
 │   └── styles/app.css       # Light/Dark themes & 60fps CSS-variable layout

@@ -45,8 +45,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use types::{
-    AnnotationInfo, BlankPage, BlankPagesProgress, BookmarkNode, CompressMode, CompressPdfReq,
-    CompressPreset, CompressProgress,
+    AnnotationInfo, BlankPage, BlankPagesProgress, BookmarkNode, CombinePage, CompressMode,
+    CompressPdfReq, CompressPreset, CompressProgress,
     CompressResult, CreateAnnotationReq, DocInfo, DocSearchResult, FitMode, FontFamilyInfo,
     InsertShapeReq, MergeInput, NormRect, ObjectStyleExtReq, OcrLangInfo, OcrPagesReq,
     OcrPagesResult, OrganizeStep, PageDimensionInfo, PageNumberConfig, PageObjectInfo,
@@ -518,6 +518,7 @@ impl DocumentManager {
             can_undo: !session.undo_stack.is_empty(),
             can_redo: !session.redo_stack.is_empty(),
             revision: session.revision,
+            is_encrypted: session.is_encrypted,
         }
     }
 
@@ -2064,6 +2065,85 @@ impl DocumentManager {
         let out_pw = if prot.is_some() { pw } else { None };
         let new_name = self.derived_doc_name(doc_id, "extracted");
         self.open_detached_bytes(final_bytes, new_name, None, true, out_pw)
+    }
+
+    pub fn combine_pages_to_doc(
+        &self,
+        pages: &[CombinePage],
+        file_name: &str,
+    ) -> PdfResult<DocInfo> {
+        if pages.is_empty() {
+            return Err(PdfError::Other("No pages specified to combine".into()));
+        }
+
+        struct SnapSource {
+            doc_id: String,
+            file_name: String,
+            bytes: Arc<Vec<u8>>,
+            password: Option<String>,
+            is_encrypted: bool,
+        }
+
+        let mut unique_sources: Vec<SnapSource> = Vec::new();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+
+        for pick in pages {
+            if seen.contains_key(&pick.doc_id) {
+                continue;
+            }
+            let (bytes, password, is_encrypted) = self.read_snapshot_with_enc(&pick.doc_id)?;
+            let src_name = self
+                .get_doc_info(&pick.doc_id)
+                .map(|d| d.file_name)
+                .unwrap_or_else(|_| pick.doc_id.clone());
+            seen.insert(pick.doc_id.clone(), unique_sources.len());
+            unique_sources.push(SnapSource {
+                doc_id: pick.doc_id.clone(),
+                file_name: src_name,
+                bytes: Arc::new(bytes),
+                password,
+                is_encrypted,
+            });
+        }
+
+        let mut prot: Option<security::PdfProtection> = None;
+        let mut out_pw: Option<String> = None;
+        for src in &unique_sources {
+            if src.is_encrypted {
+                let extracted = security::extract_protection(&src.bytes, src.password.as_deref())
+                    .map_err(|e| {
+                        PdfError::Other(format!(
+                            "Failed to preserve protection from {}: {}",
+                            src.file_name, e
+                        ))
+                    })?;
+                if extracted.is_some() {
+                    prot = extracted;
+                    out_pw = src.password.clone();
+                    break;
+                }
+            }
+        }
+
+        let source_refs: Vec<document_ops::CombineSource<'_>> = unique_sources
+            .iter()
+            .map(|s| document_ops::CombineSource {
+                doc_id: s.doc_id.as_str(),
+                file_name: s.file_name.as_str(),
+                bytes: Arc::clone(&s.bytes),
+                password: s.password.as_deref(),
+                is_encrypted: s.is_encrypted,
+            })
+            .collect();
+
+        let plain_out = document_ops::combine_pages(&source_refs, pages)?;
+        let final_bytes = security::maybe_reapply_protection(plain_out, prot.as_ref())?;
+        let out_name = if file_name.trim().is_empty() {
+            "Combined.pdf".to_string()
+        } else {
+            file_name.trim().to_string()
+        };
+        self.open_detached_bytes(final_bytes, out_name, None, true, out_pw)
     }
 
     #[allow(clippy::too_many_arguments)]

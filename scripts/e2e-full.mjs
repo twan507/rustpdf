@@ -442,7 +442,8 @@ async function main() {
             dirty: false,
             undoCount: 0,
             redoCount: 0,
-            revision: 1
+            revision: 1,
+            is_encrypted: false
           };
           docs.set(id, st);
           return st;
@@ -458,7 +459,8 @@ async function main() {
             dirty: st.dirty,
             can_undo: st.undoCount > 0,
             can_redo: st.redoCount > 0,
-            revision: st.revision
+            revision: st.revision,
+            is_encrypted: !!st.is_encrypted
           };
         }
 
@@ -699,7 +701,9 @@ async function main() {
               }
               docCounter += 1;
               const name = String(args.path).split(/[\\\\/]/).pop() || "Opened.pdf";
-              const st = createDocState("doc-" + docCounter, name, args.path, 10);
+              const pageCnt = name.includes("big200") ? 200 : 10;
+              const st = createDocState("doc-" + docCounter, name, args.path, pageCnt);
+              st.is_encrypted = String(args.path).includes("locked");
               return toDocInfo(st);
             }
             if (cmd === "close_doc") {
@@ -1158,6 +1162,20 @@ async function main() {
               const st = docs.get(args.docId);
               st.pages = (args.steps || []).map((_, i) => ({ index: i, width_pt: 595.28, height_pt: 841.89, rotation: 0 }));
               mutate(st);
+              return toDocInfo(st);
+            }
+            if (cmd === "combine_pages_to_doc") {
+              if (window.__E2E_COMBINE_FAIL__) {
+                const err = window.__E2E_COMBINE_FAIL__;
+                window.__E2E_COMBINE_FAIL__ = null;
+                throw new Error(err);
+              }
+              const pages = Array.isArray(args.pages) ? args.pages : [];
+              docCounter += 1;
+              const outName = args.fileName || "Combined.pdf";
+              const st = createDocState("doc-" + docCounter, outName, null, Math.max(1, pages.length));
+              st.dirty = true;
+              st.is_encrypted = pages.some((p) => docs.get(p.doc_id)?.is_encrypted);
               return toDocInfo(st);
             }
             if (cmd === "split_pdf_to_folder") return ["C:\\\\Temp\\\\OutDir\\\\part1.pdf", "C:\\\\Temp\\\\OutDir\\\\part2.pdf"];
@@ -7981,7 +7999,846 @@ async function main() {
     await send("Emulation.setDeviceMetricsOverride", { width: 1360, height: 860, deviceScaleFactor: 1, mobile: false });
     assert(exceptions.length === 0, `Suite 38: Uncaught JS exceptions: ${JSON.stringify(exceptions)}`);
     console.log("SUITE 38 PASS: Photos to Scan Modal (3 Entry Points, Quad Drag & Keyboard, Self-Intersection, Style, Progress/Cancel/Error, Discard Confirm, 1366x768, VI/EN)");
-    console.log("\nALL 38 E2E SUITES PASSED!");
+
+    // =========================================================================
+    // SUITE 39: Combine Pages Studio (VI & EN at 1366x768, 3 Entry Points, Picking,
+    //           Pointer Drag & Esc, Reorder/Rotate/Delete, Drop File, Create, Error, Discard)
+    // =========================================================================
+    await send("Emulation.setDeviceMetricsOverride", { width: 1366, height: 768, deviceScaleFactor: 1, mobile: false });
+    await sleep(80);
+    const VI_RE_39 = /[àáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ]/i;
+
+    const closeAllTabs39 = async () => {
+      while ((await evalJs(`document.querySelectorAll('.doc-tab').length`)) > 0) {
+        await evalJs(`document.querySelector('.doc-tab-close')?.click()`);
+        await sleep(60);
+        if (await evalJs(`!!document.querySelector('[data-tool="confirm-discard"]')`)) {
+          await evalJs(`document.querySelector('[data-tool="confirm-discard"]')?.click()`);
+          await sleep(60);
+        }
+      }
+    };
+
+    for (const lang of ["vi", "en"]) {
+      await closeAllTabs39();
+      const targetLangText = lang === "vi" ? "VI" : "EN";
+      const curLang39 = await evalJs(`document.querySelector('[data-tool="toggle-lang"]')?.textContent?.trim()`);
+      if (curLang39 !== targetLangText) {
+        await evalJs(`document.querySelector('[data-tool="toggle-lang"]')?.click()`);
+        await sleep(90);
+      }
+
+      // 1. Pages ribbon at 1366x768: zero horizontal overflow, combine-pages immediately after merge, enabled with 0 tabs
+      await evalJs(`Array.from(document.querySelectorAll('.ribbon-tab-btn'))[3]?.click()`);
+      await sleep(90);
+      const ribbon39 = await evalJs(`(() => {
+        const bar = document.querySelector('.ribbon-bar');
+        const btns = Array.from(bar.querySelectorAll('.tool-btn[data-tool]'));
+        const tools = btns.map(b => b.dataset.tool);
+        const combineBtn = bar.querySelector('[data-tool="combine-pages"]');
+        return {
+          scrollW: bar.scrollWidth,
+          clientW: bar.clientWidth,
+          mergeIdx: tools.indexOf('merge'),
+          combineIdx: tools.indexOf('combine-pages'),
+          disabled: combineBtn?.disabled,
+          label: combineBtn?.textContent?.trim() || '',
+          tip: combineBtn?.getAttribute('title') || '',
+          barText: bar.innerText || '',
+        };
+      })()`);
+      assert(
+        ribbon39.scrollW <= ribbon39.clientW + 1,
+        `Suite 39 [${lang}]: Pages ribbon overflows horizontally at 1366x768: ${JSON.stringify(ribbon39)}`
+      );
+      assert(
+        ribbon39.combineIdx === ribbon39.mergeIdx + 1 && !ribbon39.disabled,
+        `Suite 39 [${lang}]: combine-pages must sit right after merge and stay enabled: ${JSON.stringify(ribbon39)}`
+      );
+      assert(
+        ribbon39.label === (lang === "vi" ? "Ghép trang" : "Combine Pages"),
+        `Suite 39 [${lang}]: unexpected button label: ${ribbon39.label}`
+      );
+      assert(
+        ribbon39.tip === (lang === "vi" ? "Nhặt trang từ các thẻ đang mở, ghép thành thẻ mới" : "Pick pages from open tabs into a new tab"),
+        `Suite 39 [${lang}]: unexpected combine-pages tooltip: ${ribbon39.tip}`
+      );
+      if (lang === "en") {
+        assert(!VI_RE_39.test(ribbon39.barText), `Suite 39 [en]: VI leak in Pages ribbon: ${ribbon39.barText}`);
+      }
+
+      // 2. Entry point 1 (Ribbon) with 0 open tabs -> empty left state + backdrop click does NOT close
+      await evalJs(`document.querySelector('[data-tool="combine-pages"]')?.click()`);
+      assert(
+        await waitForCond(`!!document.querySelector('[data-tool="combine-modal"]')`, 1500, 25),
+        `Suite 39 [${lang}]: Ribbon button did not open combine_pages modal`
+      );
+      const emptyCheck = await evalJs(`({
+        leftEmpty: document.querySelector('[data-tool="combine-left-empty"]')?.innerText?.trim() || '',
+        rightEmpty: document.querySelector('[data-tool="combine-right-empty"]')?.innerText?.trim() || '',
+        createDisabled: !!document.querySelector('[data-tool="combine-create"]')?.disabled,
+      })`);
+      assert(
+        emptyCheck.createDisabled &&
+        emptyCheck.leftEmpty.includes(lang === "vi" ? "Chưa có tệp PDF nào đang mở." : "No PDF files are open.") &&
+        emptyCheck.rightEmpty.includes(lang === "vi" ? "Kéo trang từ bên trái sang đây" : "Drag pages here from the left"),
+        `Suite 39 [${lang}]: Empty state mismatch: ${JSON.stringify(emptyCheck)}`
+      );
+      // Clicking outside the modal card must NOT close it
+      await evalJs(`(() => {
+        const bd = document.querySelector('[data-tool="combine-backdrop"]');
+        bd.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 }));
+      })()`);
+      await sleep(80);
+      assert(
+        await evalJs(`!!document.querySelector('[data-tool="combine-modal"]')`),
+        `Suite 39 [${lang}]: Clicking backdrop closed combine_pages modal`
+      );
+      await evalJs(`document.querySelector('[data-tool="combine-cancel"]')?.click()`);
+      assert(
+        await waitForCond(`!document.querySelector('[data-tool="combine-modal"]')`, 1000, 25),
+        `Suite 39 [${lang}]: Cancel with 0 pages did not close modal`
+      );
+
+      // 3. Entry point 2 (File -> Create -> Combine Pages card right after Merge PDFs)
+      await evalJs(`document.querySelector('[data-tool="file-tab"]')?.click()`);
+      await sleep(80);
+      await evalJs(`document.querySelector('[data-tool="backstage-create"]')?.click()`);
+      await sleep(80);
+      const createCard39 = await evalJs(`(() => {
+        const cards = Array.from(document.querySelectorAll('.backstage-variant-card'));
+        const idx = cards.findIndex(c => c.dataset.tool === 'backstage-create-combine-pages');
+        const el = cards[idx];
+        return { idx, exists: !!el, text: el?.innerText?.trim() || '' };
+      })()`);
+      assert(createCard39.exists && createCard39.idx >= 2, `Suite 39 [${lang}]: Create -> Combine Pages card missing: ${JSON.stringify(createCard39)}`);
+      assert(
+        createCard39.text.includes(
+          lang === "vi"
+            ? "Nhặt trang từ các thẻ đang mở thành một tệp mới."
+            : "Pick pages from open tabs into a new file."
+        ),
+        `Suite 39 [${lang}]: Create -> Combine Pages description mismatch: ${createCard39.text}`
+      );
+      if (lang === "en") assert(!VI_RE_39.test(createCard39.text), `Suite 39 [en]: VI leak in Create card: ${createCard39.text}`);
+      await evalJs(`document.querySelector('[data-tool="backstage-create-combine-pages"]')?.click()`);
+      assert(
+        await waitForCond(`!!document.querySelector('[data-tool="combine-modal"]')`, 1500, 25),
+        `Suite 39 [${lang}]: File -> Create card did not open combine_pages modal`
+      );
+      await evalJs(`document.querySelector('[data-tool="combine-cancel"]')?.click()`);
+      await waitForCond(`!document.querySelector('[data-tool="combine-modal"]')`, 1000, 25);
+
+      // 4. Open 2 PDF tabs + 1 Markdown tab, then use Entry point 3 (Tab context menu on 2nd PDF tab)
+      await evalJs(`window.dispatchEvent(new CustomEvent('rustpdf:open-external-files', { detail: ['C:\\\\Temp\\\\alpha_doc.pdf', 'C:\\\\Temp\\\\beta_doc.pdf', 'C:\\\\Temp\\\\readme_notes.md'] }))`);
+      assert(
+        await waitForCond(`document.querySelectorAll('.doc-tab').length === 3`, 2000, 30),
+        `Suite 39 [${lang}]: Expected 3 open tabs (2 PDF + 1 MD)`
+      );
+      const tabIds = await evalJs(`Array.from(document.querySelectorAll('.doc-tab')).map(el => ({ id: el.dataset.docId, text: el.textContent.trim() }))`);
+      const docAId = tabIds.find(x => x.text.includes('alpha_doc.pdf')).id;
+      const docBId = tabIds.find(x => x.text.includes('beta_doc.pdf')).id;
+      const mdTabId = tabIds.find(x => x.text.includes('readme_notes.md')).id;
+
+      // Right-clicking Markdown tab must NOT show ctx-combine-pages
+      await evalJs(`(() => {
+        const el = document.querySelector('[data-tool="doc-tab"][data-doc-id="' + ${JSON.stringify(mdTabId)} + '"]');
+        const r = el.getBoundingClientRect();
+        el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 20, clientY: r.top + 10 }));
+      })()`);
+      await sleep(70);
+      assert(
+        await evalJs(`!!document.querySelector('.tab-context-menu') && !document.querySelector('[data-tool="ctx-combine-pages"]')`),
+        `Suite 39 [${lang}]: Markdown tab context menu must not show Combine Pages`
+      );
+      await evalJs(`document.body.click()`);
+      await sleep(50);
+
+      // Right-clicking beta_doc.pdf near right edge: menu stays inside 1366x768 & opens with beta expanded, alpha collapsed, MD hidden
+      await evalJs(`(() => {
+        const el = document.querySelector('[data-tool="doc-tab"][data-doc-id="' + ${JSON.stringify(docBId)} + '"]');
+        el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 1350, clientY: 750 }));
+      })()`);
+      await sleep(80);
+      const ctxInfo = await evalJs(`(() => {
+        const menu = document.querySelector('.tab-context-menu');
+        const r = menu ? menu.getBoundingClientRect() : null;
+        const items = Array.from(menu ? menu.querySelectorAll('.tab-context-item') : []).map(b => b.dataset.tool);
+        const btn = document.querySelector('[data-tool="ctx-combine-pages"]');
+        return {
+          exists: !!btn,
+          text: btn?.textContent?.trim() || '',
+          moveIdx: items.indexOf('ctx-move-new-window'),
+          combineIdx: items.indexOf('ctx-combine-pages'),
+          right: r ? r.right : 9999,
+          bottom: r ? r.bottom : 9999,
+        };
+      })()`);
+      assert(
+        ctxInfo.exists &&
+        ctxInfo.combineIdx === ctxInfo.moveIdx + 1 &&
+        ctxInfo.right <= 1366 &&
+        ctxInfo.bottom <= 768,
+        `Suite 39 [${lang}]: Tab context menu placement/bounds failed: ${JSON.stringify(ctxInfo)}`
+      );
+      assert(
+        ctxInfo.text === (lang === "vi" ? "Ghép trang với thẻ khác" : "Combine pages with other tabs"),
+        `Suite 39 [${lang}]: Unexpected tab context text: ${ctxInfo.text}`
+      );
+      await evalJs(`document.querySelector('[data-tool="ctx-combine-pages"]')?.click()`);
+      assert(
+        await waitForCond(`!!document.querySelector('[data-tool="combine-modal"]')`, 1500, 25),
+        `Suite 39 [${lang}]: Context menu did not open Combine Pages modal`
+      );
+      const initGroups = await evalJs(`Array.from(document.querySelectorAll('[data-tool="combine-group"]')).map(g => ({
+        docId: g.dataset.docId,
+        expanded: g.querySelector('[data-tool="combine-group-toggle"]')?.getAttribute('aria-expanded') === 'true',
+      }))`);
+      assert(
+        initGroups.length === 2 &&
+        initGroups[0].docId === docAId && !initGroups[0].expanded &&
+        initGroups[1].docId === docBId && initGroups[1].expanded,
+        `Suite 39 [${lang}]: Expected only beta expanded and MD hidden: ${JSON.stringify(initGroups)}`
+      );
+
+      // 5. Double-click page 1 of beta -> adds ONCE (never twice!)
+      await evalJs(`(() => {
+        const card = document.querySelector('[data-tool="combine-src-card"][data-doc-id="' + ${JSON.stringify(docBId)} + '"][data-page-index="0"]');
+        card.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+        card.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+        card.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+      })()`);
+      await sleep(80);
+      assert(
+        (await evalJs(`document.querySelectorAll('[data-tool="combine-out-card"]').length`)) === 1,
+        `Suite 39 [${lang}]: Double-click must add exactly 1 page`
+      );
+      const badge1 = await evalJs(`document.querySelector('[data-tool="combine-src-card"][data-doc-id="' + ${JSON.stringify(docBId)} + '"][data-page-index="0"] [data-tool="combine-picked-badge"]')?.dataset.pickedCount`);
+      assert(badge1 === "1", `Suite 39 [${lang}]: Expected picked count 1 after dblclick, got ${badge1}`);
+
+      // 6. Corner '+' button on page 3 (idx 2) and page 5 (idx 4) -> sequential order [B:0, B:2, B:4]
+      await evalJs(`document.querySelector('[data-tool="combine-src-card"][data-doc-id="' + ${JSON.stringify(docBId)} + '"][data-page-index="2"] [data-tool="combine-src-add"]')?.click()`);
+      await sleep(60);
+      await evalJs(`document.querySelector('[data-tool="combine-src-card"][data-doc-id="' + ${JSON.stringify(docBId)} + '"][data-page-index="4"] [data-tool="combine-src-add"]')?.click()`);
+      await sleep(60);
+      // Pick page 1 of beta a second time -> badge shows "2"
+      await evalJs(`document.querySelector('[data-tool="combine-src-card"][data-doc-id="' + ${JSON.stringify(docBId)} + '"][data-page-index="0"] [data-tool="combine-src-add"]')?.click()`);
+      await sleep(60);
+      const badge2 = await evalJs(`(() => {
+        const b = document.querySelector('[data-tool="combine-src-card"][data-doc-id="' + ${JSON.stringify(docBId)} + '"][data-page-index="0"] [data-tool="combine-picked-badge"]');
+        return { count: b?.dataset.pickedCount, text: b?.textContent?.trim() };
+      })()`);
+      assert(
+        badge2.count === "2" && badge2.text === "2",
+        `Suite 39 [${lang}]: Expected count badge "2" on repeated page, got ${JSON.stringify(badge2)}`
+      );
+      const outLabels4 = await evalJs(`Array.from(document.querySelectorAll('[data-tool="combine-out-card"] .combine-out-page')).map(el => el.textContent.trim())`);
+      assert(
+        JSON.stringify(outLabels4) === JSON.stringify(["· 1", "· 3", "· 5", "· 1"]),
+        `Suite 39 [${lang}]: Consecutive picks out of order: ${JSON.stringify(outLabels4)}`
+      );
+
+      // 7. Expand alpha (both groups open), Shift-select range 1..3 (idx 0..2), click Add 3 pages
+      //    Verify left column header keeps fixed height equal to right header (zero list jump when Add N pages appears/disappears)
+      await evalJs(`document.querySelector('[data-tool="combine-group"][data-doc-id="' + ${JSON.stringify(docAId)} + '"] [data-tool="combine-group-toggle"]')?.click()`);
+      await waitForCond(`!!document.querySelector('[data-tool="combine-src-card"][data-doc-id="' + ${JSON.stringify(docAId)} + '"][data-page-index="2"]')`, 1000, 25);
+      const headBeforeSel = await evalJs(`(() => {
+        const lh = document.querySelector('[data-tool="combine-left-col"] .combine-col-head');
+        const rh = document.querySelector('[data-tool="combine-right-col"] .combine-col-head');
+        const ls = document.querySelector('[data-tool="combine-left-scroll"]');
+        return {
+          leftH: lh ? lh.getBoundingClientRect().height : -1,
+          rightH: rh ? rh.getBoundingClientRect().height : -1,
+          scrollTopY: ls ? ls.getBoundingClientRect().top : -1,
+          leftTitle: lh?.querySelector('.combine-col-title')?.textContent?.trim() || '',
+          hasBtn: !!document.querySelector('[data-tool="combine-add-selected"]'),
+        };
+      })()`);
+      assert(
+        !headBeforeSel.hasBtn &&
+        headBeforeSel.leftH > 0 &&
+        Math.abs(headBeforeSel.leftH - headBeforeSel.rightH) <= 0.5 &&
+        headBeforeSel.leftTitle === (lang === "vi" ? "Các thẻ đang mở" : "Open tabs"),
+        `Suite 39 [${lang}]: Left/right column header mismatch before selection: ${JSON.stringify(headBeforeSel)}`
+      );
+      await evalJs(`(() => {
+        const c0 = document.querySelector('[data-tool="combine-src-card"][data-doc-id="' + ${JSON.stringify(docAId)} + '"][data-page-index="0"]');
+        const c2 = document.querySelector('[data-tool="combine-src-card"][data-doc-id="' + ${JSON.stringify(docAId)} + '"][data-page-index="2"]');
+        c0.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+        c2.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: true }));
+      })()`);
+      await sleep(60);
+      const headWithSel = await evalJs(`(() => {
+        const lh = document.querySelector('[data-tool="combine-left-col"] .combine-col-head');
+        const rh = document.querySelector('[data-tool="combine-right-col"] .combine-col-head');
+        const ls = document.querySelector('[data-tool="combine-left-scroll"]');
+        const btn = document.querySelector('[data-tool="combine-add-selected"]');
+        return {
+          leftH: lh ? lh.getBoundingClientRect().height : -1,
+          rightH: rh ? rh.getBoundingClientRect().height : -1,
+          scrollTopY: ls ? ls.getBoundingClientRect().top : -1,
+          btnText: btn?.textContent?.trim() || '',
+          btnH: btn ? btn.getBoundingClientRect().height : -1,
+        };
+      })()`);
+      assert(
+        Math.abs(headWithSel.leftH - headBeforeSel.leftH) <= 0.5 &&
+        Math.abs(headWithSel.leftH - headWithSel.rightH) <= 0.5 &&
+        Math.abs(headWithSel.scrollTopY - headBeforeSel.scrollTopY) <= 0.5 &&
+        headWithSel.btnH > 0 &&
+        headWithSel.btnH < headWithSel.leftH,
+        `Suite 39 [${lang}]: Left header jumped when Add N pages button appeared: before=${JSON.stringify(headBeforeSel)}, withSel=${JSON.stringify(headWithSel)}`
+      );
+      const addSelBtnText = headWithSel.btnText;
+      assert(
+        addSelBtnText === (lang === "vi" ? "Thêm 3 trang" : "Add 3 pages"),
+        `Suite 39 [${lang}]: Add N pages button mismatch: ${addSelBtnText}`
+      );
+      await evalJs(`document.querySelector('[data-tool="combine-add-selected"]')?.click()`);
+      await sleep(80);
+      const headAfterSel = await evalJs(`(() => {
+        const lh = document.querySelector('[data-tool="combine-left-col"] .combine-col-head');
+        const rh = document.querySelector('[data-tool="combine-right-col"] .combine-col-head');
+        const ls = document.querySelector('[data-tool="combine-left-scroll"]');
+        return {
+          leftH: lh ? lh.getBoundingClientRect().height : -1,
+          rightH: rh ? rh.getBoundingClientRect().height : -1,
+          scrollTopY: ls ? ls.getBoundingClientRect().top : -1,
+        };
+      })()`);
+      assert(
+        Math.abs(headAfterSel.leftH - headBeforeSel.leftH) <= 0.5 &&
+        Math.abs(headAfterSel.leftH - headAfterSel.rightH) <= 0.5 &&
+        Math.abs(headAfterSel.scrollTopY - headBeforeSel.scrollTopY) <= 0.5,
+        `Suite 39 [${lang}]: Left header height shifted after clearing selection: before=${JSON.stringify(headBeforeSel)}, after=${JSON.stringify(headAfterSel)}`
+      );
+      assert(
+        (await evalJs(`document.querySelectorAll('[data-tool="combine-out-card"]').length`)) === 7 &&
+        !(await evalJs(`!!document.querySelector('[data-tool="combine-add-selected"]')`)),
+        `Suite 39 [${lang}]: Shift-range add did not insert 3 pages or did not clear left selection`
+      );
+
+      // 8. Pointer drag alpha page 4 (idx 3) to right half of output card 0 -> inserts at index 1 (between card 0 and card 1)
+      await evalJs(`(() => {
+        const src = document.querySelector('[data-tool="combine-src-card"][data-doc-id="' + ${JSON.stringify(docAId)} + '"][data-page-index="3"]');
+        const dst0 = document.querySelectorAll('[data-tool="combine-out-card"]')[0];
+        const sr = src.getBoundingClientRect();
+        const dr = dst0.getBoundingClientRect();
+        src.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerId: 11, clientX: sr.left + sr.width / 2, clientY: sr.top + sr.height / 2 }));
+        window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, pointerId: 11, clientX: sr.left + sr.width / 2 + 12, clientY: sr.top + sr.height / 2 }));
+        window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, pointerId: 11, clientX: dr.left + dr.width * 0.78, clientY: dr.top + dr.height / 2 }));
+      })()`);
+      await sleep(70);
+      const dragInsertCheck = await evalJs(`(() => {
+        const dst0 = document.querySelectorAll('[data-tool="combine-out-card"]')[0];
+        return {
+          ghost: !!document.querySelector('[data-tool="org-drag-ghost"]'),
+          dropAfter: !!dst0?.querySelector('.org-drop-line.after'),
+        };
+      })()`);
+      assert(dragInsertCheck.ghost && dragInsertCheck.dropAfter, `Suite 39 [${lang}]: Left->right pointer drag preview failed: ${JSON.stringify(dragInsertCheck)}`);
+      await evalJs(`window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, pointerId: 11 }))`);
+      await sleep(80);
+      const afterDropOrder = await evalJs(`Array.from(document.querySelectorAll('[data-tool="combine-out-card"]')).slice(0, 3).map(el => el.innerText.replace(/\\s+/g, ' ').trim())`);
+      assert(
+        afterDropOrder[0].includes('beta_doc.pdf') && afterDropOrder[0].includes('1') &&
+        afterDropOrder[1].includes('alpha_doc.pdf') && afterDropOrder[1].includes('4') &&
+        afterDropOrder[2].includes('beta_doc.pdf') && afterDropOrder[2].includes('3'),
+        `Suite 39 [${lang}]: Drag-drop did not insert alpha p4 between beta p1 and beta p3: ${JSON.stringify(afterDropOrder)}`
+      );
+
+      // 9. Esc while dragging cancels drag WITHOUT closing modal or changing pages
+      await evalJs(`(() => {
+        const src = document.querySelector('[data-tool="combine-src-card"][data-doc-id="' + ${JSON.stringify(docAId)} + '"][data-page-index="4"]');
+        const dst0 = document.querySelectorAll('[data-tool="combine-out-card"]')[0];
+        const sr = src.getBoundingClientRect();
+        const dr = dst0.getBoundingClientRect();
+        src.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerId: 12, clientX: sr.left + sr.width / 2, clientY: sr.top + sr.height / 2 }));
+        window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, pointerId: 12, clientX: dr.left + dr.width * 0.25, clientY: dr.top + dr.height / 2 }));
+      })()`);
+      await sleep(50);
+      assert(await evalJs(`!!document.querySelector('[data-tool="org-drag-ghost"]')`), `Suite 39 [${lang}]: Drag ghost not visible before Esc`);
+      await keyPress("Escape", "Escape");
+      await sleep(80);
+      assert(
+        await evalJs(`!document.querySelector('[data-tool="org-drag-ghost"]') && !!document.querySelector('[data-tool="combine-modal"]') && document.querySelectorAll('[data-tool="combine-out-card"]').length === 8`),
+        `Suite 39 [${lang}]: Esc during drag must abort drag and keep modal + 8 cards`
+      );
+
+      // 10. Right side: pointer drag reorder (card 0 after card 1), rotate right, delete card 1 via Delete key
+      await evalJs(`(() => {
+        const cards = document.querySelectorAll('[data-tool="combine-out-card"]');
+        const r0 = cards[0].getBoundingClientRect();
+        const r1 = cards[1].getBoundingClientRect();
+        cards[0].dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerId: 13, clientX: r0.left + r0.width / 2, clientY: r0.top + r0.height / 2 }));
+        window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, pointerId: 13, clientX: r0.left + r0.width / 2 + 12, clientY: r0.top + r0.height / 2 }));
+        window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, pointerId: 13, clientX: r1.left + r1.width * 0.8, clientY: r1.top + r1.height / 2 }));
+        window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, pointerId: 13 }));
+      })()`);
+      await sleep(80);
+      // Now card 0 is alpha p4, card 1 is beta p1. Select card 0 and rotate right (+90°).
+      await evalJs(`document.querySelectorAll('[data-tool="combine-out-card"]')[0]?.click()`);
+      await sleep(50);
+      await evalJs(`document.querySelector('[data-tool="combine-rotate-right"]')?.click()`);
+      await sleep(50);
+      const rotBadge0 = await evalJs(`document.querySelectorAll('[data-tool="combine-out-card"]')[0]?.querySelector('[data-tool="org-rot-badge"]')?.textContent?.trim()`);
+      assert(rotBadge0 === "90°", `Suite 39 [${lang}]: Expected 90° badge on card 0, got ${rotBadge0}`);
+      // Select card 1 (beta p1) and press Delete -> 7 cards remain
+      await evalJs(`document.querySelectorAll('[data-tool="combine-out-card"]')[1]?.click()`);
+      await sleep(50);
+      await keyPress("Delete", "Delete");
+      await sleep(70);
+      assert(
+        (await evalJs(`document.querySelectorAll('[data-tool="combine-out-card"]').length`)) === 7,
+        `Suite 39 [${lang}]: Delete key did not remove selected right card`
+      );
+
+      // 11. Drop another PDF while modal is open -> opens as tab, appears at bottom of left column expanded, picked pages kept
+      await evalJs(`window.__E2E_EMIT__("tauri://drag-drop", { paths: ["C:\\\\Temp\\\\gamma_dropped.pdf"], position: { x: 400, y: 400 } })`);
+      assert(
+        await waitForCond(`document.querySelectorAll('[data-tool="combine-group"]').length === 3`, 2000, 30),
+        `Suite 39 [${lang}]: Dropping PDF while modal open did not add 3rd group`
+      );
+      const dropGroupState = await evalJs(`(() => {
+        const groups = Array.from(document.querySelectorAll('[data-tool="combine-group"]'));
+        const last = groups[groups.length - 1];
+        return {
+          name: last?.querySelector('.combine-group-name')?.textContent?.trim() || '',
+          expanded: last?.querySelector('[data-tool="combine-group-toggle"]')?.getAttribute('aria-expanded') === 'true',
+          pickedCount: document.querySelectorAll('[data-tool="combine-out-card"]').length,
+        };
+      })()`);
+      assert(
+        dropGroupState.name === "gamma_dropped.pdf" && dropGroupState.expanded && dropGroupState.pickedCount === 7,
+        `Suite 39 [${lang}]: Dropped PDF group state invalid: ${JSON.stringify(dropGroupState)}`
+      );
+
+      // 12. Error on create -> stays in modal, shows error, picked pages remain intact
+      await evalJs(`window.__E2E_COMBINE_FAIL__ = "Disk read failure";`);
+      await evalJs(`document.querySelector('[data-tool="combine-create"]')?.click()`);
+      assert(
+        await waitForCond(`!!document.querySelector('[data-tool="combine-error"]')`, 1500, 25),
+        `Suite 39 [${lang}]: Combine error banner did not appear`
+      );
+      const errCheck39 = await evalJs(`({
+        err: document.querySelector('[data-tool="combine-error"]')?.textContent?.trim() || '',
+        modalOpen: !!document.querySelector('[data-tool="combine-modal"]'),
+        pickedCount: document.querySelectorAll('[data-tool="combine-out-card"]').length,
+      })`);
+      assert(
+        errCheck39.modalOpen &&
+        errCheck39.pickedCount === 7 &&
+        errCheck39.err === (lang === "vi" ? "Không ghép được trang." : "Could not combine the pages."),
+        `Suite 39 [${lang}]: Error handling mismatch: ${JSON.stringify(errCheck39)}`
+      );
+
+      // 13. Discard confirmation on close with >= 2 pages: Cancel -> Stay keeps modal open
+      await evalJs(`document.querySelector('[data-tool="combine-cancel"]')?.click()`);
+      assert(
+        await waitForCond(`!!document.querySelector('[data-tool="combine-discard-confirm"]')`, 1000, 25),
+        `Suite 39 [${lang}]: Discard confirm dialog did not appear`
+      );
+      const discText39 = await evalJs(`document.querySelector('[data-tool="combine-discard-confirm"]')?.innerText || ''`);
+      assert(
+        discText39.includes(lang === "vi" ? "Bỏ các trang đã nhặt?" : "Discard the picked pages?"),
+        `Suite 39 [${lang}]: Discard question mismatch: ${discText39}`
+      );
+      if (lang === "en") assert(!VI_RE_39.test(discText39), `Suite 39 [en]: VI leak in discard confirm: ${discText39}`);
+      await evalJs(`document.querySelector('[data-tool="combine-discard-stay"]')?.click()`);
+      assert(
+        await waitForCond(`!document.querySelector('[data-tool="combine-discard-confirm"]') && !!document.querySelector('[data-tool="combine-modal"]')`, 1000, 25),
+        `Suite 39 [${lang}]: Stay button did not keep Combine modal open`
+      );
+
+      // 14. Successful Create -> sends exact CombinePage[] list + localized filename to Rust, opens unsaved dirty tab at end, shows toast
+      const createBtnText39 = await evalJs(`document.querySelector('[data-tool="combine-create"]')?.textContent?.trim() || ''`);
+      assert(
+        createBtnText39 === (lang === "vi" ? "Tạo thẻ mới 7 trang" : "Create 7-page tab"),
+        `Suite 39 [${lang}]: Create button text mismatch: ${createBtnText39}`
+      );
+      await evalJs(`window.__E2E_CALLS__ = []`);
+      await evalJs(`document.querySelector('[data-tool="combine-create"]')?.click()`);
+      assert(
+        await waitForCond(`!document.querySelector('[data-tool="combine-modal"]')`, 2000, 30),
+        `Suite 39 [${lang}]: Successful create did not close modal`
+      );
+      const createRes39 = await evalJs(`(() => {
+        const call = window.__E2E_CALLS__.find(c => c.cmd === 'combine_pages_to_doc');
+        const tabs = Array.from(document.querySelectorAll('.doc-tab'));
+        const lastTab = tabs[tabs.length - 1];
+        return {
+          args: call?.args || null,
+          activeIsLast: lastTab?.classList.contains('active') || false,
+          lastTabText: lastTab?.textContent?.trim() || '',
+          toast: document.querySelector('.toast')?.textContent?.trim() || '',
+        };
+      })()`);
+      const expPrefix = lang === "vi" ? "Ghép " : "Combined ";
+      const expPages = [
+        { doc_id: docAId, page_index: 3, rotate_delta: 1 },
+        { doc_id: docBId, page_index: 2, rotate_delta: 0 },
+        { doc_id: docBId, page_index: 4, rotate_delta: 0 },
+        { doc_id: docBId, page_index: 0, rotate_delta: 0 },
+        { doc_id: docAId, page_index: 0, rotate_delta: 0 },
+        { doc_id: docAId, page_index: 1, rotate_delta: 0 },
+        { doc_id: docAId, page_index: 2, rotate_delta: 0 },
+      ];
+      assert(
+        createRes39.args &&
+        JSON.stringify(createRes39.args.pages) === JSON.stringify(expPages) &&
+        /^.+ \d{4}-\d{2}-\d{2}\.pdf$/.test(createRes39.args.fileName) &&
+        createRes39.args.fileName.startsWith(expPrefix),
+        `Suite 39 [${lang}]: combine_pages_to_doc payload mismatch: ${JSON.stringify(createRes39.args)}`
+      );
+      assert(
+        createRes39.activeIsLast &&
+        createRes39.lastTabText.includes("*") &&
+        createRes39.toast === (lang === "vi" ? "Đã tạo thẻ mới có 7 trang." : "Created a new tab with 7 pages."),
+        `Suite 39 [${lang}]: Created tab or toast mismatch: ${JSON.stringify(createRes39)}`
+      );
+
+      // 15. Discard confirm -> Discard actually closes modal cleanly; also verify password prompt stacking + password notice
+      await evalJs(`Array.from(document.querySelectorAll('.ribbon-tab-btn'))[3]?.click()`);
+      await sleep(70);
+      await evalJs(`document.querySelector('[data-tool="combine-pages"]')?.click()`);
+      await waitForCond(`!!document.querySelector('[data-tool="combine-src-add"]')`, 1500, 25);
+      // Drop password-protected PDF while Combine modal is open -> password dialog appears ON TOP, unlock -> group opens -> picking shows password notice
+      await evalJs(`window.__E2E_EMIT__("tauri://drag-drop", { paths: ["C:\\\\Temp\\\\locked_contract.pdf"], position: { x: 400, y: 400 } })`);
+      assert(
+        await waitForCond(`!!document.querySelector('[data-tool="password-prompt-backdrop"]')`, 1500, 25),
+        `Suite 39 [${lang}]: Password prompt did not open on top of Combine modal`
+      );
+      const zCheck = await evalJs(`({
+        pwZ: Number(getComputedStyle(document.querySelector('[data-tool="password-prompt-backdrop"]')).zIndex) || 0,
+        combZ: Number(getComputedStyle(document.querySelector('[data-tool="combine-backdrop"]')).zIndex) || 0,
+      })`);
+      assert(zCheck.pwZ > zCheck.combZ, `Suite 39 [${lang}]: Password prompt must stack above Combine modal: ${JSON.stringify(zCheck)}`);
+      await evalJs(`(() => {
+        const inp = document.querySelector('[data-tool="password-prompt-backdrop"] input[type="password"]');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, 'secret123');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await sleep(40);
+      await evalJs(`document.querySelector('[data-tool="password-prompt-backdrop"] .primary-btn')?.click()`);
+      assert(
+        await waitForCond(`!document.querySelector('[data-tool="password-prompt-backdrop"]') && Array.from(document.querySelectorAll('.combine-group-name')).some(el => el.textContent.trim() === 'locked_contract.pdf')`, 2000, 30),
+        `Suite 39 [${lang}]: Unlocked PDF did not appear in Combine modal`
+      );
+      await evalJs(`(() => {
+        const groups = Array.from(document.querySelectorAll('[data-tool="combine-group"]'));
+        const locked = groups.find(g => g.querySelector('.combine-group-name')?.textContent?.trim() === 'locked_contract.pdf');
+        locked?.querySelectorAll('[data-tool="combine-src-add"]')[0]?.click();
+        locked?.querySelectorAll('[data-tool="combine-src-add"]')[1]?.click();
+      })()`);
+      await sleep(70);
+      const pwNotice = await evalJs(`document.querySelector('[data-tool="combine-password-notice"]')?.textContent?.trim() || ''`);
+      const expPwNotice =
+        lang === "vi"
+          ? "Tệp mới dùng mật khẩu của “locked_contract.pdf”."
+          : "The new file uses the password of “locked_contract.pdf”.";
+      assert(pwNotice === expPwNotice, `Suite 39 [${lang}]: Password notice mismatch: ${pwNotice}`);
+      await evalJs(`document.querySelector('[data-tool="combine-cancel"]')?.click()`);
+      assert(
+        await waitForCond(`!!document.querySelector('[data-tool="combine-discard-confirm"]')`, 1000, 25),
+        `Suite 39 [${lang}]: Second discard confirm did not appear`
+      );
+      await evalJs(`document.querySelector('[data-tool="combine-discard-yes"]')?.click()`);
+      assert(
+        await waitForCond(`!document.querySelector('[data-tool="combine-modal"]')`, 1000, 25),
+        `Suite 39 [${lang}]: Discard button did not close Combine modal`
+      );
+    }
+
+    // 16. Shortcut isolation (no Ctrl+Z/Y/W/S/R/P/U/F11/Ctrl+A leaking to background doc),
+    //     password prompt Escape exception, and auto-pruning when a source tab disappears
+    await closeAllTabs39();
+    await evalJs(`window.dispatchEvent(new CustomEvent('rustpdf:open-external-files', { detail: ['C:\\\\Temp\\\\alpha_doc.pdf', 'C:\\\\Temp\\\\beta_doc.pdf'] }))`);
+    assert(
+      await waitForCond(`document.querySelectorAll('.doc-tab').length === 2`, 2000, 30),
+      "Suite 39 [fix2]: Expected 2 open PDF tabs"
+    );
+    const fix2Tabs = await evalJs(`Array.from(document.querySelectorAll('.doc-tab')).map(el => ({ id: el.dataset.docId, text: el.textContent.trim() }))`);
+    const fix2AlphaId = fix2Tabs.find(x => x.text.includes('alpha_doc.pdf')).id;
+    const fix2BetaId = fix2Tabs.find(x => x.text.includes('beta_doc.pdf')).id;
+
+    // Make beta dirty/undoable so Ctrl+Z / Ctrl+Y would mutate it if leaked
+    await evalJs(`Array.from(document.querySelectorAll('.ribbon-tab-btn'))[3]?.click()`);
+    await sleep(70);
+    await evalJs(`document.querySelector('[data-tool="rotate-right"]')?.click()`);
+    await sleep(100);
+    await evalJs(`document.querySelector('[data-tool="combine-pages"]')?.click()`);
+    assert(
+      await waitForCond(`!!document.querySelector('[data-tool="combine-modal"]')`, 1500, 25),
+      "Suite 39 [fix2]: Combine modal did not open"
+    );
+
+    // Install bubble spy + reset IPC log + snapshot rulers & tab count
+    const beforeFix2 = await evalJs(`(() => {
+      window.__E2E_CALLS__ = [];
+      window.__COMBINE_LEAKED_KEYS__ = [];
+      window.__COMBINE_KEY_SPY__ = (e) => {
+        if (e.ctrlKey || e.metaKey || e.key === 'F11') {
+          window.__COMBINE_LEAKED_KEYS__.push({ key: e.key, ctrl: e.ctrlKey, prevented: e.defaultPrevented });
+        }
+      };
+      window.addEventListener('keydown', window.__COMBINE_KEY_SPY__);
+      return {
+        tabs: document.querySelectorAll('.doc-tab').length,
+        rulers: !!document.querySelector('.ruler-top'),
+      };
+    })()`);
+
+    for (const [k, c, m] of [
+      ["z", "KeyZ", 2],
+      ["y", "KeyY", 2],
+      ["w", "KeyW", 2],
+      ["s", "KeyS", 2],
+      ["r", "KeyR", 2],
+      ["p", "KeyP", 2],
+      ["u", "KeyU", 2],
+      ["F11", "F11", 0],
+    ]) {
+      await keyPress(k, c, m);
+      await sleep(35);
+    }
+    // Also test Ctrl+A while Combine modal is open -> must NOT call get_page_text_map on PageCanvas
+    await keyPress("a", "KeyA", 2);
+    await sleep(60);
+
+    const afterFix2 = await evalJs(`(() => {
+      window.removeEventListener('keydown', window.__COMBINE_KEY_SPY__);
+      const forbidden = ['undo', 'redo', 'close_doc', 'save_doc', 'plugin:window|set_fullscreen', 'get_page_text_map'];
+      const leakedCalls = window.__E2E_CALLS__.filter(c => forbidden.includes(c.cmd)).map(c => c.cmd);
+      return {
+        leakedKeys: window.__COMBINE_LEAKED_KEYS__,
+        leakedCalls,
+        tabs: document.querySelectorAll('.doc-tab').length,
+        rulers: !!document.querySelector('.ruler-top'),
+        modalOpen: !!document.querySelector('[data-tool="combine-modal"]'),
+        printOpen: !!document.querySelector('[data-tool="print-modal"], .print-modal-card'),
+        closePromptOpen: !!document.querySelector('[data-tool="confirm-discard"]'),
+      };
+    })()`);
+    assert(
+      afterFix2.leakedKeys.length === 0 &&
+      afterFix2.leakedCalls.length === 0 &&
+      afterFix2.tabs === beforeFix2.tabs &&
+      afterFix2.rulers === beforeFix2.rulers &&
+      afterFix2.modalOpen &&
+      !afterFix2.printOpen &&
+      !afterFix2.closePromptOpen,
+      `Suite 39 [fix2]: Shortcuts leaked behind Combine modal: ${JSON.stringify(afterFix2)}`
+    );
+
+    // Password prompt exception: Escape closes ONLY the password prompt, keeping Combine modal open
+    await evalJs(`window.__E2E_EMIT__("tauri://drag-drop", { paths: ["C:\\\\Temp\\\\locked_esc_test.pdf"], position: { x: 400, y: 400 } })`);
+    assert(
+      await waitForCond(`!!document.querySelector('[data-tool="password-prompt-backdrop"]')`, 1500, 25),
+      "Suite 39 [fix2]: Password prompt did not open for Escape test"
+    );
+    await keyPress("Escape", "Escape");
+    assert(
+      await waitForCond(`!document.querySelector('[data-tool="password-prompt-backdrop"]') && !!document.querySelector('[data-tool="combine-modal"]')`, 1000, 25),
+      "Suite 39 [fix2]: Escape while password prompt open must close only password prompt"
+    );
+
+    // Source tab disappearing externally -> picked pages from that tab are auto-pruned so Create succeeds
+    await evalJs(`document.querySelector('[data-tool="combine-group"][data-doc-id="' + ${JSON.stringify(fix2AlphaId)} + '"] [data-tool="combine-group-toggle"]')?.click()`);
+    await waitForCond(`!!document.querySelector('[data-tool="combine-src-card"][data-doc-id="' + ${JSON.stringify(fix2AlphaId)} + '"][data-page-index="1"]')`, 1000, 25);
+    await evalJs(`(() => {
+      document.querySelector('[data-tool="combine-src-card"][data-doc-id="' + ${JSON.stringify(fix2AlphaId)} + '"][data-page-index="0"] [data-tool="combine-src-add"]')?.click();
+      document.querySelector('[data-tool="combine-src-card"][data-doc-id="' + ${JSON.stringify(fix2BetaId)} + '"][data-page-index="2"] [data-tool="combine-src-add"]')?.click();
+      document.querySelector('[data-tool="combine-src-card"][data-doc-id="' + ${JSON.stringify(fix2AlphaId)} + '"][data-page-index="1"] [data-tool="combine-src-add"]')?.click();
+    })()`);
+    await sleep(80);
+    assert(
+      (await evalJs(`document.querySelectorAll('[data-tool="combine-out-card"]').length`)) === 3,
+      "Suite 39 [fix2]: Expected 3 picked cards before external source tab close"
+    );
+    // Simulate alpha_doc.pdf tab closing externally while Combine modal is open
+    await evalJs(`document.querySelector('[data-tool="doc-tab"][data-doc-id="' + ${JSON.stringify(fix2AlphaId)} + '"] .doc-tab-close')?.click()`);
+    assert(
+      await waitForCond(`document.querySelectorAll('.doc-tab').length === 1 && document.querySelectorAll('[data-tool="combine-out-card"]').length === 1`, 1500, 25),
+      `Suite 39 [fix2]: Closing alpha source tab must prune its picked pages from right column (remaining cards: ${await evalJs(`document.querySelectorAll('[data-tool="combine-out-card"]').length`)})`
+    );
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    await evalJs(`document.querySelector('[data-tool="combine-create"]')?.click()`);
+    assert(
+      await waitForCond(`!document.querySelector('[data-tool="combine-modal"]')`, 1500, 25),
+      "Suite 39 [fix2]: Create after pruning closed source tab did not succeed"
+    );
+    const prunedPayload = await evalJs(`window.__E2E_CALLS__.find(c => c.cmd === 'combine_pages_to_doc')?.args?.pages || null`);
+    assert(
+      JSON.stringify(prunedPayload) === JSON.stringify([{ doc_id: fix2BetaId, page_index: 2, rotate_delta: 0 }]),
+      `Suite 39 [fix2]: Expected only beta page 2 after pruning alpha, got ${JSON.stringify(prunedPayload)}`
+    );
+
+    // 17. Repeated page right-column thumbnail visibility survives LRU eviction when copy 1 scrolls out while copy 2 stays visible
+    await closeAllTabs39();
+    await evalJs(`window.dispatchEvent(new CustomEvent('rustpdf:open-external-files', { detail: ['C:\\\\Temp\\\\alpha_doc.pdf', 'C:\\\\Temp\\\\big200_doc.pdf'] }))`);
+    assert(
+      await waitForCond(`document.querySelectorAll('.doc-tab').length === 2`, 2000, 30),
+      "Suite 39 [fix3]: Expected alpha_doc.pdf and big200_doc.pdf open"
+    );
+    const fix3Tabs = await evalJs(`Array.from(document.querySelectorAll('.doc-tab')).map(el => ({ id: el.dataset.docId, text: el.textContent.trim() }))`);
+    const fix3AlphaId = fix3Tabs.find(x => x.text.includes('alpha_doc.pdf')).id;
+    const fix3BigId = fix3Tabs.find(x => x.text.includes('big200_doc.pdf')).id;
+
+    await evalJs(`Array.from(document.querySelectorAll('.ribbon-tab-btn'))[3]?.click()`);
+    await sleep(70);
+    await evalJs(`document.querySelector('[data-tool="combine-pages"]')?.click()`);
+    assert(
+      await waitForCond(`!!document.querySelector('[data-tool="combine-modal"]')`, 1500, 25),
+      "Suite 39 [fix3]: Combine modal did not open"
+    );
+    // Expand alpha_doc.pdf too (big200_doc.pdf is already expanded as active tab)
+    await evalJs(`document.querySelector('[data-tool="combine-group"][data-doc-id="' + ${JSON.stringify(fix3AlphaId)} + '"] [data-tool="combine-group-toggle"]')?.click()`);
+    await waitForCond(`!!document.querySelector('[data-tool="combine-src-card"][data-doc-id="' + ${JSON.stringify(fix3AlphaId)} + '"][data-page-index="0"]')`, 1500, 25);
+
+    // Pick alpha p1 (card 0), then add 9 filler pages (alpha pages 2..10), then pick alpha p1 AGAIN at card 10
+    // so BOTH card 0 and card 10 are within rightScrollRef's IO rootMargin at scrollTop = 0,
+    // and when scrolling just past card 0 + 260px rootMargin, card 0 exits IO while card 10 stays intersecting!
+    await evalJs(`document.querySelector('[data-tool="combine-src-card"][data-doc-id="' + ${JSON.stringify(fix3AlphaId)} + '"][data-page-index="0"] [data-tool="combine-src-add"]')?.click()`);
+    await sleep(60);
+    await evalJs(`(() => {
+      const c1 = document.querySelector('[data-tool="combine-src-card"][data-doc-id="' + ${JSON.stringify(fix3AlphaId)} + '"][data-page-index="1"]');
+      const c9 = document.querySelector('[data-tool="combine-src-card"][data-doc-id="' + ${JSON.stringify(fix3AlphaId)} + '"][data-page-index="9"]');
+      c1.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      c9.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: true }));
+    })()`);
+    await sleep(40);
+    await evalJs(`document.querySelector('[data-tool="combine-add-selected"]')?.click()`);
+    await sleep(60);
+    // Pick alpha p1 a SECOND time -> card index 10 (same thumbKey as card 0!)
+    await evalJs(`document.querySelector('[data-tool="combine-src-card"][data-doc-id="' + ${JSON.stringify(fix3AlphaId)} + '"][data-page-index="0"] [data-tool="combine-src-add"]')?.click()`);
+    await sleep(60);
+    // Add 27 more filler pages (alpha pages 2..10 x3) so right column has plenty of scroll height below card 10
+    for (let rep = 0; rep < 3; rep++) {
+      await evalJs(`(() => {
+        const c1 = document.querySelector('[data-tool="combine-src-card"][data-doc-id="' + ${JSON.stringify(fix3AlphaId)} + '"][data-page-index="1"]');
+        const c9 = document.querySelector('[data-tool="combine-src-card"][data-doc-id="' + ${JSON.stringify(fix3AlphaId)} + '"][data-page-index="9"]');
+        c1.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+        c9.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: true }));
+      })()`);
+      await sleep(40);
+      await evalJs(`document.querySelector('[data-tool="combine-add-selected"]')?.click()`);
+      await sleep(60);
+    }
+
+    // Collapse alpha_doc.pdf on the left so ONLY the right column references alpha p1's thumbKey
+    await evalJs(`document.querySelector('[data-tool="combine-group"][data-doc-id="' + ${JSON.stringify(fix3AlphaId)} + '"] [data-tool="combine-group-toggle"]')?.click()`);
+    await sleep(80);
+
+    // Step A: Scroll right column to top and wait for IO to mark BOTH card 0 and card 10 intersecting!
+    const fix3Geom = await evalJs(`(() => {
+      const scroller = document.querySelector('[data-tool="combine-right-zone"]');
+      scroller.scrollTop = 0;
+      const sr = scroller.getBoundingClientRect();
+      const cards = document.querySelectorAll('[data-tool="combine-out-card"]');
+      const c0 = cards[0];
+      const c10 = cards[10];
+      const r0 = c0.getBoundingClientRect();
+      const r10 = c10.getBoundingClientRect();
+      return {
+        totalCards: cards.length,
+        clientH: scroller.clientHeight,
+        scrollH: scroller.scrollHeight,
+        c0Bottom: r0.bottom - sr.top,
+        c10Top: r10.top - sr.top,
+        c10Bottom: r10.bottom - sr.top,
+        c0Key: c0.dataset.thumbKey,
+        c10Key: c10.dataset.thumbKey,
+      };
+    })()`);
+    assert(
+      fix3Geom.totalCards === 38 &&
+      fix3Geom.c0Key &&
+      fix3Geom.c0Key === fix3Geom.c10Key &&
+      fix3Geom.c10Top < fix3Geom.clientH + 220,
+      `Suite 39 [fix3]: Expected 38 cards with card 10 intersecting at scrollTop=0: ${JSON.stringify(fix3Geom)}`
+    );
+    await sleep(220);
+    await waitForCond(
+      `(() => {
+        const cards = document.querySelectorAll('[data-tool="combine-out-card"]');
+        const img0 = cards[0]?.querySelector('img');
+        const img10 = cards[10]?.querySelector('img');
+        return !!(img0 && img0.naturalWidth > 0 && img10 && img10.naturalWidth > 0);
+      })()`,
+      2500,
+      30
+    );
+
+    // Step B: Scroll right column just far enough that ONLY card 0 exits IO (> 260px above top) while card 10 stays intersecting & visible!
+    const targetRightScroll = fix3Geom.c0Bottom + 290;
+    await evalJs(`document.querySelector('[data-tool="combine-right-zone"]').scrollTop = ${Math.round(targetRightScroll)}`);
+    await sleep(220);
+
+    // Verify card 10 is visibly inside the right viewport while card 0 is > 270px above it
+    const visGeom = await evalJs(`(() => {
+      const sc = document.querySelector('[data-tool="combine-right-zone"]');
+      const sr = sc.getBoundingClientRect();
+      const cards = document.querySelectorAll('[data-tool="combine-out-card"]');
+      const r0 = cards[0].getBoundingClientRect();
+      const r10 = cards[10].getBoundingClientRect();
+      return {
+        c0AboveBy: sr.top - r0.bottom,
+        c10Visible: r10.bottom > sr.top && r10.top < sr.bottom,
+      };
+    })()`);
+    assert(
+      visGeom.c0AboveBy > 270 && visGeom.c10Visible,
+      `Suite 39 [fix3]: Geometry setup mismatch: ${JSON.stringify(visGeom)} (geom=${JSON.stringify(fix3Geom)})`
+    );
+
+    // Step C: Scroll big200_doc.pdf on the left through all 200 pages so > 160 unique thumbs evict alpha p1 from LRU cache
+    await evalJs(`window.__E2E_CALLS__ = []`);
+    for (let step = 0; step <= 26; step++) {
+      await evalJs(`(() => {
+        const ls = document.querySelector('[data-tool="combine-left-scroll"]');
+        const maxTop = Math.max(0, ls.scrollHeight - ls.clientHeight);
+        ls.scrollTop = Math.round((maxTop * ${step}) / 26);
+      })()`);
+      await sleep(55);
+    }
+    await sleep(300);
+
+    const fix3Res = await evalJs(`(() => {
+      const fetchedBigPages = new Set(
+        window.__E2E_CALLS__
+          .filter(c => c.cmd === 'render_thumbnail' && c.args.docId === ${JSON.stringify(fix3BigId)})
+          .map(c => c.args.pageIndex)
+      ).size;
+      const c10 = document.querySelectorAll('[data-tool="combine-out-card"]')[10];
+      const img10 = c10?.querySelector('img');
+      return {
+        fetchedBigPages,
+        hasImg: !!img10,
+        src: img10?.getAttribute('src') || '',
+        naturalWidth: img10?.naturalWidth || 0,
+        hasPlaceholder: !!c10?.querySelector('.org-card-placeholder'),
+      };
+    })()`);
+    assert(
+      fix3Res.fetchedBigPages >= 165,
+      `Suite 39 [fix3]: Expected >= 165 big200 thumbnails rendered to trigger 160-entry LRU eviction, got ${fix3Res.fetchedBigPages}`
+    );
+    assert(
+      fix3Res.hasImg && fix3Res.src.startsWith("blob:") && fix3Res.naturalWidth > 0 && !fix3Res.hasPlaceholder,
+      `Suite 39 [fix3]: Visible duplicate card 10 turned blank after LRU eviction: ${JSON.stringify(fix3Res)}`
+    );
+
+    await evalJs(`document.querySelector('[data-tool="combine-cancel"]')?.click()`);
+    await waitForCond(`!!document.querySelector('[data-tool="combine-discard-confirm"]')`, 1000, 25);
+    await evalJs(`document.querySelector('[data-tool="combine-discard-yes"]')?.click()`);
+    await waitForCond(`!document.querySelector('[data-tool="combine-modal"]')`, 1000, 25);
+
+    await closeAllTabs39();
+    await send("Emulation.setDeviceMetricsOverride", { width: 1360, height: 860, deviceScaleFactor: 1, mobile: false });
+    assert(exceptions.length === 0, `Suite 39: Uncaught JS exceptions: ${JSON.stringify(exceptions)}`);
+    console.log("SUITE 39 PASS: Combine Pages Studio (VI & EN at 1366x768, 3 Entry Points, Picking, Pointer Drag & Esc, Reorder/Rotate/Delete, Drop File, Create, Error, Discard, Shortcut Isolation, Prune Closed Source, Repeated Thumb Visibility)");
+    console.log("\nALL 39 E2E SUITES PASSED!");
     ws.close();
   } finally {
     try { await closeBrowser(); } catch {}
