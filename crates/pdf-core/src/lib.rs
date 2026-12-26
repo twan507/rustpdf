@@ -39,16 +39,17 @@ mod tests;
 #[cfg(test)]
 mod text_block_tests;
 
+use document_ops::MergeSource;
 use pdfium_ffi::{evict_cached_doc, with_cached_doc, with_pdfium, OwnedDoc, OwnedPage};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use types::{
     AnnotationInfo, BlankPage, BlankPagesProgress, BookmarkNode, CombinePage, CompressMode,
     CompressPdfReq, CompressPreset, CompressProgress,
     CompressResult, CreateAnnotationReq, DocInfo, DocSearchResult, FitMode, FontFamilyInfo,
-    InsertShapeReq, MergeInput, NormRect, ObjectStyleExtReq, OcrLangInfo, OcrPagesReq,
+    InsertShapeReq, MergeInput, MergeProbe, NormRect, ObjectStyleExtReq, OcrLangInfo, OcrPagesReq,
     OcrPagesResult, OrganizeStep, PageDimensionInfo, PageNumberConfig, PageObjectInfo,
     PageTextMap, ParagraphInfo, PdfError, PdfMetadataInfo, PdfMetadataUpdate, PdfResult,
     PdfSignatureStatus, PdfSpaceAudit, PhotoScanInfo, PhotoScanItem, PhotoScanOptions,
@@ -1974,9 +1975,132 @@ impl DocumentManager {
         flatten_dpi: Option<u32>,
         output_path: &str,
     ) -> PdfResult<String> {
-        let out_bytes = with_pdfium(|api| document_ops::merge_files(api, inputs, flatten_dpi))?;
+        let (out_bytes, _) = self.merge_inputs(inputs, flatten_dpi)?;
         atomic_write_file(output_path, &out_bytes)?;
         Ok(output_path.to_string())
+    }
+
+    /// Merges into a new unsaved tab.
+    pub fn merge_files_to_doc(
+        &self,
+        inputs: &[MergeInput],
+        flatten_dpi: Option<u32>,
+        file_name: &str,
+    ) -> PdfResult<DocInfo> {
+        let (out_bytes, out_pw) = self.merge_inputs(inputs, flatten_dpi)?;
+        self.open_detached_bytes(out_bytes, file_name.to_string(), None, true, out_pw)
+    }
+
+    /// Reads one entry of the merge list. A missing or wrong password is an answer, not an error.
+    pub fn probe_merge_input(&self, input: &MergeInput) -> PdfResult<MergeProbe> {
+        let MergeSource::Pdf { bytes, password, .. } = self.load_merge_source(input)? else {
+            return Ok(MergeProbe { page_count: 1, is_encrypted: false, needs_password: false });
+        };
+        let probed = with_pdfium(|api| {
+            let doc = OwnedDoc::from_arc_bytes(api, bytes, password.as_deref())?;
+            Ok((doc.page_count(), doc.is_encrypted()))
+        });
+        match probed {
+            Ok((page_count, is_encrypted)) => {
+                Ok(MergeProbe { page_count, is_encrypted, needs_password: false })
+            }
+            Err(PdfError::LoadFailed(4)) => {
+                Ok(MergeProbe { page_count: 0, is_encrypted: true, needs_password: true })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// First page of a merge list entry as an image.
+    pub fn merge_input_thumb(&self, input: &MergeInput, max_width: u32) -> PdfResult<Vec<u8>> {
+        match input {
+            MergeInput::Image { path, .. } => self.read_image_thumb_png(path, max_width),
+            _ => {
+                let MergeSource::Pdf { bytes, password, .. } = self.load_merge_source(input)? else {
+                    return Err(PdfError::Other("Not a PDF".into()));
+                };
+                with_pdfium(|api| {
+                    let doc = OwnedDoc::from_arc_bytes(api, bytes, password.as_deref())?;
+                    render::render_thumbnail_jpeg(api, &doc, 0, max_width)
+                })
+            }
+        }
+    }
+
+    /// A file that is open in a tab is taken from the tab, with its unsaved edits and password.
+    fn load_merge_source(&self, input: &MergeInput) -> PdfResult<MergeSource> {
+        let from_session = |s: &DocSession| MergeSource::Pdf {
+            file_name: s.file_name.clone(),
+            bytes: Arc::clone(&s.bytes),
+            password: s.password.clone(),
+        };
+        let base_name = |path: &str| {
+            Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.to_string())
+        };
+        match input {
+            MergeInput::Doc { doc_id } => {
+                let guard = self.sessions.lock().unwrap();
+                guard
+                    .get(doc_id)
+                    .map(from_session)
+                    .ok_or_else(|| PdfError::DocNotFound(doc_id.clone()))
+            }
+            MergeInput::Pdf { path, password } => {
+                let norm = |p: &str| p.replace('\\', "/").to_lowercase();
+                let wanted = norm(path);
+                let open = {
+                    let guard = self.sessions.lock().unwrap();
+                    guard
+                        .values()
+                        .find(|s| s.file_path.as_deref().is_some_and(|p| norm(p) == wanted))
+                        .map(from_session)
+                };
+                match open {
+                    Some(src) => Ok(src),
+                    None => Ok(MergeSource::Pdf {
+                        file_name: base_name(path),
+                        bytes: Arc::new(std::fs::read(path)?),
+                        password: password.clone().filter(|p| !p.is_empty()),
+                    }),
+                }
+            }
+            MergeInput::Image { path, width_pt, height_pt } => Ok(MergeSource::Image {
+                file_name: base_name(path),
+                bytes: std::fs::read(path)?,
+                width_pt: *width_pt,
+                height_pt: *height_pt,
+            }),
+        }
+    }
+
+    /// The result is protected like the first protected source, as in `combine_pages_to_doc`.
+    fn merge_inputs(
+        &self,
+        inputs: &[MergeInput],
+        flatten_dpi: Option<u32>,
+    ) -> PdfResult<(Vec<u8>, Option<String>)> {
+        let sources = inputs
+            .iter()
+            .map(|i| self.load_merge_source(i))
+            .collect::<PdfResult<Vec<_>>>()?;
+        let mut prot = None;
+        let mut out_pw = None;
+        for src in &sources {
+            if let MergeSource::Pdf { file_name, bytes, password } = src {
+                prot = security::extract_protection(bytes, password.as_deref()).map_err(|e| {
+                    PdfError::Other(format!("Failed to load {file_name}: {e}"))
+                })?;
+                if prot.is_some() {
+                    out_pw = password.clone();
+                    break;
+                }
+            }
+        }
+        let plain = document_ops::merge_sources(&sources, flatten_dpi)?;
+        Ok((security::maybe_reapply_protection(plain, prot.as_ref())?, out_pw))
     }
 
     #[allow(clippy::too_many_arguments)]

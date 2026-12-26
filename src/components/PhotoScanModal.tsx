@@ -15,6 +15,7 @@ import {
 import { listen } from "@tauri-apps/api/event";
 import { pdfApi } from "../api/pdfApi";
 import { strings, type Lang } from "../i18n/vi";
+import { sortPathsByName } from "../utils/fileOrder";
 import {
   FULL_FRAME_QUAD,
   cloneQuad,
@@ -176,7 +177,7 @@ export const PhotoScanModal: React.FC<PhotoScanModalProps> = ({
   const addPaths = useCallback((paths: string[]) => {
     if (!paths.length) return;
     setError(null);
-    const created: PhotoEntry[] = paths.map((path) => ({
+    const created: PhotoEntry[] = sortPathsByName(paths).map((path) => ({
       id: `photo-${++idSeqRef.current}`,
       path,
       fileName: baseName(path),

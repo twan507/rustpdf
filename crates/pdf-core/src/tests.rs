@@ -306,9 +306,11 @@ fn test_organize_imposition_nup_booklet_and_merge() {
         &[
             MergeInput::Pdf {
                 path: nup_path.to_string_lossy().to_string(),
+                password: None,
             },
             MergeInput::Pdf {
                 path: bk_path.to_string_lossy().to_string(),
+                password: None,
             },
         ],
         None,
@@ -6263,6 +6265,7 @@ fn build_multi_page_plain_pdf(num_pages: usize) -> Vec<u8> {
         std::fs::write(&p, m.get_raw_bytes(&di.doc_id).unwrap()).unwrap();
         inputs.push(crate::MergeInput::Pdf {
             path: p.to_string_lossy().to_string(),
+            password: None,
         });
         tmp_paths.push(p);
     }
@@ -14413,8 +14416,8 @@ fn build_two_color_stamp_png() -> Vec<u8> {
         let merged_path = work_dir.join("merged.pdf");
         mgr.merge_files_to_pdf(
             &[
-                MergeInput::Pdf { path: split_files[0].clone() },
-                MergeInput::Pdf { path: split_files[1].clone() },
+                MergeInput::Pdf { path: split_files[0].clone(), password: None },
+                MergeInput::Pdf { path: split_files[1].clone(), password: None },
             ],
             None,
             merged_path.to_str().unwrap(),
@@ -17403,6 +17406,20 @@ fn test_combine_preserves_annotations_form_fields_and_signature_visuals_pixels()
         "expected highlight+note+ink annotations to survive, got {}",
         annots_p0.len()
     );
+
+    // Merging the same files keeps fields, stamps and annotations just as well
+    let merged = mgr
+        .merge_files_to_doc(
+            &[&doc1, &doc2, &doc3].map(|d| crate::types::MergeInput::Doc { doc_id: d.doc_id.clone() }),
+            None,
+            "RichMerged.pdf",
+        )
+        .expect("merge rich");
+    for (i, orig) in [&orig1, &orig2, &orig3].into_iter().enumerate() {
+        assert_pixels_match(&format!("merged page {i}"), orig, &render_doc_page(&merged.doc_id, i));
+    }
+    assert!(mgr.verify_pdf_signatures(&merged.doc_id).unwrap().is_empty());
+    assert!(mgr.list_page_annotations(&merged.doc_id, 0).unwrap().len() >= 3);
 }
 
 #[test]
@@ -17970,4 +17987,98 @@ fn test_combine_repeated_page_annotations_are_independent() {
         diff_p0 > 500,
         "copy 1 (page 0) should visibly differ from original after deleting annotations, got only {diff_p0} diff px"
     );
+}
+
+fn text_on_page(mgr: &DocumentManager, doc_id: &str, page: usize) -> String {
+    mgr.extract_page_text(doc_id, page).expect("page text").trim().to_string()
+}
+
+#[test]
+fn test_merge_keeps_the_listed_order_across_files_images_and_open_tabs() {
+    let dir = std::env::temp_dir().join(format!("rustpdf_merge_order_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |name: &str, labels: &[&str]| {
+        let p = dir.join(name).to_string_lossy().to_string();
+        std::fs::write(&p, build_text_pages_pdf(labels, &[])).unwrap();
+        MergeInput::Pdf { path: p, password: None }
+    };
+    let ten = write("10.pdf", &["TEN_1", "TEN_2"]);
+    let two = write("2.pdf", &["TWO_1"]);
+    let one = write("1.pdf", &["ONE_1", "ONE_2", "ONE_3"]);
+    let image = |name: &str, w: u32, h: u32| {
+        let p = dir.join(name);
+        image::RgbImage::from_pixel(w, h, image::Rgb([200, 40, 40])).save(&p).unwrap();
+        MergeInput::Image { path: p.to_string_lossy().to_string(), width_pt: 595.0, height_pt: 842.0 }
+    };
+    let wide = image("wide.png", 400, 200);
+    let tall = image("tall.png", 200, 400);
+
+    let mgr = DocumentManager::new();
+    let tab = mgr.open_bytes("tab.pdf", build_text_pages_pdf(&["TAB_1", "TAB_2"], &[])).unwrap();
+    mgr.delete_pages(&tab.doc_id, &[0]).expect("unsaved edit");
+    let tab_input = MergeInput::Doc { doc_id: tab.doc_id.clone() };
+
+    let run = |inputs: &[MergeInput], flatten: Option<u32>| {
+        mgr.merge_files_to_doc(inputs, flatten, "Merged.pdf").expect("merge")
+    };
+    let texts = |id: &str, n: usize| (0..n).map(|i| text_on_page(&mgr, id, i)).collect::<Vec<_>>();
+
+    let list = [ten.clone(), wide, one.clone(), tab_input, tall, two.clone(), ten.clone()];
+    let out = run(&list, None);
+    assert!(out.dirty && out.file_path.is_none());
+    assert_eq!(
+        texts(&out.doc_id, out.page_count),
+        ["TEN_1", "TEN_2", "", "ONE_1", "ONE_2", "ONE_3", "TAB_2", "", "TWO_1", "TEN_1", "TEN_2"]
+    );
+    assert!(out.pages[2].width_pt > out.pages[2].height_pt, "a wide image gets a landscape page");
+    assert!(out.pages[7].width_pt < out.pages[7].height_pt, "a tall image keeps the portrait page");
+
+    let swapped = run(&[two, one, ten], None);
+    assert_eq!(
+        texts(&swapped.doc_id, swapped.page_count),
+        ["TWO_1", "ONE_1", "ONE_2", "ONE_3", "TEN_1", "TEN_2"]
+    );
+    assert_eq!(run(&list, Some(100)).page_count, 11);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_merge_uses_unsaved_edits_and_passwords_and_names_the_bad_file() {
+    let dir = std::env::temp_dir().join(format!("rustpdf_merge_pw_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |n: &str| dir.join(n).to_string_lossy().to_string();
+    let mgr = DocumentManager::new();
+
+    std::fs::write(path("open.pdf"), build_text_pages_pdf(&["OLD_1", "KEPT_2"], &[])).unwrap();
+    let open = mgr.open_pdf(&path("open.pdf"), None).unwrap();
+    mgr.delete_pages(&open.doc_id, &[0]).unwrap();
+
+    let secret = mgr.open_bytes("s.pdf", build_text_pages_pdf(&["SECRET_1"], &[])).unwrap();
+    mgr.set_doc_password(&secret.doc_id, Some("mk123".into())).expect("protect");
+    std::fs::write(path("secret.pdf"), mgr.get_raw_bytes(&secret.doc_id).unwrap()).unwrap();
+
+    let pdf = |n: &str, pw: Option<&str>| MergeInput::Pdf { path: path(n), password: pw.map(String::from) };
+    for wrong in [None, Some(""), Some("sai")] {
+        let probe = mgr.probe_merge_input(&pdf("secret.pdf", wrong)).unwrap();
+        assert!(probe.needs_password && probe.is_encrypted, "{wrong:?}");
+    }
+    let probe = mgr.probe_merge_input(&pdf("secret.pdf", Some("mk123"))).unwrap();
+    assert!(!probe.needs_password && probe.is_encrypted && probe.page_count == 1);
+    assert!(!mgr.merge_input_thumb(&pdf("secret.pdf", Some("mk123")), 120).unwrap().is_empty());
+
+    let out = mgr
+        .merge_files_to_doc(&[pdf("open.pdf", None), pdf("secret.pdf", Some("mk123"))], None, "M.pdf")
+        .expect("merge");
+    assert!(out.is_encrypted, "the result stays protected");
+    assert_eq!(out.page_count, 2);
+    assert_eq!(text_on_page(&mgr, &out.doc_id, 0), "KEPT_2");
+    assert_eq!(text_on_page(&mgr, &out.doc_id, 1), "SECRET_1");
+
+    std::fs::write(path("broken.pdf"), b"not a pdf").unwrap();
+    assert!(mgr.probe_merge_input(&pdf("broken.pdf", None)).is_err());
+    let err = mgr
+        .merge_files_to_doc(&[pdf("open.pdf", None), pdf("broken.pdf", None)], None, "M.pdf")
+        .unwrap_err();
+    assert!(err.to_string().contains("broken.pdf"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

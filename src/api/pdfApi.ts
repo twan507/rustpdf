@@ -16,6 +16,7 @@ import type {
   ImportedTabPayload,
   InsertShapeReq,
   MergeInput,
+  MergeProbe,
   NormRect,
   ObjectStyleExtReq,
   OcrLangInfo,
@@ -435,8 +436,13 @@ export const pdfApi = {
     const buf = await invoke<ArrayBuffer>("read_image_thumb_png", { path, maxWidth });
     return bytesToImageUrl(buf);
   },
-  mergeFilesToPdf: (inputs: MergeInput[], flattenDpi: number | null, outputPath: string) =>
-    invoke<string>("merge_files_to_pdf", { inputs, flattenDpi, outputPath }),
+  mergeFilesToDoc: (inputs: MergeInput[], flattenDpi: number | null, fileName: string) =>
+    invoke<DocInfo>("merge_files_to_doc", { inputs, flattenDpi, fileName }),
+  probeMergeInput: (input: MergeInput) => invoke<MergeProbe>("probe_merge_input", { input }),
+  mergeInputThumbUrl: async (input: MergeInput, maxWidth: number): Promise<string> => {
+    const buf = await invoke<ArrayBuffer>("merge_input_thumb", { input, maxWidth });
+    return bytesToImageUrl(buf);
+  },
   buildNupToDoc: (
     docId: string,
     cols: number,

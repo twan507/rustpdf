@@ -80,12 +80,11 @@ function makeSrcKey(docId: string, pageIndex: number): string {
   return `${docId}\u0000${pageIndex}`;
 }
 
-function formatLocalCombineFileName(lang: Lang): string {
+function formatLocalCombineFileName(prefix: string): string {
   const now = new Date();
   const y = now.getFullYear();
   const m = String(now.getMonth() + 1).padStart(2, "0");
   const d = String(now.getDate()).padStart(2, "0");
-  const prefix = lang === "vi" ? "Ghép" : "Combined";
   return `${prefix} ${y}-${m}-${d}.pdf`;
 }
 
@@ -1632,7 +1631,7 @@ export const CombinePagesStudio: React.FC<CombinePagesStudioProps> = ({
       page_index: it.pageIndex,
       rotate_delta: it.rotateDelta,
     }));
-    const outFileName = formatLocalCombineFileName(lang);
+    const outFileName = formatLocalCombineFileName(t.combineFilePrefix);
     try {
       const created = await pdfApi.combinePagesToDoc(payload, outFileName);
       onCreated(created, t.toastCombinedTab(created.page_count));
@@ -1643,7 +1642,7 @@ export const CombinePagesStudio: React.FC<CombinePagesStudioProps> = ({
       onNotify(msg);
       setCreating(false);
     }
-  }, [lang, onClose, onCreated, onNotify, t]);
+  }, [onClose, onCreated, onNotify, t]);
 
   return (
     <div className="modal-backdrop" data-tool="combine-backdrop">

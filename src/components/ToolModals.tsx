@@ -6,7 +6,6 @@ import { CompressPanel, useCompressController } from "./CompressPanel";
 import type {
   DocInfo,
   FitMode,
-  MergeInput,
   ModalKind,
   OcrLangInfo,
   PdfMetadataInfo,
@@ -127,8 +126,6 @@ export const ToolModals: React.FC<ToolModalsProps> = ({
   const [fitMode, setFitMode] = useState<FitMode>("fit");
 
   const [splitEveryN, setSplitEveryN] = useState(1);
-  const [mergeList, setMergeList] = useState<MergeInput[]>([]);
-  const [flattenDpi, setFlattenDpi] = useState<number>(0);
 
   const [nupMode, setNupMode] = useState<"2" | "4" | "6" | "9">("2");
   const [nupPaper, setNupPaper] = useState<"A4" | "A3" | "LETTER">("A4");
@@ -192,6 +189,12 @@ export const ToolModals: React.FC<ToolModalsProps> = ({
   }, [lang, t.pageNumFormatDefault, t.watermarkDefault]);
 
   const docId = doc?.doc_id ?? null;
+
+  // Every window opens on the current page: a tick left from another one must not carry over.
+  useEffect(() => {
+    setScopeAll(false);
+    setOcrScopeAll(false);
+  }, [modal, docId]);
 
   useEffect(() => {
     if (modal === "doc_info" && docId) {
@@ -391,7 +394,6 @@ export const ToolModals: React.FC<ToolModalsProps> = ({
             {modal === "split_page" && t.modalSplitPageTitle}
             {modal === "resize_page" && t.modalResizePageTitle}
             {modal === "split_file" && t.modalSplitFileTitle}
-            {modal === "merge" && t.modalMergeTitle}
             {modal === "nup" && t.modalNupTitle}
             {modal === "booklet" && t.modalBookletTitle}
             {modal === "page_numbers" && t.modalPageNumbersTitle}
@@ -520,62 +522,6 @@ export const ToolModals: React.FC<ToolModalsProps> = ({
                 onChange={(e) => setSplitEveryN(Math.max(1, Number(e.target.value) || 1))}
               />
             </div>
-          )}
-
-          {modal === "merge" && (
-            <>
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={async () => {
-                  const picked = await pdfApi.pickPdfOrImageFiles();
-                  if (!picked) return;
-                  const arr = Array.isArray(picked) ? picked : [picked];
-                  const next: MergeInput[] = arr.map((p) =>
-                    p.toLowerCase().endsWith(".pdf")
-                      ? { kind: "pdf", path: p }
-                      : { kind: "image", path: p, width_pt: 595.28, height_pt: 841.89 }
-                  );
-                  setMergeList((prev) => [...prev, ...next]);
-                }}
-              >
-                {t.addPdfImgBtn}
-              </button>
-              <div style={{ maxHeight: 180, overflowY: "auto", fontSize: 12 }}>
-                {mergeList.map((m, idx) => (
-                  <div
-                    key={idx}
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      padding: "4px 6px",
-                      borderBottom: "1px solid var(--border)",
-                    }}
-                  >
-                    <span>
-                      {idx + 1}. {m.path.split(/[\\/]/).pop()}
-                    </span>
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      onClick={() => setMergeList((prev) => prev.filter((_, i) => i !== idx))}
-                    >
-                      {t.delete}
-                    </button>
-                  </div>
-                ))}
-              </div>
-              <div className="field-row">
-                <label>{t.mergeModeLabel}</label>
-                <select
-                  value={flattenDpi}
-                  onChange={(e) => setFlattenDpi(Number(e.target.value))}
-                >
-                  <option value={0}>{t.mergeVector}</option>
-                  <option value={200}>{t.mergeFlatten}</option>
-                </select>
-              </div>
-            </>
           )}
 
           {modal === "nup" && doc && (
@@ -1466,12 +1412,6 @@ export const ToolModals: React.FC<ToolModalsProps> = ({
                   const base = doc.file_name.replace(/\.pdf$/i, "");
                   const files = await pdfApi.splitPdfToFolder(doc.doc_id, ranges, dir, base);
                   onNotify(t.toastSplitFiles(files.length, dir));
-                } else if (modal === "merge") {
-                  if (mergeList.length === 0) return;
-                  const out = await pdfApi.pickSavePdf("merged.pdf");
-                  if (!out) return;
-                  await pdfApi.mergeFilesToPdf(mergeList, flattenDpi || null, out);
-                  onNotify(t.toastMerged(out));
                 } else if (modal === "nup" && doc) {
                   const [bw, bh] = SHEET_BASE_PT[nupPaper];
                   const sw = nupGridSpec.landscape ? bh : bw;
@@ -1597,7 +1537,7 @@ export const ToolModals: React.FC<ToolModalsProps> = ({
               } catch (err) {
                 const raw = String(err);
                 onNotify(
-                  modal === "export" || modal === "split_file" || modal === "merge"
+                  modal === "export" || modal === "split_file"
                     ? t.errExport(raw)
                     : modal === "doc_info"
                     ? t.errMeta(raw)

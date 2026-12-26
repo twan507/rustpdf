@@ -2,7 +2,7 @@ use pdf_core::types::{
     AnnotationInfo, BlankPage, BookmarkNode, CombinePage, CompressPdfReq, CompressPreset,
     CompressResult,
     CreateAnnotationReq, DefaultPdfAppStatus, DocInfo, FitMode, FontFamilyInfo, InsertShapeReq,
-    MergeInput, NormRect, ObjectStyleExtReq, OcrLangInfo, OcrPagesReq, OcrPagesResult,
+    MergeInput, MergeProbe, NormRect, ObjectStyleExtReq, OcrLangInfo, OcrPagesReq, OcrPagesResult,
     OrganizeStep, PageNumberConfig, PageObjectInfo, PageTextMap, ParagraphInfo, PdfMetadataInfo,
     PdfMetadataUpdate, PdfSignatureStatus, PdfSpaceAudit, PhotoScanInfo, PhotoScanItem,
     PhotoScanOptions, PrintConfig, PrinterInfo, ReplaceParagraphReq, ScanCleanOptions,
@@ -1403,17 +1403,38 @@ pub async fn extract_pages_to_file(
 }
 
 #[tauri::command]
-pub async fn merge_files_to_pdf(
+pub async fn merge_files_to_doc(
     state: State<'_, AppState>,
     inputs: Vec<MergeInput>,
     flatten_dpi: Option<u32>,
-    output_path: String,
-) -> Result<String, String> {
+    file_name: String,
+) -> Result<DocInfo, String> {
     run_blocking(&state, move |mgr| {
-        mgr.merge_files_to_pdf(&inputs, flatten_dpi, &output_path)
+        mgr.merge_files_to_doc(&inputs, flatten_dpi, &file_name)
             .map_err(err_str)
     })
     .await
+}
+
+#[tauri::command]
+pub async fn probe_merge_input(
+    state: State<'_, AppState>,
+    input: MergeInput,
+) -> Result<MergeProbe, String> {
+    run_blocking(&state, move |mgr| mgr.probe_merge_input(&input).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn merge_input_thumb(
+    state: State<'_, AppState>,
+    input: MergeInput,
+    max_width: u32,
+) -> Result<Response, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.merge_input_thumb(&input, max_width).map_err(err_str)
+    })
+    .await
+    .map(Response::new)
 }
 
 #[allow(clippy::too_many_arguments)]

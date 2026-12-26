@@ -351,7 +351,7 @@ pub fn organize_pages(
                 rotate_delta,
             } => {
                 let bytes = std::fs::read(path)?;
-                append_image_page(api, &out_doc, out_idx, &bytes, *width_pt, *height_pt)?;
+                append_image_page(api, &out_doc, out_idx, &bytes, *width_pt, *height_pt, false)?;
                 if *rotate_delta != 0 {
                     let p = OwnedPage::load(api, out_doc.doc, out_idx as usize)?;
                     let cur = unsafe { (api.fpdf_page_get_rotation)(p.page) };
@@ -374,12 +374,16 @@ pub fn append_image_page(
     img_bytes: &[u8],
     page_w: f32,
     page_h: f32,
+    turn_to_image: bool,
 ) -> PdfResult<()> {
     let mut prepared = prepare_image_for_pdf(img_bytes)?;
     let (iw, ih) = (prepared.width, prepared.height);
 
-    let pw = page_w.max(72.0);
-    let ph = page_h.max(72.0);
+    let mut pw = page_w.max(72.0);
+    let mut ph = page_h.max(72.0);
+    if turn_to_image && ((iw > ih && pw < ph) || (iw < ih && pw > ph)) {
+        std::mem::swap(&mut pw, &mut ph);
+    }
     let margin = 24.0f32.min(pw * 0.05);
     let max_w = (pw - margin * 2.0).max(10.0);
     let max_h = (ph - margin * 2.0).max(10.0);

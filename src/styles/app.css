@@ -10,6 +10,11 @@
   --accent-soft: rgba(217, 74, 39, 0.12);
   --canvas-bg: #cfd3da;
   --danger: #dc2626;
+  --marker: #f2b01e;
+  --ribbon-bg: #fcfbfa;
+  --ribbon-rule: #e6e2db;
+  --ribbon-hover: #f1eee9;
+  --ribbon-active: #e7e2da;
   --combine-src-0: #2563eb;
   --combine-src-1: #059669;
   --combine-src-2: #d97706;
@@ -30,6 +35,11 @@ html[data-theme="dark"] {
   --accent-soft: rgba(235, 100, 36, 0.16);
   --canvas-bg: #0f1116;
   --danger: #ef4444;
+  --marker: #f6c445;
+  --ribbon-bg: #1e222b;
+  --ribbon-rule: #303643;
+  --ribbon-hover: #2a303c;
+  --ribbon-active: #363d4b;
   --combine-src-0: #60a5fa;
   --combine-src-1: #34d399;
   --combine-src-2: #fbbf24;
@@ -55,6 +65,13 @@ body,
   user-select: none;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
 }
 
 .app-shell {
@@ -304,10 +321,9 @@ body,
   display: flex;
   align-items: stretch;
   justify-content: space-between;
-  padding: 0 10px;
-  border-bottom: 1px solid var(--border);
+  padding: 0 6px;
   height: 31px;
-  background: var(--surface);
+  background: var(--ribbon-bg);
 }
 
 .ribbon-tab-list {
@@ -316,59 +332,50 @@ body,
   height: 100%;
 }
 
-.file-tab-btn {
-  border: none;
-  background: transparent;
-  color: var(--text-muted);
-  font-size: 12.5px;
-  font-weight: 600;
-  padding: 0 13px;
-  cursor: pointer;
-  border-bottom: 2px solid transparent;
-  transition: color 0.15s ease, border-color 0.15s ease;
-}
-
-.file-tab-btn:hover {
-  color: var(--text);
-}
-
-.file-tab-btn.active {
-  color: var(--accent);
-  border-bottom-color: var(--accent);
-}
-
+.file-tab-btn,
 .ribbon-tab-btn {
+  position: relative;
   border: none;
   background: transparent;
-  color: var(--text-muted);
-  font-size: 12.5px;
+  color: var(--text);
+  font-size: 13px;
   font-weight: 600;
   padding: 0 13px;
   cursor: pointer;
-  border-bottom: 2px solid transparent;
-  transition: color 0.15s ease, border-color 0.15s ease;
 }
 
+.file-tab-btn:hover,
 .ribbon-tab-btn:hover {
-  color: var(--text);
+  color: var(--accent);
 }
 
+.file-tab-btn.active,
 .ribbon-tab-btn.active {
   color: var(--accent);
-  border-bottom-color: var(--accent);
+}
+
+.file-tab-btn.active::after,
+.ribbon-tab-btn.active::after {
+  content: "";
+  position: absolute;
+  left: 11px;
+  right: 11px;
+  bottom: 1px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--accent);
 }
 
 .ribbon-bar {
   display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 5px 10px;
+  align-items: stretch;
+  padding: 3px 6px;
   flex-wrap: nowrap;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
-  min-height: 58px;
-  background: var(--surface);
+  height: 72px;
+  background: var(--ribbon-bg);
 }
 
 .ribbon-bar::-webkit-scrollbar {
@@ -377,50 +384,120 @@ body,
 
 .ribbon-group {
   display: flex;
-  align-items: center;
-  gap: 3px;
-  padding-right: 8px;
-  margin-right: 4px;
-  position: relative;
+  align-items: stretch;
+  gap: 1px;
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-right: 1px solid var(--ribbon-rule);
 }
 
-.ribbon-group::after {
-  content: "";
-  position: absolute;
-  right: 0;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 1px;
-  height: 34px;
-  background: var(--border);
+.ribbon-group:first-child {
+  padding-left: 0;
 }
 
 .ribbon-group:last-child {
-  padding-right: 0;
-  margin-right: 0;
+  border-right: none;
 }
 
-.ribbon-group:last-child::after {
-  display: none;
+.ribbon-icon {
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.25;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.ribbon-icon .tone-a,
+.ribbon-icon .tone-s {
+  stroke: var(--accent);
+}
+
+.ribbon-icon .tone-s {
+  fill: var(--accent-soft);
+}
+
+.ribbon-icon .tone-b {
+  stroke: var(--accent);
+  fill: var(--accent);
+}
+
+.ribbon-icon .tone-p {
+  stroke: none;
+  fill: var(--ribbon-bg);
+}
+
+.ribbon-icon .tone-y {
+  stroke: var(--marker);
+  stroke-width: 2.4;
 }
 
 .tool-btn {
   display: inline-flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
   gap: 4px;
-  padding: 5px 7px;
-  border: 1px solid transparent;
+  padding: 5px 7px 0;
+  border: none;
   background: transparent;
   color: var(--text);
-  border-radius: 6px;
+  border-radius: 4px;
   cursor: pointer;
-  font-size: 11.5px;
-  line-height: 1.15;
+  font-size: 12px;
+  line-height: 15px;
+  text-align: center;
   white-space: nowrap;
-  min-width: 48px;
+  min-width: 46px;
   flex-shrink: 0;
+}
+
+/* Secondary tools: two rows of small buttons beside the large ones */
+.tool-stack {
+  display: grid;
+  grid-template-rows: 1fr 1fr;
+  grid-auto-flow: column;
+  gap: 2px 1px;
+}
+
+.tool-stack .tool-btn {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  padding: 0 7px;
+  min-width: 0;
+}
+
+.tool-stack .ribbon-icon {
+  width: 18px;
+  height: 18px;
+  stroke-width: 1.5;
+}
+
+.tool-stack br {
+  display: none;
+}
+
+.tool-stack.icons-only .tool-btn:last-child:nth-child(odd) {
+  grid-row: span 2;
+}
+
+.fit-all .tool-btn {
+  min-width: 36px;
+  justify-content: center;
+  padding: 0 6px;
+}
+
+.tool-stack.icons-only .tool-btn > span,
+.fit-stacks .tool-stack .tool-btn > span,
+.fit-all .tool-btn > span {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
 }
 
 /* Document Tabs Bar (Row 4 — directly below Ribbon, above Workspace) */
@@ -958,20 +1035,22 @@ body,
 }
 
 .tool-btn:hover:not(:disabled) {
-  background: var(--surface-alt);
-  border-color: var(--border);
+  background: var(--ribbon-hover);
 }
 
-.tool-btn.active {
-  background: var(--accent-soft);
-  border-color: rgba(217, 74, 39, 0.32);
-  color: var(--accent);
-  font-weight: 600;
+.tool-btn.active,
+.tool-btn.active:hover:not(:disabled) {
+  background: var(--ribbon-active);
+}
+
+.tool-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .tool-btn:disabled {
-  opacity: 0.42;
-  cursor: not-allowed;
+  opacity: 0.38;
+  cursor: default;
 }
 
 .tool-split {
@@ -987,8 +1066,9 @@ body,
 }
 
 .tool-split-arrow {
-  min-width: 18px;
-  padding: 5px 3px;
+  min-width: 16px;
+  justify-content: center;
+  padding: 0 1px;
   border-top-left-radius: 0;
   border-bottom-left-radius: 0;
   margin-left: -1px;
@@ -6791,4 +6871,210 @@ html[data-theme="dark"] .combine-pw-notice {
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
+}
+
+/* ── Merge Files ──────────────────────────────────────────── */
+.merge-card {
+  width: min(780px, 94vw);
+  height: min(640px, 88vh);
+}
+
+.merge-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  margin: 16px;
+  border: 2px dashed var(--border);
+  border-radius: 10px;
+  color: var(--text-muted);
+}
+
+.merge-empty p {
+  margin: 0;
+}
+
+.merge-empty-btns {
+  display: flex;
+  gap: 8px;
+}
+
+.merge-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.merge-count {
+  margin-left: auto;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.merge-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 16px;
+  background: var(--bg);
+}
+
+.merge-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 64px;
+  margin-bottom: 6px;
+  padding: 0 8px 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  cursor: grab;
+}
+
+.merge-list.is-dragging,
+.merge-list.is-dragging .merge-row {
+  cursor: grabbing;
+}
+
+.merge-row:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+.merge-row.selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+}
+
+.merge-row.dragging {
+  opacity: 0.45;
+}
+
+.merge-row.drop-before::before,
+.merge-row.drop-after::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+
+.merge-row.drop-before::before {
+  top: -6px;
+}
+
+.merge-row.drop-after::before {
+  bottom: -6px;
+}
+
+.merge-grip {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.merge-pos {
+  width: 24px;
+  flex-shrink: 0;
+  text-align: center;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.merge-thumb {
+  width: 42px;
+  height: 52px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.merge-thumb img {
+  max-width: 100%;
+  max-height: 100%;
+  background: #ffffff;
+  box-shadow: 0 0 0 1px var(--border);
+}
+
+.merge-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.merge-name,
+.merge-detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.merge-name {
+  font-weight: 600;
+}
+
+.merge-detail {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.merge-detail.error {
+  color: var(--danger);
+}
+
+.merge-pw {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+}
+
+.merge-pw .input {
+  width: 180px;
+  height: 26px;
+}
+
+.merge-pw .secondary-btn {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.merge-pages {
+  flex-shrink: 0;
+  min-width: 56px;
+  text-align: right;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.merge-row .org-icon-btn {
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+}
+
+.merge-foot {
+  align-items: center;
+}
+
+.merge-flatten {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  cursor: pointer;
 }

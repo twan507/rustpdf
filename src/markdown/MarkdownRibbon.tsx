@@ -1,28 +1,8 @@
 import React, { memo, useState } from "react";
-import {
-  Bold,
-  BookOpen,
-  CheckSquare,
-  Code2,
-  Columns2,
-  FileCode2,
-  FileDown,
-  FileOutput,
-  FileText,
-  Heading1,
-  Heading2,
-  ImagePlus,
-  Italic,
-  Link2,
-  MessageSquareQuote,
-  Presentation,
-  RefreshCw,
-  Scaling,
-  Table2,
-  ZoomIn,
-  ZoomOut,
-} from "lucide-react";
+import { Bold, CheckSquare, Code2, Heading1, Heading2, Italic, Link2, MessageSquareQuote, Table2 } from "lucide-react";
 import { strings, type Lang } from "../i18n/vi";
+import { RibbonBar, RibbonGroup } from "../components/RibbonGroup";
+import { RibbonIcon, ToolLabel } from "../components/RibbonIcon";
 import type { MdViewMode } from "../types";
 import type { MdFormatKind } from "./MarkdownEditor";
 
@@ -100,18 +80,18 @@ export const MarkdownRibbon: React.FC<MarkdownRibbonProps> = memo(
         </div>
 
         {!collapsed && (
-          <div className="ribbon-bar">
+          <RibbonBar>
             {activeTab === "markdown" && (
               <>
-                <div className="ribbon-group">
+                <RibbonGroup label={t.groupView}>
                   <button
                     type="button"
                     className={`tool-btn ${viewMode === "reader" ? "active" : ""}`}
                     onClick={() => onChangeViewMode("reader")}
                     title={t.mdModeReaderTip}
                   >
-                    <BookOpen size={17} />
-                    <span>{t.mdModeReader}</span>
+                    <RibbonIcon name="booklet" />
+                    <ToolLabel text={t.mdModeReader} />
                   </button>
                   <button
                     type="button"
@@ -119,8 +99,8 @@ export const MarkdownRibbon: React.FC<MarkdownRibbonProps> = memo(
                     onClick={() => onChangeViewMode("source")}
                     title={t.mdModeSourceTip}
                   >
-                    <FileCode2 size={17} />
-                    <span>{t.mdModeSource}</span>
+                    <RibbonIcon name="source" />
+                    <ToolLabel text={t.mdModeSource} />
                   </button>
                   <button
                     type="button"
@@ -128,8 +108,8 @@ export const MarkdownRibbon: React.FC<MarkdownRibbonProps> = memo(
                     onClick={() => onChangeViewMode("split")}
                     title={t.mdModeSplitTip}
                   >
-                    <Columns2 size={17} />
-                    <span>{t.mdModeSplit}</span>
+                    <RibbonIcon name="sideBySide" />
+                    <ToolLabel text={t.mdModeSplit} />
                   </button>
                   <button
                     type="button"
@@ -137,20 +117,20 @@ export const MarkdownRibbon: React.FC<MarkdownRibbonProps> = memo(
                     onClick={onToggleFullscreen}
                     title={t.presentTip}
                   >
-                    <Presentation size={17} />
-                    <span>{t.presentBtn}</span>
+                    <RibbonIcon name="present" />
+                    <ToolLabel text={t.presentBtn} />
                   </button>
-                </div>
+                </RibbonGroup>
 
-                <div className="ribbon-group">
+                <RibbonGroup label={t.groupZoom}>
                   <button
                     type="button"
                     className="tool-btn"
                     onClick={() => onZoomChange(Math.max(0.6, +(zoom - 0.1).toFixed(2)))}
                     title={t.zoomOut}
                   >
-                    <ZoomOut size={17} />
-                    <span>{t.zoomOut}</span>
+                    <RibbonIcon name="zoomOut" />
+                    <ToolLabel text={t.zoomOut} />
                   </button>
                   <button
                     type="button"
@@ -158,131 +138,133 @@ export const MarkdownRibbon: React.FC<MarkdownRibbonProps> = memo(
                     onClick={() => onZoomChange(Math.min(2.2, +(zoom + 0.1).toFixed(2)))}
                     title={t.zoomIn}
                   >
-                    <ZoomIn size={17} />
-                    <span>{t.zoomIn}</span>
+                    <RibbonIcon name="zoomIn" />
+                    <ToolLabel text={t.zoomIn} />
                   </button>
                   <button
                     type="button"
                     className="tool-btn"
                     onClick={() => onZoomChange(1.0)}
                   >
-                    <Scaling size={17} />
-                    <span>{t.zoomActual}</span>
+                    <RibbonIcon name="zoom100" />
+                    <ToolLabel text={t.zoomActual} />
                   </button>
-                </div>
+                </RibbonGroup>
 
-                <div className="ribbon-group">
-                  <button
-                    type="button"
-                    className="tool-btn"
-                    disabled={!canEditFormat}
-                    onClick={() => onInsertFormat("h1")}
-                    title="Heading 1"
-                  >
-                    <Heading1 size={17} />
-                    <span>H1</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="tool-btn"
-                    disabled={!canEditFormat}
-                    onClick={() => onInsertFormat("h2")}
-                    title="Heading 2"
-                  >
-                    <Heading2 size={17} />
-                    <span>H2</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="tool-btn"
-                    disabled={!canEditFormat}
-                    onClick={() => onInsertFormat("bold")}
-                    title={t.mdFmtBold}
-                  >
-                    <Bold size={17} />
-                    <span>{t.mdFmtBold}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="tool-btn"
-                    disabled={!canEditFormat}
-                    onClick={() => onInsertFormat("italic")}
-                    title={t.mdFmtItalic}
-                  >
-                    <Italic size={17} />
-                    <span>{t.mdFmtItalic}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="tool-btn"
-                    disabled={!canEditFormat}
-                    onClick={() => onInsertFormat("codeblock")}
-                    title={t.mdFmtCode}
-                  >
-                    <Code2 size={17} />
-                    <span>{t.mdFmtCode}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="tool-btn"
-                    disabled={!canEditFormat}
-                    onClick={() => onInsertFormat("task")}
-                    title={t.mdFmtTask}
-                  >
-                    <CheckSquare size={17} />
-                    <span>{t.mdFmtTask}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="tool-btn"
-                    disabled={!canEditFormat}
-                    onClick={() => onInsertFormat("table")}
-                    title={t.mdFmtTable}
-                  >
-                    <Table2 size={17} />
-                    <span>{t.mdFmtTable}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="tool-btn"
-                    disabled={!canEditFormat}
-                    onClick={() => onInsertFormat("callout")}
-                    title={t.mdFmtCallout}
-                  >
-                    <MessageSquareQuote size={17} />
-                    <span>{t.mdFmtCallout}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="tool-btn"
-                    disabled={!canEditFormat}
-                    onClick={() => onInsertFormat("link")}
-                    title={t.mdFmtLink}
-                  >
-                    <Link2 size={17} />
-                    <span>{t.mdFmtLink}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="tool-btn"
-                    disabled={!canEditFormat}
-                    onClick={() => onInsertFormat("image")}
-                    title={t.mdFmtImage}
-                  >
-                    <ImagePlus size={17} />
-                    <span>{t.mdFmtImage}</span>
-                  </button>
-                </div>
+                <RibbonGroup label={t.groupInsert}>
+                  <div className="tool-stack">
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      disabled={!canEditFormat}
+                      onClick={() => onInsertFormat("h1")}
+                      title="Heading 1"
+                    >
+                      <Heading1 size={17} />
+                      <span>H1</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      disabled={!canEditFormat}
+                      onClick={() => onInsertFormat("h2")}
+                      title="Heading 2"
+                    >
+                      <Heading2 size={17} />
+                      <span>H2</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      disabled={!canEditFormat}
+                      onClick={() => onInsertFormat("bold")}
+                      title={t.mdFmtBold}
+                    >
+                      <Bold size={17} />
+                      <ToolLabel text={t.mdFmtBold} />
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      disabled={!canEditFormat}
+                      onClick={() => onInsertFormat("italic")}
+                      title={t.mdFmtItalic}
+                    >
+                      <Italic size={17} />
+                      <ToolLabel text={t.mdFmtItalic} />
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      disabled={!canEditFormat}
+                      onClick={() => onInsertFormat("codeblock")}
+                      title={t.mdFmtCode}
+                    >
+                      <Code2 size={17} />
+                      <ToolLabel text={t.mdFmtCode} />
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      disabled={!canEditFormat}
+                      onClick={() => onInsertFormat("task")}
+                      title={t.mdFmtTask}
+                    >
+                      <CheckSquare size={17} />
+                      <ToolLabel text={t.mdFmtTask} />
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      disabled={!canEditFormat}
+                      onClick={() => onInsertFormat("table")}
+                      title={t.mdFmtTable}
+                    >
+                      <Table2 size={17} />
+                      <ToolLabel text={t.mdFmtTable} />
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      disabled={!canEditFormat}
+                      onClick={() => onInsertFormat("callout")}
+                      title={t.mdFmtCallout}
+                    >
+                      <MessageSquareQuote size={17} />
+                      <ToolLabel text={t.mdFmtCallout} />
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      disabled={!canEditFormat}
+                      onClick={() => onInsertFormat("link")}
+                      title={t.mdFmtLink}
+                    >
+                      <Link2 size={17} />
+                      <ToolLabel text={t.mdFmtLink} />
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      disabled={!canEditFormat}
+                      onClick={() => onInsertFormat("image")}
+                      title={t.mdFmtImage}
+                    >
+                      <RibbonIcon name="image" />
+                      <ToolLabel text={t.mdFmtImage} />
+                    </button>
+                  </div>
+                </RibbonGroup>
 
-                <div className="ribbon-group">
+                <RibbonGroup label={t.groupExport}>
                   <button
                     type="button"
                     className="tool-btn"
                     onClick={onOpenExportModal}
                     title={t.mdExportPdfTip}
                   >
-                    <FileDown size={17} />
-                    <span>{t.mdExportPdfBtn}</span>
+                    <RibbonIcon name="savePdf" />
+                    <ToolLabel text={t.mdExportPdfBtn} />
                   </button>
                   <button
                     type="button"
@@ -291,22 +273,22 @@ export const MarkdownRibbon: React.FC<MarkdownRibbonProps> = memo(
                     onClick={onQuickConvertToPdfTab}
                     title={t.mdOpenAsPdfTabTip}
                   >
-                    <FileOutput size={17} />
-                    <span>{t.mdOpenAsPdfTabBtn}</span>
+                    <RibbonIcon name="export" />
+                    <ToolLabel text={t.mdOpenAsPdfTabBtn} />
                   </button>
-                </div>
+                </RibbonGroup>
               </>
             )}
 
             {activeTab === "export" && (
-              <div className="ribbon-group">
+              <RibbonGroup label={t.groupExport}>
                 <button
                   type="button"
                   className="tool-btn"
                   onClick={onOpenExportModal}
                 >
-                  <FileDown size={17} />
-                  <span>{t.mdExportPdfBtn}</span>
+                  <RibbonIcon name="savePdf" />
+                  <ToolLabel text={t.mdExportPdfBtn} />
                 </button>
                 <button
                   type="button"
@@ -314,8 +296,8 @@ export const MarkdownRibbon: React.FC<MarkdownRibbonProps> = memo(
                   disabled={convertingPdf}
                   onClick={onQuickConvertToPdfTab}
                 >
-                  <FileOutput size={17} />
-                  <span>{t.mdOpenAsPdfTabBtn}</span>
+                  <RibbonIcon name="export" />
+                  <ToolLabel text={t.mdOpenAsPdfTabBtn} />
                 </button>
                 <button
                   type="button"
@@ -323,20 +305,20 @@ export const MarkdownRibbon: React.FC<MarkdownRibbonProps> = memo(
                   disabled={!canReloadFromDisk}
                   onClick={onReloadFromDisk}
                 >
-                  <RefreshCw size={17} />
-                  <span>{t.mdReloadBtn}</span>
+                  <RibbonIcon name="reload" />
+                  <ToolLabel text={t.mdReloadBtn} />
                 </button>
                 <button
                   type="button"
                   className="tool-btn"
                   onClick={() => onChangeViewMode("reader")}
                 >
-                  <FileText size={17} />
-                  <span>{t.mdModeReader}</span>
+                  <RibbonIcon name="singlePage" />
+                  <ToolLabel text={t.mdModeReader} />
                 </button>
-              </div>
+              </RibbonGroup>
             )}
-          </div>
+          </RibbonBar>
         )}
       </div>
     );

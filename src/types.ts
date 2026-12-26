@@ -144,8 +144,15 @@ export interface CombinePage {
 }
 
 export type MergeInput =
-  | { kind: "pdf"; path: string }
-  | { kind: "image"; path: string; width_pt: number; height_pt: number };
+  | { kind: "pdf"; path: string; password?: string }
+  | { kind: "image"; path: string; width_pt: number; height_pt: number }
+  | { kind: "doc"; doc_id: string };
+
+export interface MergeProbe {
+  page_count: number;
+  is_encrypted: boolean;
+  needs_password: boolean;
+}
 
 export type FitMode = "fit" | "fill" | "stretch";
 
@@ -254,7 +261,7 @@ export interface ViewportTracker {
   scrubTo: (pageIndex: number, fracInPage: number) => void;
   subscribeScrub: (fn: (pageIndex: number, fracInPage: number) => void) => () => void;
 }
-export type RibbonTab = "home" | "edit" | "review" | "page" | "impose" | "protect";
+export type RibbonTab = "home" | "edit" | "review" | "page" | "document" | "protect";
 export type ModalKind =
   | null
   | "organize"

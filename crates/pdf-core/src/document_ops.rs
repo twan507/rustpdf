@@ -8,7 +8,7 @@ use crate::pdfium_ffi::{
 };
 use crate::render::render_page_bgra;
 use crate::types::{
-    CombinePage, MergeInput, PageNumberConfig, PdfError, PdfResult, WatermarkConfig,
+    CombinePage, PageNumberConfig, PdfError, PdfResult, WatermarkConfig,
 };
 use lopdf::{Dictionary, Document as LoDocument, Object, ObjectId, Stream, StringFormat};
 use std::collections::{hash_map::Entry, HashMap, HashSet};
@@ -911,22 +911,54 @@ pub fn combine_pages(sources: &[CombineSource<'_>], pages: &[CombinePage]) -> Pd
     }
 }
 
-pub fn merge_files(
+pub enum MergeSource {
+    Pdf {
+        file_name: String,
+        bytes: Arc<Vec<u8>>,
+        password: Option<String>,
+    },
+    Image {
+        file_name: String,
+        bytes: Vec<u8>,
+        width_pt: f32,
+        height_pt: f32,
+    },
+}
+
+/// Appends the pages of every source in the given order.
+pub fn merge_sources(sources: &[MergeSource], flatten_dpi: Option<u32>) -> PdfResult<Vec<u8>> {
+    let (out_bytes, widget_sources) = with_pdfium(|api| import_merge_sources(api, sources, flatten_dpi))?;
+    if widget_sources.is_empty() {
+        Ok(out_bytes)
+    } else {
+        // Page import leaves the form definition behind; without it fields can no longer be filled in.
+        repair_combined_annots_and_acroform(&out_bytes, true, &widget_sources)
+    }
+}
+
+/// Returns the merged file and the unencrypted bytes of the sources that hold form fields.
+fn import_merge_sources(
     api: &PdfiumApi,
-    inputs: &[MergeInput],
+    sources: &[MergeSource],
     flatten_dpi: Option<u32>,
-) -> PdfResult<Vec<u8>> {
-    if inputs.is_empty() {
+) -> PdfResult<(Vec<u8>, Vec<Arc<Vec<u8>>>)> {
+    if sources.is_empty() {
         return Err(PdfError::Other("No input files to merge".into()));
     }
+    let named = |file_name: &str, e: PdfError| PdfError::Other(format!("Failed to load {file_name}: {e}"));
     let out_doc = OwnedDoc::new_empty(api)?;
     let mut out_idx: c_int = 0;
+    let mut widget_sources: Vec<Arc<Vec<u8>>> = Vec::new();
 
-    for item in inputs {
+    for item in sources {
         match item {
-            MergeInput::Pdf { path } => {
-                let bytes = std::fs::read(path)?;
-                let src_doc = OwnedDoc::from_bytes(api, bytes, None)?;
+            MergeSource::Pdf {
+                file_name,
+                bytes,
+                password,
+            } => {
+                let src_doc = OwnedDoc::from_arc_bytes(api, Arc::clone(bytes), password.as_deref())
+                    .map_err(|e| named(file_name, e))?;
                 let cnt = src_doc.page_count();
                 if let Some(dpi) = flatten_dpi {
                     let scale = (dpi as f32 / 72.0).clamp(1.0, 4.5);
@@ -985,24 +1017,32 @@ pub fn merge_files(
                         )
                     };
                     if ok == 0 {
-                        return Err(PdfError::Other(format!("Failed to import {}", path)));
+                        return Err(PdfError::Other(format!("Failed to import {file_name}")));
+                    }
+                    if (0..cnt).any(|p| inspect_page_annots(api, &src_doc, p).1) {
+                        widget_sources.push(if src_doc.is_encrypted() {
+                            Arc::new(src_doc.save_to_bytes_decrypted()?)
+                        } else {
+                            Arc::clone(bytes)
+                        });
                     }
                     out_idx += cnt as c_int;
                 }
             }
-            MergeInput::Image {
-                path,
+            MergeSource::Image {
+                file_name,
+                bytes,
                 width_pt,
                 height_pt,
             } => {
-                let bytes = std::fs::read(path)?;
-                append_image_page(api, &out_doc, out_idx, &bytes, *width_pt, *height_pt)?;
+                append_image_page(api, &out_doc, out_idx, bytes, *width_pt, *height_pt, true)
+                    .map_err(|e| named(file_name, e))?;
                 out_idx += 1;
             }
         }
     }
 
-    out_doc.save_to_bytes()
+    Ok((out_doc.save_to_bytes_full()?, widget_sources))
 }
 
 fn place_source_page_in_rect(

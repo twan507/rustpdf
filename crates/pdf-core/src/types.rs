@@ -207,8 +207,22 @@ pub struct CombinePage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MergeInput {
-    Pdf { path: String },
+    Pdf {
+        path: String,
+        #[serde(default)]
+        password: Option<String>,
+    },
+    /// The page keeps this size, turned to landscape for images wider than they are tall.
     Image { path: String, width_pt: f32, height_pt: f32 },
+    /// An open tab, taken as it is now, unsaved edits included.
+    Doc { doc_id: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeProbe {
+    pub page_count: usize,
+    pub is_encrypted: bool,
+    pub needs_password: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

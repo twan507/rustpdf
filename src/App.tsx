@@ -1,4 +1,12 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -52,6 +60,8 @@ import { useQuietInstall } from "./components/useQuietInstall";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { OrganizeStudio } from "./components/OrganizeStudio";
 import { CombinePagesStudio } from "./components/CombinePagesStudio";
+import { MergeFilesStudio } from "./components/MergeFilesStudio";
+import { sortPathsByName } from "./utils/fileOrder";
 import { PageCanvas } from "./components/PageCanvas";
 import { PrintModal } from "./components/PrintModal";
 import { Ribbon } from "./components/Ribbon";
@@ -63,14 +73,19 @@ import { PhotoScanModal } from "./components/PhotoScanModal";
 import { BlankPagesModal } from "./components/BlankPagesModal";
 import { strings, type Lang } from "./i18n/vi";
 import type { MarkdownEditorHandle, MdFormatKind } from "./markdown/MarkdownEditor";
-import { MarkdownExportModal } from "./markdown/MarkdownExportModal";
 import type { MdDocStats } from "./markdown/mdParser";
-import { buildPrintHtml } from "./markdown/mdPrintTemplate";
 import { MarkdownRibbon } from "./markdown/MarkdownRibbon";
-import { MarkdownWorkspace } from "./markdown/MarkdownWorkspace";
 import "./markdown/markdown.css";
 import { nextRulerUnit } from "./utils/rulerMath";
 import { initUnifiedTooltips } from "./utils/tooltip";
+
+// The Markdown editor is most of the app's script and most sessions only open PDFs.
+const MarkdownWorkspace = lazy(() =>
+  import("./markdown/MarkdownWorkspace").then((m) => ({ default: m.MarkdownWorkspace }))
+);
+const MarkdownExportModal = lazy(() =>
+  import("./markdown/MarkdownExportModal").then((m) => ({ default: m.MarkdownExportModal }))
+);
 import type {
   AnnotationInfo,
   AnnotTool,
@@ -210,6 +225,8 @@ export const App: React.FC = () => {
   const [cropRect, setCropRect] = useState<NormRect>({ x: 0.06, y: 0.06, w: 0.88, h: 0.88 });
   const [toast, setToast] = useState<string | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [mergeDrop, setMergeDrop] = useState<{ paths: string[]; seq: number } | null>(null);
+  const mergeDropSeqRef = useRef(0);
 
   // Recent files
   const [recentFiles, setRecentFiles] = useState<RecentFileEntry[]>(() => {
@@ -1832,15 +1849,20 @@ export const App: React.FC = () => {
           setIsDraggingFile(false);
         } else if (payload.type === "drop") {
           setIsDraggingFile(false);
+          if (dialogOpenRefs.current.modal === "merge") {
+            setMergeDrop({ paths: payload.paths, seq: ++mergeDropSeqRef.current });
+            return;
+          }
           const docPaths = payload.paths.filter((p) => isSupportedDocPath(p));
           const imgPaths = payload.paths.filter((p) => isImagePath(p));
           if (docPaths.length === 0 && imgPaths.length === 0) {
             notify(tRef.current.toastOnlyPdfDrop);
             return;
           }
-          for (const p of docPaths) {
-            void openPath(p);
-          }
+          // One after another, so the tabs line up in this order whichever file loads faster.
+          void (async () => {
+            for (const p of sortPathsByName(docPaths)) await openPath(p);
+          })();
           if (imgPaths.length > 0) {
             const dlg = dialogOpenRefs.current;
             const otherDialogOpen =
@@ -1885,6 +1907,7 @@ export const App: React.FC = () => {
 
   // The right panel opens only when asked for, by its button or by a search. Crop and Redact are
   // applied from it, so they bring it up and put it away again.
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const rightOpenRef = useRef(rightOpen);
   rightOpenRef.current = rightOpen;
   const openedForModeRef = useRef(false);
@@ -2305,6 +2328,7 @@ export const App: React.FC = () => {
         }
         return;
       }
+      if (modal === "merge") return;
 
       const target = e.target as HTMLElement | null;
       const isEditable =
@@ -2418,6 +2442,13 @@ export const App: React.FC = () => {
           setMode("view");
           return;
         }
+      }
+
+      // The search box reads PDFs; a Markdown tab keeps the find bar of the web view.
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && activeTab?.kind !== "markdown") {
+        e.preventDefault();
+        if (!modal) searchInputRef.current?.select();
+        return;
       }
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "p" && activeTab) {
@@ -3234,14 +3265,14 @@ export const App: React.FC = () => {
     const picked = await mdApi.pickOpenDocuments(true);
     if (!picked) return;
     const arr = Array.isArray(picked) ? picked : [picked];
-    for (const p of arr) await openPath(p);
+    for (const p of sortPathsByName(arr)) await openPath(p);
   };
 
   const handleOpenPdfFilesForCombine = useCallback(async () => {
     const picked = await pdfApi.pickPdfFiles(true);
     if (!picked) return;
     const arr = Array.isArray(picked) ? picked : [picked];
-    for (const p of arr) await openPath(p);
+    for (const p of sortPathsByName(arr)) await openPath(p);
   }, [openPath]);
 
   const handleNewBlank = async () => {
@@ -3459,6 +3490,7 @@ export const App: React.FC = () => {
     const baseName = tb.doc.file_name.replace(/\.(md|markdown)$/i, "") || "document";
     setMdConvertingPdf(true);
     try {
+      const { buildPrintHtml } = await import("./markdown/mdPrintTemplate");
       const built = await buildPrintHtml({
         title: baseName,
         author: tb.mdMeta?.author || "",
@@ -3845,7 +3877,9 @@ export const App: React.FC = () => {
           <div className="qat-search">
             <Search size={13} />
             <input
+              ref={searchInputRef}
               type="text"
+              title={t.searchTip}
               placeholder={
                 searchScope === "all" ? t.searchPlaceholderAll : t.searchPlaceholder
               }
@@ -4081,6 +4115,7 @@ export const App: React.FC = () => {
           if (!img || Array.isArray(img)) return;
           const pg = activeTab.currentPage;
           try {
+            pendingObjSelectRef.current = "front";
             const updated = await pdfApi.insertImageObject(
               activeTab.doc.doc_id,
               pg,
@@ -4090,6 +4125,7 @@ export const App: React.FC = () => {
             setMode("edit_object");
             updateActiveDoc(updated, t.toastImageInserted, pg);
           } catch (err) {
+            pendingObjSelectRef.current = null;
             notify(t.errInsertImage(String(err)));
           }
         }}
@@ -4384,42 +4420,44 @@ export const App: React.FC = () => {
           )}
 
           {activeTab.kind === "markdown" && activeTab.md ? (
-            <MarkdownWorkspace
-              key={activeTab.doc.doc_id}
-              lang={lang}
-              docId={activeTab.doc.doc_id}
-              filePath={activeTab.doc.file_path}
-              content={activeTab.md.content}
-              viewMode={activeTab.mdViewMode ?? "reader"}
-              zoom={activeTab.zoom}
-              theme={theme}
-              searchQuery={activeSearchQuery}
-              diskChanged={!!activeTab.mdDiskChanged}
-              jumpHeading={mdJumpHeading}
-              jumpLine={mdJumpLine}
-              editorHandleRef={mdEditorRef}
-              onChangeContent={(nextText) =>
-                handleMdContentChange(activeTab.doc.doc_id, nextText)
-              }
-              onParsedMeta={(headings, stats, meta) =>
-                handleMdParsedMeta(activeTab.doc.doc_id, headings, stats, meta)
-              }
-              onActiveHeadingChange={(id) =>
-                handleMdActiveHeadingChange(activeTab.doc.doc_id, id)
-              }
-              onReloadFromDisk={() => void handleMdReload(activeTab.doc.doc_id)}
-              onDismissDiskChange={() =>
-                setTabs((prev) =>
-                  prev.map((tb) =>
-                    tb.doc.doc_id === activeTab.doc.doc_id
-                      ? { ...tb, mdDiskChanged: false }
-                      : tb
+            <Suspense fallback={null}>
+              <MarkdownWorkspace
+                key={activeTab.doc.doc_id}
+                lang={lang}
+                docId={activeTab.doc.doc_id}
+                filePath={activeTab.doc.file_path}
+                content={activeTab.md.content}
+                viewMode={activeTab.mdViewMode ?? "reader"}
+                zoom={activeTab.zoom}
+                theme={theme}
+                searchQuery={activeSearchQuery}
+                diskChanged={!!activeTab.mdDiskChanged}
+                jumpHeading={mdJumpHeading}
+                jumpLine={mdJumpLine}
+                editorHandleRef={mdEditorRef}
+                onChangeContent={(nextText) =>
+                  handleMdContentChange(activeTab.doc.doc_id, nextText)
+                }
+                onParsedMeta={(headings, stats, meta) =>
+                  handleMdParsedMeta(activeTab.doc.doc_id, headings, stats, meta)
+                }
+                onActiveHeadingChange={(id) =>
+                  handleMdActiveHeadingChange(activeTab.doc.doc_id, id)
+                }
+                onReloadFromDisk={() => void handleMdReload(activeTab.doc.doc_id)}
+                onDismissDiskChange={() =>
+                  setTabs((prev) =>
+                    prev.map((tb) =>
+                      tb.doc.doc_id === activeTab.doc.doc_id
+                        ? { ...tb, mdDiskChanged: false }
+                        : tb
+                    )
                   )
-                )
-              }
-              onOpenRelativePath={(absPath) => void openPath(absPath)}
-              onNotify={notify}
-            />
+                }
+                onOpenRelativePath={(absPath) => void openPath(absPath)}
+                onNotify={notify}
+              />
+            </Suspense>
           ) : (
             <PageCanvas
             lang={lang}
@@ -5076,17 +5114,19 @@ export const App: React.FC = () => {
       {updates.confirming && <UpdateConfirmModal lang={lang} updates={updates} />}
 
       {modal === "md_export" && activeTab?.kind === "markdown" && activeTab.md && (
-        <MarkdownExportModal
-          lang={lang}
-          docId={activeTab.doc.doc_id}
-          fileName={activeTab.doc.file_name}
-          markdown={activeTab.md.content}
-          appTheme={theme}
-          onClose={() => setModal(null)}
-          onNotify={notify}
-          onOpenPdfPath={(path) => openPath(path)}
-          onOpenPdfTab={(doc, msg) => handleOpenGeneratedPdfTab(doc, msg)}
-        />
+        <Suspense fallback={null}>
+          <MarkdownExportModal
+            lang={lang}
+            docId={activeTab.doc.doc_id}
+            fileName={activeTab.doc.file_name}
+            markdown={activeTab.md.content}
+            appTheme={theme}
+            onClose={() => setModal(null)}
+            onNotify={notify}
+            onOpenPdfPath={(path) => openPath(path)}
+            onOpenPdfTab={(doc, msg) => handleOpenGeneratedPdfTab(doc, msg)}
+          />
+        </Suspense>
       )}
 
       {modal === "scan_clean" && activeTab && activeTab.kind !== "markdown" && (
@@ -5212,8 +5252,23 @@ export const App: React.FC = () => {
         />
       )}
 
+      {modal === "merge" && (
+        <MergeFilesStudio
+          lang={lang}
+          pdfDocs={tabs.filter((tb) => tb.kind === "pdf").map((tb) => tb.doc)}
+          incomingDrop={mergeDrop}
+          onClose={() => {
+            setModal(null);
+            setMergeDrop(null);
+          }}
+          onCreated={(created, msg) => handleOpenGeneratedPdfTab(created, msg)}
+          onNotify={notify}
+        />
+      )}
+
       {modal !== "organize" &&
         modal !== "combine_pages" &&
+        modal !== "merge" &&
         modal !== "print" &&
         modal !== "md_export" &&
         modal !== "scan_clean" &&
@@ -5484,7 +5539,7 @@ export const App: React.FC = () => {
 
       {isDraggingFile && (
         <div className="drop-zone-overlay">
-          <div className="drop-zone-card">{t.dropZonePrompt}</div>
+          <div className="drop-zone-card">{modal === "merge" ? t.mergeDropPrompt : t.dropZonePrompt}</div>
         </div>
       )}
 
