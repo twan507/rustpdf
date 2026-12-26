@@ -2519,6 +2519,106 @@ fn test_vietnamese_english_smart_search_diacritics_and_fuzzy_suggestions() {
     );
 }
 
+/// A cover-like page: coloured band, one huge number, a short line below it.
+fn cover_page(mgr: &DocumentManager) -> crate::types::DocInfo {
+    let doc = mgr.create_blank_pdf(595.0, 842.0).expect("blank");
+    let band = NormRect { x: 0.0, y: 0.0, w: 1.0, h: 0.07 };
+    mgr.insert_rect_object(&doc.doc_id, 0, band, [204, 51, 26, 255], [0, 0, 0, 0], 0.0)
+        .expect("band");
+    for (text, x, y, size) in [("1", 0.3, 0.34, 150.0), ("BAO CAO trang 1", 0.1, 0.56, 30.0)] {
+        mgr.add_text_object(&doc.doc_id, 0, text, x, y, "Arial", true, false, size, [0, 0, 0, 255])
+            .expect("text");
+    }
+    doc
+}
+
+#[test]
+fn test_text_under_a_huge_number_keeps_its_line_and_spaces() {
+    let mgr = DocumentManager::new();
+    let doc = cover_page(&mgr);
+    let text = mgr.extract_page_text(&doc.doc_id, 0).expect("text");
+    assert_eq!(text, "1\nBAO CAO trang 1");
+}
+
+#[test]
+fn test_ocr_reads_a_sparse_cover_page() {
+    let mgr = DocumentManager::new();
+    let doc = cover_page(&mgr);
+    let res = mgr
+        .ocr_pages(
+            &doc.doc_id,
+            &crate::types::OcrPagesReq {
+                pages: vec![0],
+                lang_tag: Some("vie+eng".into()),
+                embed_searchable_layer: false,
+            },
+        )
+        .expect("ocr");
+    assert!(res.recognized_text.contains("BAO CAO"), "{:?}", res.recognized_text);
+}
+
+/// OCR of a page holding, for every pair of colours, a black line and a line in those colours.
+fn ocr_of_coloured_lines(colours: &[([u8; 3], [u8; 3])]) -> String {
+    let mgr = DocumentManager::new();
+    let doc = mgr.create_blank_pdf(595.0, 842.0).expect("blank");
+    let opaque = |c: [u8; 3]| [c[0], c[1], c[2], 255];
+    for (i, &(back, ink)) in colours.iter().enumerate() {
+        let y = 0.08 + 0.1 * i as f32;
+        let rect = NormRect { x: 0.09, y: y + 0.028, w: 0.6, h: 0.03 };
+        mgr.insert_rect_object(&doc.doc_id, 0, rect, opaque(back), [0, 0, 0, 0], 0.0)
+            .expect("rect");
+        for (text, y, ink) in [
+            (format!("Normal line number {i} of the report"), y, [0, 0, 0]),
+            (format!("Marked sentence number {i} here"), y + 0.033, ink),
+        ] {
+            mgr.add_text_object(&doc.doc_id, 0, &text, 0.1, y, "Arial", false, false, 13.0, opaque(ink))
+                .expect("text");
+        }
+    }
+    let req = crate::types::OcrPagesReq {
+        pages: vec![0],
+        lang_tag: Some("vie+eng".into()),
+        embed_searchable_layer: false,
+    };
+    mgr.ocr_pages(&doc.doc_id, &req).expect("ocr").recognized_text
+}
+
+#[test]
+fn test_ocr_reads_highlighted_lines_in_place() {
+    const BLACK: [u8; 3] = [0, 0, 0];
+    const WHITE: [u8; 3] = [255, 255, 255];
+    let text = ocr_of_coloured_lines(&[
+        ([255, 255, 0], BLACK),
+        ([255, 255, 127], BLACK),
+        ([120, 255, 120], BLACK),
+        ([255, 150, 200], BLACK),
+        ([204, 51, 26], WHITE),
+        ([255, 255, 0], [220, 30, 30]),
+    ]);
+    let mut from = 0;
+    for i in 0..6 {
+        for line in [format!("Normal line number {i} of the report"), format!("Marked sentence number {i} here")] {
+            let at = text[from..].find(&line);
+            assert!(at.is_some(), "{line:?} missing or out of place in {text:?}");
+            from += at.unwrap() + line.len();
+        }
+    }
+}
+
+#[test]
+fn test_ocr_keeps_reading_pale_coloured_text() {
+    const WHITE: [u8; 3] = [255, 255, 255];
+    let text = ocr_of_coloured_lines(&[
+        (WHITE, [255, 165, 0]),
+        (WHITE, [230, 180, 0]),
+        (WHITE, [255, 120, 120]),
+        (WHITE, [0, 190, 210]),
+    ]);
+    for i in 0..4 {
+        assert!(text.contains(&format!("Marked sentence number {i} here")), "line {i} in {text:?}");
+    }
+}
+
 #[test]
 fn test_smart_search_auto_ocr_on_scanned_image_page() {
     let mgr = DocumentManager::new();

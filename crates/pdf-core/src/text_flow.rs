@@ -292,6 +292,16 @@ impl LineBuilder {
             return true;
         }
 
+        // Beyond this point the glyph sits higher or lower than the line: it only belongs to it when
+        // it comes right after the last glyph. Text under a large heading or number starts further left.
+        let glyph_em = match self.dir {
+            LineDir::Horizontal => min_b * aspect,
+            LineDir::VerticalUp | LineDir::VerticalDown => min_b / aspect,
+        };
+        if overlap <= 0.0 && adv_start < self.last_adv_end - glyph_em * 0.6 {
+            return false;
+        }
+
         // Superscript / subscript / small punctuation close to previous glyph
         if band_size < self.ref_band * 0.85
             && (adv_start - self.last_adv_end) <= em_adv * 1.5

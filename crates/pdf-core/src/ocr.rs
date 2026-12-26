@@ -34,6 +34,8 @@ pub struct OcrRunOutput {
 pub(crate) enum Layout {
     /// A page or a part of one, in any arrangement.
     Page,
+    /// Text scattered anywhere, without looking for columns or paragraphs.
+    Scattered,
     /// A single line of text.
     Line,
     /// A single line, taken as it is.
@@ -47,6 +49,7 @@ mod tess_ocr {
 
     const PSM_AUTO: c_int = 3;
     const PSM_SINGLE_LINE: c_int = 7;
+    const PSM_SPARSE_TEXT: c_int = 11;
     const PSM_RAW_LINE: c_int = 13;
     const RIL_WORD: c_int = 3;
 
@@ -245,7 +248,20 @@ mod tess_ocr {
             rgb.push(px[1]);
             rgb.push(px[0]);
         }
-        recognize_rgb_with_dpi(&rgb, width, height, 0, width, height, 200, lang_tag, Layout::Page)
+        let page = read_page(&rgb, (width, height, 0), (width, height), 200, lang_tag)?;
+        if !page.1.is_empty() {
+            return Ok(page);
+        }
+        // Layout analysis can take a sparse page (a cover, a big number, a coloured band) for a
+        // picture and find no text at all.
+        let mut scattered = recognize_rgb_with_dpi(
+            &rgb, width, height, 0, width, height, 200, lang_tag, Layout::Scattered,
+        )?;
+        scattered.1.retain(|w| w.text.chars().any(char::is_alphanumeric));
+        if scattered.1.is_empty() {
+            return Ok(page);
+        }
+        Ok(scattered)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -309,6 +325,7 @@ mod tess_ocr {
                 handle,
                 match layout {
                     Layout::Page => PSM_AUTO,
+                    Layout::Scattered => PSM_SPARSE_TEXT,
                     Layout::Line => PSM_SINGLE_LINE,
                     Layout::RawLine => PSM_RAW_LINE,
                 },
@@ -673,6 +690,75 @@ fn default_search_ocr_lang() -> Option<&'static str> {
 
 pub fn search_ocr_max_dim() -> u32 {
     win_ocr::max_image_dimension().min(2200)
+}
+
+/// Light to the eye yet dark in one colour channel: highlighter, coloured table cells.
+fn is_light_tint(px: &[u8]) -> bool {
+    let (max, min) = (px[0].max(px[1]).max(px[2]), px[0].min(px[1]).min(px[2]));
+    max - min >= 60 && luma(px) >= 130
+}
+
+fn luma(px: &[u8]) -> u8 {
+    ((px[0] as u32 * 299 + px[1] as u32 * 587 + px[2] as u32 * 114) / 1000) as u8
+}
+
+/// Reads a page or a part of one, given with its size and padding.
+///
+/// Tesseract separates ink from paper in each colour channel on its own, so a highlighted line is a
+/// solid block to it and its text is lost. When the picture has such places it is read once more in
+/// grey, and the words standing on them are taken from that reading. The colour reading stays for
+/// everything else because grey loses pale coloured text.
+fn read_page(
+    rgb: &[u8],
+    (width, height, pad): (u32, u32, u32),
+    (orig_w, orig_h): (u32, u32),
+    dpi: u32,
+    lang_tag: &str,
+) -> PdfResult<(String, Vec<OcrWordBox>, String)> {
+    let read = |rgb: &[u8]| {
+        tess_ocr::recognize_rgb_with_dpi(
+            rgb, width, height, pad, orig_w, orig_h, dpi, lang_tag, Layout::Page,
+        )
+    };
+    let mut page = read(rgb)?;
+    let tinted = rgb.chunks_exact(3).filter(|px| is_light_tint(px)).count();
+    if tinted * 3000 < rgb.len() / 3 {
+        return Ok(page);
+    }
+    let grey: Vec<u8> = rgb.chunks_exact(3).flat_map(|px| [luma(px); 3]).collect();
+    let (text, grey_words, lang) = read(&grey)?;
+    if page.1.is_empty() {
+        return Ok((text, grey_words, lang));
+    }
+    let (w, h) = (width as usize, height as usize);
+    let to_px = |v: f32, size: u32, max: usize| ((v * size as f32) as usize + pad as usize).min(max);
+    let on_tint = |word: &OcrWordBox| {
+        let b = &word.norm_rect;
+        let (x0, x1) = (to_px(b.x, orig_w, w), to_px(b.x + b.w, orig_w, w));
+        let (y0, y1) = (to_px(b.y, orig_h, h), to_px(b.y + b.h, orig_h, h));
+        let tint: usize = (y0..y1)
+            .map(|y| {
+                let row = &rgb[(y * w + x0) * 3..(y * w + x1.max(x0)) * 3];
+                row.chunks_exact(3).filter(|px| is_light_tint(px)).count()
+            })
+            .sum();
+        tint * 5 >= (x1 - x0.min(x1)) * (y1 - y0) * 2
+    };
+    let same_place = |a: &OcrWordBox, b: &OcrWordBox| overlap_share(&a.norm_rect, &b.norm_rect) >= 0.3;
+    let grey_words: Vec<(OcrWordBox, bool)> =
+        grey_words.into_iter().map(|word| (word.clone(), on_tint(&word))).collect();
+    page.1.retain(|word| !grey_words.iter().any(|(g, tint)| *tint && same_place(word, g)));
+    // Words are kept in reading order: each new one follows the word read before it.
+    let mut at = 0;
+    for (word, tint) in grey_words {
+        if tint {
+            page.1.insert(at, word);
+            at += 1;
+        } else if let Some(i) = page.1.iter().position(|w| same_place(w, &word)) {
+            at = i + 1;
+        }
+    }
+    Ok(page)
 }
 
 fn recognize_bgra_dispatch(
@@ -1688,17 +1774,8 @@ fn recognize_tile_words_for_image_text(tile: &RenderedOcrTile) -> PdfResult<Vec<
         return Ok(Vec::new());
     }
     if let Some(tag) = tess_ocr::default_bundled_tag() {
-        let (_, mut words, _) = tess_ocr::recognize_rgb_with_dpi(
-            &rgb,
-            pw,
-            ph,
-            pad,
-            tile.width,
-            tile.height,
-            tile.dpi,
-            tag,
-            Layout::Page,
-        )?;
+        let (_, mut words, _) =
+            read_page(&rgb, (pw, ph, pad), (tile.width, tile.height), tile.dpi, tag)?;
         reread_coloured_words(&rgb, (pw, ph, pad), tile, tag, &mut words)?;
         return Ok(words);
     }
