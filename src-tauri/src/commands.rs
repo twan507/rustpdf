@@ -15,6 +15,7 @@ use crate::single_instance::{ForwardState, InstanceMutexGuard};
 use crate::window_ipc::{
     self, ImportedTabPayload, PeerWindowTarget, TransferredTabSpec, WindowIpcState,
 };
+use pdf_core::render::pack_page_bitmap;
 use pdf_core::DocumentManager;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -695,6 +696,7 @@ pub async fn render_page(
 ) -> Result<Response, String> {
     let bytes = run_blocking(&state, move |mgr| {
         mgr.render_page_bmp(&doc_id, page_index, scale)
+            .and_then(|bmp| pack_page_bitmap(&bmp))
             .map_err(err_str)
     })
     .await?;
@@ -711,6 +713,7 @@ pub async fn render_page_masked(
 ) -> Result<Response, String> {
     let bytes = run_blocking(&state, move |mgr| {
         mgr.render_page_masked_bmp(&doc_id, page_index, scale, &hidden_obj_indices)
+            .and_then(|bmp| pack_page_bitmap(&bmp))
             .map_err(err_str)
     })
     .await?;
@@ -734,6 +737,7 @@ pub async fn render_page_tile(
         mgr.render_page_tile_bmp(
             &doc_id, page_index, virtual_w, virtual_h, tile_x, tile_y, tile_w, tile_h,
         )
+        .and_then(|bmp| pack_page_bitmap(&bmp))
         .map_err(err_str)
     })
     .await?;

@@ -363,26 +363,38 @@ pub fn render_page_masked_bmp(
     Ok(buf)
 }
 
-pub fn encode_bgra_to_rgb_png(w: u32, h: u32, bgra: &[u8]) -> PdfResult<Vec<u8>> {
-    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-    for px in bgra.chunks_exact(4) {
-        rgb.push(px[2]);
-        rgb.push(px[1]);
-        rgb.push(px[0]);
+fn bgra_to_rgb(bgra: &[u8]) -> Vec<u8> {
+    let mut rgb = vec![0u8; bgra.len() / 4 * 3];
+    for (dst, src) in rgb.chunks_exact_mut(3).zip(bgra.chunks_exact(4)) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
     }
+    rgb
+}
+
+/// Packs a page bitmap from the `*_bmp` renderers losslessly for the trip to the window. Handing
+/// over raw pixels takes far longer than drawing them (about 30 MB for one A4 page on a HiDPI screen).
+pub fn pack_page_bitmap(bmp: &[u8]) -> PdfResult<Vec<u8>> {
+    let side = |at: usize| {
+        bmp.get(at..at + 4)
+            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]).unsigned_abs())
+            .ok_or_else(|| PdfError::Other("page bitmap is too short".into()))
+    };
+    let (w, h) = (side(18)?, side(22)?);
+    encode_bgra_to_rgb_png(w, h, &bmp[BMP_HEADER_LEN..])
+}
+
+pub fn encode_bgra_to_rgb_png(w: u32, h: u32, bgra: &[u8]) -> PdfResult<Vec<u8>> {
+    let rgb = bgra_to_rgb(bgra);
     let mut out = Vec::with_capacity((w * h) as usize);
-    let enc = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::NoFilter);
+    let enc = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Up);
     enc.write_image(&rgb, w, h, ColorType::Rgb8.into())?;
     Ok(out)
 }
 
 pub fn encode_bgra_to_jpeg(w: u32, h: u32, bgra: &[u8], quality: u8) -> PdfResult<Vec<u8>> {
-    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-    for px in bgra.chunks_exact(4) {
-        rgb.push(px[2]);
-        rgb.push(px[1]);
-        rgb.push(px[0]);
-    }
+    let rgb = bgra_to_rgb(bgra);
     let mut out = Vec::with_capacity((w * h / 4).max(16 * 1024) as usize);
     let mut enc = JpegEncoder::new_with_quality(&mut out, quality);
     enc.encode(&rgb, w, h, ColorType::Rgb8.into())?;

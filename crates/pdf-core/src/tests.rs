@@ -2363,6 +2363,18 @@ fn test_render_page_bmp_and_tile_bmp_header_and_pixels() {
     assert_eq!(tw, 120);
     assert_eq!(th, -120);
     assert_eq!(tile.len(), 56 + (120 * 120 * 4));
+
+    // What the window receives shows the very same pixels in far fewer bytes
+    for raw in [&bmp, &tile] {
+        let packed = crate::render::pack_page_bitmap(raw).expect("pack page bitmap");
+        assert!(packed.len() * 10 < raw.len(), "{} of {} bytes", packed.len(), raw.len());
+        let shown = image::load_from_memory(&packed).expect("decode").to_rgb8();
+        assert!(shown
+            .pixels()
+            .zip(raw[56..].chunks_exact(4))
+            .all(|(p, q)| p.0 == [q[2], q[1], q[0]]));
+    }
+    assert!(crate::render::pack_page_bitmap(b"BM").is_err());
 }
 
 #[test]
