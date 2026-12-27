@@ -10,6 +10,8 @@ export interface HandoffTabSnapshot {
   docId: string;
   filePath: string | null;
   dirty: boolean;
+  canUndo: boolean;
+  canRedo: boolean;
   currentPage: number;
   zoom: number;
   mdViewMode?: MdViewMode | null;
@@ -27,6 +29,8 @@ export interface HandoffController {
   status: HandoffStatus;
   retry: () => void;
 }
+
+export type UnfinishedWorkReason = "unsaved" | "busy" | null;
 
 function isTypingOrEditing(): boolean {
   if (typeof document === "undefined") return false;
@@ -49,9 +53,49 @@ function hasVisibleModalBackdrop(): boolean {
 }
 
 /**
+ * Shared unfinished-work check used by both handoff and quiet automatic installs.
+ * When `includeUndoHistory` is true (quiet updates), any tab with undo/redo history counts as
+ * unfinished work because switching processes does not carry undo stacks across.
+ */
+export function checkUnfinishedWork(
+  snap: HandoffSnapshot,
+  opts: { includeUndoHistory: boolean; pointerDown?: boolean }
+): UnfinishedWorkReason {
+  const hasUnsaved = snap.tabs.some(
+    (tb) => tb.dirty || !tb.filePath || !tb.filePath.trim()
+  );
+  if (hasUnsaved) return "unsaved";
+  if (opts.includeUndoHistory && snap.tabs.some((tb) => tb.canUndo || tb.canRedo)) {
+    return "busy";
+  }
+  if (
+    snap.hasOpenDialog ||
+    snap.isDraggingTab ||
+    opts.pointerDown ||
+    hasVisibleModalBackdrop() ||
+    isTypingOrEditing() ||
+    isBusy()
+  ) {
+    return "busy";
+  }
+  return null;
+}
+
+export function hasUnfinishedWork(
+  snap: HandoffSnapshot,
+  opts: { includeUndoHistory: boolean; pointerDown?: boolean }
+): boolean {
+  return checkUnfinishedWork(snap, opts) !== null;
+}
+
+/**
  * Watches for `updateInfo.state === "installed"` and switches this window to the new executable
  * only when every open tab is saved with a file path, no dialog is open, the user is not typing
  * or dragging, no tracked command is running, and 2 seconds have elapsed since the last input.
+ *
+ * When `updateInfo.quiet` is true (automatic install), undo/redo history also counts as unfinished
+ * work, `get_machine_idle` must return `true` immediately before switching, and waiting/failure
+ * states stay silent with no notification.
  *
  * Always reads fresh state via `getSnapshot` (backed by refs) rather than render closures.
  */
@@ -68,6 +112,7 @@ export function useHandoff(
   const lastInputAtRef = useRef<number>(Date.now());
   const pointerDownRef = useRef<boolean>(false);
   const inFlightRef = useRef<boolean>(false);
+  const idleCheckingRef = useRef<boolean>(false);
   const succeededVersionRef = useRef<string | null>(null);
   const failedVersionRef = useRef<string | null>(null);
   const statusRef = useRef<HandoffStatus>("idle");
@@ -78,6 +123,61 @@ export function useHandoff(
       setStatus(next);
     }
   }, []);
+
+  const performSwitch = useCallback(
+    (version: string, quiet: boolean) => {
+      const latest = getSnapshotRef.current();
+      if (
+        latest.updateInfo?.state !== "installed" ||
+        latest.updateInfo.new_version !== version ||
+        Boolean(latest.updateInfo.quiet) !== quiet ||
+        hasUnfinishedWork(latest, {
+          includeUndoHistory: quiet,
+          pointerDown: pointerDownRef.current,
+        }) ||
+        Date.now() - lastInputAtRef.current < IDLE_MS
+      ) {
+        setStatusIfChanged("waiting_busy");
+        return;
+      }
+
+      inFlightRef.current = true;
+      setStatusIfChanged("switching");
+
+      const payloadTabs: SwitchTabInput[] = latest.tabs.map((tb) => ({
+        doc_id: tb.docId,
+        path: tb.filePath as string,
+        page: tb.currentPage,
+        zoom: tb.zoom,
+        md_view: tb.mdViewMode ?? null,
+      }));
+      const activeIdx = Math.max(
+        0,
+        latest.tabs.findIndex((tb) => tb.docId === latest.activeDocId)
+      );
+
+      void pdfApi
+        .switchToNewVersion(payloadTabs, activeIdx)
+        .then(() => {
+          succeededVersionRef.current = version;
+          inFlightRef.current = false;
+        })
+        .catch((err) => {
+          inFlightRef.current = false;
+          if (String(err) === "changed") {
+            lastInputAtRef.current = Date.now();
+            setStatusIfChanged("waiting_busy");
+            return;
+          }
+          failedVersionRef.current = version;
+          setStatusIfChanged("failed");
+          if (!quiet) {
+            onFailedRef.current(version);
+          }
+        });
+    },
+    [setStatusIfChanged]
+  );
 
   const evaluate = useCallback(() => {
     const snap = getSnapshotRef.current();
@@ -92,6 +192,7 @@ export function useHandoff(
     }
 
     const version = info.new_version;
+    const quiet = Boolean(info.quiet);
     if (inFlightRef.current || succeededVersionRef.current === version) {
       setStatusIfChanged("switching");
       return;
@@ -101,81 +202,41 @@ export function useHandoff(
       return;
     }
 
-    const hasUnsaved = snap.tabs.some(
-      (tb) => tb.dirty || !tb.filePath || !tb.filePath.trim()
-    );
-    if (hasUnsaved) {
+    const reason = checkUnfinishedWork(snap, {
+      includeUndoHistory: quiet,
+      pointerDown: pointerDownRef.current,
+    });
+    if (reason === "unsaved") {
       setStatusIfChanged("waiting_unsaved");
       return;
     }
-
-    if (
-      snap.hasOpenDialog ||
-      snap.isDraggingTab ||
-      pointerDownRef.current ||
-      hasVisibleModalBackdrop() ||
-      isTypingOrEditing() ||
-      isBusy()
-    ) {
+    if (reason === "busy" || Date.now() - lastInputAtRef.current < IDLE_MS) {
       setStatusIfChanged("waiting_busy");
       return;
     }
 
-    if (Date.now() - lastInputAtRef.current < IDLE_MS) {
-      setStatusIfChanged("waiting_busy");
-      return;
-    }
-
-    // Re-read snapshot immediately before invoking to avoid any race with a concurrent state update.
-    const latest = getSnapshotRef.current();
-    if (
-      latest.updateInfo?.state !== "installed" ||
-      latest.updateInfo.new_version !== version ||
-      latest.tabs.some((tb) => tb.dirty || !tb.filePath || !tb.filePath.trim()) ||
-      latest.hasOpenDialog ||
-      latest.isDraggingTab ||
-      pointerDownRef.current ||
-      hasVisibleModalBackdrop() ||
-      isTypingOrEditing() ||
-      isBusy()
-    ) {
-      setStatusIfChanged("waiting_busy");
-      return;
-    }
-
-    inFlightRef.current = true;
-    setStatusIfChanged("switching");
-
-    const payloadTabs: SwitchTabInput[] = latest.tabs.map((tb) => ({
-      doc_id: tb.docId,
-      path: tb.filePath as string,
-      page: tb.currentPage,
-      zoom: tb.zoom,
-      md_view: tb.mdViewMode ?? null,
-    }));
-    const activeIdx = Math.max(
-      0,
-      latest.tabs.findIndex((tb) => tb.docId === latest.activeDocId)
-    );
-
-    void pdfApi
-      .switchToNewVersion(payloadTabs, activeIdx)
-      .then(() => {
-        succeededVersionRef.current = version;
-        inFlightRef.current = false;
-      })
-      .catch((err) => {
-        inFlightRef.current = false;
-        if (String(err) === "changed") {
-          lastInputAtRef.current = Date.now();
+    if (quiet) {
+      if (idleCheckingRef.current) return;
+      idleCheckingRef.current = true;
+      void pdfApi
+        .getMachineIdle()
+        .then((machineIdle) => {
+          idleCheckingRef.current = false;
+          if (!machineIdle) {
+            setStatusIfChanged("waiting_busy");
+            return;
+          }
+          performSwitch(version, true);
+        })
+        .catch(() => {
+          idleCheckingRef.current = false;
           setStatusIfChanged("waiting_busy");
-          return;
-        }
-        failedVersionRef.current = version;
-        setStatusIfChanged("failed");
-        onFailedRef.current(version);
-      });
-  }, [setStatusIfChanged]);
+        });
+      return;
+    }
+
+    performSwitch(version, false);
+  }, [performSwitch, setStatusIfChanged]);
 
   useEffect(() => {
     const touch = () => {

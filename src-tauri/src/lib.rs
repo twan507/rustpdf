@@ -1,5 +1,6 @@
 mod commands;
 mod handoff;
+mod idle;
 mod markdown;
 mod md_export;
 mod single_instance;
@@ -140,8 +141,6 @@ pub fn run() {
     let md_manager = Arc::new(MarkdownManager::new());
     let md_export_lock = Arc::new(tokio::sync::Mutex::new(()));
     let window_ipc = Arc::new(WindowIpcState::new());
-    let manager_for_setup = Arc::clone(&manager);
-    let window_ipc_for_setup = Arc::clone(&window_ipc);
 
     let state = AppState {
         manager,
@@ -153,11 +152,13 @@ pub fn run() {
         detached_manifest: Mutex::new(cli.detach_manifest),
         compress_cancel: Arc::new(AtomicBool::new(false)),
         scan_clean_cancel: Arc::new(AtomicBool::new(false)),
+        blank_pages_cancel: Arc::new(AtomicBool::new(false)),
+        photo_scan_cancel: Arc::new(AtomicBool::new(false)),
         instance_guard: Mutex::new(instance_guard),
         handoff_in_progress: AtomicBool::new(false),
         resume_tabs: Mutex::new(resume_tabs),
         resume_place: Mutex::new(resume_place),
-        resume_shown: AtomicBool::new(!is_resuming),
+        window_shown: AtomicBool::new(false),
         deferred_startup_done: AtomicBool::new(false),
     };
 
@@ -209,29 +210,28 @@ pub fn run() {
             if let Some(win) = app.get_webview_window("main") {
                 let prefs = commands::load_user_preferences();
                 commands::apply_win32_titlebar_theme(&win, prefs.theme == "dark");
-                if is_resuming {
-                    let fallback_handle = app.handle().clone();
-                    let _ = std::thread::Builder::new()
-                        .name("resume-show-fallback".into())
-                        .spawn(move || {
-                            std::thread::sleep(handoff::RESUME_SHOW_FALLBACK);
-                            handoff::finish_resume_show(&fallback_handle);
-                        });
-                } else {
+                if !is_resuming {
                     if let Some((x, y)) = window_pos {
                         let _ = win.set_position(tauri::LogicalPosition::new(
                             (x - 160).max(20) as f64,
                             (y - 30).max(20) as f64,
                         ));
                     }
-                    let _ = win.show();
-                    window_ipc::register_window_and_start_server(
-                        app.handle().clone(),
-                        &win,
-                        Arc::clone(&window_ipc_for_setup),
-                        Arc::clone(&manager_for_setup),
-                    );
                 }
+                // The page asks for the window once it has something to show: showing it here would
+                // flash an empty window and the start page before every file opened from Explorer.
+                let fallback_handle = app.handle().clone();
+                let wait = if is_resuming {
+                    handoff::RESUME_SHOW_FALLBACK
+                } else {
+                    handoff::LAUNCH_SHOW_FALLBACK
+                };
+                let _ = std::thread::Builder::new()
+                    .name("show-fallback".into())
+                    .spawn(move || {
+                        std::thread::sleep(wait);
+                        handoff::show_main_window(&fallback_handle);
+                    });
             }
             if !is_resuming {
                 app.state::<AppState>()
@@ -294,9 +294,13 @@ pub fn run() {
             updater::install_update,
             updater::set_auto_update,
             updater::set_update_reminders,
+            updater::set_window_busy,
+            idle::get_machine_idle,
+            updater::get_auto_install_due,
+            updater::take_update_notice,
             handoff::switch_to_new_version,
             handoff::get_resume_tabs,
-            handoff::resume_window_ready,
+            handoff::window_ready,
             update_prompt::prompt_info,
             update_prompt::prompt_update,
             update_prompt::prompt_ready,
@@ -340,6 +344,8 @@ pub fn run() {
             commands::add_text_object,
             commands::crop_pages,
             commands::rotate_pages,
+            commands::delete_pages,
+            commands::insert_blank_page,
             commands::split_page_grid,
             commands::resize_pages,
             commands::organize_pages,
@@ -347,7 +353,10 @@ pub fn run() {
             commands::split_pdf_to_folder,
             commands::extract_pages_to_file,
             commands::extract_pages_to_doc,
-            commands::merge_files_to_pdf,
+            commands::combine_pages_to_doc,
+            commands::merge_files_to_doc,
+            commands::probe_merge_input,
+            commands::merge_input_thumb,
             commands::build_nup_to_file,
             commands::build_nup_to_doc,
             commands::build_booklet_to_file,
@@ -359,6 +368,7 @@ pub fn run() {
             commands::remove_recent_file,
             commands::clear_recent_files,
             commands::get_page_text_map,
+            commands::get_page_image_text_map,
             commands::list_printers,
             commands::print_doc,
             commands::export_pages_to_images,
@@ -379,6 +389,14 @@ pub fn run() {
             commands::preview_scan_clean,
             commands::clean_scanned_pages,
             commands::cancel_clean_scanned_pages,
+            commands::analyze_photo,
+            commands::photo_display_jpeg,
+            commands::preview_photo_scan,
+            commands::photos_to_scan_pdf,
+            commands::cancel_photos_to_scan_pdf,
+            commands::clear_photo_scan_cache,
+            commands::detect_blank_pages,
+            commands::cancel_detect_blank_pages,
             commands::list_signing_certs,
             commands::sign_pdf,
             commands::verify_pdf_signatures,
@@ -467,6 +485,45 @@ mod tests {
         assert!(!full.include_annotations);
         assert_eq!(full.nup_per_sheet, 4);
         assert_eq!(full.duplex, "long_edge");
+    }
+
+    #[test]
+    fn test_photo_scan_options_serde_snake_case_roundtrip() {
+        use pdf_core::types::{PhotoPageStyle, PhotoScanItem, PhotoScanOptions};
+        let opts = PhotoScanOptions {
+            style: PhotoPageStyle::Photo,
+            keep_color: false,
+            text_weight: -1,
+        };
+        let json = serde_json::to_string(&opts).expect("serialize PhotoScanOptions");
+        assert!(json.contains("\"style\":\"photo\""), "got {json}");
+        let parsed: PhotoScanOptions =
+            serde_json::from_str(r#"{"style":"scan","keep_color":true,"text_weight":2}"#)
+                .expect("deserialize PhotoScanOptions");
+        assert_eq!(parsed.style, PhotoPageStyle::Scan);
+        assert!(parsed.keep_color);
+        assert_eq!(parsed.text_weight, 2);
+
+        let item: PhotoScanItem = serde_json::from_str(
+            r#"{"path":"a.jpg","quad":[[0,0],[1,0],[1,1],[0,1]],"rotate_quarter":1}"#,
+        )
+        .expect("deserialize PhotoScanItem");
+        assert_eq!(item.rotate_quarter, 1);
+    }
+
+    #[test]
+    fn test_combine_page_serde_roundtrip() {
+        use pdf_core::types::CombinePage;
+        let p: CombinePage =
+            serde_json::from_str(r#"{"doc_id":"d1","page_index":3,"rotate_delta":1}"#)
+                .expect("deserialize CombinePage");
+        assert_eq!(p.doc_id, "d1");
+        assert_eq!(p.page_index, 3);
+        assert_eq!(p.rotate_delta, 1);
+        let p_default: CombinePage =
+            serde_json::from_str(r#"{"doc_id":"d2","page_index":0}"#)
+                .expect("deserialize CombinePage default rotate_delta");
+        assert_eq!(p_default.rotate_delta, 0);
     }
 
     #[test]

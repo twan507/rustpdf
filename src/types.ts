@@ -22,6 +22,7 @@ export interface DocInfo {
   can_undo: boolean;
   can_redo: boolean;
   revision: number;
+  is_encrypted?: boolean;
 }
 
 export interface BookmarkNode {
@@ -136,9 +137,22 @@ export type OrganizeStep =
       rotate_delta?: number;
     };
 
+export interface CombinePage {
+  doc_id: string;
+  page_index: number;
+  rotate_delta: number;
+}
+
 export type MergeInput =
-  | { kind: "pdf"; path: string }
-  | { kind: "image"; path: string; width_pt: number; height_pt: number };
+  | { kind: "pdf"; path: string; password?: string }
+  | { kind: "image"; path: string; width_pt: number; height_pt: number }
+  | { kind: "doc"; doc_id: string };
+
+export interface MergeProbe {
+  page_count: number;
+  is_encrypted: boolean;
+  needs_password: boolean;
+}
 
 export type FitMode = "fit" | "fill" | "stretch";
 
@@ -247,10 +261,11 @@ export interface ViewportTracker {
   scrubTo: (pageIndex: number, fracInPage: number) => void;
   subscribeScrub: (fn: (pageIndex: number, fracInPage: number) => void) => () => void;
 }
-export type RibbonTab = "home" | "edit" | "review" | "page" | "impose" | "protect";
+export type RibbonTab = "home" | "edit" | "review" | "page" | "document" | "protect";
 export type ModalKind =
   | null
   | "organize"
+  | "combine_pages"
   | "split_file"
   | "merge"
   | "split_page"
@@ -268,6 +283,8 @@ export type ModalKind =
   | "verify_sig"
   | "ocr"
   | "scan_clean"
+  | "photo_scan"
+  | "blank_pages"
   | "md_export";
 
 export interface RecentFileEntry {
@@ -285,6 +302,8 @@ export interface PageTextMap {
   /** Visual page dimensions in PDF points (used to scale normalized floors on large CAD sheets). */
   page_width_pt?: number;
   page_height_pt?: number;
+  /** True when the page has visible image regions (>= 40 pt) without an existing OCR text layer. */
+  has_unrecognized_images?: boolean;
 }
 
 export interface PrinterInfo {
@@ -621,6 +640,8 @@ export interface UpdateInfo {
   state: "idle" | "checking" | "up_to_date" | "ready" | "installing" | "installed" | "error";
   new_version: string | null;
   error: "network" | "service" | "install" | "bad_data" | "disk" | null;
+  due?: boolean;
+  quiet?: boolean;
 }
 
 export interface ResumeTab {
@@ -700,4 +721,53 @@ export interface ScanCleanResult {
   skipped_pages?: number[];
   original_bytes: number;
   new_bytes: number;
+}
+
+// ── Blank page detection ──────────────────────────────────────
+export type BlankPageKind = "blank" | "nearly";
+
+export interface BlankPage {
+  page_index: number;
+  kind: BlankPageKind;
+}
+
+export interface BlankPagesProgress {
+  done: number;
+  total: number;
+  page_index: number;
+}
+
+// ── Photo to Scan ─────────────────────────────────────────────
+export type PageQuad = [
+  [number, number],
+  [number, number],
+  [number, number],
+  [number, number],
+];
+
+export interface PhotoScanInfo {
+  width_px: number;
+  height_px: number;
+  quad: PageQuad;
+  confident: boolean;
+}
+
+export type PhotoPageStyle = "scan" | "photo";
+
+export interface PhotoScanItem {
+  path: string;
+  quad: PageQuad;
+  rotate_quarter: number;
+}
+
+export interface PhotoScanOptions {
+  style: PhotoPageStyle;
+  keep_color: boolean;
+  text_weight: number;
+}
+
+export interface PhotoScanProgress {
+  done: number;
+  total: number;
+  page_index: number;
 }

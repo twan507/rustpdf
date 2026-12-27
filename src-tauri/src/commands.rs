@@ -1,10 +1,12 @@
 use pdf_core::types::{
-    AnnotationInfo, BookmarkNode, CompressPdfReq, CompressPreset, CompressResult,
+    AnnotationInfo, BlankPage, BookmarkNode, CombinePage, CompressPdfReq, CompressPreset,
+    CompressResult,
     CreateAnnotationReq, DefaultPdfAppStatus, DocInfo, FitMode, FontFamilyInfo, InsertShapeReq,
-    MergeInput, NormRect, ObjectStyleExtReq, OcrLangInfo, OcrPagesReq, OcrPagesResult,
+    MergeInput, MergeProbe, NormRect, ObjectStyleExtReq, OcrLangInfo, OcrPagesReq, OcrPagesResult,
     OrganizeStep, PageNumberConfig, PageObjectInfo, PageTextMap, ParagraphInfo, PdfMetadataInfo,
-    PdfMetadataUpdate, PdfSignatureStatus, PdfSpaceAudit, PrintConfig, PrinterInfo,
-    ReplaceParagraphReq, ScanCleanOptions, ScanCleanResult, ScanPageInfo, SearchMatch, ShapeTextSpec, ShellPreviewStatus, SignPdfReq,
+    PdfMetadataUpdate, PdfSignatureStatus, PdfSpaceAudit, PhotoScanInfo, PhotoScanItem,
+    PhotoScanOptions, PrintConfig, PrinterInfo, ReplaceParagraphReq, ScanCleanOptions,
+    ScanCleanResult, ScanPageInfo, SearchMatch, ShapeTextSpec, ShellPreviewStatus, SignPdfReq,
     SigningCertInfo, SmartSearchResponse, WatermarkConfig,
 };
 use crate::markdown::{MarkdownManager, MdDiskChangeInfo, MdDocInfo};
@@ -13,6 +15,7 @@ use crate::single_instance::{ForwardState, InstanceMutexGuard};
 use crate::window_ipc::{
     self, ImportedTabPayload, PeerWindowTarget, TransferredTabSpec, WindowIpcState,
 };
+use pdf_core::render::pack_page_bitmap;
 use pdf_core::DocumentManager;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -206,11 +209,13 @@ pub struct AppState {
     pub detached_manifest: Mutex<Option<String>>,
     pub compress_cancel: Arc<AtomicBool>,
     pub scan_clean_cancel: Arc<AtomicBool>,
+    pub blank_pages_cancel: Arc<AtomicBool>,
+    pub photo_scan_cancel: Arc<AtomicBool>,
     pub instance_guard: Mutex<Option<InstanceMutexGuard>>,
     pub handoff_in_progress: AtomicBool,
     pub resume_tabs: Mutex<Option<crate::handoff::ResumeTabsPayload>>,
     pub resume_place: Mutex<Option<crate::handoff::WindowPlace>>,
-    pub resume_shown: AtomicBool,
+    pub window_shown: AtomicBool,
     pub deferred_startup_done: AtomicBool,
 }
 
@@ -691,6 +696,7 @@ pub async fn render_page(
 ) -> Result<Response, String> {
     let bytes = run_blocking(&state, move |mgr| {
         mgr.render_page_bmp(&doc_id, page_index, scale)
+            .and_then(|bmp| pack_page_bitmap(&bmp))
             .map_err(err_str)
     })
     .await?;
@@ -707,6 +713,7 @@ pub async fn render_page_masked(
 ) -> Result<Response, String> {
     let bytes = run_blocking(&state, move |mgr| {
         mgr.render_page_masked_bmp(&doc_id, page_index, scale, &hidden_obj_indices)
+            .and_then(|bmp| pack_page_bitmap(&bmp))
             .map_err(err_str)
     })
     .await?;
@@ -730,6 +737,7 @@ pub async fn render_page_tile(
         mgr.render_page_tile_bmp(
             &doc_id, page_index, virtual_w, virtual_h, tile_x, tile_y, tile_w, tile_h,
         )
+        .and_then(|bmp| pack_page_bitmap(&bmp))
         .map_err(err_str)
     })
     .await?;
@@ -1286,6 +1294,31 @@ pub async fn rotate_pages(
 }
 
 #[tauri::command]
+pub async fn delete_pages(
+    state: State<'_, AppState>,
+    doc_id: String,
+    pages: Vec<usize>,
+) -> Result<DocInfo, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.delete_pages(&doc_id, &pages).map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn insert_blank_page(
+    state: State<'_, AppState>,
+    doc_id: String,
+    at: usize,
+    like: usize,
+) -> Result<DocInfo, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.insert_blank_page(&doc_id, at, like).map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn split_page_grid(
     state: State<'_, AppState>,
     doc_id: String,
@@ -1370,17 +1403,38 @@ pub async fn extract_pages_to_file(
 }
 
 #[tauri::command]
-pub async fn merge_files_to_pdf(
+pub async fn merge_files_to_doc(
     state: State<'_, AppState>,
     inputs: Vec<MergeInput>,
     flatten_dpi: Option<u32>,
-    output_path: String,
-) -> Result<String, String> {
+    file_name: String,
+) -> Result<DocInfo, String> {
     run_blocking(&state, move |mgr| {
-        mgr.merge_files_to_pdf(&inputs, flatten_dpi, &output_path)
+        mgr.merge_files_to_doc(&inputs, flatten_dpi, &file_name)
             .map_err(err_str)
     })
     .await
+}
+
+#[tauri::command]
+pub async fn probe_merge_input(
+    state: State<'_, AppState>,
+    input: MergeInput,
+) -> Result<MergeProbe, String> {
+    run_blocking(&state, move |mgr| mgr.probe_merge_input(&input).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn merge_input_thumb(
+    state: State<'_, AppState>,
+    input: MergeInput,
+    max_width: u32,
+) -> Result<Response, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.merge_input_thumb(&input, max_width).map_err(err_str)
+    })
+    .await
+    .map(Response::new)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1449,6 +1503,18 @@ pub async fn extract_pages_to_doc(
 ) -> Result<DocInfo, String> {
     run_blocking(&state, move |mgr| {
         mgr.extract_pages_to_doc(&doc_id, &pages).map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn combine_pages_to_doc(
+    state: State<'_, AppState>,
+    pages: Vec<CombinePage>,
+    file_name: String,
+) -> Result<DocInfo, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.combine_pages_to_doc(&pages, &file_name).map_err(err_str)
     })
     .await
 }
@@ -1581,6 +1647,19 @@ pub async fn get_page_text_map(
 ) -> Result<PageTextMap, String> {
     run_blocking(&state, move |mgr| {
         mgr.get_page_text_map(&doc_id, page_index).map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_page_image_text_map(
+    state: State<'_, AppState>,
+    doc_id: String,
+    page_index: usize,
+) -> Result<PageTextMap, String> {
+    run_blocking(&state, move |mgr| {
+        mgr.get_page_image_text_map(&doc_id, page_index)
+            .map_err(err_str)
     })
     .await
 }
@@ -1816,6 +1895,97 @@ pub async fn clean_scanned_pages(
 #[tauri::command]
 pub fn cancel_clean_scanned_pages(state: State<'_, AppState>) {
     state.scan_clean_cancel.store(true, Ordering::Relaxed);
+}
+
+#[tauri::command]
+pub async fn analyze_photo(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<PhotoScanInfo, String> {
+    run_blocking(&state, move |mgr| mgr.analyze_photo(&path).map_err(err_str)).await
+}
+
+#[tauri::command]
+pub async fn photo_display_jpeg(
+    state: State<'_, AppState>,
+    path: String,
+    max_side: Option<u32>,
+) -> Result<Response, String> {
+    let side = max_side.unwrap_or(1600).clamp(64, 4096);
+    let bytes = run_blocking(&state, move |mgr| {
+        mgr.photo_display_jpeg(&path, side).map_err(err_str)
+    })
+    .await?;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+pub async fn preview_photo_scan(
+    state: State<'_, AppState>,
+    item: PhotoScanItem,
+    opts: PhotoScanOptions,
+    max_side: Option<u32>,
+) -> Result<Response, String> {
+    let side = max_side.unwrap_or(1200).clamp(64, 4096);
+    let bytes = run_blocking(&state, move |mgr| {
+        mgr.preview_photo_scan(&item, &opts, side).map_err(err_str)
+    })
+    .await?;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+pub async fn photos_to_scan_pdf(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    items: Vec<PhotoScanItem>,
+    opts: PhotoScanOptions,
+) -> Result<DocInfo, String> {
+    let cancel = Arc::clone(&state.photo_scan_cancel);
+    cancel.store(false, Ordering::Relaxed);
+    let mgr = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || {
+        mgr.photos_to_scan_pdf(&items, &opts, &cancel, |progress| {
+            let _ = app.emit("photo-scan-progress", &progress);
+        })
+        .map_err(err_str)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+pub fn cancel_photos_to_scan_pdf(state: State<'_, AppState>) {
+    state.photo_scan_cancel.store(true, Ordering::Relaxed);
+}
+
+#[tauri::command]
+pub fn clear_photo_scan_cache(state: State<'_, AppState>) {
+    state.manager.clear_photo_scan_cache();
+}
+
+#[tauri::command]
+pub async fn detect_blank_pages(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    doc_id: String,
+) -> Result<Vec<BlankPage>, String> {
+    let cancel = Arc::clone(&state.blank_pages_cancel);
+    cancel.store(false, Ordering::Relaxed);
+    let mgr = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || {
+        mgr.detect_blank_pages(&doc_id, &cancel, |progress| {
+            let _ = app.emit("blank-pages-progress", &progress);
+        })
+        .map_err(err_str)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+pub fn cancel_detect_blank_pages(state: State<'_, AppState>) {
+    state.blank_pages_cancel.store(true, Ordering::Relaxed);
 }
 
 #[tauri::command]

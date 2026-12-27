@@ -174,6 +174,7 @@ interface PageCanvasProps {
   reflowView?: boolean;
   onExitReflow?: () => void;
   onOpenOcr?: () => void;
+  onSwitchToSelect?: () => void;
   signatures?: PdfSignatureStatus[];
   onInspectSignature?: (sig: PdfSignatureStatus, idx: number) => void;
   theme?: "light" | "dark";
@@ -770,6 +771,45 @@ interface TextSelectionState {
   endIdx: number;
   rects: NormRect[];
   text: string;
+}
+
+type PendingImageAction =
+  | {
+      kind: "select_drag" | "highlight_drag" | "underline_drag";
+      docId: string;
+      pageIdx: number;
+      key: string;
+      startNx: number;
+      startNy: number;
+      endNx: number;
+      endNy: number;
+    }
+  | {
+      kind: "select_all";
+      docId: string;
+      pageIdx: number;
+      key: string;
+    }
+  | {
+      kind: "select_word" | "select_paragraph";
+      docId: string;
+      pageIdx: number;
+      key: string;
+      nx: number;
+      ny: number;
+    };
+
+function pointNearCharBox(tm: PageTextMap | null | undefined, nx: number, ny: number): boolean {
+  if (!tm || tm.rects.length === 0) return false;
+  const pad = 0.015;
+  for (let i = 0; i < tm.rects.length; i++) {
+    const [rx, ry, rw, rh] = tm.rects[i];
+    if (rw <= 1e-6 || rh <= 1e-6) continue;
+    if (nx >= rx - pad && nx <= rx + rw + pad && ny >= ry - pad && ny <= ry + rh + pad) {
+      return true;
+    }
+  }
+  return false;
 }
 
 interface AnnotDraftState {
@@ -2883,6 +2923,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
   reflowView = false,
   onExitReflow,
   onOpenOcr,
+  onSwitchToSelect,
   signatures = [],
   onInspectSignature,
   theme = "light",
@@ -2933,6 +2974,28 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
   const tileDebounceRef = useRef<number | null>(null);
   const [tileSeq, setTileSeq] = useState(0);
   const textMapCacheRef = useRef<Map<string, PageTextMap>>(new Map());
+  const imageOcrDoneRef = useRef<Set<string>>(new Set());
+  const imageOcrRunningKeyRef = useRef<string | null>(null);
+  const imageOcrQueuedRef = useRef<{ docId: string; pageIdx: number; key: string } | null>(null);
+  const imageOcrDwellTimerRef = useRef<number | null>(null);
+  const pendingImageActionRef = useRef<PendingImageAction | null>(null);
+  const [imageOcrReadingKey, setImageOcrReadingKey] = useState<string | null>(null);
+  const docIdLiveRef = useRef(doc.doc_id);
+  docIdLiveRef.current = doc.doc_id;
+  const modeLiveRef = useRef(mode);
+  modeLiveRef.current = mode;
+  const annotToolLiveRef = useRef(annotTool);
+  annotToolLiveRef.current = annotTool;
+  const annotColorLiveRef = useRef(annotColor);
+  annotColorLiveRef.current = annotColor;
+  const reflowViewLiveRef = useRef(reflowView);
+  reflowViewLiveRef.current = reflowView;
+  const globalRenderRevLiveRef = useRef(globalRenderRev);
+  globalRenderRevLiveRef.current = globalRenderRev;
+  const pageRevisionsLiveRef = useRef(pageRevisions);
+  pageRevisionsLiveRef.current = pageRevisions;
+  const onAddAnnotationLiveRef = useRef(onAddAnnotation);
+  onAddAnnotationLiveRef.current = onAddAnnotation;
 
   // The ref is the source of truth: a mouseup can arrive before React has rendered the last
   // mousemove, so handlers must read the drag from here and never wait for a render.
@@ -3003,6 +3066,8 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
   // Clear temporary drafts when switching documents, pages, or modes
   useEffect(() => {
     setTextSelection(null);
+    pendingImageActionRef.current = null;
+    setImageOcrReadingKey(null);
     setTextEditor(null);
     setParaEditor(null);
     setSelectedParaIds([]);
@@ -3254,6 +3319,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
   useEffect(() => {
     const onSpaceDown = (e: KeyboardEvent) => {
       if (e.code !== "Space" || e.repeat) return;
+      if (document.querySelector('[data-tool="combine-modal"]')) return;
       if (document.querySelector(".app-shell.is-fullscreen")) return;
       const el = document.activeElement as HTMLElement | null;
       const tag = (el?.tagName ?? "").toLowerCase();
@@ -3299,6 +3365,11 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
     };
   }, [isPanning]);
 
+  const makeTextMapKey = useCallback((docId: string, pIdx: number): string => {
+    const pRev = globalRenderRevLiveRef.current * 100000 + (pageRevisionsLiveRef.current[pIdx] ?? 0);
+    return `${docId}:${pRev}:${pIdx}`;
+  }, []);
+
   const ensureTextMap = useCallback(
     async (pIdx: number): Promise<PageTextMap | null> => {
       const pRev = globalRenderRev * 100000 + (pageRevisions[pIdx] ?? 0);
@@ -3310,7 +3381,10 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
         textMapCacheRef.current.set(key, tm);
         if (textMapCacheRef.current.size > 24) {
           const oldest = textMapCacheRef.current.keys().next().value;
-          if (oldest) textMapCacheRef.current.delete(oldest);
+          if (oldest && oldest !== key) {
+            textMapCacheRef.current.delete(oldest);
+            imageOcrDoneRef.current.delete(oldest);
+          }
         }
         return tm;
       } catch {
@@ -3318,6 +3392,194 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
       }
     },
     [doc.doc_id, globalRenderRev, pageRevisions]
+  );
+
+  const getPageAspect = useCallback(
+    (pIdx: number): number => {
+      const pm = doc.pages[pIdx];
+      if (!pm || pm.width_pt <= 1) return 1.414;
+      return pm.height_pt / pm.width_pt;
+    },
+    [doc.pages]
+  );
+  const getPageAspectLiveRef = useRef(getPageAspect);
+  getPageAspectLiveRef.current = getPageAspect;
+
+  const pumpImageOcrQueue = useCallback(() => {
+    if (imageOcrRunningKeyRef.current !== null) return;
+    const job = imageOcrQueuedRef.current;
+    if (!job) return;
+    imageOcrQueuedRef.current = null;
+    if (imageOcrDoneRef.current.has(job.key)) {
+      setImageOcrReadingKey((prev) => (prev === job.key ? null : prev));
+      pumpImageOcrQueue();
+      return;
+    }
+    if (
+      job.docId !== docIdLiveRef.current ||
+      (job.pageIdx !== pageIndexLiveRef.current && pendingImageActionRef.current?.key !== job.key)
+    ) {
+      setImageOcrReadingKey((prev) => (prev === job.key ? null : prev));
+      return;
+    }
+
+    imageOcrRunningKeyRef.current = job.key;
+    void pdfApi
+      .getPageImageTextMap(job.docId, job.pageIdx)
+      .then((mergedTm) => {
+        textMapCacheRef.current.set(job.key, mergedTm);
+        if (textMapCacheRef.current.size > 24) {
+          const oldest = textMapCacheRef.current.keys().next().value;
+          if (oldest && oldest !== job.key) {
+            textMapCacheRef.current.delete(oldest);
+            imageOcrDoneRef.current.delete(oldest);
+          }
+        }
+        imageOcrDoneRef.current.add(job.key);
+
+        const pending = pendingImageActionRef.current;
+        const liveDrag = selDragRef.current;
+        const stillHere =
+          docIdLiveRef.current === job.docId &&
+          pageIndexLiveRef.current === job.pageIdx &&
+          !reflowViewLiveRef.current;
+
+        if (pending && pending.key === job.key) {
+          const stillDragging =
+            pending.kind === "select_drag" &&
+            !!liveDrag?.active &&
+            liveDrag.pageIdx === job.pageIdx;
+          if (!stillDragging) {
+            pendingImageActionRef.current = null;
+          }
+          if (stillHere) {
+            const aspect = getPageAspectLiveRef.current(job.pageIdx);
+            const liveMode = modeLiveRef.current;
+            const liveAnnot = annotToolLiveRef.current;
+
+            if (pending.kind === "select_drag" && liveMode === "view") {
+              if (mergedTm.rects.length > 0) {
+                const i1 = findNearestCharIndex(mergedTm, pending.startNx, pending.startNy, aspect);
+                const i2 = findNearestCharIndex(mergedTm, pending.endNx, pending.endNy, aspect);
+                if (i1 >= 0 && i2 >= 0) {
+                  const { rects, text } = buildTextSelection(mergedTm, i1, i2, aspect);
+                  if (text.length > 0 || rects.length > 0) {
+                    setTextSelection({
+                      pageIdx: job.pageIdx,
+                      startIdx: i1,
+                      endIdx: i2,
+                      rects,
+                      text,
+                    });
+                  }
+                }
+              }
+            } else if (
+              (pending.kind === "highlight_drag" || pending.kind === "underline_drag") &&
+              liveMode === "annotate" &&
+              ((pending.kind === "highlight_drag" && liveAnnot === "highlight") ||
+                (pending.kind === "underline_drag" && liveAnnot === "underline"))
+            ) {
+              const toolKind = pending.kind === "highlight_drag" ? "highlight" : "underline";
+              let rects: NormRect[] = [];
+              if (mergedTm.rects.length > 0) {
+                const i1 = findNearestCharIndex(mergedTm, pending.startNx, pending.startNy, aspect);
+                const i2 = findNearestCharIndex(mergedTm, pending.endNx, pending.endNy, aspect);
+                if (i1 >= 0 && i2 >= 0) {
+                  rects = buildTextSelection(mergedTm, i1, i2, aspect).rects;
+                }
+              }
+              if (rects.length === 0) {
+                rects = [
+                  {
+                    x: Math.min(pending.startNx, pending.endNx),
+                    y: Math.min(pending.startNy, pending.endNy),
+                    w: Math.max(0.01, Math.abs(pending.endNx - pending.startNx)),
+                    h: Math.max(0.01, Math.abs(pending.endNy - pending.startNy)),
+                  },
+                ];
+              }
+              void onAddAnnotationLiveRef.current?.(job.pageIdx, {
+                kind: toolKind,
+                rects,
+                color_rgba: annotRgba(
+                  annotColorLiveRef.current,
+                  toolKind === "highlight" ? 115 : 255
+                ),
+              });
+            } else if (pending.kind === "select_all" && liveMode === "view") {
+              if (mergedTm.rects.length > 0) {
+                const endIdx = mergedTm.rects.length - 1;
+                const { rects, text } = buildTextSelection(mergedTm, 0, endIdx, aspect);
+                if (text.length > 0) {
+                  setTextSelection({
+                    pageIdx: job.pageIdx,
+                    startIdx: 0,
+                    endIdx,
+                    rects,
+                    text,
+                  });
+                }
+              }
+            } else if (
+              (pending.kind === "select_word" || pending.kind === "select_paragraph") &&
+              liveMode === "view"
+            ) {
+              if (mergedTm.rects.length > 0) {
+                const idx = findNearestCharIndex(mergedTm, pending.nx, pending.ny, aspect);
+                if (idx >= 0) {
+                  const bounds =
+                    pending.kind === "select_word"
+                      ? findWordBoundsAt(mergedTm, idx, aspect)
+                      : findParagraphBoundsAt(mergedTm, idx, aspect);
+                  if (bounds) {
+                    const [lo, hi] = bounds;
+                    const { rects, text } = buildTextSelection(mergedTm, lo, hi, aspect);
+                    if (text.length > 0) {
+                      setTextSelection({
+                        pageIdx: job.pageIdx,
+                        startIdx: lo,
+                        endIdx: hi,
+                        rects,
+                        text,
+                      });
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      })
+      .catch((err) => {
+        console.error("Background image text recognition failed:", err);
+        imageOcrDoneRef.current.add(job.key);
+        if (pendingImageActionRef.current?.key === job.key) {
+          pendingImageActionRef.current = null;
+        }
+      })
+      .finally(() => {
+        imageOcrRunningKeyRef.current = null;
+        setImageOcrReadingKey((prev) => (prev === job.key ? null : prev));
+        pumpImageOcrQueue();
+      });
+  }, []);
+
+  const enqueueImageOcr = useCallback(
+    (docId: string, pIdx: number, key: string, showBadge: boolean) => {
+      if (imageOcrDoneRef.current.has(key)) return;
+      if (showBadge) {
+        setImageOcrReadingKey(key);
+      }
+      if (imageOcrRunningKeyRef.current === key) return;
+      if (imageOcrDwellTimerRef.current !== null) {
+        window.clearTimeout(imageOcrDwellTimerRef.current);
+        imageOcrDwellTimerRef.current = null;
+      }
+      imageOcrQueuedRef.current = { docId, pageIdx: pIdx, key };
+      pumpImageOcrQueue();
+    },
+    [pumpImageOcrQueue]
   );
 
   const [cutTextMap, setCutTextMap] = useState<PageTextMap | null>(null);
@@ -3333,15 +3595,62 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
     };
   }, [mode, pageIndex, ensureTextMap]);
 
-  // Preload current page text map in view / text-markup modes so first drag selects immediately
+  // Preload current page text map in view / text-markup modes so first drag selects immediately,
+  // and after ~0.6 s dwell recognize text in images in the background (one page at a time).
   useEffect(() => {
-    if (
-      mode === "view" ||
-      (mode === "annotate" && (annotTool === "highlight" || annotTool === "underline"))
-    ) {
-      void ensureTextMap(pageIndex);
+    const eligible =
+      !reflowView &&
+      (mode === "view" ||
+        (mode === "annotate" && (annotTool === "highlight" || annotTool === "underline")));
+    if (!eligible) return;
+
+    let alive = true;
+    const targetDocId = doc.doc_id;
+    const targetPage = pageIndex;
+    const pRev = globalRenderRev * 100000 + (pageRevisions[targetPage] ?? 0);
+    const key = `${targetDocId}:${pRev}:${targetPage}`;
+
+    const mapPromise = ensureTextMap(targetPage);
+
+    if (imageOcrDoneRef.current.has(key)) {
+      return () => {
+        alive = false;
+      };
     }
-  }, [mode, annotTool, pageIndex, ensureTextMap]);
+
+    if (imageOcrDwellTimerRef.current !== null) {
+      window.clearTimeout(imageOcrDwellTimerRef.current);
+      imageOcrDwellTimerRef.current = null;
+    }
+
+    imageOcrDwellTimerRef.current = window.setTimeout(() => {
+      imageOcrDwellTimerRef.current = null;
+      void mapPromise.then((tm) => {
+        if (!alive) return;
+        if (!tm || !tm.has_unrecognized_images) return;
+        if (imageOcrDoneRef.current.has(key)) return;
+        enqueueImageOcr(targetDocId, targetPage, key, false);
+      });
+    }, 600);
+
+    return () => {
+      alive = false;
+      if (imageOcrDwellTimerRef.current !== null) {
+        window.clearTimeout(imageOcrDwellTimerRef.current);
+        imageOcrDwellTimerRef.current = null;
+      }
+    };
+  }, [
+    mode,
+    annotTool,
+    reflowView,
+    doc.doc_id,
+    pageIndex,
+    globalRenderRev,
+    pageRevisions,
+    ensureTextMap,
+    enqueueImageOcr,
+  ]);
 
   const commitMeasureDraft = useCallback(() => {
     if (
@@ -3389,18 +3698,10 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
     onAddMeasurement,
   ]);
 
-  const getPageAspect = useCallback(
-    (pIdx: number): number => {
-      const pm = doc.pages[pIdx];
-      if (!pm || pm.width_pt <= 1) return 1.414;
-      return pm.height_pt / pm.width_pt;
-    },
-    [doc.pages]
-  );
-
   // Keyboard shortcuts: Ctrl+C copy, Ctrl+A select page text, Enter commit CAD polygon, Backspace undo vertex, Escape cancel
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector('[data-tool="combine-modal"]')) return;
       const el = document.activeElement as HTMLElement | null;
       const activeTag = (el?.tagName ?? "").toLowerCase();
       const isTextInput =
@@ -3423,8 +3724,21 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
         if (isTextInput || mode !== "view" || reflowView) return;
         e.preventDefault();
         const targetPage = pageIndex;
+        const targetDocId = doc.doc_id;
         void ensureTextMap(targetPage).then((tm) => {
-          if (!tm || tm.rects.length === 0) return;
+          if (!tm) return;
+          const key = makeTextMapKey(targetDocId, targetPage);
+          if (tm.rects.length === 0 && tm.has_unrecognized_images && !imageOcrDoneRef.current.has(key)) {
+            pendingImageActionRef.current = {
+              kind: "select_all",
+              docId: targetDocId,
+              pageIdx: targetPage,
+              key,
+            };
+            enqueueImageOcr(targetDocId, targetPage, key, true);
+            return;
+          }
+          if (tm.rects.length === 0) return;
           const endIdx = tm.rects.length - 1;
           const { rects, text } = buildTextSelection(tm, 0, endIdx, getPageAspect(targetPage));
           if (text.length > 0) {
@@ -3461,8 +3775,10 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
           onCancelCalibrate?.();
         } else if (measureDraft) {
           setMeasureDraft(null);
-        } else if (textSelection) {
+        } else if (textSelection || pendingImageActionRef.current) {
           setTextSelection(null);
+          pendingImageActionRef.current = null;
+          setImageOcrReadingKey(null);
         }
       }
     };
@@ -3471,8 +3787,11 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
   }, [
     mode,
     reflowView,
+    doc.doc_id,
     pageIndex,
     ensureTextMap,
+    makeTextMapKey,
+    enqueueImageOcr,
     getPageAspect,
     measureTool,
     textSelection,
@@ -3512,8 +3831,27 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
         onSelectAnnot?.(null);
         if (e.detail >= 3) {
           selDragRef.current = null;
+          const targetDocId = doc.doc_id;
           void ensureTextMap(pIdx).then((tm) => {
-            if (!tm || tm.rects.length === 0) return;
+            if (!tm) return;
+            const key = makeTextMapKey(targetDocId, pIdx);
+            if (
+              tm.has_unrecognized_images &&
+              !imageOcrDoneRef.current.has(key) &&
+              (tm.rects.length === 0 || !pointNearCharBox(tm, nx, ny))
+            ) {
+              pendingImageActionRef.current = {
+                kind: "select_paragraph",
+                docId: targetDocId,
+                pageIdx: pIdx,
+                key,
+                nx,
+                ny,
+              };
+              enqueueImageOcr(targetDocId, pIdx, key, true);
+              return;
+            }
+            if (tm.rects.length === 0) return;
             const aspect = getPageAspect(pIdx);
             const idx = findNearestCharIndex(tm, nx, ny, aspect);
             if (idx < 0) return;
@@ -3528,6 +3866,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
           return;
         }
         setTextSelection(null);
+        pendingImageActionRef.current = null;
         selDragRef.current = { pageIdx: pIdx, startNx: nx, startNy: ny, active: true };
         void ensureTextMap(pIdx);
         return;
@@ -3673,7 +4012,10 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
     [
       mode,
       onSelectAnnot,
+      doc.doc_id,
       ensureTextMap,
+      makeTextMapKey,
+      enqueueImageOcr,
       getPageAspect,
       annotTool,
       onAddAnnotation,
@@ -3704,7 +4046,26 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
         const drag = selDragRef.current;
         if (Math.hypot(nx - drag.startNx, ny - drag.startNy) < 0.005) return;
         const pRev = globalRenderRev * 100000 + (pageRevisions[pIdx] ?? 0);
-        const tm = textMapCacheRef.current.get(`${doc.doc_id}:${pRev}:${pIdx}`);
+        const key = `${doc.doc_id}:${pRev}:${pIdx}`;
+        const tm = textMapCacheRef.current.get(key);
+        if (
+          tm?.has_unrecognized_images &&
+          !imageOcrDoneRef.current.has(key) &&
+          (tm.rects.length === 0 || !pointNearCharBox(tm, drag.startNx, drag.startNy))
+        ) {
+          pendingImageActionRef.current = {
+            kind: "select_drag",
+            docId: doc.doc_id,
+            pageIdx: pIdx,
+            key,
+            startNx: drag.startNx,
+            startNy: drag.startNy,
+            endNx: nx,
+            endNy: ny,
+          };
+          enqueueImageOcr(doc.doc_id, pIdx, key, true);
+          return;
+        }
         if (!tm || tm.rects.length === 0) return;
         const aspect = getPageAspect(pIdx);
         const i1 = findNearestCharIndex(tm, drag.startNx, drag.startNy, aspect);
@@ -3733,7 +4094,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
         setMeasureDraft((prev) => (prev ? { ...prev, cursor: [nx, ny] } : null));
       }
     },
-    [mode, globalRenderRev, pageRevisions, doc.doc_id, annotDraft, measureDraft, redactDraft, getPageAspect]
+    [mode, globalRenderRev, pageRevisions, doc.doc_id, annotDraft, measureDraft, redactDraft, getPageAspect, enqueueImageOcr]
   );
 
   const handleStageMouseUp = useCallback(
@@ -3757,7 +4118,27 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
         const drag = selDragRef.current;
         drag.active = false;
         if (drag.pageIdx === pIdx && Math.hypot(nx - drag.startNx, ny - drag.startNy) >= 0.005) {
+          const targetDocId = doc.doc_id;
           const tm = await ensureTextMap(pIdx);
+          const key = makeTextMapKey(targetDocId, pIdx);
+          if (
+            tm?.has_unrecognized_images &&
+            !imageOcrDoneRef.current.has(key) &&
+            (tm.rects.length === 0 || !pointNearCharBox(tm, drag.startNx, drag.startNy))
+          ) {
+            pendingImageActionRef.current = {
+              kind: "select_drag",
+              docId: targetDocId,
+              pageIdx: pIdx,
+              key,
+              startNx: drag.startNx,
+              startNy: drag.startNy,
+              endNx: nx,
+              endNy: ny,
+            };
+            enqueueImageOcr(targetDocId, pIdx, key, true);
+            return;
+          }
           if (tm && tm.rects.length > 0) {
             const aspect = getPageAspect(pIdx);
             const i1 = findNearestCharIndex(tm, drag.startNx, drag.startNy, aspect);
@@ -3767,6 +4148,9 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
               setTextSelection({ pageIdx: pIdx, startIdx: i1, endIdx: i2, rects, text });
             }
           }
+        } else {
+          pendingImageActionRef.current = null;
+          setImageOcrReadingKey(null);
         }
         return;
       }
@@ -3780,7 +4164,27 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
           const dragDist = Math.hypot(nx - draft.startX, ny - draft.startY);
           if (dragDist < 0.008) return;
           let rects: NormRect[] = [];
+          const targetDocId = doc.doc_id;
           const tm = await ensureTextMap(pIdx);
+          const key = makeTextMapKey(targetDocId, pIdx);
+          if (
+            tm?.has_unrecognized_images &&
+            !imageOcrDoneRef.current.has(key) &&
+            (tm.rects.length === 0 || !pointNearCharBox(tm, draft.startX, draft.startY))
+          ) {
+            pendingImageActionRef.current = {
+              kind: draft.tool === "highlight" ? "highlight_drag" : "underline_drag",
+              docId: targetDocId,
+              pageIdx: pIdx,
+              key,
+              startNx: draft.startX,
+              startNy: draft.startY,
+              endNx: nx,
+              endNy: ny,
+            };
+            enqueueImageOcr(targetDocId, pIdx, key, true);
+            return;
+          }
           if (tm && tm.rects.length > 0) {
             const aspect = getPageAspect(pIdx);
             const i1 = findNearestCharIndex(tm, draft.startX, draft.startY, aspect);
@@ -3828,11 +4232,14 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
     },
     [
       mode,
+      doc.doc_id,
       annotDraft,
       redactDraft,
       onAddPendingRedaction,
       onAddAnnotation,
       ensureTextMap,
+      makeTextMapKey,
+      enqueueImageOcr,
       getPageAspect,
       annotColor,
       annotStrokeWidth,
@@ -3842,8 +4249,27 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
   const handleStageDoubleClick = useCallback(
     async (pIdx: number, nx: number, ny: number) => {
       if (mode === "view") {
+        const targetDocId = doc.doc_id;
         const tm = await ensureTextMap(pIdx);
-        if (!tm || tm.rects.length === 0) return;
+        if (!tm) return;
+        const key = makeTextMapKey(targetDocId, pIdx);
+        if (
+          tm.has_unrecognized_images &&
+          !imageOcrDoneRef.current.has(key) &&
+          (tm.rects.length === 0 || !pointNearCharBox(tm, nx, ny))
+        ) {
+          pendingImageActionRef.current = {
+            kind: "select_word",
+            docId: targetDocId,
+            pageIdx: pIdx,
+            key,
+            nx,
+            ny,
+          };
+          enqueueImageOcr(targetDocId, pIdx, key, true);
+          return;
+        }
+        if (tm.rects.length === 0) return;
         const aspect = getPageAspect(pIdx);
         const idx = findNearestCharIndex(tm, nx, ny, aspect);
         if (idx < 0) return;
@@ -3867,7 +4293,18 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
         commitMeasureDraft();
       }
     },
-    [mode, ensureTextMap, getPageAspect, calibratingScale, measureTool, measureDraft, commitMeasureDraft]
+    [
+      mode,
+      doc.doc_id,
+      ensureTextMap,
+      makeTextMapKey,
+      enqueueImageOcr,
+      getPageAspect,
+      calibratingScale,
+      measureTool,
+      measureDraft,
+      commitMeasureDraft,
+    ]
   );
 
   const fetchPageUrl = useCallback(
@@ -5246,14 +5683,15 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
       {!reflowView && (mode === "edit_text" || mode === "split_text") && editableTextCount === 0 && (
         <div className="canvas-mode-banner">
           <span>{t.scannedPageNoTextBanner}</span>
-          {onOpenOcr && (
+          {onSwitchToSelect && (
             <button
               type="button"
               className="primary-btn"
-              style={{ marginLeft: 10, padding: "3px 10px", fontSize: 12 }}
-              onClick={() => onOpenOcr()}
+              data-tool="banner-select-text"
+              style={{ padding: "3px 10px", fontSize: 12 }}
+              onClick={() => onSwitchToSelect()}
             >
-              {t.ocrBtn}
+              {t.selectTextToCopyBtn}
             </button>
           )}
         </div>
@@ -5286,7 +5724,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
           </div>
           {paragraphs.length === 0 ? (
             <div className="reflow-para-card" style={{ color: "var(--text-muted)" }}>
-              {t.scannedPageNoTextBanner}
+              {t.reflowEmptyPage}
             </div>
           ) : (
             paragraphs.map((para) => (
@@ -5487,6 +5925,18 @@ export const PageCanvas: React.FC<PageCanvasProps> = memo(({
                   )}`}
             </div>
           </>
+        )}
+
+        {imageOcrReadingKey !== null && !reflowView && (
+          <div
+            className="image-ocr-status"
+            data-tool="image-ocr-status"
+            role="status"
+            aria-live="polite"
+          >
+            <span className="image-ocr-spinner" aria-hidden="true" />
+            <span>{t.imageOcrReading}</span>
+          </div>
         )}
       </div>
 

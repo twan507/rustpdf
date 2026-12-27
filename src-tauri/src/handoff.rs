@@ -30,6 +30,8 @@ const MAX_VERSION_STDOUT_BYTES: u64 = 4096;
 pub const TAKE_OVER_TIMEOUT: Duration = Duration::from_secs(60);
 const OLD_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const RESUME_SHOW_FALLBACK: Duration = Duration::from_secs(3);
+/// A normal launch shows the window by then even if its files are still being opened.
+pub const LAUNCH_SHOW_FALLBACK: Duration = Duration::from_millis(1500);
 const POLL: Duration = Duration::from_millis(40);
 
 static STARTUP_EXE: OnceLock<PathBuf> = OnceLock::new();
@@ -58,6 +60,10 @@ pub struct WindowPlace {
     pub visible: bool,
     #[serde(default)]
     pub foreground: bool,
+    /// Windows of other programs that lay above this one, nearest first.
+    /// `None` when the old version did not record them.
+    #[serde(default)]
+    pub above: Option<Vec<i64>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -468,6 +474,11 @@ mod win_place {
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOACTIVATE: u32 = 0x0010;
+    const GW_HWNDPREV: u32 = 3;
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOPMOST: isize = 0x0000_0008;
+    /// Enough to find one that is still open after the switch.
+    const MAX_ABOVE: usize = 8;
     const DWMWA_CLOAK: u32 = 13;
 
     #[repr(C)]
@@ -503,6 +514,11 @@ mod win_place {
         fn SetWindowPlacement(h_wnd: *mut c_void, lpwndpl: *const WindowPlacement) -> i32;
         fn GetForegroundWindow() -> *mut c_void;
         fn SetForegroundWindow(h_wnd: *mut c_void) -> i32;
+        fn GetWindow(h_wnd: *mut c_void, u_cmd: u32) -> *mut c_void;
+        fn GetWindowLongPtrW(h_wnd: *mut c_void, n_index: i32) -> isize;
+        fn GetWindowThreadProcessId(h_wnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+        fn IsWindow(h_wnd: *mut c_void) -> i32;
+        fn IsWindowVisible(h_wnd: *mut c_void) -> i32;
         fn SetWindowPos(
             h_wnd: *mut c_void,
             h_wnd_insert_after: *mut c_void,
@@ -556,6 +572,36 @@ mod win_place {
         !unsafe { MonitorFromRect(&probe, MONITOR_DEFAULTTONULL) }.is_null()
     }
 
+    /// An open, visible window of another program that a normal window can be placed behind.
+    /// Going behind an always-on-top window could turn the window itself into one.
+    fn is_usable_neighbour(hwnd: *mut c_void) -> bool {
+        let mut pid = 0u32;
+        unsafe {
+            !hwnd.is_null()
+                && IsWindow(hwnd) != 0
+                && IsWindowVisible(hwnd) != 0
+                && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST == 0
+                && GetWindowThreadProcessId(hwnd, &mut pid) != 0
+                && pid != std::process::id()
+        }
+    }
+
+    fn windows_above(hwnd: *mut c_void) -> Vec<i64> {
+        let mut above = Vec::new();
+        let mut cur = hwnd;
+        // Bounded, because the order can change while it is read.
+        for _ in 0..4096 {
+            cur = unsafe { GetWindow(cur, GW_HWNDPREV) };
+            if cur.is_null() || above.len() == MAX_ABOVE {
+                break;
+            }
+            if is_usable_neighbour(cur) {
+                above.push(cur as i64);
+            }
+        }
+        above
+    }
+
     pub fn capture_window_place(win: &tauri::WebviewWindow) -> Option<WindowPlace> {
         let hwnd = win.hwnd().ok()?.0 as *mut c_void;
         let foreground = unsafe { GetForegroundWindow() == hwnd };
@@ -584,6 +630,7 @@ mod win_place {
             minimized,
             visible,
             foreground,
+            above: Some(windows_above(hwnd)),
         })
     }
 
@@ -659,21 +706,34 @@ mod win_place {
                 SetForegroundWindow(hwnd);
             }
             let _ = win.set_focus();
-        } else if !prev_fg.is_null() && prev_fg != hwnd {
+        } else {
             unsafe {
-                if GetForegroundWindow() == hwnd {
+                if !prev_fg.is_null() && prev_fg != hwnd && GetForegroundWindow() == hwnd {
                     SetForegroundWindow(prev_fg);
                 }
-                if !p.minimized {
-                    SetWindowPos(
-                        hwnd,
-                        prev_fg,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
+            }
+            if !p.minimized {
+                // Back to where it was in the pile, also while the screen is locked and no program is
+                // in front. Without a neighbour left to go by: right behind the program in front.
+                let behind = p
+                    .above
+                    .iter()
+                    .flatten()
+                    .map(|&h| h as *mut c_void)
+                    .chain(std::iter::once(prev_fg))
+                    .find(|&h| h != hwnd && is_usable_neighbour(h));
+                if let Some(behind) = behind {
+                    unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            behind,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
                 }
             }
         }
@@ -710,6 +770,7 @@ pub fn capture_window_place(win: &tauri::WebviewWindow) -> Option<WindowPlace> {
         minimized: win.is_minimized().unwrap_or(false),
         visible: win.is_visible().unwrap_or(true),
         foreground: false,
+        above: None,
     })
 }
 
@@ -736,9 +797,11 @@ fn reveal_window_with_place(win: &tauri::WebviewWindow, place: Option<&WindowPla
     }
 }
 
-pub fn finish_resume_show(app: &tauri::AppHandle) {
+/// Shows the window once, at its old place after an update. Called when the page has drawn the files
+/// it was started with, or by the fallback timer.
+pub fn show_main_window(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
-    if state.resume_shown.swap(true, Ordering::SeqCst) {
+    if state.window_shown.swap(true, Ordering::SeqCst) {
         return;
     }
     let place = state.resume_place.lock().unwrap().take();
@@ -907,8 +970,8 @@ pub fn get_resume_tabs(state: tauri::State<'_, AppState>) -> Option<ResumeTabsPa
 }
 
 #[tauri::command]
-pub fn resume_window_ready(app: tauri::AppHandle) {
-    finish_resume_show(&app);
+pub fn window_ready(app: tauri::AppHandle) {
+    show_main_window(&app);
 }
 
 #[cfg(test)]
@@ -938,6 +1001,7 @@ mod tests {
                 minimized: false,
                 visible: true,
                 foreground: true,
+                above: Some(vec![0x1234, 0x5678]),
             }),
             tabs: vec![
                 ResumeTab {
@@ -1114,6 +1178,7 @@ mod tests {
         assert_eq!(parsed.x, 10);
         assert_eq!(parsed.w, 1200);
         assert!(!parsed.foreground);
+        assert_eq!(parsed.above, None);
         assert_eq!(target_show_cmd(&parsed), SW_SHOWNOACTIVATE);
         assert_eq!(
             target_show_cmd(&WindowPlace { foreground: true, ..parsed.clone() }),

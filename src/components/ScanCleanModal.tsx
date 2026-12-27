@@ -3,6 +3,7 @@ import { AlertTriangle, ChevronLeft, ChevronRight, ScanLine } from "lucide-react
 import { listen } from "@tauri-apps/api/event";
 import { pdfApi } from "../api/pdfApi";
 import { strings, type Lang } from "../i18n/vi";
+import { compactRanges } from "../utils/pageRanges";
 import type {
   DocInfo,
   ScanCleanOptions,
@@ -36,19 +37,6 @@ interface Preview {
 function formatBytes(n: number): string {
   if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
   return `${Math.max(1, Math.round(n / 1024))} KB`;
-}
-
-/** "102-110, 115" from sorted 0-based indexes (shown 1-based). */
-function compactRanges(indexes: number[]): string {
-  const parts: string[] = [];
-  let i = 0;
-  while (i < indexes.length) {
-    let j = i;
-    while (j + 1 < indexes.length && indexes[j + 1] === indexes[j] + 1) j++;
-    parts.push(j > i ? `${indexes[i] + 1}–${indexes[j] + 1}` : `${indexes[i] + 1}`);
-    i = j + 1;
-  }
-  return parts.join(", ");
 }
 
 /** Parse "102-110, 115" into 0-based indexes, keeping only allowed pages. */
@@ -468,6 +456,7 @@ export const ScanCleanModal: React.FC<ScanCleanModalProps> = ({
               <button
                 type="button"
                 className="icon-btn"
+                title={t.prevPage}
                 disabled={previewIdx === null || selected.indexOf(previewIdx) <= 0}
                 onClick={() => stepPreview(-1)}
               >
@@ -480,6 +469,7 @@ export const ScanCleanModal: React.FC<ScanCleanModalProps> = ({
               <button
                 type="button"
                 className="icon-btn"
+                title={t.nextPage}
                 disabled={previewIdx === null || selected.indexOf(previewIdx) >= selected.length - 1}
                 onClick={() => stepPreview(1)}
               >

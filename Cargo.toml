@@ -5,3 +5,11 @@ members = [
   "src-tauri",
 ]
 resolver = "2"
+
+# Debug and test builds keep file and line numbers for our own crates only.
+# Full debug info made every build variant several times larger.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

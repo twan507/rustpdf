@@ -8485,7 +8485,7 @@ fn resize_rgb_bilinear(src: &RgbImage, dst_w: u32, dst_h: u32) -> RgbImage {
     out
 }
 
-fn clean_page_with_overlays_cancel(
+pub(crate) fn clean_page_with_overlays_cancel(
     src: RgbImage,
     src_dpi: f32,
     page_index: usize,
@@ -9267,7 +9267,7 @@ pub(crate) fn write_cleaned_page(doc: &mut Document, image_id: ObjectId, page: &
 }
 
 /// Composite of both layers at 300 dpi, rotated to on-screen orientation.
-fn composite_for_display(page: &CleanedPage, quarter_turns: u32) -> RgbImage {
+pub(crate) fn composite_for_display(page: &CleanedPage, quarter_turns: u32) -> RgbImage {
     let (mw, mh) = page.mask.dimensions();
     let (w, h) = (mw / 2, mh / 2);
     let mut comp = match &page.background {

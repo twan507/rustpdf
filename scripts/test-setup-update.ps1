@@ -140,7 +140,7 @@ try {
 
         if ((Test-Path -LiteralPath $svcXmlPath) -and (Test-Path -LiteralPath $remXmlPath)) {
             [xml]$svcXml = [IO.File]::ReadAllText($svcXmlPath)
-            Assert-True ($svcXml.Task.RegistrationInfo.Description -eq 'Checks for new versions of RustPDF and installs them when you ask.') ("Update description under " + $sh.Label)
+            Assert-True ($svcXml.Task.RegistrationInfo.Description -eq 'Checks for new versions of RustPDF and installs them.') ("Update description under " + $sh.Label)
             Assert-True ($svcXml.Task.Principals.Principal.UserId -eq 'S-1-5-18') ("Update principal is SYSTEM under " + $sh.Label)
             Assert-True ($svcXml.Task.Principals.Principal.RunLevel -eq 'HighestAvailable') ("Update RunLevel is HighestAvailable under " + $sh.Label)
             Assert-True ($svcXml.Task.Triggers.BootTrigger.Enabled -eq 'true') ("Update BootTrigger enabled under " + $sh.Label)
@@ -270,8 +270,10 @@ try {
 
     # KeepExisting preserves files AND leaves explicit trusted ACLs untouched on an already-trusted tree.
     $keepExe = Join-Path $updates1 'keep.exe'
+    $trialMarker = Join-Path $root1 'kenh-thu'
     [IO.File]::WriteAllText($keepExe, 'ok')
     [IO.File]::WriteAllText((Join-Path $requests1 'check'), '')
+    [IO.File]::WriteAllText($trialMarker, '')
     $explicitAdminRule = New-Object Security.AccessControl.FileSystemAccessRule(
         (New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'),
         [Security.AccessControl.FileSystemRights]::ReadAndExecute,
@@ -286,6 +288,7 @@ try {
     Assert-True ($LASTEXITCODE -eq 0) "Install -KeepExisting exits 0"
     Assert-True (Test-Path -LiteralPath $keepExe) "KeepExisting preserves updates file"
     Assert-True (Test-Path -LiteralPath (Join-Path $requests1 'check')) "KeepExisting preserves requests file"
+    Assert-True (Test-Path -LiteralPath $trialMarker) "KeepExisting preserves root kenh-thu marker"
     $hasExplicitAdminAce = $false
     foreach ($rule in ([IO.File]::GetAccessControl($keepExe)).GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier])) {
         if ($rule.IdentityReference.Value -eq 'S-1-5-32-544' -and (-not $rule.IsInherited)) {

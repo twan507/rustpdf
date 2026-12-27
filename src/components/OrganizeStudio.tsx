@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowDownToLine,
   ArrowUpToLine,
@@ -15,6 +15,15 @@ import { pdfApi } from "../api/pdfApi";
 import { fetchCachedThumbUrl, getCachedThumbUrl } from "../api/renderCache";
 import { strings, type Lang } from "../i18n/vi";
 import type { DocInfo, OrganizeStep } from "../types";
+import {
+  PageCardShell,
+  PageDragGhost,
+  computeGridDropHit,
+  reorderItemsByUid,
+  stepAutoScroll,
+  type DragGhostInfo,
+  type DropTargetState,
+} from "./pageGridShared";
 
 interface OrganizeStudioProps {
   lang: Lang;
@@ -33,42 +42,8 @@ interface OrgItem {
   thumbPageIndex: number | null;
 }
 
-interface DragGhostState {
+interface DragGhostState extends DragGhostInfo {
   uids: Set<string>;
-  primaryLabel: string;
-  primaryThumb: string | undefined;
-  count: number;
-  initX: number;
-  initY: number;
-}
-
-interface DropTargetState {
-  idx: number;
-  edge: "before" | "after";
-}
-
-function reorderOrgItems(
-  list: OrgItem[],
-  draggedUids: Set<string>,
-  targetIdx: number,
-  edge: "before" | "after"
-): OrgItem[] {
-  const insertOrigIdx = edge === "after" ? targetIdx + 1 : targetIdx;
-  const moving = list.filter((it) => draggedUids.has(it.uid));
-  if (moving.length === 0) return list;
-  let adjustedInsert = 0;
-  for (let i = 0; i < insertOrigIdx && i < list.length; i++) {
-    if (!draggedUids.has(list[i].uid)) adjustedInsert++;
-  }
-  const remaining = list.filter((it) => !draggedUids.has(it.uid));
-  const clamped = Math.max(0, Math.min(remaining.length, adjustedInsert));
-  const next = [
-    ...remaining.slice(0, clamped),
-    ...moving,
-    ...remaining.slice(clamped),
-  ];
-  const unchanged = next.every((it, idx) => it.uid === list[idx]?.uid);
-  return unchanged ? list : next;
 }
 
 interface OrgCardItemProps {
@@ -101,65 +76,29 @@ const OrgCardItem = memo<OrgCardItemProps>(
       item.step.kind === "external_image_page"
         ? (item.step.rotate_delta ?? 0)
         : 0;
-    const isQuarterTurn = rotDelta === 1 || rotDelta === 3;
-
-    const className = [
-      "org-card",
-      isSelected ? "selected" : "",
-      isDragging ? "dragging" : "",
-      dropEdge === "before" ? "drop-before" : "",
-      dropEdge === "after" ? "drop-after" : "",
-    ]
-      .filter(Boolean)
-      .join(" ");
 
     return (
-      <div
-        ref={(el) => registerCardEl(item.uid, item.thumbPageIndex, el)}
-        data-org-idx={idx}
-        data-org-uid={item.uid}
-        data-thumb-page={item.thumbPageIndex ?? ""}
-        className={className}
+      <PageCardShell
+        idx={idx}
+        uid={item.uid}
+        thumbUrl={thumbUrl}
+        hasThumbPlaceholder={item.thumbPageIndex !== null}
+        syntheticText={item.label}
+        rotDelta={rotDelta}
+        isSelected={isSelected}
+        isDragging={isDragging}
+        dropEdge={dropEdge}
+        thumbPageAttr={item.thumbPageIndex ?? ""}
+        cardRef={(el) => registerCardEl(item.uid, item.thumbPageIndex, el)}
         onMouseDown={(e) => onCardMouseDown(e, item.uid, idx)}
         onClick={(e) => onCardClick(e, item.uid, idx)}
-      >
-        {dropEdge && (
-          <div
-            className={`org-drop-line ${dropEdge}`}
-            data-tool="org-drop-line"
-            aria-hidden="true"
-          />
-        )}
-        <div className="org-card-img-wrap">
-          {rotDelta !== 0 && (
-            <span className="org-card-rot-badge" data-tool="org-rot-badge">
-              {rotDelta * 90}°
-            </span>
-          )}
-          {thumbUrl ? (
-            <img
-              src={thumbUrl}
-              alt=""
-              draggable={false}
-              decoding="async"
-              style={{
-                transform: rotDelta
-                  ? `rotate(${rotDelta * 90}deg)${isQuarterTurn ? " scale(0.74)" : ""}`
-                  : undefined,
-                transition: "transform 0.16s ease",
-              }}
-            />
-          ) : item.thumbPageIndex !== null ? (
-            <div className="org-card-placeholder" />
-          ) : (
-            <div className="org-card-synthetic">{item.label}</div>
-          )}
-        </div>
-        <div className="org-card-label">
-          #{idx + 1} · {item.label}
-          {rotDelta !== 0 ? ` (+${rotDelta * 90}°)` : ""}
-        </div>
-      </div>
+        label={
+          <>
+            #{idx + 1} · {item.label}
+            {rotDelta !== 0 ? ` (+${rotDelta * 90}°)` : ""}
+          </>
+        }
+      />
     );
   }
 );
@@ -383,13 +322,6 @@ export const OrganizeStudio: React.FC<OrganizeStudioProps> = ({
     []
   );
 
-  // Sync initial ghost position before first paint
-  useLayoutEffect(() => {
-    if (dragState && ghostRef.current) {
-      ghostRef.current.style.transform = `translate3d(${dragState.initX + 14}px, ${dragState.initY + 14}px, 0)`;
-    }
-  }, [dragState]);
-
   const handleCardClick = useCallback((e: React.MouseEvent, uid: string, idx: number) => {
     e.stopPropagation();
     setInsertMenu(null);
@@ -440,59 +372,12 @@ export const OrganizeStudio: React.FC<OrganizeStudioProps> = ({
     const draggedUids =
       curSel.has(uid) && curSel.size > 1 ? new Set(curSel) : new Set([uid]);
 
-    const computeHit = (cx: number, cy: number): DropTargetState | null => {
-      const gridEl = gridRef.current;
-      if (!gridEl) return null;
-      const cards = gridEl.querySelectorAll<HTMLElement>("[data-org-idx]");
-      let bestIdx: number | null = null;
-      let bestEdge: "before" | "after" = "before";
-      let bestDistSq = Infinity;
-
-      for (let i = 0; i < cards.length; i++) {
-        const el = cards[i];
-        const r = el.getBoundingClientRect();
-        const cardIdx = Number(el.dataset.orgIdx);
-        if (!Number.isFinite(cardIdx)) continue;
-
-        if (cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom) {
-          return {
-            idx: cardIdx,
-            edge: cx < r.left + r.width / 2 ? "before" : "after",
-          };
-        }
-
-        const clampedX = Math.max(r.left, Math.min(cx, r.right));
-        const clampedY = Math.max(r.top, Math.min(cy, r.bottom));
-        const dx = cx - clampedX;
-        const dy = cy - clampedY;
-        const distSq = dx * dx + dy * dy;
-        if (distSq < bestDistSq) {
-          bestDistSq = distSq;
-          bestIdx = cardIdx;
-          bestEdge = cx < r.left + r.width / 2 ? "before" : "after";
-        }
-      }
-
-      return bestIdx !== null ? { idx: bestIdx, edge: bestEdge } : null;
-    };
-
     const tickAutoScroll = () => {
       if (!started) {
         rafId = null;
         return;
       }
-      const bodyEl = bodyRef.current;
-      if (bodyEl) {
-        const br = bodyEl.getBoundingClientRect();
-        const edgeZone = 56;
-        if (pointerY < br.top + edgeZone) {
-          const speed = Math.ceil(((br.top + edgeZone - pointerY) / edgeZone) * 14);
-          bodyEl.scrollTop = Math.max(0, bodyEl.scrollTop - speed);
-        } else if (pointerY > br.bottom - edgeZone) {
-          const speed = Math.ceil(((pointerY - (br.bottom - edgeZone)) / edgeZone) * 14);
-          bodyEl.scrollTop += speed;
-        }
-      }
+      stepAutoScroll(bodyRef.current, pointerY, 56, 14);
       rafId = window.requestAnimationFrame(tickAutoScroll);
     };
 
@@ -529,7 +414,7 @@ export const OrganizeStudio: React.FC<OrganizeStudioProps> = ({
         ghostRef.current.style.transform = `translate3d(${pointerX + 14}px, ${pointerY + 14}px, 0)`;
       }
 
-      const hit = computeHit(pointerX, pointerY);
+      const hit = computeGridDropHit(gridRef.current, pointerX, pointerY);
       if (
         (hit?.idx ?? null) !== (lastHover?.idx ?? null) ||
         (hit?.edge ?? null) !== (lastHover?.edge ?? null)
@@ -555,7 +440,7 @@ export const OrganizeStudio: React.FC<OrganizeStudioProps> = ({
       if (started && lastHover) {
         const commitTarget = lastHover;
         setItems((prev) =>
-          reorderOrgItems(prev, draggedUids, commitTarget.idx, commitTarget.edge)
+          reorderItemsByUid(prev, draggedUids, commitTarget.idx, commitTarget.edge)
         );
       }
       setDragState(null);
@@ -955,25 +840,15 @@ export const OrganizeStudio: React.FC<OrganizeStudioProps> = ({
       </div>
 
       {dragState && (
-        <div ref={ghostRef} className="org-drag-ghost" data-tool="org-drag-ghost">
-          <div className={`org-drag-ghost-card${dragState.count > 1 ? " stacked" : ""}`}>
-            <div className="org-drag-ghost-thumb">
-              {dragState.primaryThumb ? (
-                <img src={dragState.primaryThumb} alt="" draggable={false} />
-              ) : (
-                <div className="org-drag-ghost-blank" />
-              )}
-              {dragState.count > 1 && (
-                <span className="org-drag-ghost-badge">{dragState.count}</span>
-              )}
-            </div>
-            <div className="org-drag-ghost-caption">
-              {dragState.count > 1
-                ? t.organizeMovingPages(dragState.count)
-                : dragState.primaryLabel || t.organizeMovingPages(1)}
-            </div>
-          </div>
-        </div>
+        <PageDragGhost
+          ref={ghostRef}
+          primaryLabel={dragState.primaryLabel}
+          primaryThumb={dragState.primaryThumb}
+          count={dragState.count}
+          initX={dragState.initX}
+          initY={dragState.initY}
+          multiCaption={t.organizeMovingPages(dragState.count)}
+        />
       )}
     </div>
   );

@@ -487,13 +487,14 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = memo(({
 
   return (
     <aside className="sidebar-left">
-      <div className="sidebar-tabs">
+      <div className={`sidebar-tabs ${signatures.length > 0 ? "with-signatures" : ""}`}>
         <button
           type="button"
           className={`sidebar-tab ${tab === "thumbs" ? "active" : ""}`}
           onClick={() => setTab("thumbs")}
         >
-          {t.thumbs} ({doc.page_count})
+          {t.thumbs}
+          <span className="sidebar-tab-count"> ({doc.page_count})</span>
         </button>
         <button
           type="button"
@@ -509,7 +510,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = memo(({
             data-tool="sidebar-tab-signatures"
             onClick={() => setTab("signatures")}
           >
-            {t.signaturesTab} ({signatures.length})
+            {t.signaturesTab}
+            <span className="sidebar-tab-count"> ({signatures.length})</span>
           </button>
         )}
         <button

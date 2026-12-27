@@ -1,8 +1,9 @@
 use crate::coords::xobject_placement_matrix;
-use crate::pdfium_ffi::{OwnedDoc, OwnedPage, PdfiumApi, FPDF_BITMAP_BGRA};
+use crate::image_decode::{load_prepared_image_into_obj, prepare_image_for_pdf};
+use crate::pdfium_ffi::{OwnedDoc, OwnedPage, PdfiumApi};
 use crate::types::{FitMode, NormRect, OrganizeStep, PdfError, PdfResult};
 use std::collections::HashMap;
-use std::ffi::{c_double, c_int, c_void};
+use std::ffi::{c_double, c_int};
 
 pub fn crop_pages(
     api: &PdfiumApi,
@@ -43,6 +44,63 @@ pub fn rotate_pages(
         let cur = unsafe { (api.fpdf_page_get_rotation)(page.page) };
         let next = (cur + delta_steps_90).rem_euclid(4);
         unsafe { (api.fpdf_page_set_rotation)(page.page, next) };
+    }
+    Ok(())
+}
+
+/// Delete pages in place via `FPDFPage_Delete`, preserving outlines, forms and metadata.
+/// Deduplicates indices, validates all indices before deleting anything, and keeps >= 1 page.
+pub fn delete_pages(api: &PdfiumApi, doc: &OwnedDoc, pages: &[usize]) -> PdfResult<()> {
+    let total = doc.page_count();
+    let mut uniq: Vec<usize> = pages.to_vec();
+    uniq.sort_unstable();
+    uniq.dedup();
+    if uniq.is_empty() {
+        return Err(PdfError::Other("No pages specified for deletion".into()));
+    }
+    for &p_idx in &uniq {
+        if p_idx >= total {
+            return Err(PdfError::PageOutOfRange(p_idx, total));
+        }
+    }
+    if uniq.len() >= total {
+        return Err(PdfError::Other("Document must retain at least 1 page".into()));
+    }
+    for &p_idx in uniq.iter().rev() {
+        unsafe {
+            (api.fpdf_page_delete)(doc.doc, p_idx as c_int);
+        }
+    }
+    Ok(())
+}
+
+/// Insert a blank page in place at `at` matching the visual display size of page `like`
+/// (accounting for `CropBox` and `/Rotate`, with rotation 0 on the new page).
+pub fn insert_blank_page(
+    api: &PdfiumApi,
+    doc: &OwnedDoc,
+    at: usize,
+    like: usize,
+) -> PdfResult<()> {
+    let total = doc.page_count();
+    if like >= total {
+        return Err(PdfError::PageOutOfRange(like, total));
+    }
+    if at > total {
+        return Err(PdfError::PageOutOfRange(at, total));
+    }
+    let (disp_w, disp_h) = {
+        let src = OwnedPage::load(api, doc.doc, like)?;
+        src.geometry().display_size()
+    };
+    let new_page = unsafe {
+        (api.fpdf_page_new)(doc.doc, at as c_int, disp_w as c_double, disp_h as c_double)
+    };
+    if new_page.is_null() {
+        return Err(PdfError::Other("FPDFPage_New failed".into()));
+    }
+    unsafe {
+        (api.fpdf_close_page)(new_page);
     }
     Ok(())
 }
@@ -293,7 +351,7 @@ pub fn organize_pages(
                 rotate_delta,
             } => {
                 let bytes = std::fs::read(path)?;
-                append_image_page(api, &out_doc, out_idx, &bytes, *width_pt, *height_pt)?;
+                append_image_page(api, &out_doc, out_idx, &bytes, *width_pt, *height_pt, false)?;
                 if *rotate_delta != 0 {
                     let p = OwnedPage::load(api, out_doc.doc, out_idx as usize)?;
                     let cur = unsafe { (api.fpdf_page_get_rotation)(p.page) };
@@ -316,16 +374,16 @@ pub fn append_image_page(
     img_bytes: &[u8],
     page_w: f32,
     page_h: f32,
+    turn_to_image: bool,
 ) -> PdfResult<()> {
-    let rgba = crate::image_decode::decode_image_to_rgba(img_bytes)?;
-    let (iw, ih) = rgba.dimensions();
-    let mut bgra = rgba.into_raw();
-    for px in bgra.chunks_exact_mut(4) {
-        px.swap(0, 2);
-    }
+    let mut prepared = prepare_image_for_pdf(img_bytes)?;
+    let (iw, ih) = (prepared.width, prepared.height);
 
-    let pw = page_w.max(72.0);
-    let ph = page_h.max(72.0);
+    let mut pw = page_w.max(72.0);
+    let mut ph = page_h.max(72.0);
+    if turn_to_image && ((iw > ih && pw < ph) || (iw < ih && pw > ph)) {
+        std::mem::swap(&mut pw, &mut ph);
+    }
     let margin = 24.0f32.min(pw * 0.05);
     let max_w = (pw - margin * 2.0).max(10.0);
     let max_h = (ph - margin * 2.0).max(10.0);
@@ -336,32 +394,28 @@ pub fn append_image_page(
     let oy = ((ph as f64) - draw_h) * 0.5;
 
     unsafe {
-        let mut page = (api.fpdf_page_new)(out_doc.doc, out_idx, pw as c_double, ph as c_double);
+        let page = (api.fpdf_page_new)(out_doc.doc, out_idx, pw as c_double, ph as c_double);
         if page.is_null() {
             return Err(PdfError::Other("FPDFPage_New failed".into()));
         }
-        let bmp = (api.fpdf_bitmap_create_ex)(
-            iw as c_int,
-            ih as c_int,
-            FPDF_BITMAP_BGRA,
-            bgra.as_mut_ptr() as *mut c_void,
-            (iw * 4) as c_int,
-        );
-        if !bmp.is_null() {
-            let img_obj = (api.fpdf_page_obj_new_image_obj)(out_doc.doc);
-            if !img_obj.is_null() {
-                let ok = (api.fpdf_image_obj_set_bitmap)(&mut page, 1, img_obj, bmp);
-                if ok != 0 {
-                    (api.fpdf_image_obj_set_matrix)(img_obj, draw_w, 0.0, 0.0, draw_h, ox, oy);
-                    (api.fpdf_page_insert_object)(page, img_obj);
-                    (api.fpdf_page_generate_content)(page);
-                } else {
-                    (api.fpdf_page_obj_destroy)(img_obj);
-                }
-            }
-            (api.fpdf_bitmap_destroy)(bmp);
+        let img_obj = (api.fpdf_page_obj_new_image_obj)(out_doc.doc);
+        if img_obj.is_null() {
+            (api.fpdf_close_page)(page);
+            return Err(PdfError::Other("FPDFPageObj_NewImageObj failed".into()));
         }
+        let res = load_prepared_image_into_obj(api, page, img_obj, &mut prepared, img_bytes);
+        if let Err(e) = res {
+            (api.fpdf_page_obj_destroy)(img_obj);
+            (api.fpdf_close_page)(page);
+            return Err(e);
+        }
+        (api.fpdf_image_obj_set_matrix)(img_obj, draw_w, 0.0, 0.0, draw_h, ox, oy);
+        (api.fpdf_page_insert_object)(page, img_obj);
+        let gen_ok = (api.fpdf_page_generate_content)(page);
         (api.fpdf_close_page)(page);
+        if gen_ok == 0 {
+            return Err(PdfError::Other("FPDFPage_GenerateContent failed".into()));
+        }
     }
     Ok(())
 }

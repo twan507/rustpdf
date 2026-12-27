@@ -119,11 +119,39 @@ impl Site {
 
     /// Publishes an installer and points `status.json` at it.
     pub fn publish(&self, version: &str, body: &[u8]) -> String {
+        self.publish_at("/status.json", version, body, None)
+    }
+
+    pub fn publish_with_urgent(
+        &self,
+        version: &str,
+        body: &[u8],
+        urgent_before: Option<&str>,
+    ) -> String {
+        self.publish_at("/status.json", version, body, urgent_before)
+    }
+
+    pub fn publish_trial(
+        &self,
+        version: &str,
+        body: &[u8],
+        urgent_before: Option<&str>,
+    ) -> String {
+        self.publish_at("/status-thu.json", version, body, urgent_before)
+    }
+
+    pub fn publish_at(
+        &self,
+        status_path: &str,
+        version: &str,
+        body: &[u8],
+        urgent_before: Option<&str>,
+    ) -> String {
         let file = format!("RustPDF_{version}_x64-setup.exe");
         self.put(&format!("/{file}"), body);
         self.put(
-            "/status.json",
-            &status_json(version, &file, &sha(body), body.len()),
+            status_path,
+            &status_json_with_urgent(version, &file, &sha(body), body.len(), urgent_before),
         );
         file
     }
@@ -161,8 +189,24 @@ fn sha(body: &[u8]) -> String {
 }
 
 pub fn status_json(version: &str, file: &str, sha256: &str, size: usize) -> Vec<u8> {
-    format!(
-        r#"{{"active": true, "app": {{"version": "{version}", "file": "{file}", "sha256": "{sha256}", "size": {size}}}}}"#
-    )
-    .into_bytes()
+    status_json_with_urgent(version, file, sha256, size, None)
+}
+
+pub fn status_json_with_urgent(
+    version: &str,
+    file: &str,
+    sha256: &str,
+    size: usize,
+    urgent_before: Option<&str>,
+) -> Vec<u8> {
+    match urgent_before {
+        Some(u) => format!(
+            r#"{{"active": true, "app": {{"version": "{version}", "file": "{file}", "sha256": "{sha256}", "size": {size}, "urgent_before": "{u}"}}}}"#
+        )
+        .into_bytes(),
+        None => format!(
+            r#"{{"active": true, "app": {{"version": "{version}", "file": "{file}", "sha256": "{sha256}", "size": {size}}}}}"#
+        )
+        .into_bytes(),
+    }
 }

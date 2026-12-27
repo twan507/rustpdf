@@ -292,6 +292,16 @@ impl LineBuilder {
             return true;
         }
 
+        // Beyond this point the glyph sits higher or lower than the line: it only belongs to it when
+        // it comes right after the last glyph. Text under a large heading or number starts further left.
+        let glyph_em = match self.dir {
+            LineDir::Horizontal => min_b * aspect,
+            LineDir::VerticalUp | LineDir::VerticalDown => min_b / aspect,
+        };
+        if overlap <= 0.0 && adv_start < self.last_adv_end - glyph_em * 0.6 {
+            return false;
+        }
+
         // Superscript / subscript / small punctuation close to previous glyph
         if band_size < self.ref_band * 0.85
             && (adv_start - self.last_adv_end) <= em_adv * 1.5
@@ -555,6 +565,9 @@ fn build_visual_lines(map: &PageTextMap, aspect: f32) -> Vec<VisualLine> {
         if is_horizontal_space(raw) {
             if let Some(ref mut cur) = current {
                 cur.pending_space = true;
+                if raw == '\t' {
+                    cur.has_tabular_gap = true;
+                }
             }
             continue;
         }
@@ -1714,6 +1727,1055 @@ pub fn reconstruct_ocr_words_text(words: &[OcrWordBox], aspect: f32) -> String {
     }
 
     assemble_flowing_lines(&visual_lines, safe_aspect, 0.0005)
+}
+
+/// Approximate relative glyph width used to subdivide an OCR word bounding box into
+/// per-character hit/selection rectangles. Combining marks receive weight `0.0` so they
+/// stay attached to their base character.
+pub(crate) fn char_relative_width(ch: char) -> f32 {
+    if is_combining_mark(ch) {
+        return 0.0;
+    }
+    if is_cjk_char(ch) {
+        return 1.35;
+    }
+    match ch {
+        'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`' | 'í' | 'ì' | 'ỉ'
+        | 'ĩ' | 'ị' | 'Í' | 'Ì' | 'Ỉ' | 'Ĩ' | 'Ị' => 0.34,
+        'j' | 't' | 'f' | 'r' | '(' | ')' | '[' | ']' | '{' | '}' | '/' | '\\' | '-' | '–'
+        | '"' | '‘' | '’' | '“' | '”' => 0.48,
+        '1' => 0.55,
+        'J' => 0.65,
+        'c' | 's' | 'z' | 'v' | 'x' | 'k' | 'y' | 'ý' | 'ỳ' | 'ỷ' | 'ỹ' | 'ỵ' => 0.68,
+        'm' | 'w' => 1.22,
+        'M' | 'W' | '%' | '@' | '—' | '…' => 1.32,
+        'ơ' | 'ớ' | 'ờ' | 'ở' | 'ỡ' | 'ợ' | 'ư' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' => 0.86,
+        'Ơ' | 'Ớ' | 'Ờ' | 'Ở' | 'Ỡ' | 'Ợ' | 'Ư' | 'Ứ' | 'Ừ' | 'Ử' | 'Ữ' | 'Ự' => 1.08,
+        'L' | 'F' | 'E' | 'P' | 'S' | 'T' | 'Z' | 'È' | 'É' | 'Ê' | 'Ẹ' | 'Ẻ' | 'Ẽ' | 'Ế'
+        | 'Ề' | 'Ể' | 'Ễ' | 'Ệ' => 0.86,
+        c if c.is_uppercase() => 0.98,
+        c if c.is_lowercase() || c.is_ascii_digit() => 0.78,
+        _ => 0.75,
+    }
+}
+
+#[derive(Clone)]
+struct OcrSegment {
+    indices: Vec<usize>,
+    left: f32,
+    right: f32,
+    top: f32,
+    bottom: f32,
+    cy: f32,
+    ref_h: f32,
+}
+
+fn build_ocr_segment(words: &[OcrWordBox], indices: Vec<usize>) -> OcrSegment {
+    let mut left = f32::INFINITY;
+    let mut right = f32::NEG_INFINITY;
+    let mut top = f32::INFINITY;
+    let mut bottom = f32::NEG_INFINITY;
+    let mut hs = Vec::with_capacity(indices.len());
+    let mut cys = Vec::with_capacity(indices.len());
+    for &wi in &indices {
+        let r = words[wi].norm_rect;
+        left = left.min(r.x);
+        right = right.max(r.x + r.w);
+        top = top.min(r.y);
+        bottom = bottom.max(r.y + r.h);
+        hs.push(r.h.max(0.004));
+        cys.push(r.y + r.h * 0.5);
+    }
+    OcrSegment {
+        indices,
+        left,
+        right,
+        top,
+        bottom,
+        cy: median_f32(&mut cys),
+        ref_h: median_f32(&mut hs).max(0.004),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OcrSegmentBreak {
+    NewLine,
+    TableCell,
+}
+
+struct OrderedOcrSegment {
+    indices: Vec<usize>,
+    break_before: OcrSegmentBreak,
+}
+
+/// Partition `order` into contiguous vertical columns separated by clean full-height vertical
+/// gutters (`gap >= max(avg_h * 0.75, 0.012)`) where adjacent columns genuinely overlap vertically.
+fn find_vertical_columns(segs: &[OcrSegment], order: &[usize], avg_h: f32) -> Vec<Vec<usize>> {
+    if order.len() <= 1 {
+        return vec![order.to_vec()];
+    }
+    let mut by_left = order.to_vec();
+    by_left.sort_by(|&a, &b| {
+        segs[a]
+            .left
+            .partial_cmp(&segs[b].left)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                segs[a]
+                    .cy
+                    .partial_cmp(&segs[b].cy)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+
+    let min_x_gap = (avg_h * 0.75).max(0.012);
+    let mut split_points = Vec::new();
+    let mut max_right = segs[by_left[0]].right;
+    for k in 1..by_left.len() {
+        let gap = segs[by_left[k]].left - max_right;
+        if gap >= min_x_gap {
+            let (mut l_top, mut l_bot) = (f32::INFINITY, f32::NEG_INFINITY);
+            for &i in &by_left[..k] {
+                l_top = l_top.min(segs[i].top);
+                l_bot = l_bot.max(segs[i].bottom);
+            }
+            let (mut r_top, mut r_bot) = (f32::INFINITY, f32::NEG_INFINITY);
+            for &i in &by_left[k..] {
+                r_top = r_top.min(segs[i].top);
+                r_bot = r_bot.max(segs[i].bottom);
+            }
+            if l_bot.min(r_bot) > l_top.max(r_top) {
+                split_points.push(k);
+            }
+        }
+        max_right = max_right.max(segs[by_left[k]].right);
+    }
+
+    if split_points.is_empty() {
+        return vec![by_left];
+    }
+
+    let mut cols = Vec::with_capacity(split_points.len() + 1);
+    let mut prev = 0usize;
+    for sp in split_points {
+        cols.push(by_left[prev..sp].to_vec());
+        prev = sp;
+    }
+    cols.push(by_left[prev..].to_vec());
+
+    // Every column in a genuine side-by-side partition must vertically overlap at least one other
+    // column. A standalone segment completely above or below the rest (e.g. a centered title below
+    // a dual-column letterhead or above a table) must be separated horizontally first.
+    let col_yranges: Vec<(f32, f32)> = cols
+        .iter()
+        .map(|col| {
+            let mut top = f32::INFINITY;
+            let mut bot = f32::NEG_INFINITY;
+            for &i in col {
+                top = top.min(segs[i].top);
+                bot = bot.max(segs[i].bottom);
+            }
+            (top, bot)
+        })
+        .collect();
+    let all_overlap_some_peer = col_yranges.iter().enumerate().all(|(ci, &(t0, b0))| {
+        col_yranges
+            .iter()
+            .enumerate()
+            .any(|(cj, &(t1, b1))| ci != cj && b0.min(b1) > t0.max(t1))
+    });
+    if !all_overlap_some_peer {
+        return vec![by_left];
+    }
+
+    cols
+}
+
+struct ColumnLayoutStats {
+    n_lines: usize,
+    col_left: f32,
+    col_right: f32,
+    col_w: f32,
+    long_line_frac: f32,
+    med_fill: f32,
+    med_words: f32,
+    colon_frac: f32,
+    is_centered: bool,
+}
+
+fn compute_column_layout_stats(
+    segs: &[OcrSegment],
+    words: &[OcrWordBox],
+    col: &[usize],
+    em_w: f32,
+) -> ColumnLayoutStats {
+    let n_lines = col.len();
+    let mut col_left = f32::INFINITY;
+    let mut col_right = f32::NEG_INFINITY;
+    let mut word_counts = Vec::with_capacity(n_lines);
+    let mut cxs = Vec::with_capacity(n_lines);
+    let mut colon_cnt = 0usize;
+
+    for &si in col {
+        let s = &segs[si];
+        col_left = col_left.min(s.left);
+        col_right = col_right.max(s.right);
+        word_counts.push(s.indices.len() as f32);
+        cxs.push((s.left + s.right) * 0.5);
+        if let Some(&last_wi) = s.indices.last() {
+            if words[last_wi].text.trim_end().ends_with(':') {
+                colon_cnt += 1;
+            }
+        }
+    }
+
+    let col_w = (col_right - col_left).max(1e-5);
+    let mut fills = Vec::with_capacity(n_lines);
+    let mut long_cnt = 0usize;
+    for &si in col {
+        let s = &segs[si];
+        let f = ((s.right - s.left) / col_w).clamp(0.0, 1.0);
+        if f >= 0.72 {
+            long_cnt += 1;
+        }
+        fills.push(f);
+    }
+
+    let med_fill = median_f32(&mut fills);
+    let med_words = median_f32(&mut word_counts);
+    let med_cx = median_f32(&mut cxs);
+    let long_line_frac = if n_lines > 0 {
+        long_cnt as f32 / n_lines as f32
+    } else {
+        0.0
+    };
+    let colon_frac = if n_lines > 0 {
+        colon_cnt as f32 / n_lines as f32
+    } else {
+        0.0
+    };
+
+    // Centered block check: lines share a horizontal center axis while BOTH left and right edges
+    // vary meaningfully (unlike left-aligned or right-aligned table columns).
+    let is_centered = if n_lines >= 2 {
+        let cx_tol = (em_w * 1.4).max(0.025);
+        let spread_min = (em_w * 0.85).max(0.015);
+        let mut centered_segs = Vec::new();
+        for &si in col {
+            let s = &segs[si];
+            let cx = (s.left + s.right) * 0.5;
+            if (cx - med_cx).abs() <= cx_tol {
+                centered_segs.push(s);
+            }
+        }
+        let enough_centered = if n_lines <= 2 {
+            centered_segs.len() == n_lines
+        } else {
+            centered_segs.len() * 3 >= n_lines * 2
+        };
+        if enough_centered && centered_segs.len() >= 2 {
+            let min_l = centered_segs.iter().map(|s| s.left).fold(f32::INFINITY, f32::min);
+            let max_l = centered_segs.iter().map(|s| s.left).fold(f32::NEG_INFINITY, f32::max);
+            let min_r = centered_segs.iter().map(|s| s.right).fold(f32::INFINITY, f32::min);
+            let max_r = centered_segs.iter().map(|s| s.right).fold(f32::NEG_INFINITY, f32::max);
+            (max_l - min_l) >= spread_min && (max_r - min_r) >= spread_min
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    ColumnLayoutStats {
+        n_lines,
+        col_left,
+        col_right,
+        col_w,
+        long_line_frac,
+        med_fill,
+        med_words,
+        colon_frac,
+        is_centered,
+    }
+}
+
+/// Fraction of lines in the shorter column that align horizontally with a line in the other column.
+fn horizontal_row_alignment_ratio(
+    segs: &[OcrSegment],
+    col_a: &[usize],
+    col_b: &[usize],
+    avg_h: f32,
+) -> f32 {
+    let denom = col_a.len().min(col_b.len());
+    if denom == 0 {
+        return 0.0;
+    }
+    let tol = avg_h * 0.7;
+    let (shorter, longer) = if col_a.len() <= col_b.len() {
+        (col_a, col_b)
+    } else {
+        (col_b, col_a)
+    };
+    let aligned = shorter
+        .iter()
+        .filter(|&&a| longer.iter().any(|&b| (segs[a].cy - segs[b].cy).abs() <= tol))
+        .count();
+    aligned as f32 / denom as f32
+}
+
+/// Decide geometrically whether a 2-column block should be read column-by-column (newspaper/magazine
+/// prose or official letterhead with agency & national motto side-by-side) rather than row-by-row
+/// as a table. When in doubt, returns `false` so tables flow row-by-row.
+fn is_two_column_prose_or_letterhead(
+    segs: &[OcrSegment],
+    words: &[OcrWordBox],
+    left_col: &[usize],
+    right_col: &[usize],
+    aspect: f32,
+    avg_h: f32,
+) -> bool {
+    if left_col.len() < 2 || right_col.len() < 2 {
+        return false;
+    }
+    let em_w = avg_h * aspect;
+    let ls = compute_column_layout_stats(segs, words, left_col, em_w);
+    let rs = compute_column_layout_stats(segs, words, right_col, em_w);
+
+    // Key-value label tables ending with ':' in the left column are always row-major tables.
+    if ls.colon_frac >= 0.4 {
+        return false;
+    }
+
+    // Rule 1: Two-column prose (newspaper / magazine / dual-column report)
+    // Both columns are prose-wide, comparable in width, multi-word, and most lines fill the column.
+    let min_prose_w = (em_w * 9.5).max(0.20);
+    let width_ratio = ls.col_w.min(rs.col_w) / ls.col_w.max(rs.col_w);
+    let prose_filled = (ls.long_line_frac >= 0.60 && rs.long_line_frac >= 0.60)
+        || (ls.n_lines >= 3 && rs.n_lines >= 3 && ls.med_fill >= 0.78 && rs.med_fill >= 0.78);
+    if ls.col_w >= min_prose_w
+        && rs.col_w >= min_prose_w
+        && width_ratio >= 0.55
+        && prose_filled
+        && ls.med_words >= 3.0
+        && rs.med_words >= 3.0
+    {
+        return true;
+    }
+
+    // Rule 2: Official document letterhead / centered dual-column header or signature block
+    // (e.g. issuing agency centered on left, national motto centered on right).
+    let total_span = ls.col_right.max(rs.col_right) - ls.col_left.min(rs.col_left);
+    let min_centered_w = (em_w * 9.0).max(0.22);
+    let left_centered_substantial =
+        ls.is_centered && ls.col_w >= min_centered_w && ls.med_words >= 2.0;
+    let right_centered_substantial =
+        rs.is_centered && rs.col_w >= min_centered_w && rs.med_words >= 2.0;
+    if total_span >= 0.50 && (left_centered_substantial || right_centered_substantial) {
+        let aligned_ratio = horizontal_row_alignment_ratio(segs, left_col, right_col, avg_h);
+        if (ls.is_centered && rs.is_centered)
+            || ls.n_lines != rs.n_lines
+            || aligned_ratio < 0.75
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Emit a multi-column table in row-major order (left-to-right across each row, then down to the
+/// next row), keeping multi-line wrapped cells consecutive within their row without breaking row
+/// order and separating same-row cells with `OcrSegmentBreak::TableCell` (`\t`).
+fn emit_table_rows(
+    segs: &[OcrSegment],
+    cols: &[Vec<usize>],
+    avg_h: f32,
+    out: &mut Vec<OrderedOcrSegment>,
+) {
+    let num_cols = cols.len();
+    if num_cols == 0 {
+        return;
+    }
+
+    // Tag each segment with its column index and sort top-to-bottom, left-to-right.
+    let mut items: Vec<(usize, usize)> = Vec::new();
+    for (ci, col) in cols.iter().enumerate() {
+        for &si in col {
+            items.push((ci, si));
+        }
+    }
+    items.sort_by(|&(ca, sa), &(cb, sb)| {
+        segs[sa]
+            .cy
+            .partial_cmp(&segs[sb].cy)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| ca.cmp(&cb))
+            .then_with(|| {
+                segs[sa]
+                    .left
+                    .partial_cmp(&segs[sb].left)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+
+    // Step 1: Group segments into horizontal visual bands (at most one segment per column per band).
+    struct VisualBand {
+        entries: Vec<(usize, usize)>, // (col_idx, seg_idx)
+        cy_sum: f32,
+        top: f32,
+        bottom: f32,
+    }
+    let band_tol = avg_h * 0.65;
+    let mut bands: Vec<VisualBand> = Vec::new();
+    for (ci, si) in items {
+        let s = &segs[si];
+        let can_join = bands.last().is_some_and(|b| {
+            let b_cy = b.cy_sum / b.entries.len().max(1) as f32;
+            (s.cy - b_cy).abs() <= band_tol && !b.entries.iter().any(|&(ec, _)| ec == ci)
+        });
+        if can_join {
+            let b = bands.last_mut().unwrap();
+            b.entries.push((ci, si));
+            b.cy_sum += s.cy;
+            b.top = b.top.min(s.top);
+            b.bottom = b.bottom.max(s.bottom);
+        } else {
+            bands.push(VisualBand {
+                entries: vec![(ci, si)],
+                cy_sum: s.cy,
+                top: s.top,
+                bottom: s.bottom,
+            });
+        }
+    }
+
+    // Step 2: Merge visual bands into logical table rows so vertically centered sibling cells and
+    // tightly spaced 2-line wrapped cells stay grouped inside their owning row.
+    struct TableRow {
+        cells: Vec<Vec<usize>>, // per-column segment indices
+        top: f32,
+        bottom: f32,
+    }
+    let mut rows: Vec<TableRow> = Vec::new();
+    for band in bands {
+        let merge_into_prev = rows.last().is_some_and(|prev| {
+            let prev_occ = prev.cells.iter().filter(|c| !c.is_empty()).count();
+            let band_occ = band.entries.len();
+            let disjoint = band.entries.iter().all(|&(c, _)| prev.cells[c].is_empty());
+
+            // Case A: Vertically centered sibling cells belonging to the same row
+            if disjoint && band.top <= prev.bottom + avg_h * 0.25 {
+                return true;
+            }
+
+            // Case B: Wrapped continuation line inside a cell (strict subset of columns, tight leading)
+            let subset_of_prev = band.entries.iter().all(|&(c, _)| !prev.cells[c].is_empty());
+            let fewer_cols = band_occ < prev_occ && (band_occ == 1 || band_occ * 2 <= prev_occ);
+            if subset_of_prev && fewer_cols {
+                let tight_leading = band.entries.iter().all(|&(c, si)| {
+                    let parent_bot = prev.cells[c]
+                        .iter()
+                        .map(|&psi| segs[psi].bottom)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let gap = segs[si].top - parent_bot;
+                    gap >= -avg_h * 0.35 && gap <= avg_h * 0.95
+                });
+                if tight_leading {
+                    return true;
+                }
+            }
+            false
+        });
+
+        if merge_into_prev {
+            let row = rows.last_mut().unwrap();
+            for (ci, si) in band.entries {
+                row.cells[ci].push(si);
+            }
+            row.top = row.top.min(band.top);
+            row.bottom = row.bottom.max(band.bottom);
+        } else {
+            let mut cells = vec![Vec::new(); num_cols];
+            for (ci, si) in band.entries {
+                cells[ci].push(si);
+            }
+            rows.push(TableRow {
+                cells,
+                top: band.top,
+                bottom: band.bottom,
+            });
+        }
+    }
+
+    // Step 3: Emit logical rows top-to-bottom, cells left-to-right; wrapped lines inside a cell
+    // stay consecutive right inside that cell.
+    for mut row in rows {
+        let mut first_in_row = true;
+        for col_segs in &mut row.cells {
+            if col_segs.is_empty() {
+                continue;
+            }
+            col_segs.sort_by(|&a, &b| {
+                segs[a]
+                    .cy
+                    .partial_cmp(&segs[b].cy)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| {
+                        segs[a]
+                            .left
+                            .partial_cmp(&segs[b].left)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            });
+            for (sub_i, &si) in col_segs.iter().enumerate() {
+                let break_before = if sub_i == 0 {
+                    if first_in_row {
+                        OcrSegmentBreak::NewLine
+                    } else {
+                        OcrSegmentBreak::TableCell
+                    }
+                } else {
+                    OcrSegmentBreak::NewLine
+                };
+                out.push(OrderedOcrSegment {
+                    indices: segs[si].indices.clone(),
+                    break_before,
+                });
+                first_in_row = false;
+            }
+        }
+    }
+}
+
+/// Recursively orders OCR line segments: splits large vertical blank sections first, separates
+/// spanning titles/footers from multi-column regions, emits tables row-by-row (3+ columns, key-value
+/// tables, or ambiguous layouts), and preserves column-by-column order for true two-column prose
+/// and dual-column official letterheads.
+fn order_ocr_segments_layout(
+    segs: &[OcrSegment],
+    words: &[OcrWordBox],
+    order: Vec<usize>,
+    aspect: f32,
+    out: &mut Vec<OrderedOcrSegment>,
+    depth: usize,
+) {
+    if order.is_empty() {
+        return;
+    }
+    if order.len() == 1 || depth > 24 {
+        let mut sorted = order;
+        sorted.sort_by(|&a, &b| {
+            segs[a]
+                .cy
+                .partial_cmp(&segs[b].cy)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    segs[a]
+                        .left
+                        .partial_cmp(&segs[b].left)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+        for si in sorted {
+            out.push(OrderedOcrSegment {
+                indices: segs[si].indices.clone(),
+                break_before: OcrSegmentBreak::NewLine,
+            });
+        }
+        return;
+    }
+
+    let mut hs: Vec<f32> = order.iter().map(|&i| segs[i].ref_h).collect();
+    let avg_h = median_f32(&mut hs).max(0.004);
+
+    // 1. Cut any large page-wide vertical blank band (>= max(3.0 * avg_h, 0.045)) first so
+    //    separate sections (letterhead, body prose, tables, footer) are classified independently.
+    {
+        let mut by_top = order.clone();
+        by_top.sort_by(|&a, &b| {
+            segs[a]
+                .top
+                .partial_cmp(&segs[b].top)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    segs[a]
+                        .left
+                        .partial_cmp(&segs[b].left)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+        let big_y_gap = (avg_h * 3.0).max(0.045);
+        let mut max_bottom = segs[by_top[0]].bottom;
+        let mut best_split: Option<(usize, f32)> = None;
+        for k in 1..by_top.len() {
+            let gap = segs[by_top[k]].top - max_bottom;
+            if gap >= big_y_gap && best_split.is_none_or(|(_, g)| gap > g) {
+                best_split = Some((k, gap));
+            }
+            max_bottom = max_bottom.max(segs[by_top[k]].bottom);
+        }
+        if let Some((k, _)) = best_split {
+            let top_part = by_top[..k].to_vec();
+            let bot_part = by_top[k..].to_vec();
+            order_ocr_segments_layout(segs, words, top_part, aspect, out, depth + 1);
+            order_ocr_segments_layout(segs, words, bot_part, aspect, out, depth + 1);
+            return;
+        }
+    }
+
+    // 2. Check for full-height vertical columns inside this band.
+    let cols = find_vertical_columns(segs, &order, avg_h);
+    if cols.len() >= 3 {
+        emit_table_rows(segs, &cols, avg_h, out);
+        return;
+    }
+    if cols.len() == 2 {
+        if is_two_column_prose_or_letterhead(segs, words, &cols[0], &cols[1], aspect, avg_h) {
+            order_ocr_segments_layout(segs, words, cols[0].clone(), aspect, out, depth + 1);
+            order_ocr_segments_layout(segs, words, cols[1].clone(), aspect, out, depth + 1);
+        } else {
+            emit_table_rows(segs, &cols, avg_h, out);
+        }
+        return;
+    }
+
+    // 3. No full-height vertical gutter (e.g., a full-width heading/title above or footer below
+    //    a multi-column region). Find the clean horizontal cut that exposes the largest
+    //    multi-column sub-block; if none exists, emit single-column top-to-bottom.
+    {
+        let mut by_top = order.clone();
+        by_top.sort_by(|&a, &b| {
+            segs[a]
+                .top
+                .partial_cmp(&segs[b].top)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    segs[a]
+                        .left
+                        .partial_cmp(&segs[b].left)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+        let mut max_bottom = segs[by_top[0]].bottom;
+        let mut best_cut: Option<(usize, usize, f32)> = None; // (k, multi_col_segs, gap)
+        for k in 1..by_top.len() {
+            let gap = segs[by_top[k]].top - max_bottom;
+            if gap >= -avg_h * 0.15 {
+                let top_cols = find_vertical_columns(segs, &by_top[..k], avg_h);
+                let bot_cols = find_vertical_columns(segs, &by_top[k..], avg_h);
+                let mut exposed = 0usize;
+                if top_cols.len() >= 2 {
+                    exposed += k;
+                }
+                if bot_cols.len() >= 2 {
+                    exposed += by_top.len() - k;
+                }
+                if exposed > 0
+                    && best_cut.is_none_or(|(_, best_exp, best_gap)| {
+                        exposed > best_exp || (exposed == best_exp && gap > best_gap)
+                    })
+                {
+                    best_cut = Some((k, exposed, gap));
+                }
+            }
+            max_bottom = max_bottom.max(segs[by_top[k]].bottom);
+        }
+        if let Some((k, _, _)) = best_cut {
+            let top_part = by_top[..k].to_vec();
+            let bot_part = by_top[k..].to_vec();
+            order_ocr_segments_layout(segs, words, top_part, aspect, out, depth + 1);
+            order_ocr_segments_layout(segs, words, bot_part, aspect, out, depth + 1);
+            return;
+        }
+    }
+
+    // Single-column region: sort top-to-bottom, left-to-right.
+    let mut final_order = order;
+    final_order.sort_by(|&a, &b| {
+        segs[a]
+            .cy
+            .partial_cmp(&segs[b].cy)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                segs[a]
+                    .left
+                    .partial_cmp(&segs[b].left)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    for si in final_order {
+        out.push(OrderedOcrSegment {
+            indices: segs[si].indices.clone(),
+            break_before: OcrSegmentBreak::NewLine,
+        });
+    }
+}
+
+/// Splits OCR visual lines at clear column/table horizontal gaps and orders segments row-by-row
+/// for tables or column-by-column for true two-column prose and official letterheads.
+fn split_ocr_lines_preserving_columns(
+    words: &[OcrWordBox],
+    lines: Vec<Vec<usize>>,
+    aspect: f32,
+) -> Vec<OrderedOcrSegment> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
+
+    // Collect every candidate horizontal gap on each line: `(gap_left, gap_right, is_soft_plus)`
+    let mut candidate_gaps: Vec<Vec<(f32, f32, bool)>> = Vec::with_capacity(lines.len());
+    let mut line_em_ws: Vec<f32> = Vec::with_capacity(lines.len());
+    for line in &lines {
+        let mut hs: Vec<f32> = line
+            .iter()
+            .map(|&wi| words[wi].norm_rect.h.max(0.004))
+            .collect();
+        let line_h = median_f32(&mut hs).max(0.004);
+        let em_w = line_h * aspect;
+        line_em_ws.push(em_w);
+        let min_tight_gap = (em_w * 1.25).max(0.015);
+        let min_soft_gap = (em_w * 1.9).max(0.022);
+        let mut gaps = Vec::new();
+        for pair in line.windows(2) {
+            let a = words[pair[0]].norm_rect;
+            let b = words[pair[1]].norm_rect;
+            let gap = b.x - (a.x + a.w);
+            if gap >= min_tight_gap {
+                gaps.push((a.x + a.w, b.x, gap >= min_soft_gap));
+            }
+        }
+        candidate_gaps.push(gaps);
+    }
+
+    // Split each line at any clear column/table gap:
+    // - Always split if gap >= max(2.8 * em_w, 0.042)
+    // - Split if gap >= max(1.9 * em_w, 0.022) AND >= 1 other line has an aligned >= soft gap
+    // - Split if gap >= max(1.25 * em_w, 0.015) AND >= 2 other lines align on that column boundary
+    let mut segs: Vec<OcrSegment> = Vec::new();
+    for (li, line) in lines.iter().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let em_w = line_em_ws[li];
+        let hard_gap = (em_w * 2.8).max(0.042);
+        let soft_gap = (em_w * 1.9).max(0.022);
+        let tight_gap = (em_w * 1.25).max(0.015);
+        let mut cur: Vec<usize> = vec![line[0]];
+        for pair in line.windows(2) {
+            let a = words[pair[0]].norm_rect;
+            let b = words[pair[1]].norm_rect;
+            let gap_l = a.x + a.w;
+            let gap_r = b.x;
+            let gap = gap_r - gap_l;
+            let mut should_split = gap >= hard_gap;
+            if !should_split && gap >= soft_gap {
+                let aligned_other = candidate_gaps.iter().enumerate().any(|(oi, ogaps)| {
+                    oi != li
+                        && ogaps
+                            .iter()
+                            .any(|&(gl, gr, is_soft)| is_soft && gl.max(gap_l) <= gr.min(gap_r) + 0.008)
+                });
+                if aligned_other {
+                    should_split = true;
+                }
+            }
+            if !should_split && gap >= tight_gap {
+                let aligned_count = candidate_gaps
+                    .iter()
+                    .enumerate()
+                    .filter(|&(oi, ogaps)| {
+                        oi != li
+                            && ogaps.iter().any(|&(gl, gr, is_soft)| {
+                                (is_soft && gl.max(gap_l) <= gr.min(gap_r) + 0.006)
+                                    || (gr - gap_r).abs() <= 0.010
+                                    || (gl - gap_l).abs() <= 0.010
+                            })
+                    })
+                    .count();
+                if aligned_count >= 2 {
+                    should_split = true;
+                }
+            }
+            if should_split {
+                segs.push(build_ocr_segment(words, std::mem::take(&mut cur)));
+            }
+            cur.push(pair[1]);
+        }
+        if !cur.is_empty() {
+            segs.push(build_ocr_segment(words, cur));
+        }
+    }
+
+    if segs.len() <= 1 {
+        return segs
+            .into_iter()
+            .map(|s| OrderedOcrSegment {
+                indices: s.indices,
+                break_before: OcrSegmentBreak::NewLine,
+            })
+            .collect();
+    }
+
+    let initial: Vec<usize> = (0..segs.len()).collect();
+    let mut ordered = Vec::with_capacity(segs.len());
+    order_ocr_segments_layout(&segs, words, initial, aspect, &mut ordered, 0);
+    ordered
+}
+
+/// Convert OCR word boxes (in visual page normalized coords) into a `PageTextMap` with
+/// proportional per-character bounding boxes, inter-word spaces, line breaks, skew tracking
+/// (up to ~3°), and column/table separation.
+pub fn build_page_text_map_from_ocr_words(
+    words: &[OcrWordBox],
+    disp_w: f32,
+    disp_h: f32,
+) -> PageTextMap {
+    let safe_w = disp_w.max(1.0);
+    let safe_h = disp_h.max(1.0);
+    let aspect = (safe_h / safe_w).clamp(0.2, 5.0);
+
+    let clean_words: Vec<OcrWordBox> = words
+        .iter()
+        .filter_map(|wb| {
+            let trimmed = wb.text.trim();
+            if trimmed.is_empty() || wb.norm_rect.w <= 1e-6 || wb.norm_rect.h <= 1e-6 {
+                return None;
+            }
+            Some(OcrWordBox {
+                text: trimmed.to_string(),
+                norm_rect: wb.norm_rect,
+            })
+        })
+        .collect();
+
+    if clean_words.is_empty() {
+        return PageTextMap {
+            text: String::new(),
+            rects: Vec::new(),
+            angles: Vec::new(),
+            page_width_pt: Some(safe_w),
+            page_height_pt: Some(safe_h),
+            has_unrecognized_images: false,
+        };
+    }
+
+    let grouped = group_ocr_words_into_lines(&clean_words);
+    let ordered_segs = split_ocr_lines_preserving_columns(&clean_words, grouped, aspect);
+
+    // Estimate page-wide normalized skew slope from long segments (>= 4 full-height non-leader words)
+    let mut long_slopes: Vec<f32> = Vec::new();
+    let mut line_own_slope: Vec<Option<f32>> = Vec::with_capacity(ordered_segs.len());
+    for seg in &ordered_segs {
+        let line = &seg.indices;
+        let slope_idxs = filter_ocr_slope_words(&clean_words, line);
+        let span = if slope_idxs.len() >= 2 {
+            let x_min = slope_idxs
+                .iter()
+                .map(|&wi| clean_words[wi].norm_rect.x)
+                .fold(f32::INFINITY, f32::min);
+            let x_max = slope_idxs
+                .iter()
+                .map(|&wi| clean_words[wi].norm_rect.x + clean_words[wi].norm_rect.w)
+                .fold(f32::NEG_INFINITY, f32::max);
+            (x_max - x_min).max(0.0)
+        } else {
+            0.0
+        };
+        let s = if slope_idxs.len() >= 4 && span >= 0.22 {
+            fit_ocr_segment_slope_norm(&clean_words, &slope_idxs)
+        } else {
+            None
+        };
+        if let Some(sv) = s {
+            long_slopes.push(sv);
+        }
+        line_own_slope.push(s);
+    }
+
+    let min_slope = 0.004f32;
+    let page_slope_norm = if long_slopes.len() >= 2 {
+        let med = median_f32(&mut long_slopes);
+        let same_dir = long_slopes
+            .iter()
+            .filter(|&&s| s * med > 0.0 && s.abs() >= min_slope)
+            .count();
+        if med.abs() >= min_slope && same_dir >= 2 {
+            med
+        } else {
+            0.0
+        }
+    } else if long_slopes.len() == 1 && ordered_segs.len() == 1 {
+        if long_slopes[0].abs() >= min_slope {
+            long_slopes[0]
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    let mut text = String::new();
+    let mut rects: Vec<[f32; 4]> = Vec::new();
+    let mut angles: Vec<f32> = Vec::new();
+
+    for (li, seg) in ordered_segs.iter().enumerate() {
+        let line = &seg.indices;
+        if line.is_empty() {
+            continue;
+        }
+        if !text.is_empty() {
+            match seg.break_before {
+                OcrSegmentBreak::TableCell => text.push('\t'),
+                OcrSegmentBreak::NewLine => text.push('\n'),
+            }
+            rects.push([0.0, 0.0, 0.0, 0.0]);
+            angles.push(-1.0);
+        }
+
+        let slope_norm = if page_slope_norm == 0.0 {
+            0.0
+        } else if let Some(own) = line_own_slope[li] {
+            if (own - page_slope_norm).abs() <= 0.025 {
+                own
+            } else {
+                page_slope_norm
+            }
+        } else {
+            page_slope_norm
+        };
+        // Convert normalized slope `dy_norm / dx_norm` to visual point slope `dy_pt / dx_pt`
+        let slope_pt = slope_norm * safe_h / safe_w;
+        let tilt_rad = slope_pt.atan();
+        let visual_angle_deg = if slope_pt.abs() < 1e-4 {
+            0.0
+        } else {
+            tilt_rad.to_degrees().rem_euclid(360.0)
+        };
+        let abs_a = tilt_rad.abs();
+        let (sin_a, cos_a) = abs_a.sin_cos();
+        let deinflate_denom = (cos_a * cos_a - sin_a * sin_a).max(0.5);
+
+        let mut prev_right: Option<(f32, f32, f32)> = None; // (x_end, cy, h)
+        for &wi in line {
+            let wb = &clean_words[wi];
+            let nr = wb.norm_rect;
+            let w_pt = (nr.w * safe_w).max(2.0);
+            let h_pt = (nr.h * safe_h).max(4.0);
+            let true_h_pt = if abs_a < 1e-4 {
+                h_pt
+            } else {
+                let h_floor = (h_pt * 0.35).max(4.0);
+                ((h_pt * cos_a - w_pt * sin_a) / deinflate_denom).clamp(h_floor, h_pt)
+            };
+            let char_h = (true_h_pt / safe_h).clamp(1e-4, nr.h.max(1e-4));
+            let word_cx = nr.x + nr.w * 0.5;
+            let word_cy = nr.y + nr.h * 0.5;
+
+            if let Some((px_end, p_cy, p_h)) = prev_right {
+                text.push(' ');
+                let sp_w = nr.x - px_end;
+                if sp_w > 1e-5 {
+                    let sp_h = ((p_h + char_h) * 0.5).max(1e-4);
+                    let sp_cy = (p_cy + word_cy) * 0.5;
+                    let sp_y = (sp_cy - sp_h * 0.5).clamp(0.0, (1.0 - sp_h).max(0.0));
+                    rects.push([px_end.clamp(0.0, 1.0), sp_y, sp_w.clamp(1e-5, 1.0), sp_h]);
+                } else {
+                    rects.push([0.0, 0.0, 0.0, 0.0]);
+                }
+                angles.push(visual_angle_deg);
+            }
+
+            let chars: Vec<char> = wb.text.chars().collect();
+            let weights: Vec<f32> = chars.iter().map(|&c| char_relative_width(c)).collect();
+            let total_w: f32 = weights.iter().sum();
+            let use_uniform = total_w <= 1e-6;
+            let denom = if use_uniform {
+                chars.len().max(1) as f32
+            } else {
+                total_w
+            };
+
+            let mut acc = 0.0f32;
+            let mut last_rect = [
+                nr.x.clamp(0.0, 1.0),
+                (word_cy - char_h * 0.5).clamp(0.0, (1.0 - char_h).max(0.0)),
+                (nr.w / chars.len().max(1) as f32).max(1e-5),
+                char_h,
+            ];
+            for (ci, &ch) in chars.iter().enumerate() {
+                let w_c = if use_uniform { 1.0 } else { weights[ci] };
+                if w_c <= 0.0 {
+                    text.push(ch);
+                    rects.push(last_rect);
+                    angles.push(visual_angle_deg);
+                    continue;
+                }
+                let f0 = acc / denom;
+                let f1 = (acc + w_c) / denom;
+                acc += w_c;
+
+                let cx0 = (nr.x + f0 * nr.w).clamp(0.0, 1.0);
+                let cw = ((f1 - f0) * nr.w).max(1e-5);
+                let char_cx = cx0 + cw * 0.5;
+                let char_cy = word_cy + (char_cx - word_cx) * slope_norm;
+                let cy0 = (char_cy - char_h * 0.5).clamp(0.0, (1.0 - char_h).max(0.0));
+                let rect = [cx0, cy0, cw, char_h];
+                last_rect = rect;
+
+                text.push(ch);
+                rects.push(rect);
+                angles.push(visual_angle_deg);
+            }
+
+            prev_right = Some((nr.x + nr.w, word_cy, char_h));
+        }
+    }
+
+    PageTextMap {
+        text,
+        rects,
+        angles,
+        page_width_pt: Some(safe_w),
+        page_height_pt: Some(safe_h),
+        has_unrecognized_images: false,
+    }
+}
+
+/// Merge existing native `PageTextMap` with newly recognized image `PageTextMap`, preserving
+/// native text order and content verbatim at the front and appending image text after a newline.
+pub fn merge_native_and_ocr_text_maps(
+    mut native: PageTextMap,
+    ocr: PageTextMap,
+) -> PageTextMap {
+    native.has_unrecognized_images = false;
+    if ocr.text.trim().is_empty() {
+        return native;
+    }
+    if native.text.trim().is_empty() {
+        return PageTextMap {
+            text: ocr.text,
+            rects: ocr.rects,
+            angles: ocr.angles,
+            page_width_pt: native.page_width_pt.or(ocr.page_width_pt),
+            page_height_pt: native.page_height_pt.or(ocr.page_height_pt),
+            has_unrecognized_images: false,
+        };
+    }
+
+    // Ensure angles vector matches native char count before appending
+    let native_len = native.text.chars().count();
+    if native.angles.len() < native_len {
+        native.angles.resize(native_len, -1.0);
+    }
+    if !native.text.ends_with('\n') {
+        native.text.push('\n');
+        native.rects.push([0.0, 0.0, 0.0, 0.0]);
+        native.angles.push(-1.0);
+    }
+    native.text.push_str(&ocr.text);
+    native.rects.extend_from_slice(&ocr.rects);
+    native.angles.extend_from_slice(&ocr.angles);
+    native
 }
 
 #[cfg(test)]

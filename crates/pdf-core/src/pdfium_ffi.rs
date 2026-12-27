@@ -45,6 +45,7 @@ pub const FPDF_GRAYSCALE: c_int = 0x08;
 pub const FPDF_FORCEHALFTONE: c_int = 0x0400;
 pub const FPDF_PRINTING: c_int = 0x800;
 
+pub const FPDF_BITMAP_BGRX: c_int = 3;
 pub const FPDF_BITMAP_BGRA: c_int = 4;
 
 pub const FPDF_PAGEOBJ_TEXT: c_int = 1;

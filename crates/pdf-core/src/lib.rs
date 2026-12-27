@@ -1,5 +1,6 @@
 pub mod annotations;
 pub mod atomic_io;
+pub mod blank_pages;
 pub mod compress;
 pub mod coords;
 pub mod document_ops;
@@ -10,6 +11,9 @@ pub mod objects;
 pub mod ocr;
 pub mod organize;
 pub mod pdfium_ffi;
+pub mod photo_light;
+pub mod photo_rectify;
+pub mod photo_scan;
 pub mod printing;
 pub mod redact;
 pub mod reflow;
@@ -27,22 +31,29 @@ pub use atomic_io::atomic_write_file;
 pub use security::enrich_pdf_metadata_and_outlines;
 
 #[cfg(test)]
+mod image_embed_tests;
+#[cfg(test)]
+mod image_text_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod text_block_tests;
 
+use document_ops::MergeSource;
 use pdfium_ffi::{evict_cached_doc, with_cached_doc, with_pdfium, OwnedDoc, OwnedPage};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use types::{
-    AnnotationInfo, BookmarkNode, CompressMode, CompressPdfReq, CompressPreset, CompressProgress,
+    AnnotationInfo, BlankPage, BlankPagesProgress, BookmarkNode, CombinePage, CompressMode,
+    CompressPdfReq, CompressPreset, CompressProgress,
     CompressResult, CreateAnnotationReq, DocInfo, DocSearchResult, FitMode, FontFamilyInfo,
-    InsertShapeReq, MergeInput, NormRect, ObjectStyleExtReq, OcrLangInfo, OcrPagesReq,
+    InsertShapeReq, MergeInput, MergeProbe, NormRect, ObjectStyleExtReq, OcrLangInfo, OcrPagesReq,
     OcrPagesResult, OrganizeStep, PageDimensionInfo, PageNumberConfig, PageObjectInfo,
     PageTextMap, ParagraphInfo, PdfError, PdfMetadataInfo, PdfMetadataUpdate, PdfResult,
-    PdfSignatureStatus, PdfSpaceAudit, PrintConfig, PrinterInfo, ReplaceParagraphReq, ScanCleanOptions,
+    PdfSignatureStatus, PdfSpaceAudit, PhotoScanInfo, PhotoScanItem, PhotoScanOptions,
+    PhotoScanProgress, PrintConfig, PrinterInfo, ReplaceParagraphReq, ScanCleanOptions,
     ScanCleanPageReport, ScanCleanProgress, ScanCleanResult, ScanPageInfo, SearchMatch,
     ShapeTextSpec, SignPdfReq, SigningCertInfo, SmartSearchResponse, WatermarkConfig,
 };
@@ -65,8 +76,157 @@ pub(crate) fn keep_com_alive() {
 const MAX_UNDO_BYTES: usize = 150 * 1024 * 1024;
 const MAX_UNDO_STEPS: usize = 20;
 const MAX_THUMB_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_OCR_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const SEARCH_CHUNK_PAGES: usize = 24;
 const SEARCH_MAX_MATCHES: usize = 5000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum OcrCacheKind {
+    SearchWords,
+    ImageTextMap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct OcrCacheKey {
+    kind: OcrCacheKind,
+    doc_id: String,
+    revision: u64,
+    page_index: usize,
+}
+
+#[derive(Clone)]
+enum OcrCacheValue {
+    SearchWords(Vec<ocr::OcrWordBox>),
+    ImageTextMap(PageTextMap),
+}
+
+impl OcrCacheValue {
+    fn approx_bytes(&self) -> usize {
+        match self {
+            OcrCacheValue::SearchWords(words) => {
+                64 + words
+                    .iter()
+                    .map(|w| std::mem::size_of::<ocr::OcrWordBox>() + w.text.capacity())
+                    .sum::<usize>()
+            }
+            OcrCacheValue::ImageTextMap(tm) => {
+                64 + tm.text.capacity()
+                    + tm.rects.capacity() * std::mem::size_of::<[f32; 4]>()
+                    + tm.angles.capacity() * std::mem::size_of::<f32>()
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct OcrLruCache {
+    entries: Vec<(OcrCacheKey, OcrCacheValue, usize)>,
+    total_bytes: usize,
+}
+
+impl OcrLruCache {
+    fn get_search_words(&mut self, doc_id: &str, revision: u64, page_index: usize) -> Option<Vec<ocr::OcrWordBox>> {
+        let key = OcrCacheKey {
+            kind: OcrCacheKind::SearchWords,
+            doc_id: doc_id.to_string(),
+            revision,
+            page_index,
+        };
+        match self.get_raw(&key)? {
+            OcrCacheValue::SearchWords(w) => Some(w),
+            _ => None,
+        }
+    }
+
+    fn insert_search_words(&mut self, doc_id: String, revision: u64, page_index: usize, words: Vec<ocr::OcrWordBox>) {
+        self.insert_raw(
+            OcrCacheKey {
+                kind: OcrCacheKind::SearchWords,
+                doc_id,
+                revision,
+                page_index,
+            },
+            OcrCacheValue::SearchWords(words),
+        );
+    }
+
+    fn get_image_text_map(&mut self, doc_id: &str, revision: u64, page_index: usize) -> Option<PageTextMap> {
+        let key = OcrCacheKey {
+            kind: OcrCacheKind::ImageTextMap,
+            doc_id: doc_id.to_string(),
+            revision,
+            page_index,
+        };
+        match self.get_raw(&key)? {
+            OcrCacheValue::ImageTextMap(tm) => Some(tm),
+            _ => None,
+        }
+    }
+
+    fn insert_image_text_map(&mut self, doc_id: String, revision: u64, page_index: usize, tm: PageTextMap) {
+        self.insert_raw(
+            OcrCacheKey {
+                kind: OcrCacheKind::ImageTextMap,
+                doc_id,
+                revision,
+                page_index,
+            },
+            OcrCacheValue::ImageTextMap(tm),
+        );
+    }
+
+    fn get_raw(&mut self, key: &OcrCacheKey) -> Option<OcrCacheValue> {
+        let pos = self.entries.iter().position(|(k, _, _)| k == key)?;
+        let last = self.entries.len() - 1;
+        if pos != last {
+            let item = self.entries.remove(pos);
+            self.entries.push(item);
+        }
+        Some(self.entries.last().unwrap().1.clone())
+    }
+
+    fn insert_raw(&mut self, key: OcrCacheKey, val: OcrCacheValue) {
+        if let Some(pos) = self.entries.iter().position(|(k, _, _)| k == &key) {
+            let (_, _, old_bytes) = self.entries.remove(pos);
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+        let bytes = val.approx_bytes();
+        if bytes > MAX_OCR_CACHE_BYTES {
+            return;
+        }
+        while self.total_bytes + bytes > MAX_OCR_CACHE_BYTES && !self.entries.is_empty() {
+            let (_, _, old_bytes) = self.entries.remove(0);
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+        self.total_bytes += bytes;
+        self.entries.push((key, val, bytes));
+    }
+
+    fn evict_doc(&mut self, doc_id: &str) {
+        self.entries.retain(|(k, _, bytes)| {
+            if k.doc_id == doc_id {
+                self.total_bytes = self.total_bytes.saturating_sub(*bytes);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn evict_page(&mut self, doc_id: &str, page_index: usize, old_rev: u64, new_rev: u64) {
+        self.entries.retain_mut(|(k, _, bytes)| {
+            if k.doc_id == doc_id && (k.page_index == page_index || k.revision != old_rev) {
+                self.total_bytes = self.total_bytes.saturating_sub(*bytes);
+                false
+            } else {
+                if k.doc_id == doc_id && k.revision == old_rev {
+                    k.revision = new_rev;
+                }
+                true
+            }
+        });
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ThumbCacheKey {
@@ -205,7 +365,13 @@ impl DocSession {
 pub struct DocumentManager {
     sessions: Mutex<HashMap<String, DocSession>>,
     thumb_cache: Mutex<ThumbLruCache>,
-    ocr_page_cache: Mutex<HashMap<(String, u64, usize), Vec<ocr::OcrWordBox>>>,
+    ocr_page_cache: Mutex<OcrLruCache>,
+    /// Serializes on-demand image-text OCR so at most one page is recognized at a time while
+    /// keeping `sessions` and `PDFIUM_LOCK` completely free during recognition.
+    ocr_run_lock: Mutex<()>,
+    photo_decode_cache: Mutex<photo_scan::PhotoDecodeCache>,
+    photo_preview_cancels: Mutex<HashMap<String, (u64, Arc<AtomicBool>)>>,
+    photo_preview_seq: std::sync::atomic::AtomicU64,
 }
 
 impl Default for DocumentManager {
@@ -219,13 +385,33 @@ impl DocumentManager {
         Self {
             sessions: Mutex::new(HashMap::new()),
             thumb_cache: Mutex::new(ThumbLruCache::default()),
-            ocr_page_cache: Mutex::new(HashMap::new()),
+            ocr_page_cache: Mutex::new(OcrLruCache::default()),
+            ocr_run_lock: Mutex::new(()),
+            photo_decode_cache: Mutex::new(photo_scan::PhotoDecodeCache::default()),
+            photo_preview_cancels: Mutex::new(HashMap::new()),
+            photo_preview_seq: std::sync::atomic::AtomicU64::new(1),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn photo_cache_stats(&self) -> (usize, usize) {
+        self.photo_decode_cache.lock().unwrap().stats()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn photo_observer_stats(&self) -> (usize, usize, usize) {
+        self.photo_decode_cache.lock().unwrap().observer_stats()
     }
 
     #[cfg(test)]
     pub(crate) fn thumb_cache_stats(&self) -> (usize, usize) {
         let g = self.thumb_cache.lock().unwrap();
+        (g.entries.len(), g.total_bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ocr_cache_stats(&self) -> (usize, usize) {
+        let g = self.ocr_page_cache.lock().unwrap();
         (g.entries.len(), g.total_bytes)
     }
 
@@ -249,10 +435,7 @@ impl DocumentManager {
     fn invalidate_doc_caches(&self, doc_id: &str) {
         evict_cached_doc(doc_id);
         self.thumb_cache.lock().unwrap().evict_doc(doc_id);
-        self.ocr_page_cache
-            .lock()
-            .unwrap()
-            .retain(|(id, _, _), _| id != doc_id);
+        self.ocr_page_cache.lock().unwrap().evict_doc(doc_id);
     }
 
     fn invalidate_page_caches(
@@ -267,16 +450,10 @@ impl DocumentManager {
             .lock()
             .unwrap()
             .evict_page(doc_id, page_index, old_rev, new_rev);
-        let mut ocr = self.ocr_page_cache.lock().unwrap();
-        let moved: Vec<((String, u64, usize), Vec<ocr::OcrWordBox>)> = ocr
-            .iter()
-            .filter(|((id, rev, pg), _)| id == doc_id && *rev == old_rev && *pg != page_index)
-            .map(|((id, _, pg), v)| ((id.clone(), new_rev, *pg), v.clone()))
-            .collect();
-        ocr.retain(|(id, rev, pg), _| !(id == doc_id && (*pg == page_index || *rev == old_rev)));
-        for (k, v) in moved {
-            ocr.insert(k, v);
-        }
+        self.ocr_page_cache
+            .lock()
+            .unwrap()
+            .evict_page(doc_id, page_index, old_rev, new_rev);
     }
 
     fn inspect_doc(
@@ -342,6 +519,7 @@ impl DocumentManager {
             can_undo: !session.undo_stack.is_empty(),
             can_redo: !session.redo_stack.is_empty(),
             revision: session.revision,
+            is_encrypted: session.is_encrypted,
         }
     }
 
@@ -477,10 +655,7 @@ impl DocumentManager {
         self.sessions.lock().unwrap().remove(doc_id);
         pdfium_ffi::close_cached_doc(doc_id);
         self.thumb_cache.lock().unwrap().evict_doc(doc_id);
-        self.ocr_page_cache
-            .lock()
-            .unwrap()
-            .retain(|(id, _, _), _| id != doc_id);
+        self.ocr_page_cache.lock().unwrap().evict_doc(doc_id);
     }
 
     pub fn open_summary(&self) -> (usize, bool) {
@@ -1190,9 +1365,11 @@ impl DocumentManager {
                             let needs_ocr =
                                 enable_ocr && search::page_needs_ocr(api, doc, p_idx, &tm.text);
                             let payload = if needs_ocr {
-                                let cache_key = (doc_id.clone(), rev, p_idx);
                                 let cached_hit = {
-                                    self.ocr_page_cache.lock().unwrap().get(&cache_key).cloned()
+                                    self.ocr_page_cache
+                                        .lock()
+                                        .unwrap()
+                                        .get_search_words(doc_id, rev, p_idx)
                                 };
                                 if let Some(words) = cached_hit {
                                     PageOcrPayload::Cached(words)
@@ -1229,11 +1406,12 @@ impl DocumentManager {
                         PageOcrPayload::PendingBgra { w, h, bgra } => {
                             match ocr::recognize_bgra_words(&bgra, w, h, None) {
                                 Ok(words) => {
-                                    let cache_key = (doc_id.clone(), rev, p_idx);
-                                    self.ocr_page_cache
-                                        .lock()
-                                        .unwrap()
-                                        .insert(cache_key, words.clone());
+                                    self.ocr_page_cache.lock().unwrap().insert_search_words(
+                                        doc_id.clone(),
+                                        rev,
+                                        p_idx,
+                                        words.clone(),
+                                    );
                                     doc_ocr_pages += 1;
                                     Some(words)
                                 }
@@ -1672,6 +1850,23 @@ impl DocumentManager {
         })
     }
 
+    pub fn delete_pages(&self, doc_id: &str, pages: &[usize]) -> PdfResult<DocInfo> {
+        self.mutate_in_place_ex(doc_id, true, |api, doc| {
+            organize::delete_pages(api, doc, pages)
+        })
+    }
+
+    pub fn insert_blank_page(
+        &self,
+        doc_id: &str,
+        at: usize,
+        like: usize,
+    ) -> PdfResult<DocInfo> {
+        self.mutate_in_place_ex(doc_id, true, |api, doc| {
+            organize::insert_blank_page(api, doc, at, like)
+        })
+    }
+
     pub fn split_page_grid(
         &self,
         doc_id: &str,
@@ -1780,9 +1975,132 @@ impl DocumentManager {
         flatten_dpi: Option<u32>,
         output_path: &str,
     ) -> PdfResult<String> {
-        let out_bytes = with_pdfium(|api| document_ops::merge_files(api, inputs, flatten_dpi))?;
+        let (out_bytes, _) = self.merge_inputs(inputs, flatten_dpi)?;
         atomic_write_file(output_path, &out_bytes)?;
         Ok(output_path.to_string())
+    }
+
+    /// Merges into a new unsaved tab.
+    pub fn merge_files_to_doc(
+        &self,
+        inputs: &[MergeInput],
+        flatten_dpi: Option<u32>,
+        file_name: &str,
+    ) -> PdfResult<DocInfo> {
+        let (out_bytes, out_pw) = self.merge_inputs(inputs, flatten_dpi)?;
+        self.open_detached_bytes(out_bytes, file_name.to_string(), None, true, out_pw)
+    }
+
+    /// Reads one entry of the merge list. A missing or wrong password is an answer, not an error.
+    pub fn probe_merge_input(&self, input: &MergeInput) -> PdfResult<MergeProbe> {
+        let MergeSource::Pdf { bytes, password, .. } = self.load_merge_source(input)? else {
+            return Ok(MergeProbe { page_count: 1, is_encrypted: false, needs_password: false });
+        };
+        let probed = with_pdfium(|api| {
+            let doc = OwnedDoc::from_arc_bytes(api, bytes, password.as_deref())?;
+            Ok((doc.page_count(), doc.is_encrypted()))
+        });
+        match probed {
+            Ok((page_count, is_encrypted)) => {
+                Ok(MergeProbe { page_count, is_encrypted, needs_password: false })
+            }
+            Err(PdfError::LoadFailed(4)) => {
+                Ok(MergeProbe { page_count: 0, is_encrypted: true, needs_password: true })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// First page of a merge list entry as an image.
+    pub fn merge_input_thumb(&self, input: &MergeInput, max_width: u32) -> PdfResult<Vec<u8>> {
+        match input {
+            MergeInput::Image { path, .. } => self.read_image_thumb_png(path, max_width),
+            _ => {
+                let MergeSource::Pdf { bytes, password, .. } = self.load_merge_source(input)? else {
+                    return Err(PdfError::Other("Not a PDF".into()));
+                };
+                with_pdfium(|api| {
+                    let doc = OwnedDoc::from_arc_bytes(api, bytes, password.as_deref())?;
+                    render::render_thumbnail_jpeg(api, &doc, 0, max_width)
+                })
+            }
+        }
+    }
+
+    /// A file that is open in a tab is taken from the tab, with its unsaved edits and password.
+    fn load_merge_source(&self, input: &MergeInput) -> PdfResult<MergeSource> {
+        let from_session = |s: &DocSession| MergeSource::Pdf {
+            file_name: s.file_name.clone(),
+            bytes: Arc::clone(&s.bytes),
+            password: s.password.clone(),
+        };
+        let base_name = |path: &str| {
+            Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.to_string())
+        };
+        match input {
+            MergeInput::Doc { doc_id } => {
+                let guard = self.sessions.lock().unwrap();
+                guard
+                    .get(doc_id)
+                    .map(from_session)
+                    .ok_or_else(|| PdfError::DocNotFound(doc_id.clone()))
+            }
+            MergeInput::Pdf { path, password } => {
+                let norm = |p: &str| p.replace('\\', "/").to_lowercase();
+                let wanted = norm(path);
+                let open = {
+                    let guard = self.sessions.lock().unwrap();
+                    guard
+                        .values()
+                        .find(|s| s.file_path.as_deref().is_some_and(|p| norm(p) == wanted))
+                        .map(from_session)
+                };
+                match open {
+                    Some(src) => Ok(src),
+                    None => Ok(MergeSource::Pdf {
+                        file_name: base_name(path),
+                        bytes: Arc::new(std::fs::read(path)?),
+                        password: password.clone().filter(|p| !p.is_empty()),
+                    }),
+                }
+            }
+            MergeInput::Image { path, width_pt, height_pt } => Ok(MergeSource::Image {
+                file_name: base_name(path),
+                bytes: std::fs::read(path)?,
+                width_pt: *width_pt,
+                height_pt: *height_pt,
+            }),
+        }
+    }
+
+    /// The result is protected like the first protected source, as in `combine_pages_to_doc`.
+    fn merge_inputs(
+        &self,
+        inputs: &[MergeInput],
+        flatten_dpi: Option<u32>,
+    ) -> PdfResult<(Vec<u8>, Option<String>)> {
+        let sources = inputs
+            .iter()
+            .map(|i| self.load_merge_source(i))
+            .collect::<PdfResult<Vec<_>>>()?;
+        let mut prot = None;
+        let mut out_pw = None;
+        for src in &sources {
+            if let MergeSource::Pdf { file_name, bytes, password } = src {
+                prot = security::extract_protection(bytes, password.as_deref()).map_err(|e| {
+                    PdfError::Other(format!("Failed to load {file_name}: {e}"))
+                })?;
+                if prot.is_some() {
+                    out_pw = password.clone();
+                    break;
+                }
+            }
+        }
+        let plain = document_ops::merge_sources(&sources, flatten_dpi)?;
+        Ok((security::maybe_reapply_protection(plain, prot.as_ref())?, out_pw))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1871,6 +2189,85 @@ impl DocumentManager {
         let out_pw = if prot.is_some() { pw } else { None };
         let new_name = self.derived_doc_name(doc_id, "extracted");
         self.open_detached_bytes(final_bytes, new_name, None, true, out_pw)
+    }
+
+    pub fn combine_pages_to_doc(
+        &self,
+        pages: &[CombinePage],
+        file_name: &str,
+    ) -> PdfResult<DocInfo> {
+        if pages.is_empty() {
+            return Err(PdfError::Other("No pages specified to combine".into()));
+        }
+
+        struct SnapSource {
+            doc_id: String,
+            file_name: String,
+            bytes: Arc<Vec<u8>>,
+            password: Option<String>,
+            is_encrypted: bool,
+        }
+
+        let mut unique_sources: Vec<SnapSource> = Vec::new();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+
+        for pick in pages {
+            if seen.contains_key(&pick.doc_id) {
+                continue;
+            }
+            let (bytes, password, is_encrypted) = self.read_snapshot_with_enc(&pick.doc_id)?;
+            let src_name = self
+                .get_doc_info(&pick.doc_id)
+                .map(|d| d.file_name)
+                .unwrap_or_else(|_| pick.doc_id.clone());
+            seen.insert(pick.doc_id.clone(), unique_sources.len());
+            unique_sources.push(SnapSource {
+                doc_id: pick.doc_id.clone(),
+                file_name: src_name,
+                bytes: Arc::new(bytes),
+                password,
+                is_encrypted,
+            });
+        }
+
+        let mut prot: Option<security::PdfProtection> = None;
+        let mut out_pw: Option<String> = None;
+        for src in &unique_sources {
+            if src.is_encrypted {
+                let extracted = security::extract_protection(&src.bytes, src.password.as_deref())
+                    .map_err(|e| {
+                        PdfError::Other(format!(
+                            "Failed to preserve protection from {}: {}",
+                            src.file_name, e
+                        ))
+                    })?;
+                if extracted.is_some() {
+                    prot = extracted;
+                    out_pw = src.password.clone();
+                    break;
+                }
+            }
+        }
+
+        let source_refs: Vec<document_ops::CombineSource<'_>> = unique_sources
+            .iter()
+            .map(|s| document_ops::CombineSource {
+                doc_id: s.doc_id.as_str(),
+                file_name: s.file_name.as_str(),
+                bytes: Arc::clone(&s.bytes),
+                password: s.password.as_deref(),
+                is_encrypted: s.is_encrypted,
+            })
+            .collect();
+
+        let plain_out = document_ops::combine_pages(&source_refs, pages)?;
+        let final_bytes = security::maybe_reapply_protection(plain_out, prot.as_ref())?;
+        let out_name = if file_name.trim().is_empty() {
+            "Combined.pdf".to_string()
+        } else {
+            file_name.trim().to_string()
+        };
+        self.open_detached_bytes(final_bytes, out_name, None, true, out_pw)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1965,6 +2362,101 @@ impl DocumentManager {
             || self.read_snapshot_arc(doc_id),
             |api, doc| render::get_page_text_map(api, doc, page_index),
         )
+    }
+
+    /// Returns the page's text map merged with on-demand OCR text from visible image regions
+    /// (>= 40 pt, skipping images that already carry an embedded `3 Tr` OCR layer).
+    ///
+    /// Never modifies the PDF document (`dirty` and `revision` stay unchanged), renders bitmaps
+    /// under `PDFIUM_LOCK`, executes OCR strictly outside `sessions` and `PDFIUM_LOCK` one page
+    /// at a time, and caches results under the shared `MAX_OCR_CACHE_BYTES` budget.
+    pub fn get_page_image_text_map(
+        &self,
+        doc_id: &str,
+        page_index: usize,
+    ) -> PdfResult<PageTextMap> {
+        self.get_page_image_text_map_inner(doc_id, page_index, ocr::IMAGE_SELECT_DEFAULT_DPI, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_page_image_text_map_at_dpi(
+        &self,
+        doc_id: &str,
+        page_index: usize,
+        base_dpi: f32,
+    ) -> PdfResult<PageTextMap> {
+        self.get_page_image_text_map_inner(doc_id, page_index, base_dpi, false)
+    }
+
+    fn get_page_image_text_map_inner(
+        &self,
+        doc_id: &str,
+        page_index: usize,
+        base_dpi: f32,
+        use_cache: bool,
+    ) -> PdfResult<PageTextMap> {
+        let rev = self.read_revision(doc_id)?;
+        if use_cache {
+            if let Some(hit) = self
+                .ocr_page_cache
+                .lock()
+                .unwrap()
+                .get_image_text_map(doc_id, rev, page_index)
+            {
+                return Ok(hit);
+            }
+        }
+
+        // Fast check without waiting on `ocr_run_lock`: if the page has no unrecognized image
+        // regions, return native text map immediately.
+        let quick_tm = with_cached_doc(
+            doc_id,
+            rev,
+            || self.read_snapshot_arc(doc_id),
+            |api, doc| render::get_page_text_map(api, doc, page_index),
+        )?;
+        if !quick_tm.has_unrecognized_images {
+            return Ok(quick_tm);
+        }
+
+        // Serialize OCR execution one page at a time without holding `sessions` or `PDFIUM_LOCK`.
+        let _ocr_guard = self
+            .ocr_run_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let rev = self.read_revision(doc_id)?;
+        if use_cache {
+            if let Some(hit) = self
+                .ocr_page_cache
+                .lock()
+                .unwrap()
+                .get_image_text_map(doc_id, rev, page_index)
+            {
+                return Ok(hit);
+            }
+        }
+
+        // Phase 1 (under `PDFIUM_LOCK`): inspect & render BGRA image buffer(s) only.
+        let prepared = with_cached_doc(
+            doc_id,
+            rev,
+            || self.read_snapshot_arc(doc_id),
+            |api, doc| ocr::prepare_page_image_ocr_payload(api, doc, page_index, base_dpi),
+        )?;
+
+        // Phase 2 (completely outside `sessions` and `PDFIUM_LOCK`): run OCR & build merged map.
+        let merged = ocr::run_page_image_ocr_payload(prepared)?;
+
+        if use_cache && self.read_revision(doc_id).ok() == Some(rev) {
+            self.ocr_page_cache.lock().unwrap().insert_image_text_map(
+                doc_id.to_string(),
+                rev,
+                page_index,
+                merged.clone(),
+            );
+        }
+        Ok(merged)
     }
 
     pub fn list_printers(&self) -> PdfResult<Vec<PrinterInfo>> {
@@ -2442,6 +2934,31 @@ impl DocumentManager {
         scan_clean::detect_scanned_pages(&bytes)
     }
 
+    /// Detect blank and nearly-blank pages without holding the session lock while rendering.
+    pub fn detect_blank_pages<F>(
+        &self,
+        doc_id: &str,
+        cancel: &AtomicBool,
+        on_progress: F,
+    ) -> PdfResult<Vec<BlankPage>>
+    where
+        F: FnMut(BlankPagesProgress),
+    {
+        let (rev, bytes, password, page_count) = {
+            let guard = self.sessions.lock().unwrap();
+            let s = guard
+                .get(doc_id)
+                .ok_or_else(|| PdfError::DocNotFound(doc_id.to_string()))?;
+            (
+                s.revision,
+                Arc::clone(&s.bytes),
+                s.password.clone(),
+                s.cached_pages.len(),
+            )
+        };
+        blank_pages::detect_blank_pages(doc_id, rev, bytes, password, page_count, cancel, on_progress)
+    }
+
     /// Before/after PNG preview of cleaning one scanned page (document unchanged).
     pub fn preview_scan_clean(
         &self,
@@ -2503,6 +3020,78 @@ impl DocumentManager {
             original_bytes,
             new_bytes,
         })
+    }
+
+    pub fn analyze_photo(&self, path: &str) -> PdfResult<PhotoScanInfo> {
+        photo_scan::analyze_photo_cached(&self.photo_decode_cache, path)
+    }
+
+    pub fn photo_display_jpeg(&self, path: &str, max_side: u32) -> PdfResult<Vec<u8>> {
+        photo_scan::photo_display_jpeg_cached(&self.photo_decode_cache, path, max_side)
+    }
+
+    pub fn preview_photo_scan(
+        &self,
+        item: &PhotoScanItem,
+        opts: &PhotoScanOptions,
+        max_side: u32,
+    ) -> PdfResult<Vec<u8>> {
+        let seq = self.photo_preview_seq.fetch_add(1, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut map = self.photo_preview_cancels.lock().unwrap();
+            if let Some((_, prev)) = map.insert(item.path.clone(), (seq, Arc::clone(&cancel))) {
+                prev.store(true, Ordering::Relaxed);
+            }
+        }
+        let res = photo_scan::preview_photo_scan_cached(
+            &self.photo_decode_cache,
+            item,
+            opts,
+            max_side,
+            &cancel,
+        );
+        {
+            let mut map = self.photo_preview_cancels.lock().unwrap();
+            if map.get(&item.path).is_some_and(|(s, _)| *s == seq) {
+                map.remove(&item.path);
+            }
+        }
+        res
+    }
+
+    pub fn clear_photo_scan_cache(&self) {
+        {
+            let mut map = self.photo_preview_cancels.lock().unwrap();
+            for (_, (_, cancel)) in map.drain() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        self.photo_decode_cache.lock().unwrap().clear();
+    }
+
+    pub fn photos_to_scan_pdf<F>(
+        &self,
+        items: &[PhotoScanItem],
+        opts: &PhotoScanOptions,
+        cancel: &AtomicBool,
+        on_progress: F,
+    ) -> PdfResult<DocInfo>
+    where
+        F: FnMut(PhotoScanProgress),
+    {
+        let bytes = photo_scan::build_photos_scan_pdf(
+            &self.photo_decode_cache,
+            items,
+            opts,
+            cancel,
+            on_progress,
+        )?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PdfError::Other("cancelled".into()));
+        }
+        let name = photo_scan::local_scan_pdf_name();
+        self.open_detached_bytes(bytes, name, None, true, None)
     }
 
     pub fn apply_redactions(

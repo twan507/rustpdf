@@ -10,8 +10,8 @@
 //!   stays shut, and the version they then see on screen is put off for a day.
 
 use crate::commands::{self, AppState};
-use crate::update_state::{read_state, MachineDirs, MachineState};
-use crate::updater::{self, is_newer, UpdateService};
+use crate::update_state::{read_state, waiting_since, MachineDirs, MachineState};
+use crate::updater::{self, is_newer, is_urgent, UpdateService};
 use crate::{handoff, single_instance, window_ipc};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -25,9 +25,10 @@ use tauri::{Emitter, Manager};
 pub const WINDOW_LABEL: &str = "update-prompt";
 pub const PROMPT_MUTEX: &str = r"Local\RustPDF_UpdatePrompt";
 /// Held by whichever RustPDF window is running a check the user started.
-const MANUAL_CHECK_MUTEX: &str = r"Local\RustPDF_ManualUpdateCheck";
+pub(crate) const MANUAL_CHECK_MUTEX: &str = r"Local\RustPDF_ManualUpdateCheck";
 const REMIND_FILE: &str = "update_remind.json";
-pub const REMIND_EVERY_SECS: i64 = 24 * 60 * 60;
+pub const REMIND_EVERY_SECS: i64 = 7 * 24 * 60 * 60;
+pub const URGENT_REMIND_EVERY_SECS: i64 = 24 * 60 * 60;
 const FIRST_LOOK: Duration = Duration::from_secs(20);
 const LOOK_EVERY: Duration = Duration::from_secs(3);
 const SCREEN_POLL: Duration = Duration::from_secs(60);
@@ -41,6 +42,12 @@ const FIRST_PAINT: Duration = Duration::from_millis(200);
 pub struct Remind {
     pub version: String,
     pub until: i64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::updater::deserialize_urgent_before"
+    )]
+    pub urgent_before: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -64,7 +71,10 @@ pub struct InAppReminderCheck<'a> {
     pub window_open: bool,
     pub standalone_held: bool,
     pub manual_check: bool,
+    pub current_version: &'a str,
     pub ready_version: Option<&'a str>,
+    pub urgent_before: Option<&'a str>,
+    pub waiting_since: Option<i64>,
     pub remind: Option<&'a Remind>,
     pub screen_free: bool,
     pub now: i64,
@@ -82,20 +92,65 @@ pub fn should_show_in_app_reminder(c: &InAppReminderCheck<'_>) -> bool {
     {
         return false;
     }
-    let Some(ver) = c.ready_version else {
+    if c.ready_version.is_none() {
         return false;
-    };
-    is_due(c.remind, ver, c.now)
+    }
+    is_due(
+        c.current_version,
+        c.urgent_before,
+        c.waiting_since,
+        c.remind,
+        c.now,
+    )
 }
 
-/// Returns true when the user should be reminded about `version` at `now`.
-/// A different version reminds immediately; an `until` farther than 24h ahead indicates
-/// past clock skew and is also treated as due.
-pub fn is_due(remind: Option<&Remind>, version: &str, now: i64) -> bool {
+/// True when the pending update has waited 7 days or is urgent for `current`, ignoring snooze
+/// and the reminder toggle.
+pub fn is_base_due(
+    current: &str,
+    urgent_before: Option<&str>,
+    waiting: Option<i64>,
+    now: i64,
+) -> bool {
+    if is_urgent(urgent_before, current) {
+        return true;
+    }
+    let Some(since) = waiting else {
+        return false;
+    };
+    now >= since && now.saturating_sub(since) >= REMIND_EVERY_SECS
+}
+
+/// Returns true when the user should be reminded at `now`.
+/// Ordinary releases wait 7 days from `waiting_since` and snooze for 7 days (even when a newer
+/// version arrives). Urgent releases (`current < urgent_before`) remind immediately, snooze for
+/// 1 day, and break snooze early only when `urgent_before` increases. A snooze farther ahead than
+/// the maximum allowed window (clock moved backwards) is treated as due.
+pub fn is_due(
+    current: &str,
+    urgent_before: Option<&str>,
+    waiting: Option<i64>,
+    remind: Option<&Remind>,
+    now: i64,
+) -> bool {
+    if !is_base_due(current, urgent_before, waiting, now) {
+        return false;
+    }
     let Some(r) = remind else {
         return true;
     };
-    r.version != version || now >= r.until || r.until - now > REMIND_EVERY_SECS
+    if is_urgent(urgent_before, current) {
+        let raised = match (urgent_before, r.urgent_before.as_deref()) {
+            (Some(_), None) => true,
+            (Some(cur), Some(prev)) => is_newer(cur, prev),
+            _ => false,
+        };
+        if raised {
+            return true;
+        }
+        return now >= r.until || r.until.saturating_sub(now) > URGENT_REMIND_EVERY_SECS;
+    }
+    now >= r.until || r.until.saturating_sub(now) > REMIND_EVERY_SECS
 }
 
 /// Pure decision function for whether `rustpdf.exe update-prompt` should show a reminder window.
@@ -116,7 +171,14 @@ pub fn should_prompt(c: &PromptCheck<'_>) -> bool {
     if !c.installer_exists || !is_newer(&ready.version, c.current_version) {
         return false;
     }
-    is_due(c.remind, &ready.version, c.now)
+    let waiting = waiting_since(c.state.waiting.as_ref(), c.current_version);
+    is_due(
+        c.current_version,
+        ready.urgent_before.as_deref(),
+        waiting,
+        c.remind,
+        c.now,
+    )
 }
 
 pub fn read_remind(app_data: &Path) -> Option<Remind> {
@@ -124,11 +186,25 @@ pub fn read_remind(app_data: &Path) -> Option<Remind> {
     serde_json::from_slice(&raw).ok()
 }
 
-pub fn save_remind(app_data: &Path, version: &str, now: i64) -> std::io::Result<()> {
+pub fn save_remind(
+    app_data: &Path,
+    version: &str,
+    current: &str,
+    urgent_before: Option<&str>,
+    now: i64,
+) -> std::io::Result<()> {
     fs::create_dir_all(app_data)?;
+    let delay = if is_urgent(urgent_before, current) {
+        URGENT_REMIND_EVERY_SECS
+    } else {
+        REMIND_EVERY_SECS
+    };
     let remind = Remind {
         version: version.to_string(),
-        until: now + REMIND_EVERY_SECS,
+        until: now + delay,
+        urgent_before: urgent_before
+            .filter(|u| updater::parse_version(u).is_some())
+            .map(str::to_string),
     };
     let bytes = serde_json::to_vec(&remind)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -213,17 +289,37 @@ impl PromptCtx {
     }
 }
 
-fn current_offer_for(app: &tauri::AppHandle, in_app: bool) -> (Option<String>, &'static str, bool, bool) {
+struct Offer {
+    version: Option<String>,
+    urgent_before: Option<String>,
+    mode: &'static str,
+    installed: bool,
+    busy: bool,
+}
+
+fn current_offer_for(app: &tauri::AppHandle, in_app: bool) -> Offer {
     if in_app {
         let svc = app.state::<UpdateService>();
         let info = svc.info();
+        let (_, urgent_before, _) = svc.ready_meta();
         let installed = info.state == "installed";
         let busy = info.state == "installing" || svc.is_installing();
-        let ver = info.new_version;
-        return (ver, info.mode, installed, busy);
+        return Offer {
+            version: info.new_version,
+            urgent_before,
+            mode: info.mode,
+            installed,
+            busy,
+        };
     }
     let Some(dirs) = MachineDirs::system() else {
-        return (None, "service", false, false);
+        return Offer {
+            version: None,
+            urgent_before: None,
+            mode: "service",
+            installed: false,
+            busy: false,
+        };
     };
     let state = read_state(&dirs);
     let current = env!("CARGO_PKG_VERSION");
@@ -232,14 +328,25 @@ fn current_offer_for(app: &tauri::AppHandle, in_app: bool) -> (Option<String>, &
         .as_ref()
         .filter(|i| i.ok && is_newer(&i.version, current))
     {
-        return (Some(inst.version.clone()), "service", true, false);
+        return Offer {
+            version: Some(inst.version.clone()),
+            urgent_before: None,
+            mode: "service",
+            installed: true,
+            busy: false,
+        };
     }
-    let ver = state
+    let ready = state
         .ready
         .as_ref()
-        .filter(|r| is_newer(&r.version, current) && updater::ready_file_present(&dirs, &state))
-        .map(|r| r.version.clone());
-    (ver, "service", false, false)
+        .filter(|r| is_newer(&r.version, current) && updater::ready_file_present(&dirs, &state));
+    Offer {
+        version: ready.map(|r| r.version.clone()),
+        urgent_before: ready.and_then(|r| r.urgent_before.clone()),
+        mode: "service",
+        installed: false,
+        busy: false,
+    }
 }
 
 fn open_window(app: &tauri::AppHandle) {
@@ -326,9 +433,15 @@ pub fn snooze_current(app: &tauri::AppHandle) {
     let Some(ref app_data) = ctx.app_data else {
         return;
     };
-    let (version, _, _, _) = current_offer_for(app, ctx.in_app);
-    if let Some(ver) = version {
-        let _ = save_remind(app_data, &ver, handoff::unix_now());
+    let offer = current_offer_for(app, ctx.in_app);
+    if let Some(ver) = offer.version {
+        let _ = save_remind(
+            app_data,
+            &ver,
+            env!("CARGO_PKG_VERSION"),
+            offer.urgent_before.as_deref(),
+            handoff::unix_now(),
+        );
     }
 }
 
@@ -355,7 +468,7 @@ impl Drop for ManualCheck {
 }
 
 /// Closes the in-app reminder unless an update is already under way in it.
-fn close_idle_reminder(app: &tauri::AppHandle) {
+pub(crate) fn close_idle_reminder(app: &tauri::AppHandle) {
     let ctx = app.state::<PromptCtx>();
     if ctx.in_app && !ctx.is_busy() && app.get_webview_window(WINDOW_LABEL).is_some() {
         close_window(app);
@@ -389,21 +502,25 @@ pub fn spawn_reminder(app: tauri::AppHandle) {
                     close_idle_reminder(&app);
                 }
                 let prefs = commands::load_user_preferences();
-                let info = app.state::<UpdateService>().info();
-                let ready_ver = if info.state == "ready" {
-                    info.new_version.clone()
+                let svc = app.state::<UpdateService>();
+                let info = svc.info();
+                let (ready_ver, urgent_before, waiting) = if info.state == "ready" {
+                    svc.ready_meta()
                 } else {
-                    None
+                    (None, None, None)
                 };
                 let remind = ctx.app_data.as_deref().and_then(read_remind);
                 let due = should_show_in_app_reminder(&InAppReminderCheck {
                     reminders_enabled: prefs.update_reminders,
                     prompt_busy: ctx.is_busy(),
-                    service_installing: app.state::<UpdateService>().is_installing(),
+                    service_installing: svc.is_installing(),
                     window_open: app.get_webview_window(WINDOW_LABEL).is_some(),
                     standalone_held: single_instance::is_mutex_held(PROMPT_MUTEX),
                     manual_check,
+                    current_version: env!("CARGO_PKG_VERSION"),
                     ready_version: ready_ver.as_deref(),
+                    urgent_before: urgent_before.as_deref(),
+                    waiting_since: waiting,
                     remind: remind.as_ref(),
                     screen_free: screen_free(),
                     now: handoff::unix_now(),
@@ -433,7 +550,7 @@ pub struct PromptInfo {
 #[tauri::command]
 pub fn prompt_info(app: tauri::AppHandle, ctx: tauri::State<'_, PromptCtx>) -> PromptInfo {
     let prefs = commands::load_user_preferences();
-    let (version, mode, installed, svc_busy) = current_offer_for(&app, ctx.in_app);
+    let offer = current_offer_for(&app, ctx.in_app);
     let error = if ctx.in_app {
         let info = app.state::<UpdateService>().info();
         if info.state == "error" {
@@ -446,10 +563,10 @@ pub fn prompt_info(app: tauri::AppHandle, ctx: tauri::State<'_, PromptCtx>) -> P
     };
     PromptInfo {
         current: env!("CARGO_PKG_VERSION").to_string(),
-        version,
-        mode,
-        installed,
-        busy: ctx.is_busy() || svc_busy,
+        version: offer.version,
+        mode: offer.mode,
+        installed: offer.installed,
+        busy: ctx.is_busy() || offer.busy,
         in_app: ctx.in_app,
         lang: prefs.lang,
         theme: prefs.theme,
@@ -464,8 +581,8 @@ pub fn prompt_info(app: tauri::AppHandle, ctx: tauri::State<'_, PromptCtx>) -> P
 pub async fn prompt_update(app: tauri::AppHandle) -> Result<Option<String>, String> {
     let ctx = app.state::<PromptCtx>();
     if ctx.in_app {
-        let (_, mode, _, _) = current_offer_for(&app, true);
-        if mode == "service" {
+        let offer = current_offer_for(&app, true);
+        if offer.mode == "service" {
             ctx.set_busy(true);
         } else {
             // In self mode, clicking "Update now" closes the reminder and opens the confirmation
@@ -622,37 +739,161 @@ mod tests {
             file: format!("RustPDF_{ver}_x64-setup.exe"),
             sha256: "a".repeat(64),
             size: 1024,
+            urgent_before: None,
         }
     }
 
     #[test]
-    fn is_due_covers_missing_snoozed_due_newer_version_and_clock_skew() {
-        assert!(is_due(None, "1.0.1", NOW));
+    fn is_due_covers_waiting_snooze_urgent_clock_skew_and_legacy_file() {
+        const WEEK: i64 = 7 * 24 * 60 * 60;
+        const DAY: i64 = 24 * 60 * 60;
 
-        let snoozed = Remind {
-            version: "1.0.1".into(),
-            until: NOW + REMIND_EVERY_SECS,
+        // Ordinary release without waiting timestamp is NOT due.
+        assert!(!is_due("1.0.3", None, None, None, NOW));
+
+        // Ordinary release waiting < 7 days is NOT due; at 7 days is due.
+        assert!(!is_due("1.0.3", None, Some(NOW - WEEK + 1), None, NOW));
+        assert!(is_due("1.0.3", None, Some(NOW - WEEK), None, NOW));
+        // Clock moved backwards before waiting timestamp -> not due.
+        assert!(!is_due("1.0.3", None, Some(NOW + 10), None, NOW));
+
+        // Ordinary release snoozed for 7 days: stays quiet even if a newer version arrives.
+        let snoozed_week = Remind {
+            version: "1.0.4".into(),
+            until: NOW + WEEK,
+            urgent_before: None,
         };
-        assert!(!is_due(Some(&snoozed), "1.0.1", NOW));
-        assert!(!is_due(Some(&snoozed), "1.0.1", NOW + REMIND_EVERY_SECS - 1));
-        assert!(is_due(Some(&snoozed), "1.0.1", NOW + REMIND_EVERY_SECS));
-        assert!(is_due(Some(&snoozed), "1.0.1", NOW + REMIND_EVERY_SECS + 60));
+        assert!(!is_due("1.0.3", None, Some(NOW - WEEK), Some(&snoozed_week), NOW));
+        assert!(!is_due(
+            "1.0.3",
+            None,
+            Some(NOW - WEEK),
+            Some(&snoozed_week),
+            NOW + WEEK - 1
+        ));
+        assert!(is_due(
+            "1.0.3",
+            None,
+            Some(NOW - WEEK),
+            Some(&snoozed_week),
+            NOW + WEEK
+        ));
+        // Clock skew backwards while snoozed (> 7d ahead) -> due.
+        assert!(is_due(
+            "1.0.3",
+            None,
+            Some(NOW - 2 * WEEK),
+            Some(&snoozed_week),
+            NOW - 1
+        ));
 
-        // Newer version reminds immediately even while previous version is snoozed.
-        assert!(is_due(Some(&snoozed), "1.0.2", NOW + 60));
+        // Urgent release (`current < urgent_before`): due immediately even without waiting timestamp.
+        assert!(is_due("1.0.3", Some("1.0.4"), None, None, NOW));
+        // Urgent release breaks an existing non-urgent 7-day snooze.
+        assert!(is_due(
+            "1.0.3",
+            Some("1.0.4"),
+            Some(NOW - WEEK),
+            Some(&snoozed_week),
+            NOW + 60
+        ));
 
-        // Clock was previously ahead (`until - now > 24h`): treat as due.
-        assert!(is_due(Some(&snoozed), "1.0.1", NOW - 1));
-        assert!(is_due(Some(&snoozed), "1.0.1", NOW - 7 * 86_400));
+        // Urgent release snoozed for 1 day: stays quiet for 1 day unless urgent_before rises.
+        let snoozed_urgent = Remind {
+            version: "1.0.4".into(),
+            until: NOW + DAY,
+            urgent_before: Some("1.0.4".into()),
+        };
+        assert!(!is_due(
+            "1.0.3",
+            Some("1.0.4"),
+            None,
+            Some(&snoozed_urgent),
+            NOW + DAY - 1
+        ));
+        assert!(is_due(
+            "1.0.3",
+            Some("1.0.4"),
+            None,
+            Some(&snoozed_urgent),
+            NOW + DAY
+        ));
+        // urgent_before rises -> breaks snooze immediately.
+        assert!(is_due(
+            "1.0.3",
+            Some("1.0.5"),
+            None,
+            Some(&snoozed_urgent),
+            NOW + 60
+        ));
+        // Clock skew backwards while urgent snooze is active (> 1d ahead) -> due.
+        assert!(is_due(
+            "1.0.3",
+            Some("1.0.4"),
+            None,
+            Some(&snoozed_urgent),
+            NOW - 1
+        ));
+
+        // urgent_before equal to running version is NOT urgent (falls back to 7-day rule).
+        assert!(!is_due("1.0.4", Some("1.0.4"), None, None, NOW));
+        assert!(!is_due(
+            "1.0.4",
+            Some("1.0.4"),
+            Some(NOW - WEEK + 1),
+            None,
+            NOW
+        ));
+        assert!(is_due(
+            "1.0.4",
+            Some("1.0.4"),
+            Some(NOW - WEEK),
+            None,
+            NOW
+        ));
+
+        // Legacy 1.0.3 remind file (no urgent_before field, 1-day snooze).
+        let legacy: Remind =
+            serde_json::from_str(&format!(r#"{{"version":"1.0.4","until":{}}}"#, NOW + DAY))
+                .expect("legacy remind JSON");
+        assert_eq!(legacy.urgent_before, None);
+        assert!(!is_due(
+            "1.0.3",
+            None,
+            Some(NOW - WEEK),
+            Some(&legacy),
+            NOW + 60
+        ));
+        assert!(is_due(
+            "1.0.3",
+            None,
+            Some(NOW - WEEK),
+            Some(&legacy),
+            NOW + DAY
+        ));
+        // Legacy snooze is still broken immediately by an urgent release.
+        assert!(is_due(
+            "1.0.3",
+            Some("1.0.4"),
+            Some(NOW - WEEK),
+            Some(&legacy),
+            NOW + 60
+        ));
     }
 
     #[test]
     fn should_prompt_checks_every_exit_reason() {
+        use crate::update_state::Waiting;
+
         let ready_state = MachineState {
             last_check: Some(NOW),
             last_ok: Some(NOW),
             ready: Some(sample_release("1.0.1")),
             installed: None,
+            waiting: Some(Waiting {
+                since: NOW - REMIND_EVERY_SECS,
+                from: "1.0.0".into(),
+            }),
         };
         let base = PromptCheck {
             url_enabled: true,
@@ -675,9 +916,35 @@ mod tests {
         assert!(!should_prompt(&PromptCheck { current_version: "1.0.1", ..base }));
         assert!(!should_prompt(&PromptCheck { current_version: "1.0.2", ..base }));
 
+        // Waiting < 7 days does not prompt.
+        let early_state = MachineState {
+            waiting: Some(Waiting {
+                since: NOW - REMIND_EVERY_SECS + 1,
+                from: "1.0.0".into(),
+            }),
+            ..ready_state.clone()
+        };
+        assert!(!should_prompt(&PromptCheck { state: &early_state, ..base }));
+
+        // Urgent release prompts immediately when reminders are enabled, but NEVER when disabled.
+        let mut urgent_rel = sample_release("1.0.1");
+        urgent_rel.urgent_before = Some("1.0.1".into());
+        let urgent_state = MachineState {
+            ready: Some(urgent_rel),
+            waiting: None,
+            ..ready_state.clone()
+        };
+        assert!(should_prompt(&PromptCheck { state: &urgent_state, ..base }));
+        assert!(!should_prompt(&PromptCheck {
+            state: &urgent_state,
+            reminders_enabled: false,
+            ..base
+        }));
+
         let snoozed = Remind {
             version: "1.0.1".into(),
             until: NOW + 3600,
+            urgent_before: None,
         };
         assert!(!should_prompt(&PromptCheck { remind: Some(&snoozed), ..base }));
 
@@ -689,6 +956,7 @@ mod tests {
                 at: NOW,
                 version: "1.0.1".into(),
                 ok: true,
+                auto: false,
             }),
             ..ready_state.clone()
         };
@@ -702,12 +970,23 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         assert_eq!(read_remind(&dir), None);
-        save_remind(&dir, "1.0.1", NOW).unwrap();
+        save_remind(&dir, "1.0.1", "1.0.0", None, NOW).unwrap();
         assert_eq!(
             read_remind(&dir),
             Some(Remind {
                 version: "1.0.1".into(),
                 until: NOW + REMIND_EVERY_SECS,
+                urgent_before: None,
+            })
+        );
+
+        save_remind(&dir, "1.0.2", "1.0.0", Some("1.0.2"), NOW).unwrap();
+        assert_eq!(
+            read_remind(&dir),
+            Some(Remind {
+                version: "1.0.2".into(),
+                until: NOW + URGENT_REMIND_EVERY_SECS,
+                urgent_before: Some("1.0.2".into()),
             })
         );
 
@@ -730,7 +1009,10 @@ mod tests {
             window_open: false,
             standalone_held: false,
             manual_check: false,
+            current_version: "1.0.0",
             ready_version: Some("1.0.1"),
+            urgent_before: None,
+            waiting_since: Some(NOW - REMIND_EVERY_SECS),
             remind: None,
             screen_free: true,
             now: NOW,
@@ -744,19 +1026,32 @@ mod tests {
         assert!(!should_show_in_app_reminder(&InAppReminderCheck { manual_check: true, ..base }));
         assert!(!should_show_in_app_reminder(&InAppReminderCheck { ready_version: None, ..base }));
         assert!(!should_show_in_app_reminder(&InAppReminderCheck { screen_free: false, ..base }));
+        assert!(!should_show_in_app_reminder(&InAppReminderCheck {
+            reminders_enabled: false,
+            urgent_before: Some("1.0.1"),
+            ..base
+        }));
 
         // Self-mode "Update now" saves snooze before closing prompt window so the 3s loop
         // does not pop the reminder right back up over the confirmation modal.
-        save_remind(&dir, "1.0.1", NOW).unwrap();
+        save_remind(&dir, "1.0.1", "1.0.0", None, NOW).unwrap();
         let saved = read_remind(&dir);
         assert!(!should_show_in_app_reminder(&InAppReminderCheck {
             remind: saved.as_ref(),
             now: NOW + 3,
             ..base
         }));
-        // A newer release still prompts immediately.
+        // A newer non-urgent release does NOT break the 7-day snooze.
+        assert!(!should_show_in_app_reminder(&InAppReminderCheck {
+            ready_version: Some("1.0.2"),
+            remind: saved.as_ref(),
+            now: NOW + 3,
+            ..base
+        }));
+        // An urgent release DOES break the snooze.
         assert!(should_show_in_app_reminder(&InAppReminderCheck {
             ready_version: Some("1.0.2"),
+            urgent_before: Some("1.0.2"),
             remind: saved.as_ref(),
             now: NOW + 3,
             ..base
@@ -771,7 +1066,7 @@ mod tests {
     fn a_manual_check_never_opens_the_reminder() {
         let dir = std::env::temp_dir().join(format!("rustpdf-manual-{}", uuid::Uuid::new_v4()));
         let name = format!(r"Local\RustPDF_Test_{}", uuid::Uuid::new_v4());
-        let shows = |version: &str, now: i64| {
+        let shows = |version: &str, urgent_before: Option<&str>, now: i64| {
             let manual_check = single_instance::is_mutex_held(&name);
             let remind = read_remind(&dir);
             should_show_in_app_reminder(&InAppReminderCheck {
@@ -781,23 +1076,27 @@ mod tests {
                 window_open: false,
                 standalone_held: false,
                 manual_check,
+                current_version: "1.0.2",
                 ready_version: Some(version),
+                urgent_before,
+                waiting_since: Some(NOW - REMIND_EVERY_SECS),
                 remind: remind.as_ref(),
                 screen_free: true,
                 now,
             })
         };
-        assert!(shows("1.0.3", NOW), "an automatic check reminds at once");
+        assert!(shows("1.0.3", None, NOW), "after 7 days waiting, reminds at once");
 
         let held = single_instance::try_hold_mutex(&name);
         assert!(held.is_some());
-        assert!(!shows("1.0.3", NOW), "found while the user is checking");
-        save_remind(&dir, "1.0.3", NOW).unwrap();
-        assert!(!shows("1.0.3", NOW));
+        assert!(!shows("1.0.3", None, NOW), "found while the user is checking");
+        save_remind(&dir, "1.0.3", "1.0.2", None, NOW).unwrap();
+        assert!(!shows("1.0.3", None, NOW));
         drop(held);
-        assert!(!shows("1.0.3", NOW + 3), "right after the manual check");
-        assert!(shows("1.0.3", NOW + REMIND_EVERY_SECS), "a day later");
-        assert!(shows("1.0.4", NOW + 3), "a newer version found automatically");
+        assert!(!shows("1.0.3", None, NOW + 3), "right after the manual check");
+        assert!(!shows("1.0.4", None, NOW + 3), "newer non-urgent waits for snooze");
+        assert!(shows("1.0.3", None, NOW + REMIND_EVERY_SECS), "7 days later");
+        assert!(shows("1.0.4", Some("1.0.4"), NOW + 3), "urgent breaks snooze");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,23 +1,28 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
-  AlertTriangle,
   CheckCircle2,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
-  FileOutput,
   FilePlus2,
   FileText,
   Files,
   FolderOpen,
   GalleryVertical,
   Grid3x3,
-  Highlighter,
-  LayoutGrid,
   Magnet,
   Maximize,
   Maximize2,
@@ -35,19 +40,28 @@ import {
   Search,
   ShieldAlert,
   Sun,
-  Type,
   Undo2,
   X,
   XCircle,
 } from "lucide-react";
-import { pdfApi } from "./api/pdfApi";
+import { isImagePath, pdfApi } from "./api/pdfApi";
 import { isMarkdownPath, isSupportedDocPath, mdApi } from "./api/mdApi";
 import { evictDocRenderCache } from "./api/renderCache";
 import { FileBackstage } from "./components/FileBackstage";
-import { UpdateConfirmModal, UpdatePill, useUpdateController } from "./components/UpdateUi";
+import { AlreadyOpenDialog, CloseTabsDialog, UnsavedDialog } from "./components/CloseDialogs";
+import {
+  UpdateConfirmModal,
+  UpdateNotice,
+  UpdatePill,
+  useUpdateController,
+} from "./components/UpdateUi";
 import { useHandoff, type HandoffSnapshot } from "./components/useHandoff";
+import { useQuietInstall } from "./components/useQuietInstall";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { OrganizeStudio } from "./components/OrganizeStudio";
+import { CombinePagesStudio } from "./components/CombinePagesStudio";
+import { MergeFilesStudio } from "./components/MergeFilesStudio";
+import { sortPathsByName } from "./utils/fileOrder";
 import { PageCanvas } from "./components/PageCanvas";
 import { PrintModal } from "./components/PrintModal";
 import { Ribbon } from "./components/Ribbon";
@@ -55,16 +69,23 @@ import { RightInspector } from "./components/RightInspector";
 import { SignSecurityModal } from "./components/SignSecurityModal";
 import { ToolModals } from "./components/ToolModals";
 import { ScanCleanModal } from "./components/ScanCleanModal";
+import { PhotoScanModal } from "./components/PhotoScanModal";
+import { BlankPagesModal } from "./components/BlankPagesModal";
 import { strings, type Lang } from "./i18n/vi";
 import type { MarkdownEditorHandle, MdFormatKind } from "./markdown/MarkdownEditor";
-import { MarkdownExportModal } from "./markdown/MarkdownExportModal";
 import type { MdDocStats } from "./markdown/mdParser";
-import { buildPrintHtml } from "./markdown/mdPrintTemplate";
 import { MarkdownRibbon } from "./markdown/MarkdownRibbon";
-import { MarkdownWorkspace } from "./markdown/MarkdownWorkspace";
 import "./markdown/markdown.css";
 import { nextRulerUnit } from "./utils/rulerMath";
 import { initUnifiedTooltips } from "./utils/tooltip";
+
+// The Markdown editor is most of the app's script and most sessions only open PDFs.
+const MarkdownWorkspace = lazy(() =>
+  import("./markdown/MarkdownWorkspace").then((m) => ({ default: m.MarkdownWorkspace }))
+);
+const MarkdownExportModal = lazy(() =>
+  import("./markdown/MarkdownExportModal").then((m) => ({ default: m.MarkdownExportModal }))
+);
 import type {
   AnnotationInfo,
   AnnotTool,
@@ -142,6 +163,11 @@ function mdInfoToDocShim(info: MdDocInfo, prev?: DocInfo): DocInfo {
   };
 }
 
+/** The left panel starts as narrow as it can be dragged (`min-width` of `.sidebar-left`). */
+const LEFT_PANEL_MIN = 200;
+/** Narrower than this, the details of a signature no longer read well. */
+const SIGNATURES_PANEL_WIDTH = 288;
+
 export const App: React.FC = () => {
   const [lang, setLang] = useState<Lang>(() => {
     try {
@@ -160,12 +186,17 @@ export const App: React.FC = () => {
   const userTouchedPrefsRef = useRef({ theme: false, lang: false });
   const [tabs, setTabs] = useState<TabState[]>([]);
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
+  /** The files the app was started with are still being opened: the start page must not flash up. */
+  const [launching, setLaunching] = useState(true);
   const [ribbonTab, setRibbonTab] = useState<RibbonTab>("home");
   const [ribbonCollapsed, setRibbonCollapsed] = useState(false);
   const [isMaximized, setIsMaximized] = useState(false);
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
   const [mode, setMode] = useState<InteractionMode>("view");
   const [modal, setModal] = useState<ModalKind>(null);
+  const [combineInitialDocId, setCombineInitialDocId] = useState<string | null>(null);
+  const [photoScanDrop, setPhotoScanDrop] = useState<{ paths: string[]; seq: number } | null>(null);
+  const photoScanDropSeqRef = useRef(0);
   const [fonts, setFonts] = useState<FontFamilyInfo[]>([]);
 
   const [objects, setObjects] = useState<PageObjectInfo[]>([]);
@@ -194,6 +225,8 @@ export const App: React.FC = () => {
   const [cropRect, setCropRect] = useState<NormRect>({ x: 0.06, y: 0.06, w: 0.88, h: 0.88 });
   const [toast, setToast] = useState<string | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [mergeDrop, setMergeDrop] = useState<{ paths: string[]; seq: number } | null>(null);
+  const mergeDropSeqRef = useRef(0);
 
   // Recent files
   const [recentFiles, setRecentFiles] = useState<RecentFileEntry[]>(() => {
@@ -354,7 +387,7 @@ export const App: React.FC = () => {
   const hudTimerRef = useRef<number | null>(null);
   const fsFitTimersRef = useRef<number[]>([]);
   const [leftOpen, setLeftOpen] = useState(true);
-  const [leftWidth, setLeftWidth] = useState(288);
+  const [leftWidth, setLeftWidth] = useState(LEFT_PANEL_MIN);
   const leftTabSeqRef = useRef(0);
   const [leftRequestedTab, setLeftRequestedTab] = useState<{
     tab: "thumbs" | "bookmarks" | "signatures";
@@ -433,7 +466,7 @@ export const App: React.FC = () => {
     }
   });
   const [closePrompt, setClosePrompt] = useState<{
-    kind: "unsaved" | "multi_clean";
+    kind: "unsaved" | "multi";
     targetDocIds: string[];
     dirtyNames: string[];
     isAppExit: boolean;
@@ -448,6 +481,7 @@ export const App: React.FC = () => {
     x: number;
     y: number;
   } | null>(null);
+  const tabContextMenuRef = useRef<HTMLDivElement | null>(null);
   const docTabsBarRef = useRef<HTMLDivElement | null>(null);
   const docTabsRef = useRef<HTMLDivElement | null>(null);
   const suppressNextClickRef = useRef(false);
@@ -519,6 +553,20 @@ export const App: React.FC = () => {
     };
   }, [tabContextMenu]);
 
+  useLayoutEffect(() => {
+    if (!tabContextMenu) return;
+    const menuEl = tabContextMenuRef.current;
+    if (!menuEl) return;
+    const rect = menuEl.getBoundingClientRect();
+    const clampedX = Math.max(8, Math.min(tabContextMenu.x, window.innerWidth - rect.width - 8));
+    const clampedY = Math.max(8, Math.min(tabContextMenu.y, window.innerHeight - rect.height - 8));
+    if (Math.abs(clampedX - tabContextMenu.x) >= 1 || Math.abs(clampedY - tabContextMenu.y) >= 1) {
+      setTabContextMenu((prev) =>
+        prev ? { ...prev, x: Math.round(clampedX), y: Math.round(clampedY) } : null
+      );
+    }
+  }, [tabContextMenu]);
+
   useEffect(() => {
     if (activeTab) {
       setPageInput(String(activeTab.currentPage + 1));
@@ -577,14 +625,29 @@ export const App: React.FC = () => {
       .catch(() => {});
   }, []);
 
+  const refreshTabBookmarks = useCallback((docId: string) => {
+    pdfApi
+      .getBookmarks(docId)
+      .then((bookmarks) => {
+        setTabs((prev) =>
+          prev.map((tb) =>
+            tb.doc.doc_id === docId ? { ...tb, bookmarks } : tb
+          )
+        );
+      })
+      .catch(() => {});
+  }, []);
+
   const handleInspectSignature = useCallback((_sig: PdfSignatureStatus, idx: number) => {
     setFocusedSigIndex(idx);
     setModal("verify_sig");
   }, []);
 
+  const toastTimerRef = useRef<number | undefined>(undefined);
   const notify = useCallback((msg: string) => {
+    window.clearTimeout(toastTimerRef.current);
     setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
 
   const bumpPresentHud = useCallback(() => {
@@ -797,6 +860,22 @@ export const App: React.FC = () => {
   }, []);
 
   const updates = useUpdateController();
+  const dialogOpenRefs = useRef({
+    modal: null as ModalKind,
+    fileMenuOpen: false,
+    passwordPrompt: false,
+    closePrompt: false,
+    dupOpenPrompt: false,
+    updatesConfirming: false,
+  });
+  dialogOpenRefs.current = {
+    modal,
+    fileMenuOpen,
+    passwordPrompt: Boolean(passwordPrompt),
+    closePrompt: Boolean(closePrompt),
+    dupOpenPrompt: Boolean(dupOpenPrompt),
+    updatesConfirming: Boolean(updates.confirming),
+  };
   const handoffStateRef = useRef<HandoffSnapshot>({
     updateInfo: null,
     tabs: [],
@@ -810,6 +889,8 @@ export const App: React.FC = () => {
       docId: tb.doc.doc_id,
       filePath: tb.doc.file_path,
       dirty: tb.doc.dirty,
+      canUndo: tb.doc.can_undo,
+      canRedo: tb.doc.can_redo,
       currentPage: tb.currentPage,
       zoom: tb.zoom,
       mdViewMode: tb.kind === "markdown" ? (tb.mdViewMode ?? "reader") : null,
@@ -834,6 +915,7 @@ export const App: React.FC = () => {
     [notify]
   );
   const handoff = useHandoff(getHandoffSnapshot, handleHandoffFailed);
+  useQuietInstall(getHandoffSnapshot, updates.info);
   const appShellRef = useRef<HTMLDivElement | null>(null);
   const [showSwitchingOverlay, setShowSwitchingOverlay] = useState(false);
 
@@ -1100,37 +1182,38 @@ export const App: React.FC = () => {
     [executeCloseTabs, handleDetachTab, notify]
   );
 
+  /**
+   * Closing the window first asks what to do with several open tabs, then about unsaved changes.
+   * `tabsConfirmed` skips the first question once it has been answered.
+   */
   const requestCloseTabs = useCallback(
-    (targetDocIds: string[], opts?: { isAppExit?: boolean; askMultiClean?: boolean }) => {
+    (
+      targetDocIds: string[],
+      opts?: { isAppExit?: boolean; askMultiClean?: boolean; tabsConfirmed?: boolean }
+    ) => {
       const isAppExit = !!opts?.isAppExit;
       const targets = tabsRef.current.filter((tb) => targetDocIds.includes(tb.doc.doc_id));
       if (targets.length === 0) {
         if (isAppExit) void pdfApi.forceExitApp().catch(() => {});
         return;
       }
-      const dirtyTargets = targets.filter((tb) => tb.doc.dirty);
-      if (dirtyTargets.length > 0) {
+      const ids = targets.map((tb) => tb.doc.doc_id);
+      const dirtyNames = targets.filter((tb) => tb.doc.dirty).map((tb) => tb.doc.file_name);
+      const askTabs =
+        targets.length >= 2 &&
+        !opts?.tabsConfirmed &&
+        !alwaysCloseAllRef.current &&
+        (isAppExit || (!!opts?.askMultiClean && dirtyNames.length === 0));
+      if (askTabs || dirtyNames.length > 0) {
         setClosePrompt({
-          kind: "unsaved",
-          targetDocIds: targets.map((tb) => tb.doc.doc_id),
-          dirtyNames: dirtyTargets.map((tb) => tb.doc.file_name),
+          kind: askTabs ? "multi" : "unsaved",
+          targetDocIds: ids,
+          dirtyNames,
           isAppExit,
         });
         return;
       }
-      if ((isAppExit || opts?.askMultiClean) && targets.length >= 2 && !alwaysCloseAllRef.current) {
-        setClosePrompt({
-          kind: "multi_clean",
-          targetDocIds: targets.map((tb) => tb.doc.doc_id),
-          dirtyNames: [],
-          isAppExit,
-        });
-        return;
-      }
-      executeCloseTabs(
-        targets.map((tb) => tb.doc.doc_id),
-        isAppExit
-      );
+      executeCloseTabs(ids, isAppExit);
     },
     [executeCloseTabs]
   );
@@ -1557,6 +1640,16 @@ export const App: React.FC = () => {
     };
 
     void (async () => {
+      const showWindow = async () => {
+        setLaunching(false);
+        // The second frame starts after the first one, with the new content, is painted. Raced against
+        // a timer: hidden WebView2 windows may not tick rAF until shown.
+        await Promise.race([
+          new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+          new Promise<void>((r) => window.setTimeout(r, 120)),
+        ]);
+        await pdfApi.windowReady().catch(() => {});
+      };
       const drainStartupFiles = async () => {
         await externalListenerReadyRef.current?.promise;
         const files = await pdfApi.getStartupFiles().catch(() => []);
@@ -1573,9 +1666,9 @@ export const App: React.FC = () => {
         const total = resume.tabs.length;
 
         if (total === 0) {
-          await pdfApi.resumeWindowReady().catch(() => {});
           runDeferredStartup();
           await drainStartupFiles();
+          await showWindow();
           return;
         }
 
@@ -1623,12 +1716,7 @@ export const App: React.FC = () => {
           failedNames.push(baseName(activeSpec.path));
         }
 
-        // Race rAF against 50ms: hidden WebView2 windows may not tick rAF until shown.
-        await Promise.race([
-          new Promise<void>((r) => requestAnimationFrame(() => r())),
-          new Promise<void>((r) => window.setTimeout(r, 50)),
-        ]);
-        await pdfApi.resumeWindowReady().catch(() => {});
+        await showWindow();
 
         // Load remaining tabs sequentially, inserting each into its original slot without touching
         // live tab state (dirty edits, zoom/scroll, closed tabs, or newly opened files).
@@ -1674,8 +1762,7 @@ export const App: React.FC = () => {
       }
 
       runDeferredStartup();
-      void drainStartupFiles();
-      pdfApi
+      const openDetached = pdfApi
         .getDetachedStartupDoc()
         .then(async (info) => {
           if (!info) return;
@@ -1702,6 +1789,8 @@ export const App: React.FC = () => {
           refreshTabSignatures(info.doc_id);
         })
         .catch(() => {});
+      await Promise.all([drainStartupFiles(), openDetached]);
+      await showWindow();
     })();
   }, [openPath, refreshTabSignatures, notify]);
 
@@ -1748,9 +1837,11 @@ export const App: React.FC = () => {
     if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
       return;
     }
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     void getCurrentWebview()
       .onDragDropEvent((event) => {
+        if (cancelled) return;
         const payload = event.payload;
         if (payload.type === "enter" || payload.type === "over") {
           setIsDraggingFile(true);
@@ -1758,21 +1849,48 @@ export const App: React.FC = () => {
           setIsDraggingFile(false);
         } else if (payload.type === "drop") {
           setIsDraggingFile(false);
-          const supported = payload.paths.filter((p) => isSupportedDocPath(p));
-          if (supported.length === 0) {
+          if (dialogOpenRefs.current.modal === "merge") {
+            setMergeDrop({ paths: payload.paths, seq: ++mergeDropSeqRef.current });
+            return;
+          }
+          const docPaths = payload.paths.filter((p) => isSupportedDocPath(p));
+          const imgPaths = payload.paths.filter((p) => isImagePath(p));
+          if (docPaths.length === 0 && imgPaths.length === 0) {
             notify(tRef.current.toastOnlyPdfDrop);
             return;
           }
-          for (const p of supported) {
-            void openPath(p);
+          // One after another, so the tabs line up in this order whichever file loads faster.
+          void (async () => {
+            for (const p of sortPathsByName(docPaths)) await openPath(p);
+          })();
+          if (imgPaths.length > 0) {
+            const dlg = dialogOpenRefs.current;
+            const otherDialogOpen =
+              (dlg.modal !== null && dlg.modal !== "photo_scan") ||
+              dlg.fileMenuOpen ||
+              dlg.passwordPrompt ||
+              dlg.closePrompt ||
+              dlg.dupOpenPrompt ||
+              dlg.updatesConfirming;
+            if (otherDialogOpen) {
+              notify(tRef.current.photoScanCloseDialogFirst);
+              return;
+            }
+            setPhotoScanDrop({ paths: imgPaths, seq: ++photoScanDropSeqRef.current });
+            setModal("photo_scan");
           }
         }
       })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       })
       .catch(() => {});
     return () => {
+      cancelled = true;
       if (unlisten) unlisten();
     };
   }, [openPath, notify]);
@@ -1787,21 +1905,24 @@ export const App: React.FC = () => {
     if (!activeDocId) setReflowView(false);
   }, [activeDocId]);
 
-  // Persistent RightInspector: auto-open on relevant PDF context, NEVER auto-close
+  // The right panel opens only when asked for, by its button or by a search. Crop and Redact are
+  // applied from it, so they bring it up and put it away again.
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const rightOpenRef = useRef(rightOpen);
+  rightOpenRef.current = rightOpen;
+  const openedForModeRef = useRef(false);
+  const modeNeedsPanel = activeTab?.kind !== "markdown" && (mode === "crop" || mode === "redact");
   useEffect(() => {
-    if (activeTab?.kind === "markdown") return;
-    const shouldOpen =
-      selectedObjIndex !== null ||
-      selectedAnnotIndex !== null ||
-      mode === "edit_object" ||
-      mode === "crop" ||
-      mode === "annotate" ||
-      mode === "measure" ||
-      mode === "redact";
-    if (shouldOpen) {
-      setRightOpen(true);
+    if (modeNeedsPanel) {
+      if (!rightOpenRef.current) {
+        openedForModeRef.current = true;
+        setRightOpen(true);
+      }
+    } else if (openedForModeRef.current) {
+      openedForModeRef.current = false;
+      setRightOpen(false);
     }
-  }, [activeTab?.kind, selectedObjIndex, selectedAnnotIndex, mode]);
+  }, [modeNeedsPanel]);
 
   const startResize = useCallback(
     (side: "left" | "right", startX: number, resizerEl: HTMLDivElement | null) => {
@@ -1818,7 +1939,7 @@ export const App: React.FC = () => {
         const dx = ev.clientX - startX;
         latestWidth =
           side === "left"
-            ? Math.max(200, Math.min(480, Math.round(initWidth + dx)))
+            ? Math.max(LEFT_PANEL_MIN, Math.min(480, Math.round(initWidth + dx)))
             : Math.max(280, Math.min(480, Math.round(initWidth - dx)));
         if (latestWidth !== lastAppliedWidth) {
           lastAppliedWidth = latestWidth;
@@ -1856,8 +1977,165 @@ export const App: React.FC = () => {
     });
   }, []);
 
+  const pageOpBusyRef = useRef(false);
+
+  const applyPageMutation = useCallback(
+    (
+      updated: DocInfo,
+      opts: {
+        kind: "delete" | "insert" | "reorganize";
+        deletedPages?: number[];
+        insertedAt?: number;
+        targetPage?: number;
+        msg?: string;
+      }
+    ) => {
+      const docId = updated.doc_id;
+      const delSet = new Set(opts.deletedPages ?? []);
+      const mapPageIndex = (idx: number): number | null => {
+        if (opts.kind === "delete") {
+          if (delSet.has(idx)) return null;
+          let before = 0;
+          for (const d of delSet) {
+            if (d < idx) before += 1;
+          }
+          return idx - before;
+        }
+        if (opts.kind === "insert" && opts.insertedAt !== undefined) {
+          return idx >= opts.insertedAt ? idx + 1 : idx;
+        }
+        return null;
+      };
+
+      const prevTab = tabsRef.current.find((tb) => tb.doc.doc_id === docId);
+      const maxPage = Math.max(0, updated.page_count - 1);
+      const nextPage =
+        opts.targetPage !== undefined
+          ? Math.max(0, Math.min(maxPage, opts.targetPage))
+          : prevTab
+          ? opts.kind === "delete"
+            ? (() => {
+                let before = 0;
+                for (const d of delSet) {
+                  if (d < prevTab.currentPage) before += 1;
+                }
+                return Math.max(0, Math.min(maxPage, prevTab.currentPage - before));
+              })()
+            : Math.min(prevTab.currentPage, maxPage)
+          : 0;
+
+      if (activeTabRef.current?.doc.doc_id === docId) {
+        selectObjects([]);
+        setSelectedAnnotIndex(null);
+        if (opts.kind === "reorganize") {
+          setPendingRedactions([]);
+          setMeasurements([]);
+        } else {
+          setPendingRedactions((prev) =>
+            prev.flatMap((r) => {
+              const mapped = mapPageIndex(r.pageIndex);
+              return mapped === null ? [] : [{ ...r, pageIndex: mapped }];
+            })
+          );
+          setMeasurements((prev) =>
+            prev.flatMap((m) => {
+              const mapped = mapPageIndex(m.pageIndex);
+              return mapped === null ? [] : [{ ...m, pageIndex: mapped }];
+            })
+          );
+        }
+      }
+
+      setSearchAllResults((prev) => prev.filter((r) => r.doc_id !== docId));
+      evictDocRenderCache(docId);
+
+      setTabs((prev) =>
+        prev.map((tb) => {
+          if (tb.doc.doc_id !== docId) return tb;
+          const nextGuides =
+            opts.kind === "reorganize"
+              ? []
+              : (tb.guides ?? []).flatMap((g) => {
+                  const mapped = mapPageIndex(g.pageIndex);
+                  return mapped === null ? [] : [{ ...g, pageIndex: mapped }];
+                });
+          return {
+            ...tb,
+            doc: updated,
+            currentPage: nextPage,
+            pageRevisions: {},
+            globalRenderRev: tb.globalRenderRev + 1,
+            searchMatches: [],
+            guides: nextGuides,
+          };
+        })
+      );
+
+      if (activeTabRef.current?.doc.doc_id === docId) {
+        setScrollRequest({ page: nextPage, seq: ++scrollSeqRef.current });
+      }
+
+      refreshTabSignatures(docId);
+      refreshTabBookmarks(docId);
+      if (opts.msg) notify(opts.msg);
+    },
+    [selectObjects, refreshTabSignatures, refreshTabBookmarks, notify]
+  );
+
+  const handleInsertBlankPage = useCallback(
+    async (position: "after" | "before") => {
+      const tb = activeTabRef.current;
+      if (!tb || tb.kind !== "pdf" || pageOpBusyRef.current) return;
+      const docId = tb.doc.doc_id;
+      const cur = tb.currentPage;
+      const at = position === "after" ? cur + 1 : cur;
+      pageOpBusyRef.current = true;
+      try {
+        const updated = await pdfApi.insertBlankPage(docId, at, cur);
+        applyPageMutation(updated, {
+          kind: "insert",
+          insertedAt: at,
+          targetPage: at,
+          msg: tRef.current.toastPageAdded(at + 1),
+        });
+      } catch (err) {
+        notify(tRef.current.errAddPage(String(err)));
+      } finally {
+        pageOpBusyRef.current = false;
+      }
+    },
+    [applyPageMutation, notify]
+  );
+
+  const handleDeleteCurrentPage = useCallback(async () => {
+    const tb = activeTabRef.current;
+    if (!tb || tb.kind !== "pdf" || tb.doc.page_count <= 1 || pageOpBusyRef.current) return;
+    const docId = tb.doc.doc_id;
+    const cur = tb.currentPage;
+    pageOpBusyRef.current = true;
+    try {
+      const updated = await pdfApi.deletePages(docId, [cur]);
+      const nextPage = Math.min(cur, Math.max(0, updated.page_count - 1));
+      applyPageMutation(updated, {
+        kind: "delete",
+        deletedPages: [cur],
+        targetPage: nextPage,
+        msg: tRef.current.toastPageDeleted(cur + 1),
+      });
+    } catch (err) {
+      notify(tRef.current.errDeletePage(String(err)));
+    } finally {
+      pageOpBusyRef.current = false;
+    }
+  }, [applyPageMutation, notify]);
+
   const updateActiveDoc = useCallback(
     (updated: DocInfo, msg?: string, editedPageIndex?: number) => {
+      const prevTab = tabsRef.current.find((tb) => tb.doc.doc_id === updated.doc_id);
+      if (prevTab && prevTab.doc.page_count !== updated.page_count) {
+        applyPageMutation(updated, { kind: "reorganize", msg });
+        return;
+      }
       setTabs((prev) =>
         prev.map((tb) => {
           if (tb.doc.doc_id !== updated.doc_id) return tb;
@@ -1882,7 +2160,7 @@ export const App: React.FC = () => {
       refreshTabSignatures(updated.doc_id);
       if (msg) notify(msg);
     },
-    [notify, refreshTabSignatures]
+    [applyPageMutation, notify, refreshTabSignatures]
   );
 
   const activeDocKind = activeTab?.kind ?? null;
@@ -2044,6 +2322,14 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (modal === "combine_pages") {
+        if (e.key === "Escape" && passwordPrompt) {
+          setPasswordPrompt(null);
+        }
+        return;
+      }
+      if (modal === "merge") return;
+
       const target = e.target as HTMLElement | null;
       const isEditable =
         !!target &&
@@ -2156,6 +2442,13 @@ export const App: React.FC = () => {
           setMode("view");
           return;
         }
+      }
+
+      // The search box reads PDFs; a Markdown tab keeps the find bar of the web view.
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && activeTab?.kind !== "markdown") {
+        e.preventDefault();
+        if (!modal) searchInputRef.current?.select();
+        return;
       }
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "p" && activeTab) {
@@ -2972,8 +3265,15 @@ export const App: React.FC = () => {
     const picked = await mdApi.pickOpenDocuments(true);
     if (!picked) return;
     const arr = Array.isArray(picked) ? picked : [picked];
-    for (const p of arr) await openPath(p);
+    for (const p of sortPathsByName(arr)) await openPath(p);
   };
+
+  const handleOpenPdfFilesForCombine = useCallback(async () => {
+    const picked = await pdfApi.pickPdfFiles(true);
+    if (!picked) return;
+    const arr = Array.isArray(picked) ? picked : [picked];
+    for (const p of sortPathsByName(arr)) await openPath(p);
+  }, [openPath]);
 
   const handleNewBlank = async () => {
     try {
@@ -3190,6 +3490,7 @@ export const App: React.FC = () => {
     const baseName = tb.doc.file_name.replace(/\.(md|markdown)$/i, "") || "document";
     setMdConvertingPdf(true);
     try {
+      const { buildPrintHtml } = await import("./markdown/mdPrintTemplate");
       const built = await buildPrintHtml({
         title: baseName,
         author: tb.mdMeta?.author || "",
@@ -3576,7 +3877,9 @@ export const App: React.FC = () => {
           <div className="qat-search">
             <Search size={13} />
             <input
+              ref={searchInputRef}
               type="text"
+              title={t.searchTip}
               placeholder={
                 searchScope === "all" ? t.searchPlaceholderAll : t.searchPlaceholder
               }
@@ -3804,12 +4107,15 @@ export const App: React.FC = () => {
             notify(t.errAutoRotate(String(err)));
           }
         }}
+        onInsertBlankPage={(position) => void handleInsertBlankPage(position)}
+        onDeleteCurrentPage={() => void handleDeleteCurrentPage()}
         onInsertImage={async () => {
           if (!activeTab) return;
           const img = await pdfApi.pickImageFile();
           if (!img || Array.isArray(img)) return;
           const pg = activeTab.currentPage;
           try {
+            pendingObjSelectRef.current = "front";
             const updated = await pdfApi.insertImageObject(
               activeTab.doc.doc_id,
               pg,
@@ -3819,6 +4125,7 @@ export const App: React.FC = () => {
             setMode("edit_object");
             updateActiveDoc(updated, t.toastImageInserted, pg);
           } catch (err) {
+            pendingObjSelectRef.current = null;
             notify(t.errInsertImage(String(err)));
           }
         }}
@@ -3887,8 +4194,11 @@ export const App: React.FC = () => {
         )}
         <button
           type="button"
-          className={`start-tab-btn ${activeDocId === null ? "active" : ""}`}
-          onClick={() => setActiveDocId(null)}
+          className={`start-tab-btn ${activeDocId === null && !launching ? "active" : ""}`}
+          onClick={() => {
+            setLaunching(false);
+            setActiveDocId(null);
+          }}
         >
           {t.startTab}
         </button>
@@ -3929,8 +4239,8 @@ export const App: React.FC = () => {
                   e.preventDefault();
                   setTabContextMenu({
                     docId: tb.doc.doc_id,
-                    x: Math.min(e.clientX, window.innerWidth - 220),
-                    y: Math.min(e.clientY, window.innerHeight - 200),
+                    x: Math.max(8, Math.min(e.clientX, window.innerWidth - 260)),
+                    y: Math.max(8, Math.min(e.clientY, window.innerHeight - 260)),
                   });
                 }}
               >
@@ -4034,6 +4344,7 @@ export const App: React.FC = () => {
                 data-tool="sig-banner-panel"
                 onClick={() => {
                   setLeftOpen(true);
+                  setLeftWidth((w) => Math.max(w, SIGNATURES_PANEL_WIDTH));
                   setLeftRequestedTab({ tab: "signatures", seq: ++leftTabSeqRef.current });
                 }}
               >
@@ -4109,42 +4420,44 @@ export const App: React.FC = () => {
           )}
 
           {activeTab.kind === "markdown" && activeTab.md ? (
-            <MarkdownWorkspace
-              key={activeTab.doc.doc_id}
-              lang={lang}
-              docId={activeTab.doc.doc_id}
-              filePath={activeTab.doc.file_path}
-              content={activeTab.md.content}
-              viewMode={activeTab.mdViewMode ?? "reader"}
-              zoom={activeTab.zoom}
-              theme={theme}
-              searchQuery={activeSearchQuery}
-              diskChanged={!!activeTab.mdDiskChanged}
-              jumpHeading={mdJumpHeading}
-              jumpLine={mdJumpLine}
-              editorHandleRef={mdEditorRef}
-              onChangeContent={(nextText) =>
-                handleMdContentChange(activeTab.doc.doc_id, nextText)
-              }
-              onParsedMeta={(headings, stats, meta) =>
-                handleMdParsedMeta(activeTab.doc.doc_id, headings, stats, meta)
-              }
-              onActiveHeadingChange={(id) =>
-                handleMdActiveHeadingChange(activeTab.doc.doc_id, id)
-              }
-              onReloadFromDisk={() => void handleMdReload(activeTab.doc.doc_id)}
-              onDismissDiskChange={() =>
-                setTabs((prev) =>
-                  prev.map((tb) =>
-                    tb.doc.doc_id === activeTab.doc.doc_id
-                      ? { ...tb, mdDiskChanged: false }
-                      : tb
+            <Suspense fallback={null}>
+              <MarkdownWorkspace
+                key={activeTab.doc.doc_id}
+                lang={lang}
+                docId={activeTab.doc.doc_id}
+                filePath={activeTab.doc.file_path}
+                content={activeTab.md.content}
+                viewMode={activeTab.mdViewMode ?? "reader"}
+                zoom={activeTab.zoom}
+                theme={theme}
+                searchQuery={activeSearchQuery}
+                diskChanged={!!activeTab.mdDiskChanged}
+                jumpHeading={mdJumpHeading}
+                jumpLine={mdJumpLine}
+                editorHandleRef={mdEditorRef}
+                onChangeContent={(nextText) =>
+                  handleMdContentChange(activeTab.doc.doc_id, nextText)
+                }
+                onParsedMeta={(headings, stats, meta) =>
+                  handleMdParsedMeta(activeTab.doc.doc_id, headings, stats, meta)
+                }
+                onActiveHeadingChange={(id) =>
+                  handleMdActiveHeadingChange(activeTab.doc.doc_id, id)
+                }
+                onReloadFromDisk={() => void handleMdReload(activeTab.doc.doc_id)}
+                onDismissDiskChange={() =>
+                  setTabs((prev) =>
+                    prev.map((tb) =>
+                      tb.doc.doc_id === activeTab.doc.doc_id
+                        ? { ...tb, mdDiskChanged: false }
+                        : tb
+                    )
                   )
-                )
-              }
-              onOpenRelativePath={(absPath) => void openPath(absPath)}
-              onNotify={notify}
-            />
+                }
+                onOpenRelativePath={(absPath) => void openPath(absPath)}
+                onNotify={notify}
+              />
+            </Suspense>
           ) : (
             <PageCanvas
             lang={lang}
@@ -4211,6 +4524,7 @@ export const App: React.FC = () => {
             reflowView={reflowView}
             onExitReflow={() => setReflowView(false)}
             onOpenOcr={() => setModal("ocr")}
+            onSwitchToSelect={() => setMode("view")}
             signatures={activeTab.signatures}
             onInspectSignature={handleInspectSignature}
             theme={theme}
@@ -4349,6 +4663,8 @@ export const App: React.FC = () => {
             </>
           )}
         </div>
+      ) : launching ? (
+        <div className="launch-blank" data-tool="launch-blank" aria-busy="true" />
       ) : (
         <div className="welcome-screen">
           <div className="welcome-hero">
@@ -4425,114 +4741,6 @@ export const App: React.FC = () => {
               </div>
             </div>
           )}
-
-          <div className="tool-wizard-section">
-            <div className="tool-wizard-title">{t.toolWizardTitle}</div>
-            <div className="tool-wizard-grid">
-              <button
-                type="button"
-                className="wizard-card"
-                onClick={async () => {
-                  if (tabs[0]) {
-                    setActiveDocId(tabs[0].doc.doc_id);
-                  } else {
-                    await handleOpenFiles();
-                  }
-                  setRibbonTab("edit");
-                  setMode("edit_text");
-                }}
-              >
-                <span className="wizard-icon wiz-blue">
-                  <Type size={18} />
-                </span>
-                <span className="wizard-card-body">
-                  <span className="wizard-card-title">{t.wizEditTitle}</span>
-                  <span className="wizard-card-desc">{t.wizEditDesc}</span>
-                </span>
-              </button>
-
-              <button
-                type="button"
-                className="wizard-card"
-                onClick={() => setModal("merge")}
-              >
-                <span className="wizard-icon wiz-teal">
-                  <Files size={18} />
-                </span>
-                <span className="wizard-card-body">
-                  <span className="wizard-card-title">{t.wizMergeTitle}</span>
-                  <span className="wizard-card-desc">{t.wizMergeDesc}</span>
-                </span>
-              </button>
-
-              <button
-                type="button"
-                className="wizard-card"
-                onClick={async () => {
-                  if (tabs[0]) {
-                    setActiveDocId(tabs[0].doc.doc_id);
-                    setModal("organize");
-                  } else {
-                    await handleOpenFiles();
-                    setModal("organize");
-                  }
-                }}
-              >
-                <span className="wizard-icon wiz-green">
-                  <LayoutGrid size={18} />
-                </span>
-                <span className="wizard-card-body">
-                  <span className="wizard-card-title">{t.wizOrganizeTitle}</span>
-                  <span className="wizard-card-desc">{t.wizOrganizeDesc}</span>
-                </span>
-              </button>
-
-              <button
-                type="button"
-                className="wizard-card"
-                onClick={async () => {
-                  if (tabs[0]) {
-                    setActiveDocId(tabs[0].doc.doc_id);
-                  } else {
-                    await handleOpenFiles();
-                  }
-                  setRibbonTab("review");
-                  setAnnotTool("highlight");
-                  setMode("annotate");
-                }}
-              >
-                <span className="wizard-icon wiz-amber">
-                  <Highlighter size={18} />
-                </span>
-                <span className="wizard-card-body">
-                  <span className="wizard-card-title">{t.wizAnnotTitle}</span>
-                  <span className="wizard-card-desc">{t.wizAnnotDesc}</span>
-                </span>
-              </button>
-
-              <button
-                type="button"
-                className="wizard-card"
-                onClick={async () => {
-                  if (tabs[0]) {
-                    setActiveDocId(tabs[0].doc.doc_id);
-                    setModal("export");
-                  } else {
-                    await handleOpenFiles();
-                    setModal("export");
-                  }
-                }}
-              >
-                <span className="wizard-icon wiz-pink">
-                  <FileOutput size={18} />
-                </span>
-                <span className="wizard-card-body">
-                  <span className="wizard-card-title">{t.wizExportTitle}</span>
-                  <span className="wizard-card-desc">{t.wizExportDesc}</span>
-                </span>
-              </button>
-            </div>
-          </div>
 
           <div className="recent-files-card">
             <div className="recent-files-head">
@@ -4760,6 +4968,7 @@ export const App: React.FC = () => {
           )}
         </div>
         <div className="status-bar-group">
+          <UpdateNotice lang={lang} />
           <UpdatePill lang={lang} updates={updates} handoff={handoff} />
           {activeTab && (
             <>
@@ -4905,17 +5114,19 @@ export const App: React.FC = () => {
       {updates.confirming && <UpdateConfirmModal lang={lang} updates={updates} />}
 
       {modal === "md_export" && activeTab?.kind === "markdown" && activeTab.md && (
-        <MarkdownExportModal
-          lang={lang}
-          docId={activeTab.doc.doc_id}
-          fileName={activeTab.doc.file_name}
-          markdown={activeTab.md.content}
-          appTheme={theme}
-          onClose={() => setModal(null)}
-          onNotify={notify}
-          onOpenPdfPath={(path) => openPath(path)}
-          onOpenPdfTab={(doc, msg) => handleOpenGeneratedPdfTab(doc, msg)}
-        />
+        <Suspense fallback={null}>
+          <MarkdownExportModal
+            lang={lang}
+            docId={activeTab.doc.doc_id}
+            fileName={activeTab.doc.file_name}
+            markdown={activeTab.md.content}
+            appTheme={theme}
+            onClose={() => setModal(null)}
+            onNotify={notify}
+            onOpenPdfPath={(path) => openPath(path)}
+            onOpenPdfTab={(doc, msg) => handleOpenGeneratedPdfTab(doc, msg)}
+          />
+        </Suspense>
       )}
 
       {modal === "scan_clean" && activeTab && activeTab.kind !== "markdown" && (
@@ -4927,6 +5138,34 @@ export const App: React.FC = () => {
           currentPage={activeTab.currentPage}
           onClose={() => setModal(null)}
           onDocUpdated={updateActiveDoc}
+          onNotify={notify}
+        />
+      )}
+
+      {modal === "photo_scan" && (
+        <PhotoScanModal
+          lang={lang}
+          incomingDrop={photoScanDrop}
+          onClose={() => {
+            setModal(null);
+            setPhotoScanDrop(null);
+          }}
+          onCreated={(created, msg) => handleOpenGeneratedPdfTab(created, msg)}
+          onNotify={notify}
+        />
+      )}
+
+      {modal === "blank_pages" && activeTab && activeTab.kind !== "markdown" && (
+        <BlankPagesModal
+          key={activeTab.doc.doc_id}
+          lang={lang}
+          doc={activeTab.doc}
+          signed={activeTab.signatures.length > 0}
+          globalRenderRev={activeTab.globalRenderRev}
+          onClose={() => setModal(null)}
+          onDeleted={(updated, deletedPages, msg) => {
+            applyPageMutation(updated, { kind: "delete", deletedPages, msg });
+          }}
           onNotify={notify}
         />
       )}
@@ -4968,7 +5207,7 @@ export const App: React.FC = () => {
           onNotify={notify}
           onApply={async (steps) => {
             const updated = await pdfApi.organizePages(activeTab.doc.doc_id, steps);
-            updateActiveDoc(updated, t.toastOrganized);
+            applyPageMutation(updated, { kind: "reorganize", msg: t.toastOrganized });
           }}
           onExtractSelected={async (pages) => {
             const created = await pdfApi.extractPagesToDoc(activeTab.doc.doc_id, pages);
@@ -4994,9 +5233,47 @@ export const App: React.FC = () => {
         />
       )}
 
+      {modal === "combine_pages" && (
+        <CombinePagesStudio
+          lang={lang}
+          pdfDocs={tabs.filter((tb) => tb.kind === "pdf").map((tb) => tb.doc)}
+          initialDocId={
+            combineInitialDocId ??
+            (activeTab?.kind === "pdf" ? activeTab.doc.doc_id : null)
+          }
+          passwordPromptOpen={Boolean(passwordPrompt)}
+          onClose={() => {
+            setModal(null);
+            setCombineInitialDocId(null);
+          }}
+          onOpenMoreFiles={handleOpenPdfFilesForCombine}
+          onCreated={(created, msg) => handleOpenGeneratedPdfTab(created, msg)}
+          onNotify={notify}
+        />
+      )}
+
+      {modal === "merge" && (
+        <MergeFilesStudio
+          lang={lang}
+          pdfDocs={tabs.filter((tb) => tb.kind === "pdf").map((tb) => tb.doc)}
+          incomingDrop={mergeDrop}
+          onClose={() => {
+            setModal(null);
+            setMergeDrop(null);
+          }}
+          onCreated={(created, msg) => handleOpenGeneratedPdfTab(created, msg)}
+          onNotify={notify}
+        />
+      )}
+
       {modal !== "organize" &&
+        modal !== "combine_pages" &&
+        modal !== "merge" &&
         modal !== "print" &&
         modal !== "md_export" &&
+        modal !== "scan_clean" &&
+        modal !== "photo_scan" &&
+        modal !== "blank_pages" &&
         modal !== "digital_sign" &&
         modal !== "verify_sig" && (
           <ToolModals
@@ -5013,7 +5290,11 @@ export const App: React.FC = () => {
         )}
 
       {passwordPrompt && (
-        <div className="modal-backdrop" onClick={() => setPasswordPrompt(null)}>
+        <div
+          className="modal-backdrop password-prompt-backdrop"
+          data-tool="password-prompt-backdrop"
+          onClick={() => setPasswordPrompt(null)}
+        >
           <div className="modal-card confirm-dialog" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
               <span>{t.passwordTitle}</span>
@@ -5067,11 +5348,13 @@ export const App: React.FC = () => {
 
       {tabContextMenu && (() => {
         const idx = tabs.findIndex((x) => x.doc.doc_id === tabContextMenu.docId);
+        const ctxTab = idx >= 0 ? tabs[idx] : null;
         const othersIds = tabs.filter((x) => x.doc.doc_id !== tabContextMenu.docId).map((x) => x.doc.doc_id);
         const rightIds = idx >= 0 ? tabs.slice(idx + 1).map((x) => x.doc.doc_id) : [];
         const allIds = tabs.map((x) => x.doc.doc_id);
         return (
           <div
+            ref={tabContextMenuRef}
             className="tab-context-menu"
             style={{ left: tabContextMenu.x, top: tabContextMenu.y }}
             onClick={(e) => e.stopPropagation()}
@@ -5089,6 +5372,24 @@ export const App: React.FC = () => {
             >
               {t.ctxMoveToNewWindow}
             </button>
+            {ctxTab?.kind === "pdf" && (
+              <>
+                <div className="tab-context-sep" />
+                <button
+                  type="button"
+                  className="tab-context-item"
+                  data-tool="ctx-combine-pages"
+                  onClick={() => {
+                    const id = tabContextMenu.docId;
+                    setTabContextMenu(null);
+                    setCombineInitialDocId(id);
+                    setModal("combine_pages");
+                  }}
+                >
+                  {t.ctxCombinePages}
+                </button>
+              </>
+            )}
             <div className="tab-context-sep" />
             <button
               type="button"
@@ -5137,187 +5438,75 @@ export const App: React.FC = () => {
             >
               {t.ctxCloseAll}
             </button>
+            {alwaysCloseAll && (
+              <>
+                <div className="tab-context-sep" />
+                <button
+                  type="button"
+                  className="tab-context-item checked"
+                  data-tool="ctx-always-close-all"
+                  role="menuitemcheckbox"
+                  aria-checked="true"
+                  onClick={() => {
+                    setTabContextMenu(null);
+                    setAlwaysCloseAll(false);
+                  }}
+                >
+                  <Check size={13} />
+                  {t.alwaysCloseAllLabel}
+                </button>
+              </>
+            )}
           </div>
         );
       })()}
 
-      {closePrompt && (
-        <div className="modal-backdrop" onClick={() => setClosePrompt(null)}>
-          <div
-            className="modal-card confirm-dialog"
-            data-tool="close-confirm-modal"
-            style={{ width: "min(470px, 94vw)" }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="modal-head">
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                <AlertTriangle size={16} color="var(--accent)" />
-                {closePrompt.kind === "unsaved" ? t.unsavedTitle : t.multiCloseTitle}
-              </span>
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => setClosePrompt(null)}
-              >
-                ✕
-              </button>
-            </div>
-            <div className="modal-body" style={{ gap: 10 }}>
-              {closePrompt.kind === "unsaved" ? (
-                <>
-                  <div className="confirm-dialog-message" style={{ fontSize: 13, lineHeight: 1.5 }}>
-                    {closePrompt.dirtyNames.length === 1
-                      ? t.unsavedSingleDesc(closePrompt.dirtyNames[0])
-                      : t.unsavedMultiDesc(closePrompt.dirtyNames.length)}
-                  </div>
-                  {closePrompt.dirtyNames.length > 1 && (
-                    <ul className="close-confirm-list">
-                      {closePrompt.dirtyNames.map((n, i) => (
-                        <li key={`${n}-${i}`}>{n}</li>
-                      ))}
-                    </ul>
-                  )}
-                </>
-              ) : (
-                <>
-                  <div className="confirm-dialog-message" style={{ fontSize: 13, lineHeight: 1.5 }}>
-                    {closePrompt.isAppExit
-                      ? t.multiCloseExitDesc(closePrompt.targetDocIds.length)
-                      : t.multiCloseTabsDesc(closePrompt.targetDocIds.length)}
-                  </div>
-                  <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, cursor: "pointer" }}>
-                    <input
-                      type="checkbox"
-                      data-tool="always-close-all-chk"
-                      checked={alwaysCloseAll}
-                      onChange={(e) => setAlwaysCloseAll(e.target.checked)}
-                    />
-                    {t.alwaysCloseAllLabel}
-                  </label>
-                </>
-              )}
-            </div>
-            <div className="modal-foot">
-              <button
-                type="button"
-                className="secondary-btn"
-                data-tool="confirm-cancel"
-                onClick={() => setClosePrompt(null)}
-              >
-                {t.cancel}
-              </button>
-              {closePrompt.kind === "unsaved" ? (
-                <>
-                  <button
-                    type="button"
-                    className="danger-btn"
-                    data-tool="confirm-discard"
-                    onClick={() =>
-                      executeCloseTabs(closePrompt.targetDocIds, closePrompt.isAppExit)
-                    }
-                  >
-                    {t.discardChangesBtn}
-                  </button>
-                  <button
-                    type="button"
-                    className="primary-btn"
-                    data-tool="confirm-save"
-                    onClick={() => void handleSaveAndClosePrompt()}
-                  >
-                    {closePrompt.dirtyNames.length > 1 ? t.saveAllAndCloseBtn : t.saveAndCloseBtn}
-                  </button>
-                </>
-              ) : (
-                <>
-                  {closePrompt.isAppExit && activeTab && (
-                    <button
-                      type="button"
-                      className="secondary-btn"
-                      data-tool="confirm-close-current"
-                      onClick={() => executeCloseTabs([activeTab.doc.doc_id], false)}
-                    >
-                      {t.closeCurrentTabBtn}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="primary-btn"
-                    data-tool="confirm-close-all"
-                    onClick={() =>
-                      executeCloseTabs(closePrompt.targetDocIds, closePrompt.isAppExit)
-                    }
-                  >
-                    {t.closeAllTabsBtn}
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
-        </div>
+      {closePrompt?.kind === "unsaved" && (
+        <UnsavedDialog
+          lang={lang}
+          names={closePrompt.dirtyNames}
+          onSave={() => void handleSaveAndClosePrompt()}
+          onDiscard={() => executeCloseTabs(closePrompt.targetDocIds, closePrompt.isAppExit)}
+          onCancel={() => setClosePrompt(null)}
+        />
+      )}
+
+      {closePrompt?.kind === "multi" && (
+        <CloseTabsDialog
+          lang={lang}
+          count={closePrompt.targetDocIds.length}
+          onCloseAll={(always) => {
+            if (always) setAlwaysCloseAll(true);
+            requestCloseTabs(closePrompt.targetDocIds, {
+              isAppExit: closePrompt.isAppExit,
+              tabsConfirmed: true,
+            });
+          }}
+          onCloseCurrent={
+            closePrompt.isAppExit && activeTab
+              ? () => requestCloseTabs([activeTab.doc.doc_id])
+              : undefined
+          }
+          onCancel={() => setClosePrompt(null)}
+        />
       )}
 
       {dupOpenPrompt && (
-        <div className="modal-backdrop" onClick={() => setDupOpenPrompt(null)}>
-          <div
-            className="modal-card confirm-dialog"
-            data-tool="dup-open-modal"
-            style={{ width: "min(470px, 94vw)" }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="modal-head">
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                <AlertTriangle size={16} color="var(--accent)" />
-                {t.dupOpenTitle}
-              </span>
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => setDupOpenPrompt(null)}
-              >
-                ✕
-              </button>
-            </div>
-            <div className="modal-body">
-              <div className="confirm-dialog-message" style={{ fontSize: 13, lineHeight: 1.5 }}>
-                {t.dupOpenDesc(dupOpenPrompt.fileName)}
-              </div>
-            </div>
-            <div className="modal-foot">
-              <button
-                type="button"
-                className="secondary-btn"
-                data-tool="confirm-cancel"
-                onClick={() => setDupOpenPrompt(null)}
-              >
-                {t.cancel}
-              </button>
-              <button
-                type="button"
-                className="danger-btn"
-                data-tool="dup-reload"
-                onClick={async () => {
-                  const p = dupOpenPrompt;
-                  setDupOpenPrompt(null);
-                  executeCloseTabs([p.existingDocId], false);
-                  await openPath(p.path, undefined, true);
-                }}
-              >
-                {t.dupReloadBtn}
-              </button>
-              <button
-                type="button"
-                className="primary-btn"
-                data-tool="dup-switch"
-                onClick={() => {
-                  setActiveDocId(dupOpenPrompt.existingDocId);
-                  setDupOpenPrompt(null);
-                }}
-              >
-                {t.dupSwitchBtn}
-              </button>
-            </div>
-          </div>
-        </div>
+        <AlreadyOpenDialog
+          lang={lang}
+          name={dupOpenPrompt.fileName}
+          onSwitch={() => {
+            setActiveDocId(dupOpenPrompt.existingDocId);
+            setDupOpenPrompt(null);
+          }}
+          onReload={() => {
+            const p = dupOpenPrompt;
+            setDupOpenPrompt(null);
+            executeCloseTabs([p.existingDocId], false);
+            void openPath(p.path, undefined, true);
+          }}
+          onCancel={() => setDupOpenPrompt(null)}
+        />
       )}
 
       {tabDrag?.isDetaching && (
@@ -5350,7 +5539,7 @@ export const App: React.FC = () => {
 
       {isDraggingFile && (
         <div className="drop-zone-overlay">
-          <div className="drop-zone-card">{t.dropZonePrompt}</div>
+          <div className="drop-zone-card">{modal === "merge" ? t.mergeDropPrompt : t.dropZonePrompt}</div>
         </div>
       )}
 

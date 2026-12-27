@@ -455,7 +455,7 @@ function Build-ServiceTaskXml {
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Checks for new versions of RustPDF and installs them when you ask.</Description>
+    <Description>Checks for new versions of RustPDF and installs them.</Description>
   </RegistrationInfo>
   <Triggers>
     <BootTrigger>

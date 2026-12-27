@@ -54,6 +54,8 @@ pub struct DocInfo {
     pub can_undo: bool,
     pub can_redo: bool,
     pub revision: u64,
+    #[serde(default)]
+    pub is_encrypted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,10 +197,32 @@ pub enum OrganizeStep {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CombinePage {
+    pub doc_id: String,
+    pub page_index: usize,
+    #[serde(default)]
+    pub rotate_delta: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MergeInput {
-    Pdf { path: String },
+    Pdf {
+        path: String,
+        #[serde(default)]
+        password: Option<String>,
+    },
+    /// The page keeps this size, turned to landscape for images wider than they are tall.
     Image { path: String, width_pt: f32, height_pt: f32 },
+    /// An open tab, taken as it is now, unsaved edits included.
+    Doc { doc_id: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeProbe {
+    pub page_count: usize,
+    pub is_encrypted: bool,
+    pub needs_password: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -244,6 +268,10 @@ pub struct PageTextMap {
     pub page_width_pt: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_height_pt: Option<f32>,
+    /// True when the page has at least one visible image region (>= 40 pt) that has not yet been
+    /// recognized into this map, so the viewer can run background OCR on demand.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_unrecognized_images: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -759,3 +787,30 @@ pub struct ScanCleanResult {
     pub original_bytes: usize,
     pub new_bytes: usize,
 }
+
+// ── Blank page detection ────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BlankPageKind {
+    Blank,
+    Nearly,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlankPage {
+    pub page_index: usize,
+    pub kind: BlankPageKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlankPagesProgress {
+    pub done: usize,
+    pub total: usize,
+    pub page_index: usize,
+}
+
+// ── Photo to Scan ───────────────────────────────────────────────────────────
+pub use crate::photo_scan::{
+    PhotoPageStyle, PhotoScanInfo, PhotoScanItem, PhotoScanOptions, PhotoScanProgress,
+};

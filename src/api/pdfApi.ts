@@ -2,7 +2,9 @@ import { invokeTracked as invoke, trackPromise } from "../utils/busy";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AnnotationInfo,
+  BlankPage,
   BookmarkNode,
+  CombinePage,
   CompressPdfReq,
   CompressPreset,
   CompressResult,
@@ -14,6 +16,7 @@ import type {
   ImportedTabPayload,
   InsertShapeReq,
   MergeInput,
+  MergeProbe,
   NormRect,
   ObjectStyleExtReq,
   OcrLangInfo,
@@ -29,6 +32,9 @@ import type {
   PdfSignatureStatus,
   PdfSpaceAudit,
   PeerWindowTarget,
+  PhotoScanInfo,
+  PhotoScanItem,
+  PhotoScanOptions,
   PrintConfig,
   PrinterInfo,
   RecentFileEntry,
@@ -51,9 +57,41 @@ import type {
   WatermarkConfig,
 } from "../types";
 
+export const IMAGE_FILE_EXTENSIONS = [
+  "png",
+  "jpg",
+  "jpeg",
+  "jfif",
+  "webp",
+  "avif",
+  "bmp",
+  "gif",
+  "tif",
+  "tiff",
+  "ico",
+  "heic",
+  "heif",
+  "tga",
+  "qoi",
+] as const;
+
+const IMAGE_EXT_SET = new Set<string>(IMAGE_FILE_EXTENSIONS);
+
+export function isImagePath(path: string): boolean {
+  const cleaned = path.trim().replace(/[\\/]+$/, "");
+  const dot = cleaned.lastIndexOf(".");
+  if (dot < 0) return false;
+  return IMAGE_EXT_SET.has(cleaned.slice(dot + 1).toLowerCase());
+}
+
 function bytesToImageUrl(buf: ArrayBuffer): string {
   const u8 = new Uint8Array(buf);
-  const mime = u8.length >= 2 && u8[0] === 0x42 && u8[1] === 0x4d ? "image/bmp" : "image/png";
+  const mime =
+    u8.length >= 2 && u8[0] === 0x42 && u8[1] === 0x4d
+      ? "image/bmp"
+      : u8.length >= 2 && u8[0] === 0xff && u8[1] === 0xd8
+        ? "image/jpeg"
+        : "image/png";
   return URL.createObjectURL(new Blob([buf], { type: mime }));
 }
 
@@ -86,14 +124,19 @@ export const pdfApi = {
     }),
   getUpdateInfo: () => invoke<UpdateInfo>("get_update_info"),
   checkForUpdate: () => invoke<UpdateInfo>("check_for_update"),
-  installUpdate: () => invoke<void>("install_update"),
+  installUpdate: (auto?: boolean) =>
+    invoke<void>("install_update", auto !== undefined ? { auto } : undefined),
   setAutoUpdate: (on: boolean) => invoke<UpdateInfo>("set_auto_update", { on }),
   setUpdateReminders: (on: boolean) => invoke<UpdateInfo>("set_update_reminders", { on }),
+  setWindowBusy: (busy: boolean) => invoke<void>("set_window_busy", { busy }),
+  getMachineIdle: () => invoke<boolean>("get_machine_idle"),
+  getAutoInstallDue: () => invoke<boolean>("get_auto_install_due"),
+  takeUpdateNotice: () => invoke<string | null>("take_update_notice"),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   switchToNewVersion: (tabs: SwitchTabInput[], active: number) =>
     invoke<void>("switch_to_new_version", { tabs, active }),
   getResumeTabs: () => invoke<ResumeTabsPayload | null>("get_resume_tabs"),
-  resumeWindowReady: () => invoke<void>("resume_window_ready"),
+  windowReady: () => invoke<void>("window_ready"),
   openPdf: (path: string, password?: string) =>
     invoke<DocInfo>("open_pdf", { path, password: password ?? null }),
   createBlankPdf: (widthPt = 595.28, heightPt = 841.89) =>
@@ -363,6 +406,10 @@ export const pdfApi = {
     invoke<DocInfo>("crop_pages", { docId, pages, cropNorm }),
   rotatePages: (docId: string, pages: number[], deltaSteps90: number) =>
     invoke<DocInfo>("rotate_pages", { docId, pages, deltaSteps90 }),
+  deletePages: (docId: string, pages: number[]) =>
+    invoke<DocInfo>("delete_pages", { docId, pages }),
+  insertBlankPage: (docId: string, at: number, like: number) =>
+    invoke<DocInfo>("insert_blank_page", { docId, at, like }),
   splitPageGrid: (docId: string, pages: number[], cols: number, rows: number) =>
     invoke<DocInfo>("split_page_grid", { docId, pages, cols, rows }),
   resizePages: (
@@ -383,12 +430,19 @@ export const pdfApi = {
     invoke<string>("extract_pages_to_file", { docId, pages, outputPath }),
   extractPagesToDoc: (docId: string, pages: number[]) =>
     invoke<DocInfo>("extract_pages_to_doc", { docId, pages }),
+  combinePagesToDoc: (pages: CombinePage[], fileName: string) =>
+    invoke<DocInfo>("combine_pages_to_doc", { pages, fileName }),
   readImageThumbUrl: async (path: string, maxWidth = 240): Promise<string> => {
     const buf = await invoke<ArrayBuffer>("read_image_thumb_png", { path, maxWidth });
     return bytesToImageUrl(buf);
   },
-  mergeFilesToPdf: (inputs: MergeInput[], flattenDpi: number | null, outputPath: string) =>
-    invoke<string>("merge_files_to_pdf", { inputs, flattenDpi, outputPath }),
+  mergeFilesToDoc: (inputs: MergeInput[], flattenDpi: number | null, fileName: string) =>
+    invoke<DocInfo>("merge_files_to_doc", { inputs, flattenDpi, fileName }),
+  probeMergeInput: (input: MergeInput) => invoke<MergeProbe>("probe_merge_input", { input }),
+  mergeInputThumbUrl: async (input: MergeInput, maxWidth: number): Promise<string> => {
+    const buf = await invoke<ArrayBuffer>("merge_input_thumb", { input, maxWidth });
+    return bytesToImageUrl(buf);
+  },
   buildNupToDoc: (
     docId: string,
     cols: number,
@@ -476,6 +530,8 @@ export const pdfApi = {
   clearRecentFiles: () => invoke<void>("clear_recent_files"),
   getPageTextMap: (docId: string, pageIndex: number) =>
     invoke<PageTextMap>("get_page_text_map", { docId, pageIndex }),
+  getPageImageTextMap: (docId: string, pageIndex: number) =>
+    invoke<PageTextMap>("get_page_image_text_map", { docId, pageIndex }),
   listPrinters: () => invoke<PrinterInfo[]>("list_printers"),
   printDoc: (docId: string, cfg: PrintConfig) => invoke<void>("print_doc", { docId, cfg }),
   exportPagesToImages: (
@@ -547,6 +603,26 @@ export const pdfApi = {
   cleanScannedPages: (docId: string, opts: ScanCleanOptions) =>
     invoke<ScanCleanResult>("clean_scanned_pages", { docId, opts }),
   cancelCleanScannedPages: () => invoke<void>("cancel_clean_scanned_pages"),
+  analyzePhoto: (path: string) => invoke<PhotoScanInfo>("analyze_photo", { path }),
+  photoDisplayJpegUrl: async (path: string, maxSide = 1600): Promise<string> => {
+    const buf = await invoke<ArrayBuffer>("photo_display_jpeg", { path, maxSide });
+    return bytesToImageUrl(buf);
+  },
+  previewPhotoScanUrl: async (
+    item: PhotoScanItem,
+    opts: PhotoScanOptions,
+    maxSide = 1200,
+  ): Promise<string> => {
+    const buf = await invoke<ArrayBuffer>("preview_photo_scan", { item, opts, maxSide });
+    return bytesToImageUrl(buf);
+  },
+  photosToScanPdf: (items: PhotoScanItem[], opts: PhotoScanOptions) =>
+    invoke<DocInfo>("photos_to_scan_pdf", { items, opts }),
+  cancelPhotosToScanPdf: () => invoke<void>("cancel_photos_to_scan_pdf"),
+  clearPhotoScanCache: () => invoke<void>("clear_photo_scan_cache"),
+  detectBlankPages: (docId: string) =>
+    invoke<BlankPage[]>("detect_blank_pages", { docId }),
+  cancelDetectBlankPages: () => invoke<void>("cancel_detect_blank_pages"),
 
   // Save Variants, Digital Signing & Permanent Redaction
   saveDocVariant: (
@@ -612,24 +688,7 @@ export const pdfApi = {
         filters: [
           {
             name: "PDF & Images",
-            extensions: [
-              "pdf",
-              "png",
-              "jpg",
-              "jpeg",
-              "jfif",
-              "webp",
-              "avif",
-              "bmp",
-              "gif",
-              "tif",
-              "tiff",
-              "ico",
-              "heic",
-              "heif",
-              "tga",
-              "qoi",
-            ],
+            extensions: ["pdf", ...IMAGE_FILE_EXTENSIONS],
           },
           { name: "All Files", extensions: ["*"] },
         ],
@@ -642,23 +701,20 @@ export const pdfApi = {
         filters: [
           {
             name: "Images",
-            extensions: [
-              "png",
-              "jpg",
-              "jpeg",
-              "jfif",
-              "webp",
-              "avif",
-              "bmp",
-              "gif",
-              "tif",
-              "tiff",
-              "ico",
-              "heic",
-              "heif",
-              "tga",
-              "qoi",
-            ],
+            extensions: [...IMAGE_FILE_EXTENSIONS],
+          },
+          { name: "All Files", extensions: ["*"] },
+        ],
+      })
+    ),
+  pickImageFiles: () =>
+    trackPromise(
+      open({
+        multiple: true,
+        filters: [
+          {
+            name: "Images",
+            extensions: [...IMAGE_FILE_EXTENSIONS],
           },
           { name: "All Files", extensions: ["*"] },
         ],
