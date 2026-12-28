@@ -5,6 +5,8 @@ mod markdown;
 mod md_export;
 mod single_instance;
 #[cfg(test)]
+mod test_dir;
+#[cfg(test)]
 mod test_site;
 mod update_prompt;
 mod update_service;

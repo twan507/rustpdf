@@ -187,7 +187,7 @@ rustpdf/
 │   ├── markdown/            # MarkdownWorkspace, MarkdownEditor, MarkdownExportModal, mdParser, mdPrintTemplate
 │   ├── i18n/vi.ts           # Complete bilingual (VI / EN) string dictionary
 │   └── styles/app.css       # Light/Dark themes & 60fps CSS-variable layout
-├── scripts/                 # fetch-pdfium.ps1, fetch-ocr.ps1, build-release.ps1, e2e-full.mjs, e2e-parallel.mjs
+├── scripts/                 # fetch-pdfium.ps1, fetch-ocr.ps1, build-release.ps1, e2e-full.mjs, e2e-parallel.mjs, edge-profile.mjs
 ├── resources/               # Bundled PDFium & Tesseract 5.5 binaries + tessdata, Shell DLL, .pdf/.md icons
 ├── docs/
 │   ├── ARCHITECTURE.md      # Deep-dive engineering architecture document

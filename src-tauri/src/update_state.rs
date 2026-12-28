@@ -378,28 +378,8 @@ pub fn is_trusted_dir(_path: &Path) -> bool {
 mod tests {
     use super::*;
     use std::fs;
+    use crate::test_dir::TempDir;
     use std::process::Command;
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let path = std::env::temp_dir()
-                .join(format!("rustpdf-ustate-{name}-{}", uuid::Uuid::new_v4()));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     struct JunctionGuard(PathBuf);
 
@@ -412,8 +392,8 @@ mod tests {
 
     #[test]
     fn state_roundtrip_and_broken_file_is_default() {
-        let tmp = TempDir::new("roundtrip");
-        let dirs = MachineDirs::at(tmp.path().to_path_buf());
+        let tmp = TempDir::new("ustate-roundtrip");
+        let dirs = MachineDirs::at(tmp.clone());
 
         // Missing file returns default.
         assert_eq!(read_state(&dirs), MachineState::default());
@@ -463,8 +443,8 @@ mod tests {
 
     #[test]
     fn markers_are_files_only() {
-        let tmp = TempDir::new("markers");
-        let dirs = MachineDirs::at(tmp.path().to_path_buf());
+        let tmp = TempDir::new("ustate-markers");
+        let dirs = MachineDirs::at(tmp.clone());
         fs::create_dir_all(dirs.requests()).unwrap();
 
         for (marker, name) in [
@@ -502,11 +482,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn junction_is_not_trusted() {
-        let tmp = TempDir::new("junction");
-        let target = tmp.path().join("target");
+        let tmp = TempDir::new("ustate-junction");
+        let target = tmp.join("target");
         fs::create_dir(&target).unwrap();
 
-        let link = tmp.path().join("link");
+        let link = tmp.join("link");
         let out = Command::new("cmd")
             .args([
                 "/c",
@@ -529,7 +509,7 @@ mod tests {
 
         // Even a junction pointing at %ProgramData% (owned by SYSTEM) must be rejected.
         let prog_data = std::env::var_os("ProgramData").expect("ProgramData env var");
-        let link_pd = tmp.path().join("link_pd");
+        let link_pd = tmp.join("link_pd");
         let out_pd = Command::new("cmd")
             .args([
                 "/c",
@@ -565,16 +545,16 @@ mod tests {
             .join(format!("rustpdf-missing-{}", uuid::Uuid::new_v4()));
         assert!(!is_trusted_dir(&missing));
 
-        let tmp = TempDir::new("file-not-dir");
-        let file = tmp.path().join("plain.txt");
+        let tmp = TempDir::new("ustate-file-not-dir");
+        let file = tmp.join("plain.txt");
         fs::write(&file, b"x").unwrap();
         assert!(!is_trusted_dir(&file));
     }
 
     #[test]
     fn reads_legacy_103_update_json() {
-        let tmp = TempDir::new("legacy-103");
-        let dirs = MachineDirs::at(tmp.path().to_path_buf());
+        let tmp = TempDir::new("ustate-legacy-103");
+        let dirs = MachineDirs::at(tmp.clone());
         let h = "b".repeat(64);
         let raw = format!(
             r#"{{
@@ -651,21 +631,21 @@ mod tests {
 
     #[test]
     fn waiting_file_roundtrip_clear_and_corrupt() {
-        let tmp = TempDir::new("waiting-file");
-        assert_eq!(read_waiting_file(tmp.path()), None);
+        let tmp = TempDir::new("ustate-waiting-file");
+        assert_eq!(read_waiting_file(&tmp), None);
 
         let w = Waiting {
             since: 1_700_000_000,
             from: "1.0.3".into(),
         };
-        write_waiting_file(tmp.path(), &w).unwrap();
-        assert_eq!(read_waiting_file(tmp.path()), Some(w));
+        write_waiting_file(&tmp, &w).unwrap();
+        assert_eq!(read_waiting_file(&tmp), Some(w));
 
-        clear_waiting_file(tmp.path());
-        assert_eq!(read_waiting_file(tmp.path()), None);
+        clear_waiting_file(&tmp);
+        assert_eq!(read_waiting_file(&tmp), None);
 
-        fs::write(tmp.path().join("waiting.json"), b"{bad").unwrap();
-        assert_eq!(read_waiting_file(tmp.path()), None);
+        fs::write(tmp.join("waiting.json"), b"{bad").unwrap();
+        assert_eq!(read_waiting_file(&tmp), None);
     }
 
     #[test]

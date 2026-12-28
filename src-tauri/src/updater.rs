@@ -1970,13 +1970,12 @@ fn other_instance_running() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TempDir;
     use crate::test_site::{status_json, Site};
     use std::path::Path;
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("rustpdf-upd-{name}-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(name: &str) -> TempDir {
+        TempDir::new(&format!("upd-{name}"))
     }
 
     fn installers(dir: &Path) -> Vec<String> {
@@ -2163,7 +2162,8 @@ mod tests {
             "/status.json".into(),
             (302, format!("Location: {}status.json\r\n", other.url), Vec::new()),
         );
-        let up = Updater::new(&site.url, temp_dir("redir"), "0.2.3").unwrap();
+        let dir = temp_dir("redir");
+        let up = Updater::new(&site.url, dir.clone(), "0.2.3").unwrap();
         assert!(matches!(up.check(), Err(UpdateError::Network(_))));
         assert!(other.hits().is_empty());
     }
@@ -2172,7 +2172,8 @@ mod tests {
     fn oversized_status_is_rejected() {
         let site = Site::start();
         site.put("/status.json", &vec![b' '; 200 * 1024]);
-        let up = Updater::new(&site.url, temp_dir("huge"), "0.2.3").unwrap();
+        let dir = temp_dir("huge");
+        let up = Updater::new(&site.url, dir.clone(), "0.2.3").unwrap();
         assert!(matches!(up.check(), Err(UpdateError::BadData(_))));
     }
 
@@ -2856,7 +2857,7 @@ mod tests {
         site.publish("1.0.4", b"prod-1.0.4");
         site.publish_trial("1.0.5", b"trial-1.0.5", Some("1.0.5"));
         let dir = temp_dir("trial-off");
-        let up = Updater::new(&site.url, dir, "1.0.3").unwrap();
+        let up = Updater::new(&site.url, dir.clone(), "1.0.3").unwrap();
 
         let rel = up.check().unwrap().unwrap();
         assert_eq!(rel.version, "1.0.4");
@@ -2874,7 +2875,7 @@ mod tests {
         site.publish_with_urgent("1.0.4", b"prod-1.0.4", Some("1.0.4"));
         site.publish_trial("1.0.5", b"trial-1.0.5", Some("1.0.2"));
         let dir1 = temp_dir("trial-higher");
-        let up1 = Updater::new(&site.url, dir1, "1.0.3").unwrap().with_trial(true);
+        let up1 = Updater::new(&site.url, dir1.clone(), "1.0.3").unwrap().with_trial(true);
         let rel1 = up1.check().unwrap().unwrap();
         assert_eq!(rel1.version, "1.0.5");
         assert_eq!(rel1.urgent_before.as_deref(), Some("1.0.4"));
@@ -2883,7 +2884,7 @@ mod tests {
         site.publish_with_urgent("1.0.6", b"prod-1.0.6", Some("1.0.3"));
         site.publish_trial("1.0.5", b"trial-1.0.5", Some("1.0.5"));
         let dir2 = temp_dir("prod-higher");
-        let up2 = Updater::new(&site.url, dir2, "1.0.3").unwrap().with_trial(true);
+        let up2 = Updater::new(&site.url, dir2.clone(), "1.0.3").unwrap().with_trial(true);
         let rel2 = up2.check().unwrap().unwrap();
         assert_eq!(rel2.version, "1.0.6");
         assert_eq!(rel2.urgent_before.as_deref(), Some("1.0.5"));
@@ -2894,14 +2895,16 @@ mod tests {
         // 1. status-thu.json 404 -> prod
         let site = Site::start();
         site.publish("1.0.4", b"prod-1.0.4");
-        let up = Updater::new(&site.url, temp_dir("trial-404"), "1.0.3")
+        let dir = temp_dir("trial-404");
+        let up = Updater::new(&site.url, dir.clone(), "1.0.3")
             .unwrap()
             .with_trial(true);
         assert_eq!(up.check().unwrap().unwrap().version, "1.0.4");
 
         // 2. status-thu.json corrupt JSON -> prod
         site.put("/status-thu.json", b"{not-json");
-        let up2 = Updater::new(&site.url, temp_dir("trial-bad-json"), "1.0.3")
+        let dir = temp_dir("trial-bad-json");
+        let up2 = Updater::new(&site.url, dir.clone(), "1.0.3")
             .unwrap()
             .with_trial(true);
         assert_eq!(up2.check().unwrap().unwrap().version, "1.0.4");
@@ -2930,7 +2933,8 @@ mod tests {
         // 5. status.json fails -> whole check fails even if status-thu.json is good
         site.publish_trial("1.0.5", b"good-trial-1.0.5", None);
         site.routes.lock().unwrap().remove("/status.json");
-        let up5 = Updater::new(&site.url, temp_dir("prod-404"), "1.0.3")
+        let dir = temp_dir("prod-404");
+        let up5 = Updater::new(&site.url, dir.clone(), "1.0.3")
             .unwrap()
             .with_trial(true);
         assert!(matches!(up5.check(), Err(UpdateError::Network(_))));
@@ -3256,7 +3260,8 @@ mod tests {
         assert_eq!(take_update_notice_in(&dir, &next_auto, "1.0.5", &mutex), None);
 
         // Cannot write notice file (app_data path is an existing plain file) -> returns None.
-        let bad_dir = temp_dir("notice-unwritable").join("not-a-dir");
+        let blocked = temp_dir("notice-unwritable");
+        let bad_dir = blocked.join("not-a-dir");
         std::fs::write(&bad_dir, b"blocker").unwrap();
         assert_eq!(take_update_notice_in(&bad_dir, &auto_ok, "1.0.4", &mutex), None);
     }

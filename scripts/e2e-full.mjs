@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
+import { QUIET_EDGE_FLAGS, createProfile, removeOldProfiles, removeProfile } from "./edge-profile.mjs";
 
 function makeSolidPng(w, h, r = 240, g = 240, b = 240) {
   const crcTable = new Uint32Array(256);
@@ -84,7 +84,20 @@ async function main() {
   let viteProc = null;
   let edgeProc = null;
   let closeBrowser = async () => {};
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "rustpdf-e2e-profile-"));
+  // With E2E_URL set, e2e-parallel.mjs has done this for all of its parts
+  if (!process.env.E2E_URL) await removeOldProfiles();
+  const userDataDir = createProfile();
+
+  let cleaning = null;
+  const cleanUp = () => (cleaning ??= (async () => {
+    try { await closeBrowser(); } catch {}
+    try { edgeProc?.kill("SIGKILL"); } catch {}
+    try { viteProc?.kill("SIGKILL"); } catch {}
+    await removeProfile(userDataDir);
+  })());
+  for (const signal of ["SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP"]) {
+    process.once(signal, () => cleanUp().then(() => process.exit(130)));
+  }
 
   try {
     const vitePort = Number(process.env.E2E_PORT) || (await getFreePort());
@@ -121,6 +134,7 @@ async function main() {
         "--disable-smooth-scrolling",
         "--no-first-run",
         "--no-default-browser-check",
+        ...QUIET_EDGE_FLAGS,
         `--remote-debugging-port=${cdpPort}`,
         `--user-data-dir=${userDataDir}`,
         "about:blank",
@@ -9089,10 +9103,7 @@ async function main() {
     console.log(process.env.E2E_PART ? `PART ${process.env.E2E_PART} PASSED` : "\nALL 40 E2E SUITES PASSED!");
     ws.close();
   } finally {
-    try { await closeBrowser(); } catch {}
-    try { edgeProc?.kill("SIGKILL"); } catch {}
-    try { viteProc?.kill("SIGKILL"); } catch {}
-    try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {}
+    await cleanUp();
   }
 }
 
