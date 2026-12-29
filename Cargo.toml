@@ -6,10 +6,11 @@ members = [
 ]
 resolver = "2"
 
-# Debug and test builds keep file and line numbers for our own crates only.
-# Full debug info made every build variant several times larger.
+# Debug info made every build variant several times larger. Panics still name their file and line.
+# For stepping through code or full backtraces, build with `--profile debugging`.
 [profile.dev]
-debug = "line-tables-only"
-
-[profile.dev.package."*"]
 debug = false
+
+[profile.debugging]
+inherits = "dev"
+debug = true

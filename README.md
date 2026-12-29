@@ -238,7 +238,7 @@ pnpm exec tsc --noEmit && pnpm run build
 
 # Rust workspace tests across all 3 crates
 # Note: run from VS 2022 x64 Native Tools prompt or load vcvars64.bat first
-cargo test --workspace -- --nocapture
+pnpm run test:rust
 
 # Full headless Microsoft Edge CDP end-to-end suite (40 suites, 0 uncaught JS errors)
 pnpm run test:e2e

@@ -1,10 +1,12 @@
 // The throwaway Edge profile of an E2E run: making it, closing the Edge that uses it, deleting it.
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 const PREFIX = "rustpdf-e2e-profile-";
+// Names the Rust tests give their files. The app's own (rustpdf-windows, -detach-, -transfer-, -md-export-) differ.
+const TEST_FILES = /^rustpdf(_|-(upd|svc|handoff|imgtxt|photoscan|block|ocr-search|tess-test)-)/;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -80,19 +82,27 @@ export async function removeProfile(profile, graceMs = 5000) {
   }
 }
 
-/** Deletes profiles that interrupted runs left behind. Younger ones may belong to a run in progress. */
-export async function removeOldProfiles() {
-  for (const entry of fs.readdirSync(os.tmpdir(), { withFileTypes: true })) {
-    if (!entry.isDirectory() || !entry.name.startsWith(PREFIX)) continue;
-    const profile = path.join(os.tmpdir(), entry.name);
-    const stat = fs.statSync(profile, { throwIfNoEntry: false });
+/** Frees what earlier work left on disk: files of interrupted runs and stale Cargo output. */
+export async function cleanUpOldRuns() {
+  await removeOldTestFiles();
+  spawnSync(process.execPath, ["scripts/target-sweep.cjs"], { stdio: "inherit" });
+}
+
+/** Deletes what interrupted tests left in %TEMP%. Younger files may belong to a run in progress. */
+async function removeOldTestFiles() {
+  for (const name of fs.readdirSync(os.tmpdir())) {
+    const isProfile = name.startsWith(PREFIX);
+    if (!isProfile && !TEST_FILES.test(name)) continue;
+    const file = path.join(os.tmpdir(), name);
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
     // Disk cleaners that empty a profile renew its modification time, so the creation time counts as well
     if (!stat || Date.now() - Math.min(stat.birthtimeMs, stat.mtimeMs) < DAY_MS) continue;
     try {
-      await fs.promises.rm(profile, { recursive: true, force: true });
-    } catch {
+      await fs.promises.rm(file, { recursive: true, force: true });
+    } catch (err) {
       // The interrupted run left its Edge open as well
-      await removeProfile(profile, 0);
+      if (isProfile) await removeProfile(file, 0);
+      else console.warn(`WARNING: could not delete ${file}: ${err.message}`);
     }
   }
 }

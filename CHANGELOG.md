@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Less memory for large PDFs (`crates/pdf-core/src/lib.rs`, `pdfium_ffi.rs`):** Opening, editing, undoing, splitting, exporting and signing work on the bytes already in memory instead of a second copy of the file, and the document and its undo steps no longer hold on to unused buffer space.
 - **End-to-end tests side by side (`scripts/e2e-full.mjs`, `scripts/e2e-parallel.mjs`):** `pnpm run test:e2e:parallel` runs the suites in several browsers at once.
 - **Tests clean up after themselves (`scripts/edge-profile.mjs`, `e2e-full.mjs`, `e2e-parallel.mjs`, `src-tauri/src/test_dir.rs`, `updater.rs`):** The end-to-end tests wait for every Edge process to end before deleting its profile, name the folder when that fails, and first remove profiles older than a day that interrupted runs left behind. Edge no longer downloads extensions and components into each profile. The updater tests delete their folders in `%TEMP%`.
+- **Build output stays small (`scripts/target-sweep.cjs`, `edge-profile.mjs`, `build-release.ps1`, `package.json`):** The Rust tests (`pnpm run test:rust`), the end-to-end tests and the release build now remove Cargo output that is no longer used, and keep `target/` below 10 GB where possible. Debug builds carry no debug info; `--profile debugging` brings it back.
 
 ### Fixed
 - **Leftover window records (`src-tauri/src/window_ipc.rs`):** Small files that windows ended by a crash left in `%TEMP%\rustpdf-windows` are removed when the app starts.

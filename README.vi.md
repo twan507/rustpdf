@@ -238,7 +238,7 @@ pnpm exec tsc --noEmit && pnpm run build
 
 # Chạy toàn bộ kiểm thử Rust trên cả 3 crate
 # Lưu ý: chạy trong VS 2022 x64 Native Tools Command Prompt hoặc nạp vcvars64.bat trước
-cargo test --workspace -- --nocapture
+pnpm run test:rust
 
 # Chạy bộ kiểm thử E2E toàn diện qua Edge CDP không giao diện (40 nhóm, 0 lỗi JS)
 pnpm run test:e2e

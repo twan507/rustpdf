@@ -72,7 +72,7 @@ pnpm run build
 ### 2. Rust Workspace Unit & Integration Tests
 Covers all 3 crates (`pdf-core`, `rustpdf_lib`, `rustpdf-shell-preview`):
 ```powershell
-cargo test --workspace -- --nocapture
+pnpm run test:rust
 ```
 
 ### 3. End-to-End UI & Feature Verification (40 Suites)
@@ -85,7 +85,7 @@ pnpm run test:e2e:parallel
 Expected result: **all 40 suites passed** with **0 uncaught JS exceptions**.
 
 ### Disk Space & Build Cache Hygiene
-To prevent `target/` from accumulating tens of gigabytes of obsolete Cargo build variants, run `pnpm run sweep:target` (or `node scripts/target-sweep.cjs --dry-run` to preview). On Windows, measure directory sizes with PowerShell (`Get-ChildItem ... | Measure-Object Length -Sum`) rather than Git Bash `du` so NTFS access times remain accurate. See **[`AGENTS.md`](AGENTS.md)** for full build cache and worktree cleanup conventions.
+`pnpm run test:rust`, the end-to-end tests and `scripts/build-release.ps1` remove obsolete Cargo build variants from `target/`, so it does not grow without limit. Run `pnpm run sweep:target` to do it by hand (or `node scripts/target-sweep.cjs --dry-run` to preview). On Windows, measure directory sizes with PowerShell (`Get-ChildItem ... | Measure-Object Length -Sum`) rather than Git Bash `du` so NTFS access times remain accurate. See **[`AGENTS.md`](AGENTS.md)** for full build cache and worktree cleanup conventions.
 
 ---
 

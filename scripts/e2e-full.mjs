@@ -3,7 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import zlib from "node:zlib";
-import { QUIET_EDGE_FLAGS, createProfile, removeOldProfiles, removeProfile } from "./edge-profile.mjs";
+import { QUIET_EDGE_FLAGS, cleanUpOldRuns, createProfile, removeProfile } from "./edge-profile.mjs";
 
 function makeSolidPng(w, h, r = 240, g = 240, b = 240) {
   const crcTable = new Uint32Array(256);
@@ -85,7 +85,7 @@ async function main() {
   let edgeProc = null;
   let closeBrowser = async () => {};
   // With E2E_URL set, e2e-parallel.mjs has done this for all of its parts
-  if (!process.env.E2E_URL) await removeOldProfiles();
+  if (!process.env.E2E_URL) await cleanUpOldRuns();
   const userDataDir = createProfile();
 
   let cleaning = null;

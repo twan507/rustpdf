@@ -12,6 +12,7 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
+    "test:rust": "cargo test --workspace && node scripts/target-sweep.cjs",
     "test:e2e": "node scripts/e2e-full.mjs",
     "test:e2e:parallel": "node scripts/e2e-parallel.mjs",
     "sweep:target": "node scripts/target-sweep.cjs"
