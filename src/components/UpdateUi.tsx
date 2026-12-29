@@ -5,6 +5,7 @@ import { pdfApi } from "../api/pdfApi";
 import { strings, type Lang } from "../i18n/vi";
 import type { HandoffStatus, UpdateInfo } from "../types";
 import type { HandoffController } from "./useHandoff";
+import { WhatsNew } from "./WhatsNew";
 
 const DOWNLOAD_PAGE_URL = "https://rustpdf.twan.io.vn/";
 
@@ -368,7 +369,17 @@ export const UpdatePanel: React.FC<{ lang: Lang; updates: UpdateController; onIn
 }) => {
   const t = strings[lang];
   const { info } = updates;
+  const [showNews, setShowNews] = useState(false);
   if (!info) return null;
+  if (showNews) {
+    return <WhatsNew lang={lang} currentVersion={info.current_version} onBack={() => setShowNews(false)} />;
+  }
+
+  const newsButton = (
+    <button type="button" className="secondary-btn" data-tool="whats-new-open" onClick={() => setShowNews(true)}>
+      {t.whatsNewTitle}
+    </button>
+  );
 
   const status = () => {
     switch (info.state) {
@@ -446,6 +457,7 @@ export const UpdatePanel: React.FC<{ lang: Lang; updates: UpdateController; onIn
                 <RefreshCw size={15} />
                 <span>{t.updateCheckNow}</span>
               </button>
+              {newsButton}
             </div>
             <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, cursor: "pointer" }}>
               <input
@@ -468,6 +480,7 @@ export const UpdatePanel: React.FC<{ lang: Lang; updates: UpdateController; onIn
             <div className="backstage-browse-sub">{t.updatePrivacy}</div>
           </>
         )}
+        {!info.enabled && <div>{newsButton}</div>}
       </div>
     </>
   );

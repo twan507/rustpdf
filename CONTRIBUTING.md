@@ -114,5 +114,6 @@ RustPDF is 100% bilingual (**English** and **Vietnamese**).
    - Core PDF features → add Rust unit tests in `crates/pdf-core/src/tests.rs`.
    - Frontend workflows → add a suite in `scripts/e2e-full.mjs`.
 4. **Update documentation:** If you add a new crate, IPC pattern, or user-facing shortcut, update `docs/ARCHITECTURE.md`, `README.md`, and `README.vi.md`.
-5. **Verify CI cleanliness:** Confirm `tsc`, `vite build`, `cargo test --workspace`, `pnpm run test:e2e`, and zero hardcoded UI strings in `.tsx` before requesting review.
+5. **Release notes:** Record the technical change in `CHANGELOG.md`. If people who use the app will notice it, also add a short plain line in English and Vietnamese to the current version in `src/release-notes.ts`, which **File → Updates → What's new** shows (`pnpm run test:notes` checks both files).
+6. **Verify CI cleanliness:** Confirm `tsc`, `vite build`, `cargo test --workspace`, `pnpm run test:e2e`, and zero hardcoded UI strings in `.tsx` before requesting review.
 6. **Follow community standards:** Please review our [Code of Conduct](CODE_OF_CONDUCT.md), [Security Policy](SECURITY.md), and use the built-in Issue and Pull Request templates when opening discussions or submissions.

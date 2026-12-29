@@ -71,6 +71,10 @@ try {
         Write-Host "node_modules already exists; skipping pnpm install."
     }
 
+    # A release without its What's new entry must not be built
+    & pnpm run test:notes
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
     # 4. Build Windows Explorer COM Shell Preview DLL and copy into resources/bin
     Write-Host "Building rustpdf-shell-preview (release)..."
     & cargo build --release -p rustpdf-shell-preview
