@@ -187,7 +187,7 @@ rustpdf/
 │   ├── markdown/            # MarkdownWorkspace, MarkdownEditor, MarkdownExportModal, mdParser, mdPrintTemplate
 │   ├── i18n/vi.ts           # Từ điển song ngữ hoàn chỉnh (Việt / Anh)
 │   └── styles/app.css       # Giao diện Sáng/Tối & bố cục co giãn 60fps bằng biến CSS
-├── scripts/                 # fetch-pdfium.ps1, fetch-ocr.ps1, build-release.ps1, e2e-full.mjs, e2e-parallel.mjs
+├── scripts/                 # fetch-pdfium.ps1, fetch-ocr.ps1, build-release.ps1, e2e-full.mjs, e2e-parallel.mjs, edge-profile.mjs
 ├── resources/               # Thư viện pdfium.dll & Tesseract 5.5 + tessdata, Shell DLL, icon .pdf/.md
 ├── docs/
 │   ├── ARCHITECTURE.md      # Tài liệu kiến trúc kỹ thuật chi tiết

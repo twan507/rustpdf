@@ -3,6 +3,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
+import { removeOldProfiles } from "./edge-profile.mjs";
 
 const source = fs.readFileSync("scripts/e2e-full.mjs", "utf8");
 const parts = [...source.matchAll(/startPart\("([\d-]+)"\)/g)].map((m) => m[1]);
@@ -12,6 +13,8 @@ if (unknown.length) {
   console.error(`Unknown part: ${unknown.join(", ")}. Parts: ${parts.join(", ")}`);
   process.exit(2);
 }
+
+await removeOldProfiles();
 
 const port = await new Promise((resolve, reject) => {
   const srv = net.createServer();
