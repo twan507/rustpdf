@@ -66,6 +66,9 @@ jobs:
       - name: Displayed text check (no angle quotation marks)
         run: node --test scripts/test-ui-text.mjs
 
+      - name: What's new text check
+        run: pnpm run test:notes
+
       - name: Typecheck & build frontend
         shell: pwsh
         run: pnpm exec tsc --noEmit && pnpm run build

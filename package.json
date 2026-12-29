@@ -13,6 +13,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "test:rust": "cargo test --workspace && node scripts/target-sweep.cjs",
+    "test:notes": "node --test scripts/test-release-notes.mjs",
     "test:e2e": "node scripts/e2e-full.mjs",
     "test:e2e:parallel": "node scripts/e2e-parallel.mjs",
     "sweep:target": "node scripts/target-sweep.cjs"

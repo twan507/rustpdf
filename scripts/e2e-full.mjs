@@ -4922,6 +4922,35 @@ async function main() {
     assert(await evalJs(`window.__E2E_CALLS__.some(c => c.cmd === 'set_user_preferences' && c.args.autoUpdate === false)`), "Suite 31: switching automatic checks off must be saved");
     assert(!(await evalJs(`new RegExp("${viRe}").test(document.querySelector('[data-tool="update-panel"]').innerText)`)), "Suite 31: VI leak in EN update panel");
 
+    // What's new: newest version open, older ones folded, the version in use marked, both languages
+    await emitUpdate({ current_version: "1.0.3" });
+    await sleep(60);
+    await evalJs(`document.querySelector('[data-tool="whats-new-open"]').click()`);
+    await sleep(80);
+    const news = `(() => ({
+      open: [...document.querySelectorAll('.whats-new-toggle[aria-expanded="true"]')].map(b => b.dataset.version),
+      all: [...document.querySelectorAll('.whats-new-toggle')].map(b => b.dataset.version),
+      current: document.querySelector('.whats-new-toggle .sig-status-badge')?.closest('button').dataset.version,
+      headings: [...document.querySelectorAll('.whats-new-body h4')].map(h => h.innerText),
+      lines: document.querySelectorAll('.whats-new-body li').length,
+      text: document.querySelector('[data-tool="whats-new"]')?.innerText || ""
+    }))()`;
+    const newsEn = await evalJs(news);
+    assert(
+      newsEn.all.length > 2 && newsEn.open.length === 1 && newsEn.open[0] === newsEn.all[0] && newsEn.current === "1.0.3",
+      `Suite 31: What's new must open the newest version and mark the one in use, got: ${JSON.stringify(newsEn)}`
+    );
+    assert(newsEn.headings.includes("New") && newsEn.lines > 0 && !new RegExp(viRe).test(newsEn.text), "Suite 31: VI leak in EN What's new");
+    await evalJs(`document.querySelector('.whats-new-toggle[data-version="1.0.3"]').click()`);
+    await evalJs(`document.querySelector('[data-tool="toggle-lang"]').click()`);
+    await sleep(80);
+    const newsVi = await evalJs(news);
+    assert(newsVi.open.length === 2 && newsVi.headings.includes("Đã sửa") && newsVi.text.includes("Đang dùng"), `Suite 31: What's new must follow the language, got: ${JSON.stringify(newsVi)}`);
+    await evalJs(`document.querySelector('[data-tool="toggle-lang"]').click(); document.querySelector('[data-tool="whats-new-back"]').click()`);
+    await sleep(80);
+    assert(await evalJs(`!!document.querySelector('[data-tool="update-panel"]')`), "Suite 31: What's new must go back to Updates");
+    await emitUpdate({ current_version: "0.2.3" });
+
     // Service mode: due-gating on ready pill (hidden when auto+!due, shown when !auto or due),
     // quiet installing stays hidden on status bar, clicking due pill starts install directly,
     // File -> Updates uses the service-mode auto label, errors and toggles work as before.
