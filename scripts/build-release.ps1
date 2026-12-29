@@ -101,6 +101,10 @@ try {
             Write-Host ("Release installer ready: {0} ({1:N2} MB)" -f $_.FullName, ($_.Length / 1MB))
         }
     }
+
+    # 6. Drop build output that this and recent builds no longer use
+    & node (Join-Path $PSScriptRoot "target-sweep.cjs")
+    $global:LASTEXITCODE = 0
 } finally {
     Pop-Location
 }

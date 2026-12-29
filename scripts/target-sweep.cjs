@@ -1,48 +1,82 @@
 #!/usr/bin/env node
-// Xóa bản dựng Cargo cũ hơn lần dùng gần nhất quá N ngày (mặc định 1), giữ bản đang dùng.
-// Tính từ lần dùng gần nhất, không từ lúc chạy: nghỉ vài ngày thì bản đang dùng vẫn còn.
-// Dùng: node scripts/target-sweep.cjs [thư mục target] [--days N] [--dry-run]
+// Dọn bản dựng Cargo thừa trong một thư mục target.
+// Tệp này dùng chung cho nhiều dự án: bản ở đây có thể là bản chép, muốn đổi thì đổi bản gốc rồi chép lại nguyên văn.
+//
+// Xóa theo thứ tự:
+//   1. gói của kho: mỗi đích chỉ giữ đợt dựng mới nhất (đổi số phiên bản, thư viện hay cấu hình là Cargo dựng bộ mới, để nguyên bộ cũ);
+//   2. thư viện ngoài: bản không dùng quá N ngày so với lần dựng gần nhất (mặc định 3);
+//   3. còn quá mức trần (mặc định 10 GB) thì xóa tiếp, bản lâu không dùng nhất trước, chừa lại lượt dựng gần nhất.
+// Không đụng bộ cài trong bundle, tệp chạy ở gốc hồ sơ dựng và thư mục lạ. Đang có lượt dựng thì bỏ qua.
+//
+// Dùng: node don-target.cjs [thư mục target] [--days N] [--max-gb N] [--moi-gio N] [--dry-run]
+//   --moi-gio N   đã dọn trong N giờ qua thì thoát ngay
 'use strict';
 
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
-const args = process.argv.slice(2);
-const dryRun = args.includes('--dry-run');
-const di = args.indexOf('--days');
-const daysArg = di >= 0 ? Number(args[di + 1]) : 1;
-const days = Number.isFinite(daysArg) && daysArg > 0 ? daysArg : 1;
-const targetArg = args.find((a, i) => !a.startsWith('--') && args[i - 1] !== '--days');
-const targetDir = path.resolve(targetArg || 'target');
-const maxIdle = days * 864e5;
+const GIO = 36e5;
+// NTFS ghi giờ đọc trễ tới một giờ, nên hai bản dùng cách nhau dưới hai giờ coi như cùng một đợt.
+const CUNG_DOT = 2 * GIO;
+const LUOT_GAN_NHAT = 4 * GIO;
+const DAU_LAN_TRUOC = '.don-target.log';
 
-function atimeOn() {
+const args = process.argv.slice(2);
+const CO_SO = ['--days', '--max-gb', '--moi-gio'];
+const thuXem = args.includes('--dry-run');
+
+function thoat(ma, cau) {
+  if (cau) console.log(cau);
+  process.exit(ma);
+}
+
+function so(ten, macDinh) {
+  const i = args.indexOf(ten);
+  if (i < 0) return macDinh;
+  const n = Number(args[i + 1]);
+  if (args[i + 1] === undefined || !Number.isFinite(n) || n < 0) thoat(1, `Tham số ${ten} không hợp lệ: không xóa gì`);
+  return n;
+}
+const soNgay = so('--days', 3);
+const tran = so('--max-gb', 10) * 2 ** 30;
+const moiGio = so('--moi-gio', 0);
+const thuMuc = args.find((a, i) => !a.startsWith('--') && !CO_SO.includes(args[i - 1]));
+const target = path.resolve(thuMuc || 'target');
+
+const doc = (p) => {
+  try {
+    return fs.readdirSync(p, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+};
+const thuMucCon = (p) => doc(p).filter((e) => e.isDirectory()).map((e) => path.join(p, e.name));
+const gioSua = (p) => {
+  try {
+    return fs.statSync(p).mtimeMs;
+  } catch {
+    return 0;
+  }
+};
+
+function coGioDoc() {
   if (process.platform !== 'win32') return true;
   try {
-    const out = execFileSync('fsutil', ['behavior', 'query', 'disablelastaccess'], {
-      encoding: 'utf8',
-    });
-    const m = out.match(/=\s*(\d+)/);
+    const ra = execFileSync('fsutil', ['behavior', 'query', 'disablelastaccess'], { encoding: 'utf8' });
+    const m = ra.match(/=\s*(\d+)/);
     return m ? Number(m[1]) % 2 === 0 : false;
   } catch {
     return false;
   }
 }
 
-function walk(p, f) {
-  // Chỉ stat, không đọc tệp: không làm đổi giờ đọc (atime)
-  let es;
-  try {
-    es = fs.readdirSync(p, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const e of es) {
+// Chỉ hỏi thông tin tệp, không đọc nội dung: đọc là làm mới giờ đọc, mất căn cứ để dọn.
+function duyet(p, f) {
+  for (const e of doc(p)) {
     const q = path.join(p, e.name);
-    if (e.isDirectory()) {
-      walk(q, f);
-    } else {
+    if (e.isDirectory()) duyet(q, f);
+    else {
       try {
         f(q, fs.statSync(q));
       } catch {}
@@ -50,111 +84,155 @@ function walk(p, f) {
   }
 }
 
-function size(p) {
+function co(p) {
   let t = 0;
-  walk(p, (_q, s) => {
+  duyet(p, (_q, s) => {
     t += s.size;
   });
   return t;
 }
 
-function lastUse(dir, skipJson) {
+function lanDungCuoi(dir, boJson) {
   let t = 0;
-  walk(dir, (q, s) => {
-    if (!(skipJson && q.endsWith('.json'))) {
-      t = Math.max(t, s.atimeMs, s.mtimeMs);
-    }
+  duyet(dir, (q, s) => {
+    if (!(boJson && q.endsWith('.json'))) t = Math.max(t, s.atimeMs, s.mtimeMs);
   });
-  return (
-    t ||
-    (() => {
-      try {
-        return fs.statSync(dir).mtimeMs;
-      } catch {
-        return 0;
-      }
-    })()
-  );
+  return t || gioSua(dir);
 }
 
-function rm(p, st) {
-  const b = size(p);
-  if (!dryRun) {
+// Cargo mở các tệp khóa này suốt lượt dựng. Trên Windows, mở kiểu không chia sẻ sẽ hỏng khi có nơi khác đang mở.
+function dangDung(hoSo) {
+  if (process.platform !== 'win32') return false;
+  const KHONG_CHIA_SE = 0x10000000; // UV_FS_O_EXLOCK của libuv
+  return ['.cargo-lock', '.cargo-build-lock', '.cargo-artifact-lock'].some((ten) => {
+    const p = path.join(hoSo, ten);
+    if (!fs.existsSync(p)) return false;
+    try {
+      fs.closeSync(fs.openSync(p, fs.constants.O_RDWR | KHONG_CHIA_SE));
+      return false;
+    } catch {
+      return true;
+    }
+  });
+}
+
+// Tên các gói của kho đang nằm cạnh thư mục target. Không hỏi được thì coi như không có, chỉ còn luật số ngày và mức trần.
+function goiCuaKho() {
+  try {
+    const ra = execFileSync('cargo', ['metadata', '--no-deps', '--offline', '--format-version', '1'], {
+      cwd: path.dirname(target),
+      encoding: 'utf8',
+      maxBuffer: 64 * 2 ** 20,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return new Set(JSON.parse(ra).packages.map((p) => p.name));
+  } catch {
+    return new Set();
+  }
+}
+
+// Đích của một bản dựng, ví dụ "test-lib-abc". Bản chỉ kiểm mã (clippy, check) tách riêng với bản dựng đủ.
+function dichCua(banDung) {
+  const ten = (p) => doc(p).map((e) => e.name);
+  const dich = ten(path.join(banDung, 'fingerprint')).find((n) => !/^(dep-|output-|invoked)/.test(n) && !n.endsWith('.json'));
+  if (!dich) return null;
+  const ra = ten(path.join(banDung, 'out'));
+  const chiKiem = ra.some((n) => n.endsWith('.rmeta')) && !ra.some((n) => /\.(rlib|exe|dll|lib)$/.test(n));
+  return `${dich}|${chiKiem ? 'kiem' : 'du'}`;
+}
+
+const kq = { xoa: 0, byte: 0, loi: 0 };
+function xoa(p, byte) {
+  if (!thuXem) {
     try {
       fs.rmSync(p, { recursive: true, force: true, maxRetries: 2 });
     } catch {
-      st.failed++;
-      return;
+      kq.loi++;
+      return false;
     }
   }
-  st.removed++;
-  st.bytes += b;
+  kq.xoa++;
+  kq.byte += byte;
+  return true;
 }
 
-function listProfile(dir, units) {
-  const build = path.join(dir, 'build');
-  if (fs.existsSync(build)) {
-    for (const pkg of fs.readdirSync(build, { withFileTypes: true })) {
-      if (!pkg.isDirectory()) continue;
-      for (const u of fs.readdirSync(path.join(build, pkg.name), { withFileTypes: true })) {
-        if (!u.isDirectory()) continue;
-        const ud = path.join(build, pkg.name, u.name);
-        units.push({ d: ud, t: lastUse(path.join(ud, 'fingerprint'), true) });
+if (!fs.existsSync(target)) thoat(0);
+if (!fs.existsSync(path.join(target, 'CACHEDIR.TAG')) && !fs.existsSync(path.join(target, '.rustc_info.json')))
+  thoat(1, `${target} không phải thư mục dựng của Cargo: không xóa gì`);
+const nhatKy = path.join(target, DAU_LAN_TRUOC);
+if (moiGio && Date.now() - gioSua(nhatKy) < moiGio * GIO) thoat(0);
+if (!coGioDoc()) thoat(1, 'Ổ tắt ghi giờ đọc tệp: không xóa gì');
+
+const laHoSo = (d) => fs.existsSync(path.join(d, 'build')) || fs.existsSync(path.join(d, 'incremental'));
+// target/<hồ sơ> hoặc target/<nền tảng>/<hồ sơ>
+const hoSo = thuMucCon(target).flatMap((d) => (laHoSo(d) ? [d] : thuMucCon(d).filter(laHoSo)));
+if (hoSo.some(dangDung)) thoat(0, 'Đang có lượt dựng dùng thư mục này: để lần sau dọn');
+
+const cuaKho = goiCuaKho();
+// Đổi số phiên bản hay cấu hình là Cargo dựng cả bộ mới: bản dùng từ trước đó hết hạn, miễn là đích đó đã có bản mới hơn.
+const suaCauHinh = gioSua(path.join(path.dirname(target), 'Cargo.toml'));
+const conLai = [];
+
+function giuDotMoiNhat(ds) {
+  ds.sort((a, b) => b.t - a.t);
+  ds.forEach((x, i) => {
+    const daThay = x.t < suaCauHinh && ds[0].t >= suaCauHinh;
+    if (i > 0 && (daThay || ds[0].t - x.t > CUNG_DOT)) xoa(x.d, co(x.d));
+    else conLai.push({ ...x, giu: i === 0 });
+  });
+}
+
+const ngoai = [];
+for (const h of hoSo) {
+  for (const goi of thuMucCon(path.join(h, 'build'))) {
+    const nhom = new Map();
+    for (const d of thuMucCon(goi)) {
+      const x = { d, t: lanDungCuoi(path.join(d, 'fingerprint'), true) };
+      if (!cuaKho.has(path.basename(goi))) {
+        ngoai.push(x);
+        continue;
       }
+      const k = dichCua(d) || d;
+      nhom.set(k, [...(nhom.get(k) || []), x]);
     }
+    for (const ds of nhom.values()) giuDotMoiNhat(ds);
   }
+  const nhom = new Map();
+  for (const d of thuMucCon(path.join(h, 'incremental'))) {
+    const k = path.basename(d).replace(/-[^-]+$/, '');
+    nhom.set(k, [...(nhom.get(k) || []), { d, t: lanDungCuoi(d, false) }]);
+  }
+  for (const ds of nhom.values()) giuDotMoiNhat(ds);
+}
 
-  const inc = path.join(dir, 'incremental');
-  if (!fs.existsSync(inc)) return;
-  const by = new Map();
-  for (const e of fs.readdirSync(inc, { withFileTypes: true })) {
-    if (!e.isDirectory()) continue;
-    const d = path.join(inc, e.name);
-    const k = e.name.replace(/-[^-]+$/, '');
-    if (!by.has(k)) by.set(k, []);
-    by.get(k).push({ d, t: lastUse(d, false) });
-  }
-  for (const ds of by.values()) {
-    ds.sort((a, b) => b.t - a.t);
-    ds.forEach((x, i) => units.push({ ...x, keep: i === 0 }));
+// Tính từ lần dựng gần nhất, không từ lúc chạy: nghỉ vài ngày thì bản đang dùng vẫn còn.
+const moiNhat = [...conLai, ...ngoai].reduce((t, x) => Math.max(t, x.t), 0);
+for (const x of ngoai) {
+  if (moiNhat - x.t > soNgay * 24 * GIO) xoa(x.d, co(x.d));
+  else conLai.push(x);
+}
+
+for (const x of conLai) x.byte = co(x.d);
+let tong = conLai.reduce((t, x) => t + x.byte, 0);
+let soGiu = conLai.length;
+conLai.sort((a, b) => a.t - b.t);
+for (const x of conLai) {
+  if (tong <= tran) break;
+  if (moiNhat - x.t <= LUOT_GAN_NHAT) break;
+  if (xoa(x.d, x.byte)) {
+    tong -= x.byte;
+    soGiu--;
   }
 }
 
-if (!fs.existsSync(targetDir)) process.exit(0);
-if (!atimeOn()) {
-  console.log('Ổ tắt ghi giờ đọc tệp: không xóa gì');
-  process.exit(1);
+const gb = (b) => (b / 2 ** 30).toFixed(1);
+const cau =
+  `${thuXem ? 'Sẽ xóa' : 'Đã xóa'} ${kq.xoa} bản dựng thừa, ${gb(kq.byte)} GB; giữ ${soGiu} bản, ${gb(tong)} GB` +
+  (tong > tran ? `; vẫn quá mức trần ${gb(tran)} GB vì lượt dựng gần nhất cần chừng đó` : '') +
+  (kq.loi ? `; ${kq.loi} chỗ không xóa được` : '');
+if (!thuXem) {
+  try {
+    fs.writeFileSync(nhatKy, `${new Date().toISOString()} ${cau}\n`);
+  } catch {}
 }
-
-const st = { removed: 0, kept: 0, bytes: 0, failed: 0 };
-const profiles = [];
-
-for (const e of fs.readdirSync(targetDir, { withFileTypes: true })) {
-  if (!e.isDirectory()) continue;
-  const d = path.join(targetDir, e.name);
-  if (fs.existsSync(path.join(d, 'build')) || fs.existsSync(path.join(d, 'incremental'))) {
-    profiles.push(d);
-    continue;
-  }
-  for (const s of fs.readdirSync(d, { withFileTypes: true })) {
-    // target/<tên>/<hồ sơ>/build
-    if (s.isDirectory() && fs.existsSync(path.join(d, s.name, 'build'))) {
-      profiles.push(path.join(d, s.name));
-    }
-  }
-}
-
-const units = [];
-for (const p of profiles) listProfile(p, units);
-const newest = units.reduce((t, u) => Math.max(t, u.t), 0);
-for (const u of units) {
-  if (!u.keep && newest - u.t > maxIdle) rm(u.d, st);
-  else st.kept++;
-}
-
-console.log(
-  `${dryRun ? 'Sẽ xóa' : 'Đã xóa'} ${st.removed} bản cũ hơn lần dùng gần nhất quá ${days} ngày, ` +
-    `${(st.bytes / 2 ** 30).toFixed(1)} GB; giữ ${st.kept} bản` +
-    (st.failed ? `; ${st.failed} chỗ lỗi` : '')
-);
-process.exitCode = st.failed ? 1 : 0;
+thoat(kq.loi ? 1 : 0, cau);
