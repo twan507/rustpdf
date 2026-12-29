@@ -28,8 +28,8 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
-windows-core = "0.62"
-windows = { version = "0.62.2", features = [
+windows-core = "0.101"
+windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
