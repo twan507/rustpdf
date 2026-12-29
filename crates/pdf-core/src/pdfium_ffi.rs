@@ -1297,6 +1297,8 @@ impl<'a> OwnedDoc<'a> {
 
     pub fn save_to_bytes_with_flags(&self, flags: c_ulong) -> PdfResult<Vec<u8>> {
         let mut writer = VecFileWriter::new();
+        // About the size of the source; growing step by step would briefly need three times as much
+        writer.buffer.reserve(self._backing.len() + self._backing.len() / 16);
         let ok = unsafe {
             (self.api.fpdf_save_as_copy)(
                 self.doc,

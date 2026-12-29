@@ -1950,7 +1950,7 @@ fn test_signature_widget_ap_renders_via_ffldraw_and_tiles() {
 
     let mgr = DocumentManager::new();
     let info = mgr.create_blank_pdf(595.0, 842.0).expect("blank");
-    let (base_bytes, _) = mgr.read_snapshot(&info.doc_id).expect("snapshot");
+    let base_bytes = mgr.get_raw_bytes(&info.doc_id).expect("snapshot");
 
     // Inject a /Subtype /Widget /FT /Sig annotation whose visual appearance lives ONLY in /AP /N
     let mut lo_doc = Document::load_mem(&base_bytes).expect("lopdf load");
@@ -2100,7 +2100,7 @@ fn test_verify_multi_format_and_incremental_signatures() {
     assert!(s.norm_rect.is_some());
 
     // 2. Append incremental update after %%EOF (multi-signature / LTV revision) & test Restore Signed Version
-    let (signed_bytes, _) = mgr.read_snapshot(&info.doc_id).expect("snapshot");
+    let signed_bytes = mgr.get_raw_bytes(&info.doc_id).expect("snapshot");
     let mut incremental = signed_bytes.clone();
     incremental.extend_from_slice(b"\n% Incremental update comment\n%%EOF\n");
     let inc_sigs = crate::signing::verify_pdf_signatures(&incremental).expect("verify incremental");
@@ -2149,7 +2149,7 @@ fn test_verify_multi_format_and_incremental_signatures() {
     #[cfg(windows)]
     {
         let blank2 = mgr.create_blank_pdf(595.28, 841.89).expect("blank2");
-        let (clean2, _) = mgr.read_snapshot(&blank2.doc_id).expect("snap2");
+        let clean2 = mgr.get_raw_bytes(&blank2.doc_id).expect("snap2");
         let sha1_pdf = crate::signing::build_test_pkcs7_sha1_pdf(&clean2, "Legacy SHA1 Signer")
             .expect("build sha1 pdf");
         let sha1_sigs = crate::signing::verify_pdf_signatures(&sha1_pdf).expect("verify sha1");
@@ -2224,7 +2224,7 @@ fn test_inplace_text_color_edit_no_font_bloat_and_preserves_signed_revision() {
     .expect("add text");
 
     // 1. In-place text color edit on unsigned PDF must NOT embed another 900KB+ Windows TTF font!
-    let (before_color_bytes, _) = mgr.read_snapshot(&info.doc_id).expect("before color snap");
+    let before_color_bytes = mgr.get_raw_bytes(&info.doc_id).expect("before color snap");
     let objs0 = mgr.list_page_objects(&info.doc_id, 0).expect("list objs0");
     let target0 = objs0
         .iter()
@@ -2243,7 +2243,7 @@ fn test_inplace_text_color_edit_no_font_bloat_and_preserves_signed_revision() {
         [30, 90, 200, 255],
     )
     .expect("in-place color edit");
-    let (after_color_bytes, _) = mgr.read_snapshot(&info.doc_id).expect("after color snap");
+    let after_color_bytes = mgr.get_raw_bytes(&info.doc_id).expect("after color snap");
     let color_delta = after_color_bytes
         .len()
         .saturating_sub(before_color_bytes.len());
@@ -2274,7 +2274,7 @@ fn test_inplace_text_color_edit_no_font_bloat_and_preserves_signed_revision() {
     )
     .expect("sign_pdf");
 
-    let (signed_bytes, _) = mgr.read_snapshot(&info.doc_id).expect("signed snap");
+    let signed_bytes = mgr.get_raw_bytes(&info.doc_id).expect("signed snap");
     let signed_len = signed_bytes.len();
 
     let objs = mgr.list_page_objects(&info.doc_id, 0).expect("list objs");
@@ -2297,7 +2297,7 @@ fn test_inplace_text_color_edit_no_font_bloat_and_preserves_signed_revision() {
     )
     .expect("replace color on signed doc");
 
-    let (edited_bytes, _) = mgr.read_snapshot(&info.doc_id).expect("edited snap");
+    let edited_bytes = mgr.get_raw_bytes(&info.doc_id).expect("edited snap");
     assert_eq!(
         &edited_bytes[..signed_len],
         &signed_bytes[..],
@@ -3423,7 +3423,7 @@ fn test_verify_multi_signature_incremental_permitted_vs_tampered() {
     )
     .expect("sign 1");
 
-    let (signed_one, _) = mgr.read_snapshot(&info.doc_id).expect("snap1");
+    let signed_one = mgr.get_raw_bytes(&info.doc_id).expect("snap1");
 
     // (a) Clean 2nd incremental signature -> SIG[0] flagged as permitted subsequent_signatures
     let multi_clean = crate::signing::append_incremental_signature_for_test(
@@ -18081,4 +18081,43 @@ fn test_merge_uses_unsaved_edits_and_passwords_and_names_the_bad_file() {
         .unwrap_err();
     assert!(err.to_string().contains("broken.pdf"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every open document and undo step keeps its own copy of the file, so spare capacity left over from
+/// writing it would double the memory a large PDF needs.
+#[test]
+fn test_edits_keep_no_spare_memory_in_document_and_undo_bytes() {
+    use lopdf::{Dictionary, Document, Object, Stream};
+    let mgr = DocumentManager::new();
+    let blank = mgr.create_blank_pdf(595.0, 842.0).unwrap();
+    let mut doc = Document::load_mem(&mgr.get_raw_bytes(&blank.doc_id).unwrap()).unwrap();
+    // Just above a power of two, where a buffer that grows by doubling wastes the most
+    let mut seed = 1u32;
+    let noise: Vec<u8> = std::iter::repeat_with(|| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 24) as u8
+    })
+    .take((1 << 22) + 4096)
+    .collect();
+    let id = doc.add_object(Stream::new(Dictionary::new(), noise));
+    let page = doc.get_pages()[&1];
+    doc.get_dictionary_mut(page).unwrap().set("PieceInfo", Object::Reference(id));
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+
+    let id = mgr.open_bytes("large.pdf", bytes).unwrap().doc_id;
+    mgr.rotate_pages(&id, &[0], 1).unwrap();
+    mgr.set_doc_password(&id, Some("secret".into())).unwrap();
+    mgr.rotate_pages(&id, &[0], 1).unwrap();
+    mgr.set_doc_password(&id, None).unwrap();
+    mgr.rotate_pages(&id, &[0], 1).unwrap();
+
+    let sessions = mgr.sessions.lock().unwrap();
+    let s = &sessions[&id];
+    assert_eq!(s.undo_stack.len(), 5);
+    for (i, b) in s.undo_stack.iter().map(|u| &u.bytes).chain([&s.bytes]).enumerate() {
+        assert!(b.len() > 1 << 22, "step {i} lost content: {} bytes", b.len());
+        let spare = b.capacity() - b.len();
+        assert!(spare < b.len() / 16, "step {i}: {spare} spare bytes for {}", b.len());
+    }
 }

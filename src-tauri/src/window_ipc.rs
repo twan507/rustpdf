@@ -272,67 +272,71 @@ pub(crate) mod win32_ipc {
         let pipe_name = ipc_state.self_pipe.clone();
         let _ = std::thread::Builder::new()
             .name("rustpdf-window-ipc".to_string())
-            .spawn(move || loop {
-                let pipe = create_pipe_instance(&pipe_name);
-                if pipe == INVALID_HANDLE_VALUE || pipe == 0 {
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
-                }
-                let connected = unsafe {
-                    ConnectNamedPipe(pipe, std::ptr::null_mut()) != 0
-                        || GetLastError() == ERROR_PIPE_CONNECTED
-                };
-                if !connected {
-                    unsafe {
-                        CloseHandle(pipe);
+            .spawn(move || {
+                // Windows that were killed or crashed never removed their own record
+                read_live_peers(&ipc_state);
+                loop {
+                    let pipe = create_pipe_instance(&pipe_name);
+                    if pipe == INVALID_HANDLE_VALUE || pipe == 0 {
+                        std::thread::sleep(Duration::from_millis(100));
+                        continue;
                     }
-                    continue;
-                }
-
-                let raw = read_line(pipe, MAX_PEER_MSG_BYTES);
-                let parsed = std::str::from_utf8(&raw)
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<WindowPeerMessage>(s.trim()).ok());
-
-                if let Some(msg) = parsed {
-                    match msg {
-                        WindowPeerMessage::DockPreview { active, tab_count } => {
-                            if let Some(win) = app.get_webview_window("main") {
-                                let _ = win.emit(
-                                    "dock-preview",
-                                    DockPreviewEvent { active, tab_count },
-                                );
-                            }
+                    let connected = unsafe {
+                        ConnectNamedPipe(pipe, std::ptr::null_mut()) != 0
+                            || GetLastError() == ERROR_PIPE_CONNECTED
+                    };
+                    if !connected {
+                        unsafe {
+                            CloseHandle(pipe);
                         }
-                        WindowPeerMessage::ImportTabs { tabs } => {
-                            let imported = load_imported_tabs(&manager, tabs);
-                            if !imported.is_empty() {
+                        continue;
+                    }
+
+                    let raw = read_line(pipe, MAX_PEER_MSG_BYTES);
+                    let parsed = std::str::from_utf8(&raw)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<WindowPeerMessage>(s.trim()).ok());
+
+                    if let Some(msg) = parsed {
+                        match msg {
+                            WindowPeerMessage::DockPreview { active, tab_count } => {
                                 if let Some(win) = app.get_webview_window("main") {
-                                    let _ = win.emit("import-transferred-tabs", imported);
                                     let _ = win.emit(
                                         "dock-preview",
-                                        DockPreviewEvent {
-                                            active: false,
-                                            tab_count: 0,
-                                        },
+                                        DockPreviewEvent { active, tab_count },
                                     );
-                                    focus_window(&win);
-                                } else {
-                                    ipc_state
-                                        .pending_imports
-                                        .lock()
-                                        .unwrap()
-                                        .extend(imported);
+                                }
+                            }
+                            WindowPeerMessage::ImportTabs { tabs } => {
+                                let imported = load_imported_tabs(&manager, tabs);
+                                if !imported.is_empty() {
+                                    if let Some(win) = app.get_webview_window("main") {
+                                        let _ = win.emit("import-transferred-tabs", imported);
+                                        let _ = win.emit(
+                                            "dock-preview",
+                                            DockPreviewEvent {
+                                                active: false,
+                                                tab_count: 0,
+                                            },
+                                        );
+                                        focus_window(&win);
+                                    } else {
+                                        ipc_state
+                                            .pending_imports
+                                            .lock()
+                                            .unwrap()
+                                            .extend(imported);
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                let _ = write_all(pipe, b"OK\n");
-                unsafe {
-                    DisconnectNamedPipe(pipe);
-                    CloseHandle(pipe);
+                    let _ = write_all(pipe, b"OK\n");
+                    unsafe {
+                        DisconnectNamedPipe(pipe);
+                        CloseHandle(pipe);
+                    }
                 }
             });
     }
